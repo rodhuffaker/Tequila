@@ -1,0 +1,5 @@
+[package]
+name = "tequila-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

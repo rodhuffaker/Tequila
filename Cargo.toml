@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tequila-pe",
+    "crates/tequila-abi",
+    "crates/tequila-loader",
+    "crates/tequila-runtime",
+    "crates/tequila-objects",
+    "crates/tequila-memory",
+    "crates/tequila-host",
+    "crates/tequila-host-linux",
+    "crates/tequila-observe",
+    "crates/tequila-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
