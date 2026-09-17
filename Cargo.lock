@@ -93,6 +93,9 @@ version = "0.1.0"
 [[package]]
 name = "tequila-cli"
 version = "0.1.0"
+dependencies = [
+ "tequila-pe",
+]
 
 [[package]]
 name = "tequila-host"

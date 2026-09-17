@@ -7,3 +7,6 @@ license.workspace = true
 [[bin]]
 name = "tequila"
 path = "src/main.rs"
+
+[dependencies]
+tequila-pe = { path = "../tequila-pe" }

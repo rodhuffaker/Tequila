@@ -1,3 +1,17 @@
+mod inspect;
+
+fn print_usage() {
+    eprintln!("usage: tequila inspect <file.exe|file.dll>");
+}
+
 fn main() {
-    println!("tequila: no subcommands implemented yet (Phase 0 scaffolding)");
+    let mut args = std::env::args().skip(1);
+    let code = match (args.next().as_deref(), args.next()) {
+        (Some("inspect"), Some(path)) => inspect::run(&path),
+        _ => {
+            print_usage();
+            1
+        }
+    };
+    std::process::exit(code);
 }
