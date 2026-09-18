@@ -5,6 +5,7 @@
 
 use tequila_host_linux::LinuxHostMemory;
 use tequila_observe::FlightRecorder;
+use tequila_pe::DataDirectoryIndex;
 
 use crate::{map_image, LoaderError};
 
@@ -59,9 +60,10 @@ const SECTION_ALIGNMENT: u32 = 0x1000;
 const NUM_DIRS: u32 = 16;
 const IMAGE_BASE: u64 = 0x1_4000_0000;
 
-/// Assembles a complete, well-formed PE32+ image from a section list, with
-/// every data directory absent.
-fn build_pe(sections: &[SectionSpec]) -> Vec<u8> {
+/// Assembles a complete, well-formed PE32+ image from a section list.
+/// `dirs` is a sparse set of `(DataDirectoryIndex as usize, virtual_address,
+/// size)` triples; any index not present is left absent.
+fn build_pe(sections: &[SectionSpec], image_base: u64, dirs: &[(usize, u32, u32)]) -> Vec<u8> {
     let pe_header_offset: u32 = 0x40;
     let optional_header_size: u32 = 112 + NUM_DIRS * 8;
     let section_table_offset = pe_header_offset + 4 + 20 + optional_header_size;
@@ -126,7 +128,7 @@ fn build_pe(sections: &[SectionSpec]) -> Vec<u8> {
             .map(|s| s.virtual_address)
             .unwrap_or(0x1000),
     );
-    w.u64(IMAGE_BASE);
+    w.u64(image_base);
     w.u32(SECTION_ALIGNMENT);
     w.u32(FILE_ALIGNMENT);
     w.u16(6);
@@ -147,9 +149,14 @@ fn build_pe(sections: &[SectionSpec]) -> Vec<u8> {
     w.u64(0x1000);
     w.u32(0);
     w.u32(NUM_DIRS);
-    for _ in 0..NUM_DIRS {
-        w.u32(0);
-        w.u32(0);
+    for i in 0..NUM_DIRS as usize {
+        let (va, size) = dirs
+            .iter()
+            .find(|(idx, _, _)| *idx == i)
+            .map(|&(_, va, size)| (va, size))
+            .unwrap_or((0, 0));
+        w.u32(va);
+        w.u32(size);
     }
     assert_eq!(w.pos() - optional_header_start, optional_header_size);
 
@@ -191,20 +198,30 @@ const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 
-fn minimal_pe() -> Vec<u8> {
+/// Builds a single-`.text`-section image at `image_base`. Callers that
+/// actually map the result (as opposed to just parsing/rejecting it) must
+/// each use a distinct base: `cargo test` runs tests in parallel within one
+/// process, and a shared fixed base would race two tests' reservations
+/// against each other.
+fn minimal_pe(image_base: u64) -> Vec<u8> {
     let text = vec![0xC3u8; 16]; // `ret`
-    build_pe(&[SectionSpec {
-        name: ".text",
-        virtual_address: 0x1000,
-        virtual_size: text.len() as u32,
-        data: text,
-        characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
-    }])
+    build_pe(
+        &[SectionSpec {
+            name: ".text",
+            virtual_address: 0x1000,
+            virtual_size: text.len() as u32,
+            data: text,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+        }],
+        image_base,
+        &[],
+    )
 }
 
 #[test]
 fn maps_minimal_image() {
-    let data = minimal_pe();
+    const BASE: u64 = 0x1_4000_0000;
+    let data = minimal_pe(BASE);
     let host = LinuxHostMemory::new();
     let image = map_image(&data, &host, None).expect("minimal image should map");
 
@@ -214,7 +231,7 @@ fn maps_minimal_image() {
     );
     assert_ne!(image.base(), 0);
     assert_eq!(image.entry_point(), image.rva_to_host(0x1000).unwrap());
-    assert_eq!(image.preferred_base(), IMAGE_BASE);
+    assert_eq!(image.preferred_base(), BASE);
     assert_eq!(
         image.base() as u64 != image.preferred_base(),
         image.needs_rebase()
@@ -256,7 +273,7 @@ fn zero_fills_virtual_size_beyond_raw_data() {
                 | IMAGE_SCN_MEM_WRITE,
         },
     ];
-    let data = build_pe(&sections);
+    let data = build_pe(&sections, 0x1_4100_0000, &[]);
     let host = LinuxHostMemory::new();
     let image = map_image(&data, &host, None).expect("image should map");
 
@@ -285,7 +302,7 @@ fn rejects_overlapping_sections() {
             characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
         },
     ];
-    let data = build_pe(&sections);
+    let data = build_pe(&sections, IMAGE_BASE, &[]);
     let host = LinuxHostMemory::new();
     assert!(matches!(
         map_image(&data, &host, None),
@@ -295,7 +312,7 @@ fn rejects_overlapping_sections() {
 
 #[test]
 fn records_map_and_section_events() {
-    let data = minimal_pe();
+    let data = minimal_pe(0x1_4200_0000);
     let host = LinuxHostMemory::new();
     let recorder = FlightRecorder::new(16);
     let _image = map_image(&data, &host, Some(&recorder)).expect("image should map");
@@ -309,4 +326,77 @@ fn records_map_and_section_events() {
     assert_eq!(events[0].behavior, "IMAGE.MAP");
     assert_eq!(events[1].behavior, "IMAGE.SECTION.MAP");
     assert_eq!(events[1].parent_event_id, Some(events[0].event_id));
+}
+
+/// A single-block, single-entry base relocation table: one `Dir64` fixup
+/// at `page_base + page_offset`.
+fn dir64_reloc_block(page_base: u32, page_offset: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u32(page_base);
+    w.u32(10); // SizeOfBlock: 8-byte header + one 16-bit entry
+    w.u16((10u16 << 12) | page_offset as u16); // IMAGE_REL_BASED_DIR64
+    w.buf
+}
+
+#[test]
+fn applies_dir64_relocation_when_base_is_unavailable() {
+    const ORIGINAL_POINTER: u64 = 0x1_4000_1000;
+    let pointer_data = ORIGINAL_POINTER.to_le_bytes().to_vec();
+
+    let reloc_block = dir64_reloc_block(0x2000, 0);
+
+    let sections = [
+        SectionSpec {
+            name: ".data",
+            virtual_address: 0x2000,
+            virtual_size: 8,
+            data: pointer_data,
+            characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+        },
+        SectionSpec {
+            name: ".reloc",
+            virtual_address: 0x3000,
+            virtual_size: reloc_block.len() as u32,
+            data: reloc_block.clone(),
+            characteristics: IMAGE_SCN_MEM_READ,
+        },
+    ];
+    // Address 1 is never a valid page-aligned mmap target, so the image is
+    // guaranteed to land away from this "preferred" base.
+    let data = build_pe(
+        &sections,
+        1,
+        &[(
+            DataDirectoryIndex::BaseReloc as usize,
+            0x3000,
+            reloc_block.len() as u32,
+        )],
+    );
+
+    let host = LinuxHostMemory::new();
+    let image = map_image(&data, &host, None).expect("relocatable image should map");
+
+    assert!(image.needs_rebase());
+    assert_eq!(image.relocations_applied(), 1);
+
+    let delta = image.base() as i64 - image.preferred_base() as i64;
+    let patched = u64::from_le_bytes(
+        image
+            .region()
+            .read_at(0x2000, 8)
+            .expect("read should succeed")
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(patched, ORIGINAL_POINTER.wrapping_add(delta as u64));
+}
+
+#[test]
+fn rejects_unrelocatable_image_when_base_is_unavailable() {
+    let data = minimal_pe(1); // misaligned base, always unavailable; no .reloc directory
+    let host = LinuxHostMemory::new();
+    assert!(matches!(
+        map_image(&data, &host, None),
+        Err(LoaderError::Malformed(_))
+    ));
 }

@@ -29,6 +29,7 @@ pub fn run(path: &str) -> i32 {
     println!("  actual base:        {:#x}", image.base());
     println!("  size:               {:#x}", image.size());
     println!("  needs rebase:       {}", image.needs_rebase());
+    println!("  relocations applied: {}", image.relocations_applied());
     println!("  entry point:        {:#x}", image.entry_point());
     println!("  sections:");
     for section in image.sections() {

@@ -4,6 +4,7 @@ use tequila_observe::{EventBuilder, FlightRecorder};
 use tequila_pe::{PeImage, SectionHeader};
 
 use crate::error::LoaderError;
+use crate::relocate;
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
@@ -32,6 +33,7 @@ pub struct MappedImage<'h, H: HostMemory> {
     preferred_base: u64,
     entry_point_rva: u32,
     sections: Vec<MappedSection>,
+    relocations_applied: usize,
 }
 
 impl<'h, H: HostMemory> MappedImage<'h, H> {
@@ -44,14 +46,22 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
     }
 
     /// True if the image could not be placed at its preferred `ImageBase`,
-    /// meaning base relocations (TQ5) must be applied before its code can
-    /// run correctly.
+    /// meaning base relocations had to be applied (see
+    /// [`MappedImage::relocations_applied`]) before its code was safe to
+    /// execute.
     pub fn needs_rebase(&self) -> bool {
         self.region.base() as u64 != self.preferred_base
     }
 
     pub fn preferred_base(&self) -> u64 {
         self.preferred_base
+    }
+
+    /// How many base relocations were applied while mapping. Zero whenever
+    /// [`MappedImage::needs_rebase`] is false, since an image loaded at its
+    /// preferred base needs none.
+    pub fn relocations_applied(&self) -> usize {
+        self.relocations_applied
     }
 
     pub fn entry_point(&self) -> usize {
@@ -132,11 +142,12 @@ fn validate_layout(sections: &[&SectionHeader], size_of_image: u32) -> Result<()
 /// reserves `SizeOfImage` bytes (preferring `ImageBase`), copies the header
 /// and each section's raw data to its virtual address, zero-fills the tail
 /// of any section whose virtual size exceeds its raw data (e.g. `.bss`),
-/// and applies each section's final protection.
+/// applies base relocations if the image landed away from its preferred
+/// base, and applies each section's final protection.
 ///
-/// Base relocations are not applied here (see TQ5): if the image could not
-/// be placed at its preferred base, [`MappedImage::needs_rebase`] reports
-/// that the mapped code is not yet safe to execute.
+/// An image that could not be placed at its preferred base and carries no
+/// base relocations to compensate is rejected, since its embedded absolute
+/// addresses would otherwise be silently wrong.
 pub fn map_image<'h, H: HostMemory>(
     data: &[u8],
     host: &'h H,
@@ -203,6 +214,21 @@ pub fn map_image<'h, H: HostMemory>(
         });
     }
 
+    // Relocate while everything is still writable: a relocation site can
+    // fall in a section that is about to become read-only (e.g. `.rdata`).
+    let delta = region.base() as i64 - opt.image_base as i64;
+    let mut relocations_applied = 0usize;
+    if delta != 0 {
+        let relocations = image.base_relocations()?;
+        if relocations.is_empty() {
+            return Err(LoaderError::Malformed(
+                "image could not be placed at its preferred base and has no base relocations",
+            ));
+        }
+        relocate::apply_relocations(&region, &relocations, delta)?;
+        relocations_applied = relocations.len();
+    }
+
     // Baseline lock-down: the header and any inter-section padding become
     // read-only, matching how Windows maps a PE's header block.
     region.protect(0, region.len(), Protection::READ)?;
@@ -225,6 +251,7 @@ pub fn map_image<'h, H: HostMemory>(
                 "actual_base": format!("{:#x}", region.base()),
                 "size": region.len(),
                 "needs_rebase": region.base() as u64 != opt.image_base,
+                "relocations_applied": relocations_applied,
                 "section_count": sections.len(),
             }))
             .duration(started.elapsed())
@@ -257,5 +284,6 @@ pub fn map_image<'h, H: HostMemory>(
         preferred_base: opt.image_base,
         entry_point_rva: opt.address_of_entry_point,
         sections,
+        relocations_applied,
     })
 }
