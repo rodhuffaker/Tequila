@@ -1,0 +1,261 @@
+use tequila_host::{HostMemory, Protection};
+use tequila_memory::MappedRegion;
+use tequila_observe::{EventBuilder, FlightRecorder};
+use tequila_pe::{PeImage, SectionHeader};
+
+use crate::error::LoaderError;
+
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+/// No thread model exists yet (that is TQ17); events recorded while mapping
+/// an image are attributed to this placeholder thread identifier.
+const MAIN_THREAD: u64 = 1;
+
+/// A section as actually mapped: its final host-relative extent and the
+/// protection applied to it, as opposed to [`tequila_pe::SectionHeader`]'s
+/// raw on-disk fields.
+#[derive(Debug, Clone)]
+pub struct MappedSection {
+    pub name: String,
+    pub rva: u32,
+    pub size: u32,
+    pub protection: Protection,
+}
+
+/// A PE32+ image mapped into host address space: header and sections
+/// copied in, protections applied, ready for relocation (TQ5) and execution
+/// (TQ7). The backing reservation is released when this value is dropped.
+pub struct MappedImage<'h, H: HostMemory> {
+    region: MappedRegion<'h, H>,
+    preferred_base: u64,
+    entry_point_rva: u32,
+    sections: Vec<MappedSection>,
+}
+
+impl<'h, H: HostMemory> MappedImage<'h, H> {
+    pub fn base(&self) -> usize {
+        self.region.base()
+    }
+
+    pub fn size(&self) -> usize {
+        self.region.len()
+    }
+
+    /// True if the image could not be placed at its preferred `ImageBase`,
+    /// meaning base relocations (TQ5) must be applied before its code can
+    /// run correctly.
+    pub fn needs_rebase(&self) -> bool {
+        self.region.base() as u64 != self.preferred_base
+    }
+
+    pub fn preferred_base(&self) -> u64 {
+        self.preferred_base
+    }
+
+    pub fn entry_point(&self) -> usize {
+        self.region.base() + self.entry_point_rva as usize
+    }
+
+    pub fn sections(&self) -> &[MappedSection] {
+        &self.sections
+    }
+
+    /// Translates an RVA into a host address, if it falls within the
+    /// mapped image.
+    pub fn rva_to_host(&self, rva: u32) -> Option<usize> {
+        if (rva as usize) < self.region.len() {
+            Some(self.region.base() + rva as usize)
+        } else {
+            None
+        }
+    }
+
+    pub fn region(&self) -> &MappedRegion<'h, H> {
+        &self.region
+    }
+}
+
+fn section_protection(characteristics: u32) -> Protection {
+    let protection = Protection {
+        read: characteristics & IMAGE_SCN_MEM_READ != 0,
+        write: characteristics & IMAGE_SCN_MEM_WRITE != 0,
+        execute: characteristics & IMAGE_SCN_MEM_EXECUTE != 0,
+    };
+    // A section with none of the READ/WRITE/EXECUTE characteristics set is
+    // unusual but not itself a reason to reject the file; real loaders
+    // treat it as readable rather than producing a completely inaccessible
+    // page in the middle of the image.
+    if protection == Protection::NONE {
+        Protection::READ
+    } else {
+        protection
+    }
+}
+
+fn mapped_size(section: &SectionHeader) -> u32 {
+    if section.virtual_size != 0 {
+        section.virtual_size
+    } else {
+        section.size_of_raw_data
+    }
+}
+
+/// Checks that no section's mapped extent overlaps another's or runs past
+/// `size_of_image`, so mapping can copy each section's bytes without one
+/// clobbering another.
+fn validate_layout(sections: &[&SectionHeader], size_of_image: u32) -> Result<(), LoaderError> {
+    let mut spans: Vec<(u32, u32)> = sections
+        .iter()
+        .map(|s| {
+            let end = s.virtual_address.saturating_add(mapped_size(s));
+            (s.virtual_address, end)
+        })
+        .collect();
+    spans.sort_by_key(|&(start, _)| start);
+
+    for span in &spans {
+        if span.1 > size_of_image {
+            return Err(LoaderError::Malformed("section extends past SizeOfImage"));
+        }
+    }
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(LoaderError::Malformed("sections overlap"));
+        }
+    }
+    Ok(())
+}
+
+/// Parses `data` as a PE32+ image and maps it into `host`'s address space:
+/// reserves `SizeOfImage` bytes (preferring `ImageBase`), copies the header
+/// and each section's raw data to its virtual address, zero-fills the tail
+/// of any section whose virtual size exceeds its raw data (e.g. `.bss`),
+/// and applies each section's final protection.
+///
+/// Base relocations are not applied here (see TQ5): if the image could not
+/// be placed at its preferred base, [`MappedImage::needs_rebase`] reports
+/// that the mapped code is not yet safe to execute.
+pub fn map_image<'h, H: HostMemory>(
+    data: &[u8],
+    host: &'h H,
+    recorder: Option<&FlightRecorder>,
+) -> Result<MappedImage<'h, H>, LoaderError> {
+    let started = std::time::Instant::now();
+    let image = PeImage::parse(data)?;
+    let opt = &image.optional_header;
+
+    if opt.size_of_image == 0 {
+        return Err(LoaderError::Malformed("SizeOfImage is zero"));
+    }
+    if opt.size_of_headers > opt.size_of_image {
+        return Err(LoaderError::Malformed("SizeOfHeaders exceeds SizeOfImage"));
+    }
+    if opt.address_of_entry_point >= opt.size_of_image {
+        return Err(LoaderError::Malformed(
+            "AddressOfEntryPoint is outside SizeOfImage",
+        ));
+    }
+
+    let section_refs: Vec<&SectionHeader> = image.sections.0.iter().collect();
+    validate_layout(&section_refs, opt.size_of_image)?;
+
+    let region = MappedRegion::reserve(
+        host,
+        opt.size_of_image as usize,
+        Some(opt.image_base as usize),
+    )?;
+
+    // Map everything writable to populate it, then lock each range down to
+    // its real protection in a second pass below.
+    region.protect(0, region.len(), Protection::READ_WRITE)?;
+
+    let header_len = (opt.size_of_headers as usize)
+        .min(data.len())
+        .min(region.len());
+    region.write_at(0, &data[..header_len])?;
+
+    let mut sections = Vec::with_capacity(section_refs.len());
+    for section in &section_refs {
+        let offset = section.virtual_address as usize;
+        let size = mapped_size(section) as usize;
+
+        let raw_available = data
+            .len()
+            .saturating_sub(section.pointer_to_raw_data as usize);
+        let copy_len = (section.size_of_raw_data as usize)
+            .min(size)
+            .min(raw_available);
+        if copy_len > 0 {
+            let start = section.pointer_to_raw_data as usize;
+            region.write_at(offset, &data[start..start + copy_len])?;
+        }
+        if size > copy_len {
+            region.zero_at(offset + copy_len, size - copy_len)?;
+        }
+
+        sections.push(MappedSection {
+            name: section.name(),
+            rva: section.virtual_address,
+            size: size as u32,
+            protection: section_protection(section.characteristics),
+        });
+    }
+
+    // Baseline lock-down: the header and any inter-section padding become
+    // read-only, matching how Windows maps a PE's header block.
+    region.protect(0, region.len(), Protection::READ)?;
+    for mapped in &sections {
+        region.protect(mapped.rva as usize, mapped.size as usize, mapped.protection)?;
+    }
+
+    if let Some(recorder) = recorder {
+        let top_id = recorder.next_event_id();
+        recorder.record(
+            EventBuilder::new(
+                top_id,
+                std::process::id(),
+                MAIN_THREAD,
+                "tequila-loader",
+                "IMAGE.MAP",
+            )
+            .arguments(serde_json::json!({
+                "preferred_base": format!("{:#x}", opt.image_base),
+                "actual_base": format!("{:#x}", region.base()),
+                "size": region.len(),
+                "needs_rebase": region.base() as u64 != opt.image_base,
+                "section_count": sections.len(),
+            }))
+            .duration(started.elapsed())
+            .build(),
+        );
+        for mapped in &sections {
+            let section_id = recorder.next_event_id();
+            recorder.record(
+                EventBuilder::new(
+                    section_id,
+                    std::process::id(),
+                    MAIN_THREAD,
+                    "tequila-loader",
+                    "IMAGE.SECTION.MAP",
+                )
+                .parent(top_id)
+                .arguments(serde_json::json!({
+                    "name": mapped.name,
+                    "rva": format!("{:#x}", mapped.rva),
+                    "size": mapped.size,
+                    "protection": mapped.protection.to_string(),
+                }))
+                .build(),
+            );
+        }
+    }
+
+    Ok(MappedImage {
+        region,
+        preferred_base: opt.image_base,
+        entry_point_rva: opt.address_of_entry_point,
+        sections,
+    })
+}
