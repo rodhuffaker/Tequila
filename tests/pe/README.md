@@ -14,6 +14,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_imports` | calls `ExitProcess(3)`, then would return 0: exit-through-an-import, or an unresolved import when nothing implements it |
 | `entry_import_calls` | calls two imports (0 and 7 arguments) through a real IAT, so binding, stubs and stack arguments are exercised end to end |
 | `entry_exit` | `ExitProcess` from several frames deep: the exit code is its argument, and nothing after it runs |
+| `entry_memory` | virtual memory, heaps and last-error through kernel32; exits with a bitmask of self-checks that failed (0 = all passed) |
 | `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 
 None of them use the C runtime: the entry point is `entry`, not

@@ -318,3 +318,22 @@ fn trace_shows_module_load_and_init_before_the_entry_call() {
     assert!(at("MODULE.INIT") < at("ENTRY.CALL"));
     assert!(at("PROCESS.EXIT") < at("MODULE.DETACH"));
 }
+
+/// `entry_memory` exits with a bitmask of failed self-checks. The shell
+/// exit status keeps only 8 bits, so a failure in a high bit would look
+/// like success there; the untruncated value is the argument the trace
+/// records for `ExitProcess`.
+#[test]
+fn a_guest_exercising_memory_and_heaps_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_memory.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let exit_event = stderr(&output)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["behavior"] == "PROCESS.EXIT")
+        .expect("a PROCESS.EXIT event");
+    assert_eq!(
+        exit_event["arguments"]["arguments"][0], "0x0",
+        "{exit_event}"
+    );
+}

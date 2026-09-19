@@ -36,6 +36,28 @@ fn to_prot_flags(protection: Protection) -> libc::c_int {
     flags
 }
 
+/// Turns a `process_vm_readv`/`writev` result into a whole-or-nothing
+/// success: a short transfer means part of the range was inaccessible.
+fn finish_access(n: isize, addr: usize, len: usize, write: bool) -> Result<(), HostError> {
+    if n < 0 {
+        return Err(HostError::AccessFailed {
+            addr,
+            len,
+            write,
+            source: io::Error::last_os_error(),
+        });
+    }
+    if n as usize != len {
+        return Err(HostError::AccessFailed {
+            addr,
+            len,
+            write,
+            source: io::Error::from_raw_os_error(libc::EFAULT),
+        });
+    }
+    Ok(())
+}
+
 impl HostMemory for LinuxHostMemory {
     fn reserve(&self, len: usize, preferred_base: Option<usize>) -> Result<usize, HostError> {
         if len == 0 {
@@ -99,6 +121,65 @@ impl HostMemory for LinuxHostMemory {
         Ok(())
     }
 
+    fn decommit(&self, base: usize, len: usize) -> Result<(), HostError> {
+        // Mapping fresh anonymous PROT_NONE pages over the range drops
+        // whatever it held (a plain mprotect would keep the data) and
+        // leaves it reserved.
+        let result = unsafe {
+            libc::mmap(
+                base as *mut libc::c_void,
+                len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if result == libc::MAP_FAILED {
+            return Err(HostError::DecommitFailed {
+                base,
+                len,
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok(())
+    }
+
+    fn read(&self, addr: usize, out: &mut [u8]) -> Result<(), HostError> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        // process_vm_readv on our own process: unlike a plain copy, the
+        // kernel reports EFAULT for an unmapped or unreadable range
+        // instead of delivering SIGSEGV to us.
+        let local = libc::iovec {
+            iov_base: out.as_mut_ptr() as *mut libc::c_void,
+            iov_len: out.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut libc::c_void,
+            iov_len: out.len(),
+        };
+        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        finish_access(n, addr, out.len(), false)
+    }
+
+    fn write(&self, addr: usize, data: &[u8]) -> Result<(), HostError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let local = libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut libc::c_void,
+            iov_len: data.len(),
+        };
+        let n = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) };
+        finish_access(n, addr, data.len(), true)
+    }
+
     unsafe fn release(&self, base: usize, len: usize) -> Result<(), HostError> {
         let rc = unsafe { libc::munmap(base as *mut libc::c_void, len) };
         if rc != 0 {
@@ -145,5 +226,65 @@ mod tests {
             .expect("reserve should fall back, not fail");
         assert_ne!(base, 4);
         unsafe { host.release(base, len).expect("release should succeed") };
+    }
+
+    #[test]
+    fn read_and_write_report_bad_pointers_instead_of_faulting() {
+        let host = LinuxHostMemory::new();
+        let len = 3 * 0x1000;
+        let base = host.reserve(len, None).unwrap();
+        host.protect(base, 0x1000, Protection::READ_WRITE).unwrap();
+        host.protect(base + 0x1000, 0x1000, Protection::READ)
+            .unwrap();
+        // The third page stays PROT_NONE.
+
+        host.write(base + 8, &[1, 2, 3, 4]).unwrap();
+        let mut out = [0u8; 4];
+        host.read(base + 8, &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4]);
+
+        // Readable but not writable.
+        assert!(host.read(base + 0x1000, &mut out).is_ok());
+        assert!(host.write(base + 0x1000, &[9]).is_err());
+        // No access at all, unmapped, and a range straddling the edge of
+        // what is accessible: each an error, none a crash.
+        assert!(host.read(base + 0x2000, &mut out).is_err());
+        assert!(host.read(8, &mut out).is_err());
+        assert!(host.read(0, &mut out).is_err());
+        let mut straddle = [0u8; 16];
+        assert!(host.read(base + 0x2000 - 8, &mut straddle).is_err());
+        assert!(host.write(usize::MAX - 2, &[1, 2, 3, 4]).is_err());
+        // Zero-length transfers succeed anywhere.
+        assert!(host.read(0, &mut []).is_ok());
+
+        unsafe { host.release(base, len).unwrap() };
+    }
+
+    #[test]
+    fn decommit_discards_contents_and_keeps_the_range_reserved() {
+        let host = LinuxHostMemory::new();
+        let len = 2 * 0x1000;
+        let base = host.reserve(len, None).unwrap();
+        host.protect(base, len, Protection::READ_WRITE).unwrap();
+        host.write(base, &[0xAB; 16]).unwrap();
+
+        host.decommit(base, 0x1000).unwrap();
+        let mut out = [0u8; 16];
+        assert!(
+            host.read(base, &mut out).is_err(),
+            "decommitted pages are inaccessible"
+        );
+        // The second page was not touched.
+        host.write(base + 0x1000, &[0xCD]).unwrap();
+
+        // Recommitting yields zeros, not the old contents.
+        host.protect(base, 0x1000, Protection::READ_WRITE).unwrap();
+        host.read(base, &mut out).unwrap();
+        assert_eq!(out, [0; 16]);
+        let mut second = [0u8; 1];
+        host.read(base + 0x1000, &mut second).unwrap();
+        assert_eq!(second, [0xCD]);
+
+        unsafe { host.release(base, len).unwrap() };
     }
 }

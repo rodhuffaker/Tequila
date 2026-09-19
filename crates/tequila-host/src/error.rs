@@ -20,6 +20,19 @@ pub enum HostError {
         len: usize,
         source: io::Error,
     },
+    DecommitFailed {
+        base: usize,
+        len: usize,
+        source: io::Error,
+    },
+    /// A read or write of guest memory did not complete: some of
+    /// `addr..addr+len` is unmapped or lacks the needed permission.
+    AccessFailed {
+        addr: usize,
+        len: usize,
+        write: bool,
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for HostError {
@@ -40,6 +53,18 @@ impl fmt::Display for HostError {
             HostError::ReleaseFailed { base, len, source } => {
                 write!(f, "failed to release {len} bytes at {base:#x}: {source}")
             }
+            HostError::DecommitFailed { base, len, source } => {
+                write!(f, "failed to decommit {len} bytes at {base:#x}: {source}")
+            }
+            HostError::AccessFailed {
+                addr,
+                len,
+                write,
+                source,
+            } => {
+                let verb = if *write { "write" } else { "read" };
+                write!(f, "cannot {verb} {len} bytes at {addr:#x}: {source}")
+            }
         }
     }
 }
@@ -50,6 +75,8 @@ impl std::error::Error for HostError {
             HostError::ReserveFailed { source, .. } => Some(source),
             HostError::ProtectFailed { source, .. } => Some(source),
             HostError::ReleaseFailed { source, .. } => Some(source),
+            HostError::DecommitFailed { source, .. } => Some(source),
+            HostError::AccessFailed { source, .. } => Some(source),
         }
     }
 }

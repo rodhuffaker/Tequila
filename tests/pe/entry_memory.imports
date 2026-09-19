@@ -1,0 +1,14 @@
+KERNEL32.dll iat=0x00003098
+  ExitProcess hint=364
+  GetLastError hint=628
+  GetProcessHeap hint=714
+  HeapAlloc hint=861
+  HeapCreate hint=863
+  HeapDestroy hint=865
+  HeapFree hint=867
+  HeapReAlloc hint=871
+  HeapSize hint=873
+  SetLastError hint=1332
+  VirtualAlloc hint=1483
+  VirtualFree hint=1486
+  VirtualProtect hint=1489

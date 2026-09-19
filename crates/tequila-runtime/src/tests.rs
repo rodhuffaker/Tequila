@@ -19,6 +19,7 @@ const ENTRY_RELOC: &[u8] = include_bytes!("../../../tests/pe/entry_reloc.exe");
 const ENTRY_STACK: &[u8] = include_bytes!("../../../tests/pe/entry_stack.exe");
 const ENTRY_IMPORTS: &[u8] = include_bytes!("../../../tests/pe/entry_imports.exe");
 const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
+const ENTRY_MEMORY: &[u8] = include_bytes!("../../../tests/pe/entry_memory.exe");
 const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 
@@ -617,7 +618,7 @@ fn exit_process_ends_the_guest_with_its_argument_and_nothing_after_it_runs() {
     let image = map(ENTRY_EXIT, &host);
     assert_eq!(markers(&image), [0, 0]);
 
-    let registry = builtin_registry();
+    let registry = builtin_registry(&host);
     let recorder = FlightRecorder::new(64);
     let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
 
@@ -646,7 +647,8 @@ fn exit_process_ends_the_guest_with_its_argument_and_nothing_after_it_runs() {
 
 #[test]
 fn exit_process_is_registered_under_its_kernelbase_alias_too() {
-    let registry = builtin_registry();
+    let host = LinuxHostMemory::new();
+    let registry = builtin_registry(&host);
     assert!(registry.len() >= 2);
     // (Lookup is exercised through a real run above; this pins the alias.)
     assert!(registry.contains("kernelbase.dll", "ExitProcess"));
@@ -664,7 +666,73 @@ fn the_builtin_registry_also_serves_a_second_image_that_calls_exit_process() {
     // entry_imports calls ExitProcess(3) directly from its entry point,
     // a different image and call shape from entry_exit.
     let image = map(ENTRY_IMPORTS, &host);
-    let outcome = run_entry_point(&image, &host, &builtin_registry(), None).expect("run");
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
     assert_eq!(outcome.exit_code, 3);
     assert!(outcome.exited);
+}
+
+// ---------------------------------------------------------------------
+// Memory, heaps and last-error, through a real MinGW-built guest
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_guest_using_virtual_memory_heaps_and_last_error_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_MEMORY, &host);
+    let registry = builtin_registry(&host);
+    let recorder = FlightRecorder::new(512);
+    let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+
+    // The guest exits with a bitmask of its own failed checks: bit N set
+    // means check N (see entry_memory.c) did not hold.
+    assert_eq!(
+        outcome.exit_code, 0,
+        "failed guest checks (bit mask): {:#b}",
+        outcome.exit_code
+    );
+    assert!(outcome.exited);
+
+    // Every behavior it used is in the trace, named for what it does.
+    let seen: std::collections::BTreeSet<String> = recorder
+        .snapshot()
+        .iter()
+        .map(|e| e.behavior.clone())
+        .collect();
+    for behavior in [
+        "MEMORY.ALLOCATE",
+        "MEMORY.FREE",
+        "MEMORY.PROTECT",
+        "HEAP.CREATE",
+        "HEAP.DESTROY",
+        "HEAP.PROCESS",
+        "HEAP.ALLOCATE",
+        "HEAP.FREE",
+        "HEAP.REALLOCATE",
+        "HEAP.SIZE",
+        "ERROR.GET",
+        "ERROR.SET",
+        "PROCESS.EXIT",
+    ] {
+        assert!(seen.contains(behavior), "{behavior} missing from {seen:?}");
+    }
+    let alloc = recorder
+        .snapshot()
+        .into_iter()
+        .find(|e| e.behavior == "MEMORY.ALLOCATE")
+        .unwrap();
+    assert_eq!(alloc.arguments["symbol"], "kernel32.dll!VirtualAlloc");
+    assert_eq!(alloc.arguments["evidence"], "DOCUMENTED");
+}
+
+#[test]
+fn two_registries_are_two_processes_with_their_own_memory() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    for _ in 0..3 {
+        let image = map(ENTRY_MEMORY, &host);
+        let registry = builtin_registry(&host);
+        let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+        assert_eq!(outcome.exit_code, 0);
+    }
 }

@@ -23,6 +23,12 @@ covers loader and runtime decisions that are not import behaviors.
 | Behavior | Symbols | Evidence | Notes |
 | --- | --- | --- | --- |
 | `PROCESS.EXIT` | `kernel32!ExitProcess` | DOCUMENTED | Argument is a 32-bit `UINT`, becomes the exit code. The `kernelbase.dll` alias is INFERRED (modern Windows implements it there; recalled, not checked). |
+| `MEMORY.ALLOCATE` | `VirtualAlloc` | DOCUMENTED | Reserve/commit split, 64 KiB base granularity, zero-filled pages, size 0 with no address fails, commit-only with no address allocates. INFERRED within it: exact error codes for edge cases (`87` vs `487`); committing already-committed pages keeps contents and changes protection; `MEM_TOP_DOWN` accepted and ignored. Refused as invalid (Windows supports them): guard pages, and anything but `MEM_COMMIT`/`MEM_RESERVE`/`MEM_TOP_DOWN` (`MEM_RESET`, large pages, write watch). `PAGE_WRITECOPY` is refused for private memory, which is documented. |
+| `MEMORY.FREE` | `VirtualFree` | DOCUMENTED | `MEM_RELEASE` needs size 0 and a reservation base; `MEM_DECOMMIT` of size 0 at a base decommits the whole reservation; decommitted pages read as zero when recommitted. Error codes for misuse are INFERRED (`487` for an address in no reservation, `87` for a non-base or nonzero size). |
+| `MEMORY.PROTECT` | `VirtualProtect` | DOCUMENTED | Old protection is returned through the output pointer, which is checked before anything changes and fails with `998` if bad (INFERRED code). Every page in the range must be committed. |
+| `HEAP.CREATE` / `HEAP.DESTROY` / `HEAP.PROCESS` | `HeapCreate`, `HeapDestroy`, `GetProcessHeap` | DOCUMENTED | Maximum size 0 means growable; a fixed heap refuses what does not fit. The process heap cannot be destroyed. Failure codes are INFERRED. A heap handle is the address of the heap's first chunk; Windows returns a pointer to its own heap structure, which programs should not inspect. |
+| `HEAP.ALLOCATE` / `HEAP.FREE` / `HEAP.REALLOCATE` / `HEAP.SIZE` | `HeapAlloc`, `HeapFree`, `HeapReAlloc`, `HeapSize` | DOCUMENTED | 16-byte alignment; zero-byte allocations succeed; `HEAP_ZERO_MEMORY`; a failed `HeapAlloc` does not set last-error; a failed `HeapReAlloc` leaves the block intact; `HeapSize` fails with `(SIZE_T)-1`; `HEAP_REALLOC_IN_PLACE_ONLY`. INFERRED: `HeapFree(NULL)` returns TRUE (the documentation calls it undefined; real Windows accepts it); an invalid pointer to `HeapFree` returns FALSE with `87`. |
+| `ERROR.GET` / `ERROR.SET` | `GetLastError`, `SetLastError` | DOCUMENTED | One value for the whole process until threads exist (TQ17). |
 
 ## Loader and runtime decisions
 
@@ -47,6 +53,22 @@ covers loader and runtime decisions that are not import behaviors.
 | Executable exit status is truncated to 8 bits by the host | Host artifact | Windows exit codes are 32-bit; `tequila run` can only report the low byte. |
 
 ## Open: things Tequila does that Windows may not
+
+- **Memory it did not allocate.** `VirtualProtect`, `VirtualFree` and
+  friends only know memory obtained through `VirtualAlloc` and heaps.
+  Applied to an image's sections, the stack, or anything else, they fail
+  with `ERROR_INVALID_ADDRESS`; Windows would succeed. `VirtualQuery` is not
+  implemented at all. Programs that patch their own code, or ask what a
+  pointer refers to, will hit this.
+- **Heap misuse.** A double free or interior-pointer free returns FALSE
+  here. Modern Windows heaps usually detect this as corruption and
+  terminate the process (`STATUS_HEAP_CORRUPTION`). Which one an
+  application depends on is unknown until observed.
+- **Guest memory faults.** Tequila's own reads and writes of guest
+  pointers are fault-safe, but a guest that touches an unmapped address
+  itself still takes the process down with SIGSEGV; Windows raises
+  `EXCEPTION_ACCESS_VIOLATION`, which structured exception handling can
+  catch. No SEH exists yet.
 
 - **Truncated images that still run.** A file cut off after its code but
   before the end of its last section maps and runs. Windows probably

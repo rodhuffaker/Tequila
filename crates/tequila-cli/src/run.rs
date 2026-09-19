@@ -66,7 +66,7 @@ fn execute(
         }
     };
     // An image runs until it calls an import Tequila does not implement.
-    let registry = builtin_registry();
+    let registry = builtin_registry(host);
     match run_image(&image, host, modules, &registry, Some(recorder)) {
         Ok(outcome) => (outcome.exit_code & 0xff) as i32,
         Err(e) => {

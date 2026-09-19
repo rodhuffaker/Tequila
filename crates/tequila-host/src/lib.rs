@@ -3,8 +3,8 @@
 //!
 //! Only the primitives that real requirements have produced so far are
 //! defined here (see TEQUILA_DEVELOPMENT_PLAN_v0.1.md, "Unsafe Rule" in
-//! Phase 4): reserving address space, changing its protection, and
-//! releasing it. Concrete backends (`tequila-host-linux`, eventually a
+//! Phase 4): reserving address space, changing its protection, discarding
+//! its contents, releasing it, and reading and writing it without faulting. Concrete backends (`tequila-host-linux`, eventually a
 //! DivergentOS backend) implement [`HostMemory`]; nothing above this
 //! crate should depend on a specific host.
 
@@ -28,6 +28,24 @@ pub trait HostMemory {
     /// Changes protection for `[base, base + len)`, which must lie fully
     /// within a single still-live reservation from this backend.
     fn protect(&self, base: usize, len: usize, protection: Protection) -> Result<(), HostError>;
+
+    /// Discards the contents of `[base, base + len)` and makes it
+    /// inaccessible again, keeping the range reserved: what it held is
+    /// gone, and when it is next made accessible it reads as zeros. The
+    /// range must lie fully within a single still-live reservation.
+    fn decommit(&self, base: usize, len: usize) -> Result<(), HostError>;
+
+    /// Copies `out.len()` bytes from `addr` into `out`, or fails without
+    /// side effects if any of that range is unmapped or unreadable.
+    ///
+    /// Guest code hands Tequila arbitrary pointers; this is the way to
+    /// look at what they point to. A bad pointer is an ordinary error here,
+    /// never a fault in Tequila itself.
+    fn read(&self, addr: usize, out: &mut [u8]) -> Result<(), HostError>;
+
+    /// Copies `data` to `addr`, or fails if any of that range is unmapped or
+    /// not writable. A failed write may have written a prefix.
+    fn write(&self, addr: usize, data: &[u8]) -> Result<(), HostError>;
 
     /// Releases a previously reserved range.
     ///

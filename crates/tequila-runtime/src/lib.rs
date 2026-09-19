@@ -28,7 +28,11 @@ mod modules;
 mod registry;
 mod stack;
 
-pub use behaviors::{builtin_registry, ExitCode, PROCESS_EXIT};
+pub use behaviors::{
+    builtin_registry, ExitCode, ERROR_GET, ERROR_SET, HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY,
+    HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE, MEMORY_ALLOCATE, MEMORY_FREE,
+    MEMORY_PROTECT, PROCESS_EXIT,
+};
 pub use entry::{run_entry_point, run_image, EntryOutcome};
 pub use error::RuntimeError;
 pub use evidence::Evidence;
