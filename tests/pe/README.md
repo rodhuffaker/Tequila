@@ -1,4 +1,17 @@
-# pe tests
+# pe fixtures
 
-Placeholder — populated as Phase corresponding to pe testing begins.
-See TEQUILA_DEVELOPMENT_PLAN_v0.1.md.
+Freestanding PE32+ executables built by MinGW-w64 (an independent Windows
+x86-64 toolchain), used to test image mapping and entry-point execution
+against files Tequila did not produce. Sources are the `.c` files; the
+`.exe` files are committed so tests need no cross compiler, and are rebuilt
+with `tools/build-pe-fixtures.sh`.
+
+| fixture | what it checks |
+| --- | --- |
+| `entry_const` | entry point runs and its 32-bit return value is preserved |
+| `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
+| `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |
+| `entry_imports` | an image with an import table is refused until imports are resolved (TQ8+) |
+
+None of them use the C runtime: the entry point is `entry`, not
+`mainCRTStartup`, since the CRT needs imports and a TEB.

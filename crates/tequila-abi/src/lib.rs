@@ -16,10 +16,13 @@
 //! need `unsafe` to *describe* a call, only to assert that the target
 //! address really is Win64 code.
 //!
-//! Not handled here, by design: creating a guest stack, the TEB/`gs`
+//! [`call_on_stack`] does the same on a caller-supplied stack, which is how
+//! the runtime gives guest code a stack of the size its PE header asks for.
+//!
+//! Not handled here, by design: allocating that stack, the TEB/`gs`
 //! segment Windows code expects, exception unwinding, and structured
-//! events for calls. Those belong to entry-point execution and the runtime
-//! (TQ7 onward); this crate is the mechanical transfer of control.
+//! events for calls. Those belong to the runtime; this crate is the
+//! mechanical transfer of control.
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("tequila-abi supports x86-64 hosts only");
@@ -29,7 +32,7 @@ mod call;
 mod error;
 
 pub use arg::{Arg, ReturnValue};
-pub use call::{call, MAX_ARGS};
+pub use call::{call, call_on_stack, MAX_ARGS};
 pub use error::AbiError;
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use tequila_host::{HostMemory, Protection};
 use tequila_memory::MappedRegion;
 use tequila_observe::{EventBuilder, FlightRecorder};
-use tequila_pe::{PeImage, SectionHeader};
+use tequila_pe::{DataDirectoryIndex, Machine, PeImage, SectionHeader};
 
 use crate::error::LoaderError;
 use crate::relocate;
@@ -34,6 +34,27 @@ pub struct MappedImage<'h, H: HostMemory> {
     entry_point_rva: u32,
     sections: Vec<MappedSection>,
     relocations_applied: usize,
+    traits: ImageTraits,
+}
+
+/// Header facts about an image that decide whether, and how, it can be
+/// run, carried alongside the mapping so the runtime need not re-parse
+/// the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageTraits {
+    pub machine: Machine,
+    pub is_dll: bool,
+    /// The image asks for a stack of this many bytes (`SizeOfStackReserve`).
+    pub stack_reserve: u64,
+    /// The image imports functions whose IAT this loader has not filled.
+    /// Linkers emit an empty (all-null) import directory even for images
+    /// that import nothing, so this reflects real imported modules, not
+    /// merely the directory's presence. An import table too damaged to
+    /// parse counts as having imports: it is not safe to run either way.
+    pub has_imports: bool,
+    /// The image has a TLS directory whose data and callbacks this loader
+    /// has not set up.
+    pub has_tls: bool,
 }
 
 impl<'h, H: HostMemory> MappedImage<'h, H> {
@@ -66,6 +87,14 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
 
     pub fn entry_point(&self) -> usize {
         self.region.base() + self.entry_point_rva as usize
+    }
+
+    pub fn entry_point_rva(&self) -> u32 {
+        self.entry_point_rva
+    }
+
+    pub fn traits(&self) -> &ImageTraits {
+        &self.traits
     }
 
     pub fn sections(&self) -> &[MappedSection] {
@@ -285,5 +314,13 @@ pub fn map_image<'h, H: HostMemory>(
         entry_point_rva: opt.address_of_entry_point,
         sections,
         relocations_applied,
+        traits: ImageTraits {
+            machine: image.coff_header.machine,
+            is_dll: image.coff_header.is_dll(),
+            stack_reserve: opt.size_of_stack_reserve,
+            has_imports: opt.data_directory(DataDirectoryIndex::Import).is_some()
+                && image.imports().map_or(true, |modules| !modules.is_empty()),
+            has_tls: opt.data_directory(DataDirectoryIndex::Tls).is_some(),
+        },
     })
 }

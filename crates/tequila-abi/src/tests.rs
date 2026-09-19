@@ -11,7 +11,7 @@ use tequila_host::{HostMemory, Protection};
 use tequila_host_linux::LinuxHostMemory;
 use tequila_memory::MappedRegion;
 
-use crate::{call, AbiError, Arg, MAX_ARGS};
+use crate::{call, call_on_stack, AbiError, Arg, MAX_ARGS};
 
 const PROBES_BIN: &[u8] = include_bytes!("../../../tests/abi/probes.bin");
 const PROBES_OFFSETS: &str = include_str!("../../../tests/abi/probes.offsets");
@@ -311,4 +311,64 @@ fn rejects_too_many_arguments() {
             max: MAX_ARGS
         }
     );
+}
+
+/// A page-aligned, writable scratch stack for `call_on_stack` tests.
+fn scratch_stack<'h>(host: &'h LinuxHostMemory, len: usize) -> MappedRegion<'h, LinuxHostMemory> {
+    let region = MappedRegion::reserve(host, len, None).unwrap();
+    region.protect(0, len, Protection::READ_WRITE).unwrap();
+    region
+}
+
+#[test]
+fn call_on_stack_runs_the_callee_on_the_given_stack() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let stack = scratch_stack(&host, 0x10000);
+    let top = stack.base() + stack.len();
+
+    // Eight stack arguments exercise the copy on the new stack.
+    let v8 = [1, 2, 3, 4, 5, 6, 7, 8];
+    let ret = unsafe { call_on_stack(top, probes.addr("probe_sum8"), &ints(&v8)) }.unwrap();
+    assert_eq!(ret.as_i64(), 1 + 4 + 9 + 16 + 25 + 36 + 49 + 64);
+
+    // The probe reports its frame address, which must lie in our stack.
+    let ret = unsafe { call_on_stack(top, probes.addr("probe_frame_address"), &[]) }.unwrap();
+    let frame = ret.as_u64() as usize;
+    assert!(
+        (stack.base()..top).contains(&frame),
+        "frame {frame:#x} outside stack {:#x}..{top:#x}",
+        stack.base()
+    );
+    assert_eq!(frame % 16, 0);
+}
+
+#[test]
+fn call_on_stack_restores_the_host_stack_and_stays_aligned() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let stack = scratch_stack(&host, 0x10000);
+    let top = stack.base() + stack.len();
+    for count in 0..=MAX_ARGS {
+        let args = vec![Arg::Int(1); count];
+        let ret = unsafe { call_on_stack(top, probes.addr("probe_frame_misalignment"), &args) };
+        assert_eq!(
+            ret.unwrap().as_u64(),
+            0,
+            "misaligned with {count} arguments"
+        );
+    }
+    // The host stack is intact: ordinary calls still work afterwards.
+    let ret = probes.call("probe_add4", &ints(&[1, 2, 3, 4]));
+    assert_eq!(ret.as_i64(), 4321);
+}
+
+#[test]
+fn call_on_stack_rejects_bad_stack_tops() {
+    for top in [0usize, 0x1008] {
+        assert_eq!(
+            unsafe { call_on_stack(top, 1, &[]) }.unwrap_err(),
+            AbiError::BadStackTop(top)
+        );
+    }
 }

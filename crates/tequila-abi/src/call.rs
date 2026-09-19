@@ -23,7 +23,13 @@ struct RawReturn {
 //       slots: *const u64,      // rsi: `count` argument slots
 //       count: usize,           // rdx: >= 4
 //       out: *mut RawReturn,    // rcx
+//       stack_top: usize,       // r8: 16-byte aligned, or 0 to stay put
 //   )
+//
+// A non-zero `stack_top` moves RSP there before the frame below is built,
+// so the callee runs on a caller-supplied stack. rbp still points into the
+// host frame, so the epilogue (and any unwinder following the rbp-based
+// CFA) finds its way back.
 //
 // Frame: a Win64 caller must provide 32 bytes of shadow space directly
 // above the return address, then stack arguments from the fifth on, with
@@ -58,6 +64,10 @@ global_asm!(
     "mov rax, rdi",
     "mov r10, rsi",
     "mov r11, rdx",
+    "test r8, r8",
+    "jz 4f",
+    "mov rsp, r8",
+    "4:",
     "lea rcx, [r11 * 8]",
     "sub rsp, rcx",
     "and rsp, -16",
@@ -92,7 +102,13 @@ global_asm!(
 );
 
 extern "C" {
-    fn tequila_win64_call(target: usize, slots: *const u64, count: usize, out: *mut RawReturn);
+    fn tequila_win64_call(
+        target: usize,
+        slots: *const u64,
+        count: usize,
+        out: *mut RawReturn,
+        stack_top: usize,
+    );
 }
 
 /// Calls the Win64 function at `target` with `args` and returns its result.
@@ -109,6 +125,33 @@ extern "C" {
 /// expects a Windows TEB (`gs:[0x30]`) will fault unless one has been set
 /// up.
 pub unsafe fn call(target: usize, args: &[Arg]) -> Result<ReturnValue, AbiError> {
+    // Safety: forwarded to the caller; a zero stack top means "stay put".
+    unsafe { invoke(0, target, args) }
+}
+
+/// Like [`call`], but the callee runs on the stack whose (exclusive) top
+/// is `stack_top`, growing down from there. The host stack is restored
+/// before returning.
+///
+/// # Safety
+/// As for [`call`], and additionally the memory below `stack_top` must be
+/// readable and writable for as much stack as the callee will use, and
+/// must not be used by anything else while the call is in progress.
+/// Nothing stops the callee running off the bottom of the stack: a guard
+/// page turns that into a fault rather than corruption.
+pub unsafe fn call_on_stack(
+    stack_top: usize,
+    target: usize,
+    args: &[Arg],
+) -> Result<ReturnValue, AbiError> {
+    if stack_top == 0 || !stack_top.is_multiple_of(16) {
+        return Err(AbiError::BadStackTop(stack_top));
+    }
+    // Safety: forwarded to the caller; `stack_top` is checked above.
+    unsafe { invoke(stack_top, target, args) }
+}
+
+unsafe fn invoke(stack_top: usize, target: usize, args: &[Arg]) -> Result<ReturnValue, AbiError> {
     if target == 0 {
         return Err(AbiError::NullTarget);
     }
@@ -129,9 +172,9 @@ pub unsafe fn call(target: usize, args: &[Arg]) -> Result<ReturnValue, AbiError>
 
     let mut out = RawReturn { rax: 0, xmm0: 0 };
     // Safety: `slots` holds `count` initialized values; `out` is a valid
-    // destination; the caller vouches for `target`.
+    // destination; the caller vouches for `target` and any stack.
     unsafe {
-        tequila_win64_call(target, slots.as_ptr(), count, &mut out);
+        tequila_win64_call(target, slots.as_ptr(), count, &mut out, stack_top);
     }
     Ok(ReturnValue::new(out.rax, out.xmm0))
 }

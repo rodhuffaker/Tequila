@@ -109,6 +109,7 @@ dependencies = [
  "tequila-loader",
  "tequila-observe",
  "tequila-pe",
+ "tequila-runtime",
 ]
 
 [[package]]
@@ -162,6 +163,16 @@ version = "0.1.0"
 [[package]]
 name = "tequila-runtime"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tequila-abi",
+ "tequila-host",
+ "tequila-host-linux",
+ "tequila-loader",
+ "tequila-memory",
+ "tequila-observe",
+ "tequila-pe",
+]
 
 [[package]]
 name = "unicode-ident"

@@ -11,5 +11,6 @@ path = "src/main.rs"
 [dependencies]
 tequila-pe = { path = "../tequila-pe" }
 tequila-loader = { path = "../tequila-loader" }
+tequila-runtime = { path = "../tequila-runtime" }
 tequila-host-linux = { path = "../tequila-host-linux" }
 tequila-observe = { path = "../tequila-observe" }

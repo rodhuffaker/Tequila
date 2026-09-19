@@ -5,16 +5,16 @@
 //! host address space: reserves `SizeOfImage`, copies in the header and
 //! each section, applies base relocations if the image did not land at its
 //! preferred `ImageBase`, and applies each section's final protection.
-//! Stack setup and entry-point transfer are a later milestone (TQ7);
-//! this crate stops at "the bytes are in place, correctly addressed, with
-//! the right permissions."
+//! This crate stops at "the bytes are in place, correctly addressed, with
+//! the right permissions"; creating a stack and transferring control to
+//! the entry point is `tequila-runtime`'s job (TQ7).
 
 mod error;
 mod image;
 mod relocate;
 
 pub use error::LoaderError;
-pub use image::{map_image, MappedImage, MappedSection};
+pub use image::{map_image, ImageTraits, MappedImage, MappedSection};
 
 #[cfg(test)]
 mod tests;

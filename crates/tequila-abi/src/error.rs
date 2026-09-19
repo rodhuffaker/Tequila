@@ -6,6 +6,8 @@ pub enum AbiError {
     NullTarget,
     /// More arguments were supplied than [`crate::MAX_ARGS`].
     TooManyArguments { count: usize, max: usize },
+    /// A guest stack top that is zero or not 16-byte aligned.
+    BadStackTop(usize),
 }
 
 impl fmt::Display for AbiError {
@@ -17,6 +19,9 @@ impl fmt::Display for AbiError {
                     f,
                     "{count} arguments exceeds the supported maximum of {max}"
                 )
+            }
+            AbiError::BadStackTop(top) => {
+                write!(f, "stack top {top:#x} is null or not 16-byte aligned")
             }
         }
     }

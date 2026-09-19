@@ -2,6 +2,7 @@ probe_add4 0x0
 probe_big_by_pointer 0x2ab
 probe_call_callback 0x2dd
 probe_f32_scale 0x188
+probe_frame_address 0x3a1
 probe_frame_misalignment 0x28d
 probe_make_big 0x2cb
 probe_mixed 0x115

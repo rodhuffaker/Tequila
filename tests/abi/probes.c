@@ -118,3 +118,9 @@ PROBE int64_t probe_visum(int64_t n, ...) {
     va_end(ap);
     return total;
 }
+
+/* Returns the frame address, so a test can tell which stack it ran on. */
+PROBE __attribute__((optimize("no-omit-frame-pointer")))
+uint64_t probe_frame_address(void) {
+    return (uint64_t)__builtin_frame_address(0);
+}

@@ -1,16 +1,19 @@
 mod inspect;
 mod map;
+mod run;
 
 fn print_usage() {
     eprintln!("usage: tequila inspect <file.exe|file.dll>");
     eprintln!("       tequila map <file.exe|file.dll>");
+    eprintln!("       tequila run [--trace] <file.exe>");
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let code = match (args.next().as_deref(), args.next()) {
-        (Some("inspect"), Some(path)) => inspect::run(&path),
-        (Some("map"), Some(path)) => map::run(&path),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.split_first() {
+        Some((cmd, [path])) if cmd == "inspect" => inspect::run(path),
+        Some((cmd, [path])) if cmd == "map" => map::run(path),
+        Some((cmd, rest)) if cmd == "run" => run::run(rest),
         _ => {
             print_usage();
             1
