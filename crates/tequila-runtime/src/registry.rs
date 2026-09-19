@@ -31,7 +31,20 @@ pub(crate) struct Binding<'a> {
 #[derive(Default)]
 pub struct Registry<'a> {
     bindings: HashMap<(String, String), Binding<'a>>,
+    telemetry: Option<TelemetrySource<'a>>,
 }
+
+/// A structured record a behavior's supporting layers produced while it
+/// ran (a handle inserted, an object destroyed). It becomes a
+/// flight-recorder event that is a child of the import call's own event.
+#[derive(Debug, Clone)]
+pub struct Telemetry {
+    pub behavior: String,
+    pub arguments: serde_json::Value,
+    pub result: serde_json::Value,
+}
+
+pub(crate) type TelemetrySource<'a> = Arc<dyn Fn() -> Vec<Telemetry> + Send + Sync + 'a>;
 
 /// DLL names are case-insensitive, and Windows appends `.dll` to a name
 /// that has no extension.
@@ -85,6 +98,17 @@ impl<'a> Registry<'a> {
             }
         }
         self
+    }
+
+    /// Installs a source of [`Telemetry`], called after every behavior runs
+    /// to collect what happened underneath it. It is called even when
+    /// nothing is being recorded, so it can also drain its buffer.
+    pub fn set_telemetry_source(&mut self, source: impl Fn() -> Vec<Telemetry> + Send + Sync + 'a) {
+        self.telemetry = Some(Arc::new(source));
+    }
+
+    pub(crate) fn telemetry_source(&self) -> Option<TelemetrySource<'a>> {
+        self.telemetry.clone()
     }
 
     pub fn len(&self) -> usize {

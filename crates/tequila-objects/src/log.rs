@@ -1,0 +1,88 @@
+use std::sync::{Arc, Mutex};
+
+use crate::handles::HandleAttributes;
+use crate::object::{ObjectId, ObjectType};
+
+/// Something the object layer did that is worth explaining afterwards.
+/// Events are typed data; the runtime turns them into flight-recorder
+/// events, parented to the guest call that caused them. `handle` values are
+/// the guest-visible ones; `object` ids are the supervisor's and are shown
+/// only in traces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelEvent {
+    ObjectCreated {
+        object: ObjectId,
+        ty: ObjectType,
+        name: Option<String>,
+    },
+    /// The last reference went away and the object was dropped.
+    ObjectDestroyed {
+        object: ObjectId,
+        ty: ObjectType,
+        name: Option<String>,
+    },
+    HandleInserted {
+        handle: u64,
+        object: ObjectId,
+        ty: ObjectType,
+        access: u32,
+        attributes: HandleAttributes,
+    },
+    HandleDuplicated {
+        from: u64,
+        to: u64,
+        object: ObjectId,
+        ty: ObjectType,
+        access: u32,
+        closed_source: bool,
+    },
+    HandleClosed {
+        handle: u64,
+        object: ObjectId,
+        ty: ObjectType,
+        /// References to the object that remain after this close.
+        remaining_references: usize,
+    },
+    /// A handle was used to reach its object.
+    HandleUsed {
+        handle: u64,
+        object: ObjectId,
+        ty: ObjectType,
+        access: u32,
+    },
+    /// A handle value that does not name an open handle was presented.
+    HandleInvalid {
+        handle: u64,
+        operation: &'static str,
+    },
+}
+
+/// A bounded buffer of [`KernelEvent`]s, shared by the object manager and
+/// the handle tables. The runtime drains it after each guest call.
+#[derive(Clone, Default)]
+pub struct KernelLog {
+    events: Arc<Mutex<Vec<KernelEvent>>>,
+}
+
+/// Events beyond this many undrained are dropped, oldest first, so a
+/// process that is never drained cannot grow the log without bound.
+const MAX_UNDRAINED: usize = 10_000;
+
+impl KernelLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&self, event: KernelEvent) {
+        let mut events = self.events.lock().expect("kernel log mutex");
+        if events.len() >= MAX_UNDRAINED {
+            events.remove(0);
+        }
+        events.push(event);
+    }
+
+    /// Takes every event recorded since the last drain, in order.
+    pub fn drain(&self) -> Vec<KernelEvent> {
+        std::mem::take(&mut *self.events.lock().expect("kernel log mutex"))
+    }
+}

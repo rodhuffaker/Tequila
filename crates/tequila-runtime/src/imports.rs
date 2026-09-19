@@ -11,7 +11,7 @@ use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 
 use crate::error::RuntimeError;
 use crate::evidence::Evidence;
-use crate::registry::{normalize_dll, Registry};
+use crate::registry::{normalize_dll, Registry, TelemetrySource};
 
 const MODULE: &str = "tequila-runtime";
 const MAIN_THREAD: u64 = 1;
@@ -195,13 +195,16 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                     };
                     let entry = match binding {
                         Some(binding) => resolved_entry(
-                            binding.behavior,
-                            binding.evidence,
+                            Resolution {
+                                behavior: binding.behavior,
+                                evidence: binding.evidence,
+                                symbol: format!("{dll}!{function}"),
+                            },
                             binding.arity,
                             binding.adapter.clone(),
-                            format!("{dll}!{function}"),
                             recorder,
                             shared.clone(),
+                            registry.telemetry_source(),
                         ),
                         None => {
                             unresolved_names.push(format!("{dll}!{function}"));
@@ -343,19 +346,50 @@ fn resolve<H: HostMemory>(
     }
 }
 
-fn resolved_entry<'a>(
+/// What is known about a resolved import: which behavior it is and how well
+/// that behavior is known.
+struct Resolution {
     behavior: &'static str,
     evidence: Evidence,
+    symbol: String,
+}
+
+fn resolved_entry<'a>(
+    resolution: Resolution,
     arity: usize,
     adapter: Arc<dyn Fn(&mut ImportCall) + Send + Sync + 'a>,
-    symbol: String,
     recorder: Option<&'a FlightRecorder>,
     shared: Arc<Shared>,
+    telemetry: Option<TelemetrySource<'a>>,
 ) -> ImportEntry<'a> {
+    let Resolution {
+        behavior,
+        evidence,
+        symbol,
+    } = resolution;
     ImportEntry::new(arity, move |call| {
         let started = Instant::now();
+        // The call's event id is taken before it runs so what happens
+        // underneath (handles created, objects destroyed) can name it as
+        // its parent; the call event itself is recorded once it is done.
+        let call_id = recorder.map(|r| r.next_event_id());
         adapter(call);
-        let Some(recorder) = recorder else { return };
+        // Drained even when nothing is recorded, so the source's buffer
+        // cannot grow without bound.
+        let underneath = telemetry.as_ref().map(|t| t()).unwrap_or_default();
+        let (Some(recorder), Some(call_id)) = (recorder, call_id) else {
+            return;
+        };
+        for record in underneath {
+            let id = recorder.next_event_id();
+            recorder.record(
+                EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, record.behavior)
+                    .parent(call_id)
+                    .arguments(record.arguments)
+                    .result(record.result)
+                    .build(),
+            );
+        }
 
         // Arguments are shown as the integer registers/slots hold them;
         // a floating-point argument appears here as whatever its integer
@@ -365,14 +399,14 @@ fn resolved_entry<'a>(
         args["symbol"] = symbol.clone().into();
         args["evidence"] = evidence.as_str().into();
         args["arguments"] = arguments.into();
-        let id = recorder.next_event_id();
-        let mut event = EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, behavior)
-            .arguments(args)
-            .result(serde_json::json!({
-                "returned": format!("{:#x}", call.returned_u64()),
-                "exit_requested": call.exit_requested(),
-            }))
-            .duration(started.elapsed());
+        let mut event =
+            EventBuilder::new(call_id, std::process::id(), MAIN_THREAD, MODULE, behavior)
+                .arguments(args)
+                .result(serde_json::json!({
+                    "returned": format!("{:#x}", call.returned_u64()),
+                    "exit_requested": call.exit_requested(),
+                }))
+                .duration(started.elapsed());
         if let Some(parent) = shared.parent() {
             event = event.parent(parent);
         }

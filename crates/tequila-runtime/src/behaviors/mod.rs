@@ -11,6 +11,9 @@
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
 mod error;
+mod event;
+mod guest;
+mod handle;
 mod heap;
 mod memory;
 mod process;
@@ -24,6 +27,11 @@ use tequila_host::HostMemory;
 use crate::registry::Registry;
 
 pub use error::{ERROR_GET, ERROR_SET};
+pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
+pub use handle::{
+    HANDLE_ATTRIBUTES_GET, HANDLE_ATTRIBUTES_SET, HANDLE_CLOSE, HANDLE_DUPLICATE, PROCESS_CURRENT,
+    PROCESS_ID_GET, THREAD_CURRENT, THREAD_ID_GET,
+};
 pub use heap::{
     HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
 };
@@ -32,7 +40,7 @@ pub use process::{ExitCode, PROCESS_EXIT};
 
 /// A registry holding every behavior Tequila implements so far, over a
 /// fresh process's state: its own address space, heaps and last-error
-/// value, all allocated through `host`. Registries do not share state, so
+/// value, kernel objects and handle table, all allocated through `host`. Registries do not share state, so
 /// each is, in effect, one process.
 pub fn builtin_registry<'h, H: HostMemory + Sync + 'h>(host: &'h H) -> Registry<'h> {
     let state = Arc::new(state::ProcessState::new(host));
@@ -41,5 +49,11 @@ pub fn builtin_registry<'h, H: HostMemory + Sync + 'h>(host: &'h H) -> Registry<
     error::register(&mut registry, &state);
     memory::register(&mut registry, &state);
     heap::register(&mut registry, &state);
+    handle::register(&mut registry, &state);
+    event::register(&mut registry, &state);
+    // What the object layer did underneath each call is reported as events
+    // that are children of that call.
+    let s = state.clone();
+    registry.set_telemetry_source(move || s.drain_telemetry());
     registry
 }

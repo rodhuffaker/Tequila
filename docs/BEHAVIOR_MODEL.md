@@ -124,3 +124,36 @@ Handlers are safe Rust. The unsafe register discipline (Win64 requires RSI,
 RDI and XMM6-XMM15 preserved, which System V does not) lives in
 `tequila-abi`'s dispatcher, and a handler requests a guest exit with
 `ImportCall::request_exit` rather than unwinding through guest frames.
+
+## Handles and Objects (implemented)
+
+```text
+guest HANDLE --(HandleTable, per process)--> HandleEntry
+                                               |- access granted to this handle
+                                               |- attributes (inherit, protect-from-close)
+                                               '- ObjectRef --(ObjectManager)--> object
+```
+
+Observable Windows handle semantics are reproduced without copying
+Windows' internal handle table.
+
+- The **ObjectManager** is the authority: each object has an `ObjectId`, a
+  type, a reference count and an optional name. It is dropped, and its name
+  freed, when the last `ObjectRef` goes. Named lookup is case sensitive and
+  atomic with creation.
+- A **HandleTable** belongs to one process. A handle entry is not an object:
+  it is one reference plus that handle's own access and attributes. Closing
+  a handle drops a reference. Two handles in one table, or in two processes'
+  tables, can refer to one object with different values, access and
+  attributes.
+- A **HandleEncoding** is the Windows personality: it decides the numbers
+  guest code sees (multiples of four, first value four, `(HANDLE)-1` and
+  `-2` as pseudo-handles). The table works in slots. Pseudo-handles are never
+  entries; they are recognized by the encoding, and each behavior decides
+  what they mean for it.
+- `duplicate` works between tables (they need only share a manager), and
+  `inherit_into` is what process creation will use.
+- Every creation, duplication, use, invalid use, close and destruction is a
+  typed `KernelEvent`; the runtime turns them into `OBJECT.*` and
+  `HANDLE.TABLE.*` events that are children of the guest call that caused
+  them, so a trace explains *why* a handle appeared or an object died.

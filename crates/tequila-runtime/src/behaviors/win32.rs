@@ -6,7 +6,11 @@ use tequila_host::Protection;
 use tequila_memory::{HeapError, SpaceError};
 
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_NOACCESS: u32 = 998;
 pub const ERROR_INVALID_ADDRESS: u32 = 487;

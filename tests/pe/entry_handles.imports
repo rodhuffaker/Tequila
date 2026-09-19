@@ -1,0 +1,16 @@
+KERNEL32.dll iat=0x000040a8
+  CloseHandle hint=141
+  CreateEventW hint=200
+  DuplicateHandle hint=311
+  ExitProcess hint=364
+  GetCurrentProcess hint=550
+  GetCurrentProcessId hint=551
+  GetCurrentThread hint=554
+  GetCurrentThreadId hint=555
+  GetHandleInformation hint=625
+  GetLastError hint=628
+  OpenEventW hint=1055
+  ResetEvent hint=1212
+  SetEvent hint=1304
+  SetHandleInformation hint=1328
+  SetLastError hint=1332

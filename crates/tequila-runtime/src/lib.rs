@@ -29,15 +29,17 @@ mod registry;
 mod stack;
 
 pub use behaviors::{
-    builtin_registry, ExitCode, ERROR_GET, ERROR_SET, HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY,
-    HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE, MEMORY_ALLOCATE, MEMORY_FREE,
-    MEMORY_PROTECT, PROCESS_EXIT,
+    builtin_registry, ExitCode, ERROR_GET, ERROR_SET, EVENT_CREATE, EVENT_OPEN, EVENT_RESET,
+    EVENT_SET, HANDLE_ATTRIBUTES_GET, HANDLE_ATTRIBUTES_SET, HANDLE_CLOSE, HANDLE_DUPLICATE,
+    HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
+    MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT, PROCESS_CURRENT, PROCESS_EXIT, PROCESS_ID_GET,
+    THREAD_CURRENT, THREAD_ID_GET,
 };
 pub use entry::{run_entry_point, run_image, EntryOutcome};
 pub use error::RuntimeError;
 pub use evidence::Evidence;
 pub use modules::{DirectoryModules, ModuleProvider, NoModules};
-pub use registry::Registry;
+pub use registry::{Registry, Telemetry};
 pub use stack::{GuestStack, MAX_STACK_SIZE, MIN_STACK_SIZE};
 
 #[cfg(test)]

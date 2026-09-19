@@ -337,3 +337,33 @@ fn a_guest_exercising_memory_and_heaps_reports_no_failed_checks() {
         "{exit_event}"
     );
 }
+
+/// Like `entry_memory`, `entry_handles` exits with a bitmask of failed
+/// self-checks with bits well above 8, so the untruncated value is read
+/// from the trace.
+#[test]
+fn a_guest_exercising_the_handle_model_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_handles.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let exit = events
+        .iter()
+        .find(|e| e["behavior"] == "PROCESS.EXIT")
+        .expect("PROCESS.EXIT");
+    assert_eq!(exit["arguments"]["arguments"][0], "0x0", "{exit}");
+    // The handle layer's own events are in the trace.
+    for behavior in [
+        "HANDLE.TABLE.INSERT",
+        "HANDLE.TABLE.CLOSE",
+        "OBJECT.CREATE",
+        "OBJECT.DESTROY",
+    ] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior}"
+        );
+    }
+}

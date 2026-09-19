@@ -171,6 +171,7 @@ dependencies = [
  "tequila-host-linux",
  "tequila-loader",
  "tequila-memory",
+ "tequila-objects",
  "tequila-observe",
  "tequila-pe",
 ]

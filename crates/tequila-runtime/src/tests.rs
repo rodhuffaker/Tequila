@@ -20,6 +20,7 @@ const ENTRY_STACK: &[u8] = include_bytes!("../../../tests/pe/entry_stack.exe");
 const ENTRY_IMPORTS: &[u8] = include_bytes!("../../../tests/pe/entry_imports.exe");
 const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
 const ENTRY_MEMORY: &[u8] = include_bytes!("../../../tests/pe/entry_memory.exe");
+const ENTRY_HANDLES: &[u8] = include_bytes!("../../../tests/pe/entry_handles.exe");
 const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 
@@ -735,4 +736,93 @@ fn two_registries_are_two_processes_with_their_own_memory() {
         let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
         assert_eq!(outcome.exit_code, 0);
     }
+}
+
+// ---------------------------------------------------------------------
+// The handle model, through a real MinGW-built guest
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_guest_using_handles_events_and_duplication_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_HANDLES, &host);
+    let recorder = FlightRecorder::new(4096);
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+    // Bit N set means check N in entry_handles.c did not hold.
+    assert_eq!(
+        outcome.exit_code, 0,
+        "failed guest checks (bit mask): {:#b}",
+        outcome.exit_code
+    );
+}
+
+#[test]
+fn what_the_object_layer_does_is_traced_as_children_of_the_call_that_caused_it() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_HANDLES, &host);
+    let recorder = FlightRecorder::new(8192);
+    let registry = builtin_registry(&host);
+    run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+    let events = recorder.snapshot();
+    let by_id: std::collections::HashMap<_, _> = events.iter().map(|e| (e.event_id, e)).collect();
+    let parent_behavior = |e: &tequila_observe::Event| {
+        e.parent_event_id
+            .and_then(|p| by_id.get(&p))
+            .map(|p| p.behavior.clone())
+    };
+
+    // A handle inserted by CreateEvent has that call as its parent.
+    let insert = events
+        .iter()
+        .find(|e| {
+            e.behavior == "HANDLE.TABLE.INSERT"
+                && parent_behavior(e).as_deref() == Some("EVENT.CREATE")
+        })
+        .expect("an insert caused by EVENT.CREATE");
+    assert_eq!(insert.arguments["type"], "Event");
+    assert_eq!(insert.arguments["access"], "0x1f0003");
+
+    // A duplicate and a close are children of their calls, and a close
+    // reports how many references the object has left.
+    assert!(events.iter().any(|e| e.behavior == "HANDLE.TABLE.DUPLICATE"
+        && parent_behavior(e).as_deref() == Some("HANDLE.DUPLICATE")));
+    let closes: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.behavior == "HANDLE.TABLE.CLOSE"
+                && parent_behavior(e).as_deref() == Some("HANDLE.CLOSE")
+        })
+        .collect();
+    assert!(closes.iter().any(|e| e.result["remaining_references"] == 0));
+    assert!(closes
+        .iter()
+        .any(|e| e.result["remaining_references"].as_u64().unwrap() > 0));
+
+    // Every invalid use in entry_handles.c is recorded, and nothing else
+    // is: a stale close, a stale SetEvent, CloseHandle(NULL),
+    // CloseHandle(0x7FFF0), a stale SetEvent after the last close, a made-up
+    // process handle given to DuplicateHandle, and a close after
+    // DUPLICATE_CLOSE_SOURCE.
+    let invalid = events
+        .iter()
+        .filter(|e| e.behavior == "HANDLE.TABLE.INVALID")
+        .count();
+    assert_eq!(invalid, 7);
+
+    // "tq_evt" is created once (the second CreateEventW and the OpenEventW
+    // share it) and destroyed when its last handle closes, with the name in
+    // both events. "TQ_EVT" is a different object: names are case sensitive.
+    let named = |b: &str, name: &str| {
+        events
+            .iter()
+            .filter(|e| e.behavior == b && e.arguments["name"] == name)
+            .count()
+    };
+    assert_eq!(named("OBJECT.CREATE", "tq_evt"), 1);
+    assert_eq!(named("OBJECT.DESTROY", "tq_evt"), 1);
+    assert_eq!(named("OBJECT.CREATE", "TQ_EVT"), 1);
+    assert_eq!(named("OBJECT.DESTROY", "TQ_EVT"), 1);
 }

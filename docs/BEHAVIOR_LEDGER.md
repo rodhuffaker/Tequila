@@ -28,6 +28,12 @@ covers loader and runtime decisions that are not import behaviors.
 | `MEMORY.PROTECT` | `VirtualProtect` | DOCUMENTED | Old protection is returned through the output pointer, which is checked before anything changes and fails with `998` if bad (INFERRED code). Every page in the range must be committed. |
 | `HEAP.CREATE` / `HEAP.DESTROY` / `HEAP.PROCESS` | `HeapCreate`, `HeapDestroy`, `GetProcessHeap` | DOCUMENTED | Maximum size 0 means growable; a fixed heap refuses what does not fit. The process heap cannot be destroyed. Failure codes are INFERRED. A heap handle is the address of the heap's first chunk; Windows returns a pointer to its own heap structure, which programs should not inspect. |
 | `HEAP.ALLOCATE` / `HEAP.FREE` / `HEAP.REALLOCATE` / `HEAP.SIZE` | `HeapAlloc`, `HeapFree`, `HeapReAlloc`, `HeapSize` | DOCUMENTED | 16-byte alignment; zero-byte allocations succeed; `HEAP_ZERO_MEMORY`; a failed `HeapAlloc` does not set last-error; a failed `HeapReAlloc` leaves the block intact; `HeapSize` fails with `(SIZE_T)-1`; `HEAP_REALLOC_IN_PLACE_ONLY`. INFERRED: `HeapFree(NULL)` returns TRUE (the documentation calls it undefined; real Windows accepts it); an invalid pointer to `HeapFree` returns FALSE with `87`. |
+| `HANDLE.CLOSE` | `CloseHandle` | DOCUMENTED | Closing removes the handle; the object dies with its last reference; a stale or made-up handle fails with `ERROR_INVALID_HANDLE`; closing a pseudo-handle has no effect. INFERRED: a pseudo-handle close returns TRUE, and a protect-from-close handle fails with `6` (Windows may raise `STATUS_HANDLE_NOT_CLOSABLE` under a debugger). Open: `(HANDLE)-1` is both `GetCurrentProcess()` and `INVALID_HANDLE_VALUE`; here it is the pseudo-handle. |
+| `HANDLE.DUPLICATE` | `DuplicateHandle` | DOCUMENTED | `DUPLICATE_SAME_ACCESS`, `DUPLICATE_CLOSE_SOURCE` (also closes a protected source), a NULL target only with close-source, a pseudo-handle duplicating into a real handle to the process or thread. INFERRED: requesting more access than the source has is not checked (Windows may refuse); only the current process can be source or target, since no other processes exist. |
+| `HANDLE.ATTRIBUTES.GET` / `.SET` | `GetHandleInformation`, `SetHandleInformation` | DOCUMENTED | `HANDLE_FLAG_INHERIT` and `HANDLE_FLAG_PROTECT_FROM_CLOSE`, per handle. INFERRED: pseudo-handles are invalid here; unknown mask bits are ignored. |
+| `PROCESS.CURRENT` / `THREAD.CURRENT` | `GetCurrentProcess`, `GetCurrentThread` | DOCUMENTED | `(HANDLE)-1` and `(HANDLE)-2`. |
+| `PROCESS.ID` / `THREAD.ID` | `GetCurrentProcessId`, `GetCurrentThreadId` | DOCUMENTED (existence) / INFERRED (values) | Fixed arbitrary values so runs are repeatable; Windows uses small multiples of four. |
+| `EVENT.CREATE` / `EVENT.OPEN` / `EVENT.SET` / `EVENT.RESET` | `CreateEvent{A,W}`, `OpenEvent{A,W}`, `SetEvent`, `ResetEvent` | DOCUMENTED | Names are case sensitive and limited to `MAX_PATH`; creating an existing name opens it and sets `ERROR_ALREADY_EXISTS`, ignoring the other arguments; `OpenEvent` of a missing name is `ERROR_FILE_NOT_FOUND`; a name owned by another type is `ERROR_INVALID_HANDLE`; a name is free when its last handle closes. INFERRED: an empty name is unnamed; a successful *named* create sets last-error to 0, an unnamed one leaves it; too-long name is `206`; an unreadable name pointer is `998` (Windows would more likely fault); `SetEvent` without `EVENT_MODIFY_STATE` is `5`. ANSI names are read as Latin-1, not the active code page. No security descriptors exist, so access requests on open are not checked against anything. |
 | `ERROR.GET` / `ERROR.SET` | `GetLastError`, `SetLastError` | DOCUMENTED | One value for the whole process until threads exist (TQ17). |
 
 ## Loader and runtime decisions
@@ -50,9 +56,21 @@ covers loader and runtime decisions that are not import behaviors.
 | Process entry point is called with `RCX = 0` | INFERRED | Windows passes the PEB address. No PEB exists yet. |
 | Section protections follow `IMAGE_SCN_MEM_*`; the header and gaps are read-only; a section with none of R/W/X is readable | INFERRED | Recalled from loader behavior. |
 | Guest stack size is `SizeOfStackReserve`, clamped to 64 KiB..64 MiB, with a guard page | INFERRED | The clamp is a safety choice, not Windows behavior. |
+| Handle values are nonzero multiples of four starting at four; the most recently freed value is reused first | INFERRED | The observable shape, kept in one place (`WindowsEncoding`); the table itself only knows slots. Whether applications depend on any of it beyond "opaque and nonzero" is unknown. `lab/probes/observe_handles.c` records how Windows reuses values. |
+| A handle entry is separate from its object; access and attributes belong to the entry | DOCUMENTED | The object dies when its last reference goes, and references are held by handle entries and by kernel-internal users (the process, later threads). |
+| A child created with handle inheritance gets the inheritable handles at the same values | DOCUMENTED | Implemented in the table (`inherit_into`) and tested, not yet wired to process creation, which does not exist. |
 | Executable exit status is truncated to 8 bits by the host | Host artifact | Windows exit codes are 32-bit; `tequila run` can only report the low byte. |
 
 ## Open: things Tequila does that Windows may not
+
+- **Unrun observation probes.** `lab/probes/observe_handles.c` and
+  `observe_memory.c` (built by `tools/build-lab-probes.sh`) report, one
+  `key=value` per line, every behavior above that is marked INFERRED or open
+  (handle reuse order, pseudo-handle closes, protected closes, duplicating
+  with too much access, empty and over-long names, memory misuse codes,
+  what committing committed pages does, heap double free). They run on real
+  Windows today. They need console output (`GetStdHandle`/`WriteFile`) to run
+  on Tequila, which is the next milestone.
 
 - **Memory it did not allocate.** `VirtualProtect`, `VirtualFree` and
   friends only know memory obtained through `VirtualAlloc` and heaps.
