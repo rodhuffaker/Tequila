@@ -1,4 +1,4 @@
-use std::arch::global_asm;
+use std::cell::Cell;
 
 use crate::arg::{Arg, ReturnValue};
 use crate::error::AbiError;
@@ -8,98 +8,23 @@ use crate::error::AbiError;
 /// frame the trampoline builds small and predictable.
 pub const MAX_ARGS: usize = 64;
 
-/// `RAX` and `XMM0` as the trampoline stores them; layout is shared with
-/// the assembly below.
+/// What the trampoline hands back, laid out for `asm.rs`: `RAX`, `XMM0`,
+/// the trampoline's own frame pointer (written on entry, and where a guest
+/// exit unwinds to), and whether the guest left by an exit request.
 #[repr(C)]
-struct RawReturn {
-    rax: u64,
-    xmm0: u64,
+pub(crate) struct RawReturn {
+    pub(crate) rax: u64,
+    pub(crate) xmm0: u64,
+    pub(crate) frame: u64,
+    pub(crate) exited: u64,
 }
 
-// The System V -> Win64 bridge.
-//
-//   extern "C" fn tequila_win64_call(
-//       target: usize,          // rdi
-//       slots: *const u64,      // rsi: `count` argument slots
-//       count: usize,           // rdx: >= 4
-//       out: *mut RawReturn,    // rcx
-//       stack_top: usize,       // r8: 16-byte aligned, or 0 to stay put
-//   )
-//
-// A non-zero `stack_top` moves RSP there before the frame below is built,
-// so the callee runs on a caller-supplied stack. rbp still points into the
-// host frame, so the epilogue (and any unwinder following the rbp-based
-// CFA) finds its way back.
-//
-// Frame: a Win64 caller must provide 32 bytes of shadow space directly
-// above the return address, then stack arguments from the fifth on, with
-// RSP 16-byte aligned at the CALL. Slot `i` (i >= 4) therefore lives at
-// `rsp + 8*i` and slots 0..4 are the shadow space itself; allocating
-// `count * 8` bytes covers both.
-//
-// The first four slots are loaded into the integer register *and* the XMM
-// register for that position. A callee reads whichever matches its
-// prototype, and a variadic callee gets the duplication the convention
-// requires for floating-point varargs.
-//
-// r12 holds `out` and rbx pads the frame to a 16-byte boundary; both are
-// callee-saved in both conventions, so they survive the call. rbp anchors
-// the frame so rsp can be restored regardless of how large it grew.
-global_asm!(
-    ".text",
-    ".globl tequila_win64_call",
-    ".type tequila_win64_call,@function",
-    "tequila_win64_call:",
-    ".cfi_startproc",
-    "push rbp",
-    ".cfi_def_cfa_offset 16",
-    ".cfi_offset rbp, -16",
-    "mov rbp, rsp",
-    ".cfi_def_cfa_register rbp",
-    "push r12",
-    "push rbx",
-    ".cfi_offset r12, -24",
-    ".cfi_offset rbx, -32",
-    "mov r12, rcx",
-    "mov rax, rdi",
-    "mov r10, rsi",
-    "mov r11, rdx",
-    "test r8, r8",
-    "jz 4f",
-    "mov rsp, r8",
-    "4:",
-    "lea rcx, [r11 * 8]",
-    "sub rsp, rcx",
-    "and rsp, -16",
-    "mov rcx, 4",
-    "2:",
-    "cmp rcx, r11",
-    "jae 3f",
-    "mov rdx, [r10 + rcx * 8]",
-    "mov [rsp + rcx * 8], rdx",
-    "inc rcx",
-    "jmp 2b",
-    "3:",
-    "mov rcx, [r10]",
-    "mov rdx, [r10 + 8]",
-    "mov r8, [r10 + 16]",
-    "mov r9, [r10 + 24]",
-    "movq xmm0, rcx",
-    "movq xmm1, rdx",
-    "movq xmm2, r8",
-    "movq xmm3, r9",
-    "call rax",
-    "mov [r12], rax",
-    "movq qword ptr [r12 + 8], xmm0",
-    "lea rsp, [rbp - 16]",
-    "pop rbx",
-    "pop r12",
-    "pop rbp",
-    ".cfi_def_cfa rsp, 8",
-    "ret",
-    ".cfi_endproc",
-    ".size tequila_win64_call, . - tequila_win64_call",
-);
+thread_local! {
+    /// The innermost `tequila_win64_call` in progress on this thread, so an
+    /// import handler that requests a guest exit knows which frame to
+    /// unwind to. Calls nest when a handler calls back into the guest.
+    pub(crate) static ACTIVE: Cell<*mut RawReturn> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 extern "C" {
     fn tequila_win64_call(
@@ -170,11 +95,19 @@ unsafe fn invoke(stack_top: usize, target: usize, args: &[Arg]) -> Result<Return
     }
     let count = args.len().max(4);
 
-    let mut out = RawReturn { rax: 0, xmm0: 0 };
+    let mut out = RawReturn {
+        rax: 0,
+        xmm0: 0,
+        frame: 0,
+        exited: 0,
+    };
+    let outer = ACTIVE.replace(&mut out);
     // Safety: `slots` holds `count` initialized values; `out` is a valid
-    // destination; the caller vouches for `target` and any stack.
+    // destination that outlives the call; the caller vouches for `target`
+    // and any stack.
     unsafe {
         tequila_win64_call(target, slots.as_ptr(), count, &mut out, stack_top);
     }
-    Ok(ReturnValue::new(out.rax, out.xmm0))
+    ACTIVE.set(outer);
+    Ok(ReturnValue::new(out.rax, out.xmm0, out.exited != 0))
 }

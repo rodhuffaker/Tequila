@@ -11,7 +11,8 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |
-| `entry_imports` | an image with an import table is refused until imports are resolved (TQ8+) |
+| `entry_imports` | calls `ExitProcess(3)`, then would return 0: exit-through-an-import, or an unresolved import when nothing implements it |
+| `entry_import_calls` | calls two imports (0 and 7 arguments) through a real IAT, so binding, stubs and stack arguments are exercised end to end |
 | `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 
 None of them use the C runtime: the entry point is `entry`, not

@@ -11,7 +11,8 @@ use tequila_host::{HostMemory, Protection};
 use tequila_host_linux::LinuxHostMemory;
 use tequila_memory::MappedRegion;
 
-use crate::{call, call_on_stack, AbiError, Arg, MAX_ARGS};
+use crate::call::{RawReturn, ACTIVE};
+use crate::{call, call_on_stack, AbiError, Arg, ImportEntry, MAX_ARGS, STUB_SIZE};
 
 const PROBES_BIN: &[u8] = include_bytes!("../../../tests/abi/probes.bin");
 const PROBES_OFFSETS: &str = include_str!("../../../tests/abi/probes.offsets");
@@ -371,4 +372,368 @@ fn call_on_stack_rejects_bad_stack_tops() {
             AbiError::BadStackTop(top)
         );
     }
+}
+
+// ---------------------------------------------------------------------
+// Imports: guest -> host through stubs and the dispatcher.
+// ---------------------------------------------------------------------
+
+/// Executable memory holding one stub per entry, in order.
+struct Stubs<'h, H: HostMemory> {
+    region: MappedRegion<'h, H>,
+}
+
+impl<'h, H: HostMemory> Stubs<'h, H> {
+    fn install(host: &'h H, entries: &[&ImportEntry<'_>]) -> Self {
+        let len = (entries.len() * STUB_SIZE).next_multiple_of(0x1000);
+        let region = MappedRegion::reserve(host, len, None).unwrap();
+        region.protect(0, len, Protection::READ_WRITE).unwrap();
+        for (i, entry) in entries.iter().enumerate() {
+            region.write_at(i * STUB_SIZE, &entry.stub()).unwrap();
+        }
+        region.protect(0, len, Protection::READ_EXECUTE).unwrap();
+        Self { region }
+    }
+
+    fn addr(&self, index: usize) -> usize {
+        self.region.base() + index * STUB_SIZE
+    }
+}
+
+/// Weighted sum of the first `n` integer arguments.
+fn weighted(n: usize) -> ImportEntry<'static> {
+    ImportEntry::new(n, move |call| {
+        let total = (0..n).fold(0u64, |acc, i| {
+            acc.wrapping_add(call.u64(i).wrapping_mul(i as u64 + 1))
+        });
+        call.set_return_u64(total);
+    })
+}
+
+#[test]
+fn import_handler_receives_register_and_stack_arguments() {
+    let host = LinuxHostMemory::new();
+    for n in [0usize, 1, 4, 5, 6, 8, 11, 12, 20] {
+        let entry = weighted(n);
+        let stubs = Stubs::install(&host, &[&entry]);
+        let values: Vec<i64> = (0..n as i64).map(|i| 100 - i * 7).collect();
+        let ret = unsafe { call(stubs.addr(0), &ints(&values)) }.unwrap();
+        let expected: i64 = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| v * (i as i64 + 1))
+            .sum();
+        assert_eq!(ret.as_i64(), expected, "{n} arguments");
+        assert!(!ret.exited());
+    }
+}
+
+#[test]
+fn import_handler_reads_floats_by_position_and_returns_them_in_xmm0() {
+    let host = LinuxHostMemory::new();
+    // (double a, float b, int64 c, double d, double e) -> double
+    let entry = ImportEntry::new(5, |call| {
+        let sum = call.f64(0)
+            + f64::from(call.f32(1)) * 10.0
+            + call.u64(2) as f64 * 100.0
+            + call.f64(3) * 1000.0
+            + call.f64(4) * 10000.0; // fifth argument: on the stack
+        call.set_return_f64(sum);
+    });
+    let single = ImportEntry::new(1, |call| call.set_return_f32(call.f32(0) * 2.0));
+    let stubs = Stubs::install(&host, &[&entry, &single]);
+
+    let args = [
+        Arg::F64(1.5),
+        Arg::F32(2.25),
+        Arg::from(7i64),
+        Arg::F64(0.5),
+        Arg::F64(0.25),
+    ];
+    let ret = unsafe { call(stubs.addr(0), &args) }.unwrap();
+    assert_eq!(ret.as_f64(), 1.5 + 22.5 + 700.0 + 500.0 + 2500.0);
+
+    let ret = unsafe { call(stubs.addr(1), &[Arg::F32(3.5)]) }.unwrap();
+    assert_eq!(ret.as_f32(), 7.0);
+}
+
+#[test]
+fn compiled_guest_code_can_call_an_import_through_its_stub() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let entry = ImportEntry::new(1, |call| call.set_return_u64(call.u64(0) * 2));
+    let stubs = Stubs::install(&host, &[&entry]);
+    // probe_call_callback(cb, x) = cb(x) + 1, compiled by MinGW.
+    let ret = probes.call(
+        "probe_call_callback",
+        &[Arg::Int(stubs.addr(0) as u64), Arg::from(20i64)],
+    );
+    assert_eq!(ret.as_i64(), 41);
+}
+
+#[test]
+fn return_address_identifies_the_guest_caller() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let seen = std::sync::atomic::AtomicU64::new(0);
+    let entry = ImportEntry::new(1, |call| {
+        seen.store(call.return_address(), Ordering::SeqCst);
+    });
+    let stubs = Stubs::install(&host, &[&entry]);
+    probes.call(
+        "probe_call_callback",
+        &[Arg::Int(stubs.addr(0) as u64), Arg::from(0i64)],
+    );
+    let ra = seen.load(Ordering::SeqCst) as usize;
+    let start = probes.addr("probe_call_callback");
+    assert!(
+        (start..start + 0x30).contains(&ra),
+        "return address {ra:#x} not inside the caller"
+    );
+}
+
+/// Stack pointer bookkeeping: an import that returns must leave the guest
+/// with the stack it had, for any number of stack arguments.
+#[test]
+fn many_import_calls_leave_the_guest_stack_intact() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let entry = weighted(1);
+    let stubs = Stubs::install(&host, &[&entry]);
+    for i in 0..1000i64 {
+        let ret = probes.call(
+            "probe_call_callback",
+            &[Arg::Int(stubs.addr(0) as u64), Arg::from(i)],
+        );
+        assert_eq!(ret.as_i64(), i + 1);
+    }
+}
+
+/// Win64 makes RSI, RDI and XMM6-XMM15 callee-saved; System V does not. A
+/// handler that trashes them (as compiled Rust is entitled to) must not
+/// corrupt the guest. `probe_call_preserves` is MinGW-assembled code that
+/// checks every callee-saved register around a call.
+#[test]
+fn import_handler_cannot_clobber_win64_callee_saved_registers() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let entry = ImportEntry::new(0, |_| unsafe {
+        std::arch::asm!(
+            "mov rsi, -1",
+            "mov rdi, -1",
+            "pcmpeqd xmm6, xmm6",
+            "pcmpeqd xmm7, xmm7",
+            "pcmpeqd xmm8, xmm8",
+            "pcmpeqd xmm9, xmm9",
+            "pcmpeqd xmm10, xmm10",
+            "pcmpeqd xmm11, xmm11",
+            "pcmpeqd xmm12, xmm12",
+            "pcmpeqd xmm13, xmm13",
+            "pcmpeqd xmm14, xmm14",
+            "pcmpeqd xmm15, xmm15",
+            out("rsi") _, out("rdi") _,
+            out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _,
+            out("xmm11") _, out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+        );
+    });
+    let stubs = Stubs::install(&host, &[&entry]);
+    let mask = probes.call("probe_call_preserves", &[Arg::Int(stubs.addr(0) as u64)]);
+    assert_eq!(
+        mask.as_u64(),
+        0,
+        "changed registers (bit mask): {:#x}",
+        mask.as_u64()
+    );
+}
+
+#[test]
+fn guest_exit_abandons_the_guest_and_reports_the_code() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let entry = ImportEntry::new(1, |call| call.request_exit(9));
+    let stubs = Stubs::install(&host, &[&entry]);
+
+    // Were the guest resumed, probe_call_callback would return cb(x) + 1.
+    let ret = probes.call(
+        "probe_call_callback",
+        &[Arg::Int(stubs.addr(0) as u64), Arg::from(5i64)],
+    );
+    assert!(ret.exited());
+    assert_eq!(ret.as_u64(), 9);
+
+    // The host is unharmed, and ordinary calls afterwards work.
+    let ret = probes.call("probe_add4", &ints(&[1, 2, 3, 4]));
+    assert!(!ret.exited());
+    assert_eq!(ret.as_i64(), 4321);
+}
+
+#[test]
+fn guest_exit_works_on_a_guest_stack_too() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    let entry = ImportEntry::new(1, |call| call.request_exit(0xABCD));
+    let stubs = Stubs::install(&host, &[&entry]);
+    let stack = scratch_stack(&host, 0x10000);
+    let top = stack.base() + stack.len();
+    let args = [Arg::Int(stubs.addr(0) as u64), Arg::from(1i64)];
+    for _ in 0..100 {
+        let ret = unsafe { call_on_stack(top, probes.addr("probe_call_callback"), &args) }.unwrap();
+        assert!(ret.exited());
+        assert_eq!(ret.as_u64(), 0xABCD);
+    }
+}
+
+// Sets every System V callee-saved register to a sentinel, calls
+// `tequila_win64_call(target, slots, 4, out, 0)`, and returns a bitmask of
+// the registers that changed (rbx, r12, r13, r14, r15 = bits 0-4).
+std::arch::global_asm!(
+    ".text",
+    ".globl test_call_preserves_host",
+    "test_call_preserves_host:",
+    "push rbx",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "push rbp",
+    "sub rsp, 8",
+    "mov rbx, 0x1111111111111111",
+    "mov r12, 0x2222222222222222",
+    "mov r13, 0x3333333333333333",
+    "mov r14, 0x4444444444444444",
+    "mov r15, 0x5555555555555555",
+    "mov rcx, rdx",
+    "mov rdx, 4",
+    "xor r8d, r8d",
+    "call tequila_win64_call",
+    "xor eax, eax",
+    "mov rcx, 0x1111111111111111",
+    "cmp rbx, rcx",
+    "je 2f",
+    "or rax, 1",
+    "2:",
+    "mov rcx, 0x2222222222222222",
+    "cmp r12, rcx",
+    "je 3f",
+    "or rax, 2",
+    "3:",
+    "mov rcx, 0x3333333333333333",
+    "cmp r13, rcx",
+    "je 4f",
+    "or rax, 4",
+    "4:",
+    "mov rcx, 0x4444444444444444",
+    "cmp r14, rcx",
+    "je 5f",
+    "or rax, 8",
+    "5:",
+    "mov rcx, 0x5555555555555555",
+    "cmp r15, rcx",
+    "je 6f",
+    "or rax, 16",
+    "6:",
+    "add rsp, 8",
+    "pop rbp",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbx",
+    "ret",
+);
+
+extern "C" {
+    fn test_call_preserves_host(target: usize, slots: *const u64, out: *mut RawReturn) -> u64;
+}
+
+/// After a guest exit the abandoned guest frames had saved RBX and R12-R15
+/// that will never be popped; the trampoline must restore the host's own
+/// values itself.
+#[test]
+fn guest_exit_restores_the_hosts_callee_saved_registers() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    // `probe_call_preserves` sets rbx and r12-r15 (among others) to its own
+    // sentinels before calling the stub, so leaving through an exit really
+    // does abandon a frame holding different values than the host's.
+    let exit = ImportEntry::new(0, |call| call.request_exit(1));
+    let stubs = Stubs::install(&host, &[&exit]);
+
+    let slots = [stubs.addr(0) as u64, 0, 0, 0];
+    let mut out = RawReturn {
+        rax: 0,
+        xmm0: 0,
+        frame: 0,
+        exited: 0,
+    };
+    // Register the frame as `call` does, so the exit knows where to unwind.
+    let outer = ACTIVE.replace(&mut out);
+    let mask = unsafe {
+        test_call_preserves_host(
+            probes.addr("probe_call_preserves"),
+            slots.as_ptr(),
+            &mut out,
+        )
+    };
+    ACTIVE.set(outer);
+    assert_eq!(mask, 0, "host registers changed (bit mask): {mask:#x}");
+    assert_eq!(out.exited, 1, "the guest should have exited");
+}
+
+static PROBE_ADD4: AtomicUsize = AtomicUsize::new(0);
+static PROBE_CALL_CALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn a_handler_can_call_back_into_the_guest_and_propagate_its_exit() {
+    let host = LinuxHostMemory::new();
+    let probes = Probes::load(&host);
+    PROBE_ADD4.store(probes.addr("probe_add4"), Ordering::SeqCst);
+    PROBE_CALL_CALLBACK.store(probes.addr("probe_call_callback"), Ordering::SeqCst);
+
+    // Import 0 calls back into the guest (a nested trampoline call).
+    let reenter = ImportEntry::new(1, |call| {
+        let x = call.u64(0) as i64;
+        let inner = unsafe { call_guest(PROBE_ADD4.load(Ordering::SeqCst), &ints(&[x, x, x, x])) };
+        call.set_return_u64(inner.as_u64());
+    });
+    // Import 1 exits the guest.
+    let exit = ImportEntry::new(1, |call| call.request_exit(77));
+    // Import 2 runs guest code that calls the stub whose address it is
+    // given, and passes on an exit if that guest code was stopped by one.
+    let propagate = ImportEntry::new(1, |call| {
+        let callback = Arg::Int(call.u64(0));
+        let inner = unsafe {
+            call_guest(
+                PROBE_CALL_CALLBACK.load(Ordering::SeqCst),
+                &[callback, Arg::from(0i64)],
+            )
+        };
+        if inner.exited() {
+            call.request_exit(inner.as_u64());
+        }
+    });
+    let stubs = Stubs::install(&host, &[&reenter, &exit, &propagate]);
+
+    let ret = probes.call(
+        "probe_call_callback",
+        &[Arg::Int(stubs.addr(0) as u64), Arg::from(3i64)],
+    );
+    assert!(!ret.exited());
+    assert_eq!(ret.as_i64(), 3 * 1111 + 1);
+
+    // Outer guest -> import 2 -> inner guest -> import 1 (exit 77). Only
+    // the inner call is unwound; import 2 then propagates the exit outward.
+    let ret = probes.call(
+        "probe_call_callback",
+        &[
+            Arg::Int(stubs.addr(2) as u64),
+            Arg::Int(stubs.addr(1) as u64),
+        ],
+    );
+    assert!(ret.exited());
+    assert_eq!(ret.as_u64(), 77);
+}
+
+unsafe fn call_guest(target: usize, args: &[Arg]) -> crate::ReturnValue {
+    unsafe { call(target, args) }.unwrap()
 }

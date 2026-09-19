@@ -8,9 +8,16 @@
 //! the stack, loads the argument registers, transfers control, and returns
 //! whatever the callee left in `RAX` and `XMM0` as a [`ReturnValue`].
 //!
-//! Guest-to-host calls (callbacks, and later Windows imports) need no
-//! assembly: a Rust `extern "win64" fn` already speaks the convention, and
-//! the compiler saves the registers the two conventions disagree about.
+//! Guest-to-host calls come in two forms. A callback the guest is handed
+//! as a function pointer can simply be a Rust `extern "win64" fn`: the
+//! compiler already speaks the convention. Imports are different, because
+//! the guest calls them through its Import Address Table and Tequila
+//! decides at load time what each slot means. For those an
+//! [`ImportEntry`] describes the host side, [`ImportEntry::stub`] yields
+//! the code to point the slot at, and the handler receives an
+//! [`ImportCall`] carrying the arguments the guest passed. Handlers are
+//! ordinary safe Rust; the register discipline that makes that safe lives
+//! in `asm.rs`.
 //!
 //! This crate owns the unsafe foreign-ABI boundary. Nothing above it should
 //! need `unsafe` to *describe* a call, only to assert that the target
@@ -28,12 +35,15 @@
 compile_error!("tequila-abi supports x86-64 hosts only");
 
 mod arg;
+mod asm;
 mod call;
 mod error;
+mod import;
 
 pub use arg::{Arg, ReturnValue};
 pub use call::{call, call_on_stack, MAX_ARGS};
 pub use error::AbiError;
+pub use import::{ImportCall, ImportEntry, STUB_SIZE};
 
 #[cfg(test)]
 mod tests;

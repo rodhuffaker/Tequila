@@ -65,11 +65,20 @@ impl From<f64> for Arg {
 pub struct ReturnValue {
     rax: u64,
     xmm0: u64,
+    exited: bool,
 }
 
 impl ReturnValue {
-    pub(crate) fn new(rax: u64, xmm0: u64) -> Self {
-        Self { rax, xmm0 }
+    pub(crate) fn new(rax: u64, xmm0: u64, exited: bool) -> Self {
+        Self { rax, xmm0, exited }
+    }
+
+    /// True if the guest did not return but was stopped by an import
+    /// handler's [`crate::ImportCall::request_exit`]; the exit code is
+    /// then in [`ReturnValue::as_u64`], and the guest frames between the
+    /// import call and this one were abandoned.
+    pub fn exited(&self) -> bool {
+        self.exited
     }
 
     pub fn as_u64(&self) -> u64 {

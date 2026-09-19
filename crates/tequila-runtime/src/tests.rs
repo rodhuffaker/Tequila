@@ -9,12 +9,14 @@ use tequila_loader::{map_image, MappedImage};
 use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
 
-use crate::{run_entry_point, GuestStack, RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE};
+use crate::{run_entry_point, GuestStack, Registry, RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE};
 
 const ENTRY_CONST: &[u8] = include_bytes!("../../../tests/pe/entry_const.exe");
 const ENTRY_RELOC: &[u8] = include_bytes!("../../../tests/pe/entry_reloc.exe");
 const ENTRY_STACK: &[u8] = include_bytes!("../../../tests/pe/entry_stack.exe");
 const ENTRY_IMPORTS: &[u8] = include_bytes!("../../../tests/pe/entry_imports.exe");
+const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
+const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -52,7 +54,7 @@ fn entry_point_return_value_becomes_the_exit_code() {
     let _guard = serial();
     let host = LinuxHostMemory::new();
     let image = map(ENTRY_CONST, &host);
-    let outcome = run_entry_point(&image, &host, None).expect("run");
+    let outcome = run_entry_point(&image, &host, &Registry::new(), None).expect("run");
     assert_eq!(outcome.exit_code, 0xC0DE_C0DE);
 }
 
@@ -62,7 +64,7 @@ fn repeated_runs_in_fresh_mappings_agree() {
     let host = LinuxHostMemory::new();
     for _ in 0..25 {
         let image = map(ENTRY_CONST, &host);
-        let outcome = run_entry_point(&image, &host, None).expect("run");
+        let outcome = run_entry_point(&image, &host, &Registry::new(), None).expect("run");
         assert_eq!(outcome.exit_code, 0xC0DE_C0DE);
     }
 }
@@ -72,8 +74,8 @@ fn one_image_can_run_twice() {
     let _guard = serial();
     let host = LinuxHostMemory::new();
     let image = map(ENTRY_CONST, &host);
-    let first = run_entry_point(&image, &host, None).unwrap();
-    let second = run_entry_point(&image, &host, None).unwrap();
+    let first = run_entry_point(&image, &host, &Registry::new(), None).unwrap();
+    let second = run_entry_point(&image, &host, &Registry::new(), None).unwrap();
     assert_eq!(first.exit_code, second.exit_code);
 }
 
@@ -135,7 +137,7 @@ fn relocated_image_computes_the_right_answer() {
         );
     }
 
-    let outcome = run_entry_point(&image, &host, None).expect("run");
+    let outcome = run_entry_point(&image, &host, &Registry::new(), None).expect("run");
     assert_eq!(outcome.exit_code, 10 + 20 + 30 + 2);
 }
 
@@ -146,7 +148,7 @@ fn image_at_its_preferred_base_needs_no_relocation() {
     let image = map(ENTRY_RELOC, &host);
     assert_eq!(image.base(), FIXTURE_PREFERRED_BASE);
     assert!(!image.needs_rebase());
-    let outcome = run_entry_point(&image, &host, None).expect("run");
+    let outcome = run_entry_point(&image, &host, &Registry::new(), None).expect("run");
     assert_eq!(outcome.exit_code, 10 + 20 + 30 + 2);
 }
 
@@ -155,7 +157,7 @@ fn guest_runs_on_its_own_stack_of_the_size_the_header_asks_for() {
     let _guard = serial();
     let host = LinuxHostMemory::new();
     let image = map(ENTRY_STACK, &host);
-    let outcome = run_entry_point(&image, &host, None).expect("run");
+    let outcome = run_entry_point(&image, &host, &Registry::new(), None).expect("run");
 
     // recurse(200) = 200 + 199 + ... + 1, and both ends of a 32 KiB local
     // array survived; anything else returns 0xFFFFFFFF.
@@ -188,7 +190,7 @@ fn run_is_recorded_with_the_call_event_before_the_return_event() {
     let host = LinuxHostMemory::new();
     let image = map(ENTRY_CONST, &host);
     let recorder = FlightRecorder::new(64);
-    run_entry_point(&image, &host, Some(&recorder)).unwrap();
+    run_entry_point(&image, &host, &Registry::new(), Some(&recorder)).unwrap();
 
     let events = recorder.snapshot();
     let behaviors: Vec<&str> = events.iter().map(|e| e.behavior.as_str()).collect();
@@ -208,23 +210,13 @@ fn refusal(data: &[u8]) -> RuntimeError {
     let host = LinuxHostMemory::new();
     let recorder = FlightRecorder::new(16);
     let image = map(data, &host);
-    let err = run_entry_point(&image, &host, Some(&recorder)).expect_err("should be refused");
+    let err = run_entry_point(&image, &host, &Registry::new(), Some(&recorder))
+        .expect_err("should be refused");
     assert!(
         recorder.snapshot().is_empty(),
         "a refused image must not record a stack or a call"
     );
     err
-}
-
-#[test]
-fn image_with_imports_is_refused_without_running() {
-    let _guard = serial();
-    // If this ran, the entry point would call through an unfilled IAT and
-    // take the whole test process down.
-    assert!(matches!(
-        refusal(ENTRY_IMPORTS),
-        RuntimeError::UnresolvedImports
-    ));
 }
 
 #[test]
@@ -301,4 +293,246 @@ fn guest_stack_is_clamped_page_aligned_and_writable_end_to_end() {
             assert_eq!((stack.limit() as *const u64).read_volatile(), 0x2222);
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Imports
+// ---------------------------------------------------------------------
+
+/// A registry with test behaviors for the two functions
+/// `entry_import_calls` imports. `CreateFileA` returns a weighted sum of
+/// its seven arguments, so any dropped, swapped or mis-sourced argument
+/// (register or stack) changes the exit code.
+fn call_test_registry() -> Registry<'static> {
+    let mut registry = Registry::new();
+    registry.register("TEST.TICK", &["kernel32.dll"], "GetTickCount", 0, |call| {
+        call.set_return_u64(1000);
+    });
+    registry.register("TEST.OPEN", &["kernel32.dll"], "CreateFileA", 7, |call| {
+        let sum: u64 = (0..7).map(|i| call.u64(i) * (i as u64 + 1)).sum();
+        call.set_return_u64(sum);
+    });
+    registry
+}
+
+/// 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7
+const WEIGHTED: u32 = 140;
+
+#[test]
+fn guest_calls_registered_behaviors_through_its_iat() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORT_CALLS, &host);
+    assert_eq!(image.imports().len(), 1);
+    assert_eq!(image.imports()[0].functions.len(), 2);
+
+    let registry = call_test_registry();
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 1000 + WEIGHTED);
+    assert!(!outcome.exited);
+}
+
+#[test]
+fn image_can_run_again_and_rebinds_its_imports() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORT_CALLS, &host);
+    let registry = call_test_registry();
+    for _ in 0..5 {
+        let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+        assert_eq!(outcome.exit_code, 1000 + WEIGHTED);
+    }
+}
+
+#[test]
+fn imports_are_traced_as_children_of_the_entry_call() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORT_CALLS, &host);
+    let registry = call_test_registry();
+    let recorder = FlightRecorder::new(64);
+    run_entry_point(&image, &host, &registry, Some(&recorder)).unwrap();
+
+    let events = recorder.snapshot();
+    let behaviors: Vec<&str> = events.iter().map(|e| e.behavior.as_str()).collect();
+    assert_eq!(
+        behaviors,
+        [
+            "IMPORT.BIND",
+            "STACK.CREATE",
+            "ENTRY.CALL",
+            "TEST.TICK",
+            "TEST.OPEN",
+            "ENTRY.RETURN"
+        ]
+    );
+
+    let bind = &events[0];
+    assert_eq!(bind.arguments["imports"], 2);
+    assert_eq!(bind.arguments["resolved"], 2);
+    assert_eq!(bind.arguments["unresolved"], serde_json::json!([]));
+
+    let call = events.iter().find(|e| e.behavior == "ENTRY.CALL").unwrap();
+    let open = events.iter().find(|e| e.behavior == "TEST.OPEN").unwrap();
+    assert_eq!(open.parent_event_id, Some(call.event_id));
+    assert_eq!(open.arguments["symbol"], "kernel32.dll!CreateFileA");
+    assert_eq!(
+        open.arguments["arguments"],
+        serde_json::json!(["0x1", "0x2", "0x3", "0x4", "0x5", "0x6", "0x7"])
+    );
+    assert_eq!(open.result["returned"], format!("{WEIGHTED:#x}"));
+    // The caller is the guest's own code.
+    let caller_rva = open.arguments["caller_rva"].as_str().expect("caller_rva");
+    let text = image.sections().iter().find(|s| s.name == ".text").unwrap();
+    let rva = u32::from_str_radix(caller_rva.trim_start_matches("0x"), 16).unwrap();
+    assert!((text.rva..text.rva + text.size).contains(&rva));
+}
+
+#[test]
+fn dll_names_match_case_insensitively_and_by_alias() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORT_CALLS, &host);
+
+    // The import table says "KERNEL32.dll"; register under other spellings
+    // and an alias that the image never mentions.
+    let mut registry = Registry::new();
+    registry.register(
+        "TEST.TICK",
+        &["Kernel32", "KERNELBASE.DLL"],
+        "GetTickCount",
+        0,
+        |call| {
+            call.set_return_u64(1000);
+        },
+    );
+    registry.register("TEST.OPEN", &["kernel32.DLL"], "CreateFileA", 7, |call| {
+        let sum: u64 = (0..7).map(|i| call.u64(i) * (i as u64 + 1)).sum();
+        call.set_return_u64(sum);
+    });
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 1000 + WEIGHTED);
+}
+
+#[test]
+fn calling_an_unimplemented_import_stops_the_guest_and_names_it() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORT_CALLS, &host);
+
+    // Only GetTickCount is implemented; the guest goes on to call
+    // CreateFileA. If it were resumed after that it would return a value.
+    let mut registry = Registry::new();
+    registry.register("TEST.TICK", &["kernel32.dll"], "GetTickCount", 0, |call| {
+        call.set_return_u64(1000);
+    });
+    let recorder = FlightRecorder::new(64);
+    let err = run_entry_point(&image, &host, &registry, Some(&recorder)).expect_err("stopped");
+    match err {
+        RuntimeError::UnresolvedImportCalled { dll, function } => {
+            assert_eq!(dll, "kernel32.dll");
+            assert_eq!(function, "CreateFileA");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let events = recorder.snapshot();
+    let bind = events.iter().find(|e| e.behavior == "IMPORT.BIND").unwrap();
+    assert_eq!(bind.arguments["resolved"], 1);
+    assert_eq!(
+        bind.arguments["unresolved"],
+        serde_json::json!(["kernel32.dll!CreateFileA"])
+    );
+
+    let unresolved = events
+        .iter()
+        .find(|e| e.behavior == "IMPORT.UNRESOLVED")
+        .unwrap();
+    assert_eq!(unresolved.arguments["symbol"], "kernel32.dll!CreateFileA");
+    assert_eq!(unresolved.status.as_deref(), Some("0xc0000139"));
+
+    let ret = events
+        .iter()
+        .find(|e| e.behavior == "ENTRY.RETURN")
+        .unwrap();
+    assert_eq!(ret.result["exited"], true);
+    assert_eq!(ret.result["exit_code"], 0xC000_0139u32);
+}
+
+#[test]
+fn imports_bind_lazily_so_only_a_called_unimplemented_one_stops_the_guest() {
+    let _guard = serial();
+    // entry_imports_multi imports six functions from three DLLs and
+    // calls GetUserNameA first. Implement just that one (under a
+    // differently-cased DLL name) and nothing else: five imports are
+    // unresolved, yet the guest runs until it actually calls one.
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORTS_MULTI, &host);
+    let mut registry = Registry::new();
+    registry.register(
+        "TEST.USERNAME",
+        &["Advapi32.DLL"],
+        "GetUserNameA",
+        2,
+        |call| {
+            call.set_return_u64(1);
+        },
+    );
+    let recorder = FlightRecorder::new(64);
+    let err = run_entry_point(&image, &host, &registry, Some(&recorder)).expect_err("stopped");
+    // The C source evaluates GetTickCount() as an argument of MessageBoxA
+    // before calling MessageBoxA itself.
+    assert!(
+        matches!(&err, RuntimeError::UnresolvedImportCalled { dll, function }
+            if dll == "kernel32.dll" && function == "GetTickCount"),
+        "{err}"
+    );
+
+    let bind = recorder
+        .snapshot()
+        .into_iter()
+        .find(|e| e.behavior == "IMPORT.BIND")
+        .unwrap();
+    assert_eq!(bind.arguments["modules"], 3);
+    assert_eq!(bind.arguments["imports"], 6);
+    assert_eq!(bind.arguments["resolved"], 1);
+}
+
+#[test]
+fn an_import_can_stop_the_guest_the_way_exit_process_does() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    // entry_imports calls ExitProcess(3), then would return 0.
+    let image = map(ENTRY_IMPORTS, &host);
+    let mut registry = Registry::new();
+    registry.register("TEST.EXIT", &["kernel32.dll"], "ExitProcess", 1, |call| {
+        let code = call.u64(0) as u32;
+        call.request_exit(u64::from(code));
+    });
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 3);
+    assert!(outcome.exited, "the guest was stopped, not returned");
+}
+
+#[test]
+fn with_no_behaviors_registered_the_first_import_call_stops_the_guest() {
+    let _guard = serial();
+    // This is what used to be refused up front; now it runs until the
+    // guest needs something that does not exist.
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_IMPORTS, &host);
+    let err = run_entry_point(&image, &host, &Registry::new(), None).expect_err("stopped");
+    assert!(matches!(
+        err,
+        RuntimeError::UnresolvedImportCalled { ref dll, ref function }
+            if dll == "kernel32.dll" && function == "ExitProcess"
+    ));
+}
+
+#[test]
+#[should_panic(expected = "already bound")]
+fn registering_a_symbol_twice_panics() {
+    let mut registry = Registry::new();
+    registry.register("A.ONE", &["kernel32.dll"], "Thing", 0, |_| {});
+    registry.register("A.TWO", &["KERNEL32"], "Thing", 0, |_| {});
 }

@@ -7,6 +7,8 @@ use tequila_observe::{EventBuilder, FlightRecorder};
 use tequila_pe::Machine;
 
 use crate::error::RuntimeError;
+use crate::imports::BoundImports;
+use crate::registry::Registry;
 use crate::stack::GuestStack;
 
 const MODULE: &str = "tequila-runtime";
@@ -20,6 +22,10 @@ const MAIN_THREAD: u64 = 1;
 pub struct EntryOutcome {
     /// The entry point's return value: `EAX`, as a Windows exit code.
     pub exit_code: u32,
+    /// True if the guest stopped by calling an import that requested an exit
+    /// (`ExitProcess` and its kin) rather than by returning from its entry
+    /// point. The exit code means the same either way.
+    pub exited: bool,
     /// Where the guest stack lived while the entry point ran. It is
     /// released by the time this is returned; the addresses are for
     /// diagnostics.
@@ -33,22 +39,31 @@ pub struct EntryOutcome {
 /// The entry point is called the way Windows calls a process entry: no
 /// meaningful arguments (`RCX`, which holds the PEB address on Windows, is
 /// zero because there is no PEB yet) and an integer result taken as the
-/// exit code. An image whose entry point goes on to call `ExitProcess`
-/// needs imports, which are refused for now.
+/// exit code.
 ///
-/// Refusals ([`RuntimeError`] other than `Memory`/`Abi`) happen before any
-/// guest code runs. Once it does, this function trusts the guest: a
-/// runaway or faulting guest takes the process down, and hardening against
-/// that is later work. What is recorded first is therefore the `ENTRY.CALL`
-/// event, so the flight recorder always names what was executing.
+/// The image's imports are bound against `registry` first: each imported
+/// function that has a behavior registered runs it, and one that does not
+/// stops the guest if it is ever called, with
+/// [`RuntimeError::UnresolvedImportCalled`] naming it. An image that never
+/// calls an unimplemented import runs to completion however many it
+/// declares.
+///
+/// Refusals ([`RuntimeError`] other than `Memory`/`Abi`/`Loader`) happen
+/// before any guest code runs. Once it does, this function trusts the
+/// guest: a runaway or faulting guest takes the process down, and
+/// hardening against that is later work. What is recorded first is
+/// therefore the `ENTRY.CALL` event, so the flight recorder always names
+/// what was executing.
 ///
 /// `host` must be the backend `image` was mapped with.
-pub fn run_entry_point<H: HostMemory>(
+pub fn run_entry_point<'a, H: HostMemory>(
     image: &MappedImage<'_, H>,
-    host: &H,
-    recorder: Option<&FlightRecorder>,
+    host: &'a H,
+    registry: &'a Registry<'a>,
+    recorder: Option<&'a FlightRecorder>,
 ) -> Result<EntryOutcome, RuntimeError> {
     check_runnable(image)?;
+    let imports = BoundImports::bind(image, host, registry, recorder)?;
 
     let stack = GuestStack::create(host, image.traits().stack_reserve)?;
     let entry = image.entry_point();
@@ -86,6 +101,7 @@ pub fn run_entry_point<H: HostMemory>(
         r.record(event.build());
         id
     });
+    imports.set_parent(call_event);
 
     let started = Instant::now();
     // Safety: `check_runnable` established that `entry` lies in an
@@ -100,14 +116,25 @@ pub fn run_entry_point<H: HostMemory>(
         r.record(
             EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, "ENTRY.RETURN")
                 .parent(call)
-                .result(serde_json::json!({ "exit_code": exit_code }))
+                .result(serde_json::json!({
+                    "exit_code": exit_code,
+                    "exited": returned.exited(),
+                }))
                 .duration(started.elapsed())
                 .build(),
         );
     }
 
+    if let Some(unresolved) = imports.unresolved_call() {
+        return Err(RuntimeError::UnresolvedImportCalled {
+            dll: unresolved.dll,
+            function: unresolved.function,
+        });
+    }
+
     Ok(EntryOutcome {
         exit_code,
+        exited: returned.exited(),
         stack_limit: stack.limit(),
         stack_top: stack.top(),
     })
@@ -120,9 +147,6 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
     }
     if traits.is_dll {
         return Err(RuntimeError::NotAnExecutable);
-    }
-    if traits.has_imports {
-        return Err(RuntimeError::UnresolvedImports);
     }
     if traits.has_tls {
         return Err(RuntimeError::UnsupportedTls);

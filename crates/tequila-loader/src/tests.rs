@@ -400,3 +400,101 @@ fn rejects_unrelocatable_image_when_base_is_unavailable() {
         Err(LoaderError::Malformed(_))
     ));
 }
+
+/// The `/proc/self/maps` permission string (e.g. `r--p`) of the page
+/// containing `addr`.
+fn page_permissions(addr: usize) -> String {
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("read maps");
+    maps.lines()
+        .find_map(|line| {
+            let (range, rest) = line.split_once(' ')?;
+            let (lo, hi) = range.split_once('-')?;
+            let (lo, hi) = (
+                usize::from_str_radix(lo, 16).ok()?,
+                usize::from_str_radix(hi, 16).ok()?,
+            );
+            (lo..hi)
+                .contains(&addr)
+                .then(|| rest.split(' ').next().unwrap().to_string())
+        })
+        .expect("address should be mapped")
+}
+
+/// An image with a read-only `.rdata` (where an IAT can end up) and a
+/// writable `.data`.
+fn image_with_rdata_and_data(image_base: u64) -> Vec<u8> {
+    build_pe(
+        &[
+            SectionSpec {
+                name: ".text",
+                virtual_address: 0x1000,
+                virtual_size: 16,
+                data: vec![0xC3; 16],
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            },
+            SectionSpec {
+                name: ".rdata",
+                virtual_address: 0x2000,
+                virtual_size: 0x100,
+                data: vec![0; 0x100],
+                characteristics: IMAGE_SCN_MEM_READ,
+            },
+            SectionSpec {
+                name: ".data",
+                virtual_address: 0x3000,
+                virtual_size: 0x100,
+                data: vec![0; 0x100],
+                characteristics: IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            },
+        ],
+        image_base,
+        &[],
+    )
+}
+
+#[test]
+fn write_u64_patches_a_read_only_section_and_restores_its_protection() {
+    let data = image_with_rdata_and_data(0x1_4300_0000);
+    let host = LinuxHostMemory::new();
+    let image = map_image(&data, &host, None).unwrap();
+
+    let rdata = image.rva_to_host(0x2000).unwrap();
+    assert_eq!(page_permissions(rdata), "r--p");
+    image.write_u64(0x2008, 0x1122_3344_5566_7788).unwrap();
+    assert_eq!(
+        image.region().read_at(0x2008, 8).unwrap(),
+        0x1122_3344_5566_7788u64.to_le_bytes()
+    );
+    assert_eq!(
+        page_permissions(rdata),
+        "r--p",
+        "protection must be restored"
+    );
+
+    // A writable section needs no unlocking and stays writable.
+    let writable = image.rva_to_host(0x3000).unwrap();
+    image.write_u64(0x3000, 7).unwrap();
+    assert_eq!(page_permissions(writable), "rw-p");
+    // Code stays executable and read-only.
+    assert_eq!(page_permissions(image.rva_to_host(0x1000).unwrap()), "r-xp");
+}
+
+#[test]
+fn write_u64_rejects_writes_that_are_not_wholly_inside_one_section() {
+    let data = image_with_rdata_and_data(0x1_4400_0000);
+    let host = LinuxHostMemory::new();
+    let image = map_image(&data, &host, None).unwrap();
+
+    for rva in [
+        0x0,      // the header, not a section
+        0x1ffc,   // straddles .text's end into padding
+        0x20fc,   // straddles the end of .rdata's 0x100 bytes
+        0x1_0000, // beyond the image
+        u32::MAX, // overflow territory
+    ] {
+        assert!(
+            matches!(image.write_u64(rva, 1), Err(LoaderError::Malformed(_))),
+            "rva {rva:#x} should be rejected"
+        );
+    }
+}

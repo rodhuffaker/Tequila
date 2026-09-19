@@ -6,21 +6,28 @@
 //! for, and [`run_entry_point`] transfers control to the image's entry
 //! point on it through the Win64 trampoline and reports the result.
 //!
-//! What "runs" means so far is deliberately narrow. An image is executed
-//! only if nothing it needs is missing: no import table to resolve
-//! (TQ8-TQ10), no TLS to set up, no TEB. Anything else is refused with a
-//! specific [`RuntimeError`] *before* any guest code executes, rather than
-//! being allowed to jump through an unfilled import table. Every run is
-//! recorded as events, with the call event written before control
-//! transfers so that a guest crash still leaves a record of what was
-//! executing.
+//! Imports are where Windows meets Tequila. A [`Registry`] maps ABI symbols
+//! (a DLL name and a function name) to named behaviors and the adapters
+//! that translate a Win64 call into them; running an image binds its
+//! imports against the registry, so each IAT slot enters the right
+//! behavior, or, for an import nothing implements, stops the guest with a
+//! diagnostic if it is ever called.
+//!
+//! What "runs" is still narrow: no TLS to set up and no TEB. An image that
+//! needs either is refused with a specific [`RuntimeError`] *before* any
+//! guest code executes. Every run is recorded as events, with the call
+//! event written before control transfers so that a guest crash still
+//! leaves a record of what was executing.
 
 mod entry;
 mod error;
+mod imports;
+mod registry;
 mod stack;
 
 pub use entry::{run_entry_point, EntryOutcome};
 pub use error::RuntimeError;
+pub use registry::Registry;
 pub use stack::{GuestStack, MAX_STACK_SIZE, MIN_STACK_SIZE};
 
 #[cfg(test)]

@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00002040
+  CreateFileA hint=204
+  GetTickCount hint=797

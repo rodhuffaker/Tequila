@@ -1,11 +1,12 @@
 use tequila_host::{HostMemory, Protection};
 use tequila_memory::MappedRegion;
 use tequila_observe::{EventBuilder, FlightRecorder};
-use tequila_pe::{DataDirectoryIndex, Machine, PeImage, SectionHeader};
+use tequila_pe::{DataDirectoryIndex, ImportedModule, Machine, PeImage, SectionHeader};
 
 use crate::error::LoaderError;
 use crate::relocate;
 
+const PAGE_SIZE: usize = 0x1000;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -35,6 +36,7 @@ pub struct MappedImage<'h, H: HostMemory> {
     sections: Vec<MappedSection>,
     relocations_applied: usize,
     traits: ImageTraits,
+    imports: Vec<ImportedModule>,
 }
 
 /// Header facts about an image that decide whether, and how, it can be
@@ -46,12 +48,6 @@ pub struct ImageTraits {
     pub is_dll: bool,
     /// The image asks for a stack of this many bytes (`SizeOfStackReserve`).
     pub stack_reserve: u64,
-    /// The image imports functions whose IAT this loader has not filled.
-    /// Linkers emit an empty (all-null) import directory even for images
-    /// that import nothing, so this reflects real imported modules, not
-    /// merely the directory's presence. An import table too damaged to
-    /// parse counts as having imports: it is not safe to run either way.
-    pub has_imports: bool,
     /// The image has a TLS directory whose data and callbacks this loader
     /// has not set up.
     pub has_tls: bool,
@@ -95,6 +91,50 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
 
     pub fn traits(&self) -> &ImageTraits {
         &self.traits
+    }
+
+    /// The modules and functions this image imports, with the location of
+    /// each function's Import Address Table slot. The loader has not
+    /// filled those slots: until something writes each one (see
+    /// [`MappedImage::write_u64`]) the image's calls through them land in
+    /// whatever the file put there. Empty for an image that imports
+    /// nothing, including one whose linker emitted an empty import
+    /// directory.
+    pub fn imports(&self) -> &[ImportedModule] {
+        &self.imports
+    }
+
+    /// Writes `value` at `rva`, which must lie wholly inside one mapped
+    /// section, even if that section is read-only (an IAT often is, once
+    /// the image is locked down): its pages are made writable for the
+    /// write and returned to the section's protection afterwards.
+    pub fn write_u64(&self, rva: u32, value: u64) -> Result<(), LoaderError> {
+        let start = rva as usize;
+        let end = start.checked_add(8).ok_or(LoaderError::Malformed(
+            "write extends past the address space",
+        ))?;
+        let section = self
+            .sections
+            .iter()
+            .find(|s| start >= s.rva as usize && end <= s.rva as usize + s.size as usize)
+            .ok_or(LoaderError::Malformed(
+                "write is not inside a single section",
+            ))?;
+
+        let page_start = start & !(PAGE_SIZE - 1);
+        let page_end = end.next_multiple_of(PAGE_SIZE).min(self.region.len());
+        let needs_unlock = !section.protection.write;
+        if needs_unlock {
+            self.region
+                .protect(page_start, page_end - page_start, Protection::READ_WRITE)?;
+        }
+        let written = self.region.write_at(start, &value.to_le_bytes());
+        if needs_unlock {
+            // Restore even if the write failed.
+            self.region
+                .protect(page_start, page_end - page_start, section.protection)?;
+        }
+        Ok(written?)
     }
 
     pub fn sections(&self) -> &[MappedSection] {
@@ -265,6 +305,10 @@ pub fn map_image<'h, H: HostMemory>(
         region.protect(mapped.rva as usize, mapped.size as usize, mapped.protection)?;
     }
 
+    // An image whose import table cannot be read cannot be run, and
+    // Windows would refuse to load it, so it is refused here too.
+    let imports = image.imports()?;
+
     if let Some(recorder) = recorder {
         let top_id = recorder.next_event_id();
         recorder.record(
@@ -318,9 +362,8 @@ pub fn map_image<'h, H: HostMemory>(
             machine: image.coff_header.machine,
             is_dll: image.coff_header.is_dll(),
             stack_reserve: opt.size_of_stack_reserve,
-            has_imports: opt.data_directory(DataDirectoryIndex::Import).is_some()
-                && image.imports().map_or(true, |modules| !modules.is_empty()),
             has_tls: opt.data_directory(DataDirectoryIndex::Tls).is_some(),
         },
+        imports,
     })
 }
