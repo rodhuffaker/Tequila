@@ -89,6 +89,11 @@ impl<'a> Registry<'a> {
         self.bindings.is_empty()
     }
 
+    /// Whether `function` imported from `dll` has a behavior.
+    pub fn contains(&self, dll: &str, function: &str) -> bool {
+        self.lookup(dll, function).is_some()
+    }
+
     pub(crate) fn lookup(&self, dll: &str, function: &str) -> Option<&Binding<'a>> {
         self.bindings
             .get(&(normalize_dll(dll), function.to_string()))

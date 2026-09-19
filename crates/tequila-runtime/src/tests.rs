@@ -9,13 +9,17 @@ use tequila_loader::{map_image, MappedImage};
 use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
 
-use crate::{run_entry_point, GuestStack, Registry, RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE};
+use crate::{
+    builtin_registry, run_entry_point, GuestStack, Registry, RuntimeError, MAX_STACK_SIZE,
+    MIN_STACK_SIZE,
+};
 
 const ENTRY_CONST: &[u8] = include_bytes!("../../../tests/pe/entry_const.exe");
 const ENTRY_RELOC: &[u8] = include_bytes!("../../../tests/pe/entry_reloc.exe");
 const ENTRY_STACK: &[u8] = include_bytes!("../../../tests/pe/entry_stack.exe");
 const ENTRY_IMPORTS: &[u8] = include_bytes!("../../../tests/pe/entry_imports.exe");
 const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
+const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
@@ -535,4 +539,81 @@ fn registering_a_symbol_twice_panics() {
     let mut registry = Registry::new();
     registry.register("A.ONE", &["kernel32.dll"], "Thing", 0, |_| {});
     registry.register("A.TWO", &["KERNEL32"], "Thing", 0, |_| {});
+}
+
+// ---------------------------------------------------------------------
+// PROCESS.EXIT, the first built-in behavior
+// ---------------------------------------------------------------------
+
+/// The two 64-bit markers `entry_exit` keeps in its `.probe` section.
+fn markers(image: &MappedImage<'_, LinuxHostMemory>) -> [u64; 2] {
+    let probe = image
+        .sections()
+        .iter()
+        .find(|s| s.name == ".probe")
+        .expect(".probe section");
+    let bytes = image.region().read_at(probe.rva as usize, 16).unwrap();
+    [
+        u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+    ]
+}
+
+#[test]
+fn exit_process_ends_the_guest_with_its_argument_and_nothing_after_it_runs() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_EXIT, &host);
+    assert_eq!(markers(&image), [0, 0]);
+
+    let registry = builtin_registry();
+    let recorder = FlightRecorder::new(64);
+    let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+
+    assert_eq!(
+        outcome.exit_code, 42,
+        "ExitProcess's argument, not the entry's return value 7"
+    );
+    assert!(outcome.exited);
+    // The marker before the call is set; the one after it, and the one
+    // after the entry's own call to `deep`, never are.
+    assert_eq!(markers(&image), [1, 0]);
+
+    // The trace names the behavior, and keeps the Windows symbol as
+    // evidence of how it was asked for.
+    let events = recorder.snapshot();
+    let exit = events
+        .iter()
+        .find(|e| e.behavior == "PROCESS.EXIT")
+        .expect("PROCESS.EXIT event");
+    assert_eq!(exit.arguments["symbol"], "kernel32.dll!ExitProcess");
+    assert_eq!(exit.result["exit_requested"], 42);
+    let ret = events.last().unwrap();
+    assert_eq!(ret.behavior, "ENTRY.RETURN");
+    assert_eq!(ret.result["exited"], true);
+}
+
+#[test]
+fn exit_process_is_registered_under_its_kernelbase_alias_too() {
+    let registry = builtin_registry();
+    assert!(registry.len() >= 2);
+    // (Lookup is exercised through a real run above; this pins the alias.)
+    assert!(registry.contains("kernelbase.dll", "ExitProcess"));
+    assert!(registry.contains("KERNEL32", "ExitProcess"));
+    assert!(
+        !registry.contains("kernel32.dll", "exitprocess"),
+        "function names are case-sensitive"
+    );
+}
+
+#[test]
+fn the_builtin_registry_also_serves_a_second_image_that_calls_exit_process() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    // entry_imports calls ExitProcess(3) directly from its entry point,
+    // a different image and call shape from entry_exit.
+    let image = map(ENTRY_IMPORTS, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(), None).expect("run");
+    assert_eq!(outcome.exit_code, 3);
+    assert!(outcome.exited);
 }

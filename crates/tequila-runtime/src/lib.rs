@@ -19,12 +19,14 @@
 //! event written before control transfers so that a guest crash still
 //! leaves a record of what was executing.
 
+mod behaviors;
 mod entry;
 mod error;
 mod imports;
 mod registry;
 mod stack;
 
+pub use behaviors::{builtin_registry, ExitCode, PROCESS_EXIT};
 pub use entry::{run_entry_point, EntryOutcome};
 pub use error::RuntimeError;
 pub use registry::Registry;

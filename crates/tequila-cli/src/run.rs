@@ -1,7 +1,7 @@
 use tequila_host_linux::LinuxHostMemory;
 use tequila_loader::map_image;
 use tequila_observe::FlightRecorder;
-use tequila_runtime::{run_entry_point, Registry};
+use tequila_runtime::{builtin_registry, run_entry_point};
 
 /// The command could not be started, as opposed to the guest running and
 /// exiting non-zero. Follows the shell convention.
@@ -53,9 +53,8 @@ fn execute(path: &str, data: &[u8], host: &LinuxHostMemory, recorder: &FlightRec
             return EXIT_CANNOT_EXECUTE;
         }
     };
-    // No behaviors are implemented yet, so an image runs until it first
-    // calls an import.
-    let registry = Registry::new();
+    // An image runs until it calls an import Tequila does not implement.
+    let registry = builtin_registry();
     match run_entry_point(&image, host, &registry, Some(recorder)) {
         Ok(outcome) => (outcome.exit_code & 0xff) as i32,
         Err(e) => {

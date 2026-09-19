@@ -13,6 +13,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |
 | `entry_imports` | calls `ExitProcess(3)`, then would return 0: exit-through-an-import, or an unresolved import when nothing implements it |
 | `entry_import_calls` | calls two imports (0 and 7 arguments) through a real IAT, so binding, stubs and stack arguments are exercised end to end |
+| `entry_exit` | `ExitProcess` from several frames deep: the exit code is its argument, and nothing after it runs |
 | `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 
 None of them use the C runtime: the entry point is `entry`, not
