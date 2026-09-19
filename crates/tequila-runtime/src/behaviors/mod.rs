@@ -12,6 +12,7 @@
 
 mod error;
 mod event;
+mod file;
 mod guest;
 mod handle;
 mod heap;
@@ -22,12 +23,18 @@ mod win32;
 
 use std::sync::Arc;
 
-use tequila_host::HostMemory;
+use tequila_fs::Namespace;
+use tequila_host::Host;
 
 use crate::registry::Registry;
 
 pub use error::{ERROR_GET, ERROR_SET};
 pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
+pub use file::{
+    DIRECTORY_CREATE, DIRECTORY_CURRENT_GET, DIRECTORY_CURRENT_SET, DIRECTORY_REMOVE,
+    FILE_ATTRIBUTES_GET, FILE_CREATE, FILE_DELETE, FILE_FLUSH, FILE_READ, FILE_SEEK, FILE_SET_END,
+    FILE_SIZE, FILE_TYPE, FILE_WRITE, STDIO_GET, STDIO_SET,
+};
 pub use handle::{
     HANDLE_ATTRIBUTES_GET, HANDLE_ATTRIBUTES_SET, HANDLE_CLOSE, HANDLE_DUPLICATE, PROCESS_CURRENT,
     PROCESS_ID_GET, THREAD_CURRENT, THREAD_ID_GET,
@@ -39,11 +46,22 @@ pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
 pub use process::{ExitCode, PROCESS_EXIT};
 
 /// A registry holding every behavior Tequila implements so far, over a
-/// fresh process's state: its own address space, heaps and last-error
-/// value, kernel objects and handle table, all allocated through `host`. Registries do not share state, so
-/// each is, in effect, one process.
-pub fn builtin_registry<'h, H: HostMemory + Sync + 'h>(host: &'h H) -> Registry<'h> {
-    let state = Arc::new(state::ProcessState::new(host));
+/// fresh process's state: its own address space, heaps, last-error value,
+/// kernel objects, handle table and standard streams, all allocated
+/// through `host`. Registries do not share state, so each is, in effect,
+/// one process. No drive is mapped, so no path names anything; the
+/// standard streams and devices still work.
+pub fn builtin_registry<'h, H: Host + Sync + 'h>(host: &'h H) -> Registry<'h> {
+    builtin_registry_with(host, Namespace::new())
+}
+
+/// Like [`builtin_registry`], for a process whose drives are mapped as
+/// `namespace` says.
+pub fn builtin_registry_with<'h, H: Host + Sync + 'h>(
+    host: &'h H,
+    namespace: Namespace,
+) -> Registry<'h> {
+    let state = Arc::new(state::ProcessState::new(host, namespace));
     let mut registry = Registry::new();
     process::register(&mut registry);
     error::register(&mut registry, &state);
@@ -51,6 +69,7 @@ pub fn builtin_registry<'h, H: HostMemory + Sync + 'h>(host: &'h H) -> Registry<
     heap::register(&mut registry, &state);
     handle::register(&mut registry, &state);
     event::register(&mut registry, &state);
+    file::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

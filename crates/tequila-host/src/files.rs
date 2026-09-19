@@ -1,0 +1,123 @@
+//! The host's view of files: what Tequila's filesystem behaviors need from
+//! the machine underneath, in host terms (host paths, host errors).
+//!
+//! Nothing here is Windows: no drive letters, no `\`, no dispositions. The
+//! Windows namespace and its rules are layered above (`tequila-fs`, the
+//! runtime's adapters); a backend only has to open, read, write and list.
+
+use std::io;
+use std::path::Path;
+
+/// Why a host file operation failed, in host-neutral terms. The adapters
+/// above decide which Windows error each becomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileErrorKind {
+    NotFound,
+    AlreadyExists,
+    PermissionDenied,
+    IsADirectory,
+    NotADirectory,
+    DirectoryNotEmpty,
+    InvalidInput,
+    /// The host has no space, or too many files are open, or similar.
+    ResourceExhausted,
+    Other,
+}
+
+#[derive(Debug)]
+pub struct FileError {
+    pub kind: FileErrorKind,
+    pub source: io::Error,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// How to open a host file. The Windows create/open dispositions are
+/// translated into these by the adapter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenMode {
+    pub read: bool,
+    pub write: bool,
+    /// Create the file if it does not exist.
+    pub create: bool,
+    /// Create it, failing if it already exists (atomically).
+    pub create_new: bool,
+    /// Empty it if it exists.
+    pub truncate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    pub kind: EntryKind,
+    pub size: u64,
+}
+
+/// What an open file is, as far as a program can tell (`GetFileType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// A regular file.
+    Disk,
+    /// A terminal or other character device.
+    Char,
+    Pipe,
+    /// The null device: reads end immediately, writes vanish.
+    Null,
+}
+
+/// The process's own standard streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stdio {
+    In,
+    Out,
+    Err,
+}
+
+/// An open host file or stream.
+///
+/// Positions belong to the caller: a seekable file is read and written at
+/// an explicit `offset`, so several handles to one file (and, later, several
+/// threads) need no shared cursor in the host. A stream (`seekable() ==
+/// false`) is read and written sequentially and ignores offsets.
+pub trait HostFile: Send + Sync {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FileError>;
+    fn write(&self, offset: u64, data: &[u8]) -> Result<usize, FileError>;
+    /// Current size; `Err` for a stream.
+    fn size(&self) -> Result<u64, FileError>;
+    fn set_len(&self, len: u64) -> Result<(), FileError>;
+    fn sync(&self) -> Result<(), FileError>;
+    fn kind(&self) -> FileKind;
+    fn seekable(&self) -> bool {
+        self.kind() == FileKind::Disk
+    }
+}
+
+/// Host filesystem primitives.
+pub trait HostFiles {
+    fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError>;
+    fn stat(&self, path: &Path) -> Result<Metadata, FileError>;
+    /// The entry names in a directory (not `.` or `..`).
+    fn list_dir(&self, path: &Path) -> Result<Vec<String>, FileError>;
+    fn remove_file(&self, path: &Path) -> Result<(), FileError>;
+    fn create_dir(&self, path: &Path) -> Result<(), FileError>;
+    fn remove_dir(&self, path: &Path) -> Result<(), FileError>;
+    /// One of the process's standard streams.
+    fn stdio(&self, which: Stdio) -> Box<dyn HostFile>;
+    /// The null device.
+    fn null(&self) -> Box<dyn HostFile>;
+}

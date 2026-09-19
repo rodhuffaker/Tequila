@@ -367,3 +367,115 @@ fn a_guest_exercising_the_handle_model_reports_no_failed_checks() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Files and the standard streams
+// ---------------------------------------------------------------------
+
+/// A drive directory holding `data/Input.TXT` and a copy of `entry_files.exe`.
+fn files_install(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tequila-cli-files-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(dir.join("data/Input.TXT"), b"Hello, Tequila!\n").unwrap();
+    std::fs::copy(fixture("entry_files.exe"), dir.join("entry_files.exe")).unwrap();
+    dir
+}
+
+#[test]
+fn a_guest_writes_to_the_real_stdout_and_files_under_a_mapped_drive() {
+    let dir = files_install("drive");
+    let output = tequila(&[
+        "run",
+        "--drive",
+        &format!("c={}", dir.display()),
+        dir.join("entry_files.exe").to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hello from the guest\n"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "the guest reported failed checks: {}",
+        stderr(&output)
+    );
+    assert_eq!(std::fs::read(dir.join("data/app.txt")).unwrap(), b"start+X");
+}
+
+#[test]
+fn without_a_drive_option_c_is_the_executables_own_directory() {
+    let dir = files_install("default");
+    let output = run_path(&dir.join("entry_files.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(std::fs::read(dir.join("data/dup.txt")).unwrap(), b"1234");
+}
+
+#[test]
+fn with_another_drive_mapped_c_does_not_exist() {
+    // Naming only D: leaves C: unmapped, so the guest's first open fails and
+    // it reports check 0 (exit 1) rather than finding the data.
+    let dir = files_install("nodrive");
+    let output = tequila(&[
+        "run",
+        "--drive",
+        &format!("D={}", dir.display()),
+        dir.join("entry_files.exe").to_str().unwrap(),
+    ]);
+    assert_eq!(exit_code(&output), 1);
+    assert!(
+        stderr(&output).contains("check 00 failed"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_bad_drive_option_is_a_usage_error() {
+    for spec in ["", "C", "C=", "=/tmp", "CD=/tmp", "1=/tmp"] {
+        let output = tequila(&["run", "--drive", spec, "x.exe"]);
+        assert_eq!(exit_code(&output), 2, "{spec:?}");
+        assert!(
+            stderr(&output).contains("--drive"),
+            "{spec:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// The observation probes (lab/probes) are built on demand, not committed.
+/// When they have been built they must run to completion under Tequila and
+/// print well-formed `key=0xvalue` lines.
+#[test]
+fn observation_probes_run_to_completion_when_built() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lab/probes/bin");
+    let mut ran = 0;
+    for probe in ["observe_handles.exe", "observe_memory.exe"] {
+        let path = dir.join(probe);
+        if !path.exists() {
+            eprintln!("skipping {probe}: run tools/build-lab-probes.sh to build it");
+            continue;
+        }
+        let output = run_path(&path, &[]);
+        assert_eq!(exit_code(&output), 0, "{probe}: {}", stderr(&output));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines.len() > 30,
+            "{probe} printed only {} lines",
+            lines.len()
+        );
+        for line in &lines {
+            let (key, value) = line
+                .split_once("=0x")
+                .unwrap_or_else(|| panic!("{probe}: bad line {line:?}"));
+            assert!(
+                !key.is_empty() && value.chars().all(|c| c.is_ascii_hexdigit()),
+                "{probe}: {line:?}"
+            );
+        }
+        ran += 1;
+    }
+    let _ = ran;
+}

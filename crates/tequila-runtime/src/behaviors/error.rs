@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tequila_host::HostMemory;
+use tequila_host::Host;
 
 use super::state::ProcessState;
 use crate::evidence::Evidence;
@@ -9,7 +9,7 @@ use crate::registry::Registry;
 pub const ERROR_GET: &str = "ERROR.GET";
 pub const ERROR_SET: &str = "ERROR.SET";
 
-pub(super) fn register<'h, H: HostMemory + Sync>(
+pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {

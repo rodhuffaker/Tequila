@@ -24,6 +24,6 @@ exists only from a Windows run is what turns an INFERRED ledger entry into
 WINDOWS_OBSERVED. Record Windows results with the Windows version, build,
 probe hash and date (Phase 11), under `lab/oracle/`.
 
-They print through `GetStdHandle` + `WriteFile`, which Tequila does not
-implement yet, so they run on Windows today and on Tequila once console
-output exists.
+They print through `GetStdHandle` + `WriteFile`, so they run unchanged on
+Windows and on Tequila; `tools/record-tequila-probes.sh` records Tequila's
+answers in `lab/oracle/tequila/`.

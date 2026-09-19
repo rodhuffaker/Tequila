@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tequila_host::HostMemory;
+use tequila_host::Host;
 
 use super::state::ProcessState;
 use super::win32::*;
@@ -22,7 +22,7 @@ const HEAP_SIZE_FAILED: u64 = u64::MAX;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 
-pub(super) fn register<'h, H: HostMemory + Sync>(
+pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {

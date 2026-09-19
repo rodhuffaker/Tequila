@@ -1,5 +1,7 @@
 //! tequila-host-linux: the Linux implementation of `tequila-host`'s
-//! [`HostMemory`] trait, built directly on `mmap`/`mprotect`/`munmap`.
+//! [`HostMemory`] and [`HostFiles`](tequila_host::HostFiles) traits: memory
+//! directly on `mmap`/`mprotect`/`munmap`, files on the standard library and
+//! a little `libc` for the standard streams.
 //!
 //! This is the only place in the crate where raw pointers and libc FFI
 //! appear; everything above this crate deals exclusively in the safe,
@@ -10,17 +12,23 @@ use std::ptr;
 
 use tequila_host::{HostError, HostMemory, Protection};
 
-/// The Linux host memory backend. Reservations are anonymous, private
-/// `mmap` mappings; there is no per-instance state, so constructing one is
-/// always cheap and infallible.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LinuxHostMemory;
+mod files;
 
-impl LinuxHostMemory {
+/// The Linux host backend: memory through `mmap`, files through the
+/// standard library and `libc`. Reservations are anonymous, private `mmap`
+/// mappings; there is no per-instance state, so constructing one is always
+/// cheap and infallible.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxHost;
+
+impl LinuxHost {
     pub fn new() -> Self {
         Self
     }
 }
+
+/// The name this type had when it only did memory.
+pub type LinuxHostMemory = LinuxHost;
 
 fn to_prot_flags(protection: Protection) -> libc::c_int {
     let mut flags = libc::PROT_NONE;
@@ -58,7 +66,7 @@ fn finish_access(n: isize, addr: usize, len: usize, write: bool) -> Result<(), H
     Ok(())
 }
 
-impl HostMemory for LinuxHostMemory {
+impl HostMemory for LinuxHost {
     fn reserve(&self, len: usize, preferred_base: Option<usize>) -> Result<usize, HostError> {
         if len == 0 {
             return Err(HostError::ReserveFailed {

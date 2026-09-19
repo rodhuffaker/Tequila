@@ -157,3 +157,29 @@ Windows' internal handle table.
   typed `KernelEvent`; the runtime turns them into `OBJECT.*` and
   `HANDLE.TABLE.*` events that are children of the guest call that caused
   them, so a trace explains *why* a handle appeared or an object died.
+
+## Files and the Filesystem Namespace (implemented)
+
+```text
+guest path --parse--> normalized Windows path --resolve--> host path
+   "c:/Data\..\data\Input.txt"     C:\data\Input.txt        /host/dir/data/Input.TXT
+                          (tequila-fs: pure)     (drive map + case-insensitive walk)
+                                                          |
+                                                          v
+                            File object (position, append) --HostFile--> host
+```
+
+- `tequila-host` defines `HostFiles`/`HostFile` in host terms only: host
+  paths, host errors, positional reads and writes, the standard streams and
+  the null device. A backend (`tequila-host-linux`) implements them; the core
+  never touches Linux.
+- `tequila-fs` is the Windows namespace. `parse` applies path rules (pure,
+  table-tested); a `Namespace` says which host directory each drive letter is
+  (only mapped drives exist); `resolve` walks a parsed path through the host,
+  matching case-insensitively and refusing any component that could reach
+  outside the drive.
+- A `File` kernel object holds the open host file and the position, so
+  handles made by `DuplicateHandle` share it. Access rights live on the
+  handle, so a read-only handle to a writable file cannot write.
+- The adapters (`behaviors/file.rs`) turn create/open dispositions into open
+  modes and failures into Windows error codes.

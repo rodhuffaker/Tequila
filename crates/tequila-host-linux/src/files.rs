@@ -1,0 +1,420 @@
+use std::fs::{self, OpenOptions};
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use tequila_host::{
+    EntryKind, FileError, FileErrorKind, FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,
+};
+
+use crate::LinuxHost;
+
+fn error(source: io::Error) -> FileError {
+    let kind = match source.raw_os_error() {
+        Some(libc::ENOENT) => FileErrorKind::NotFound,
+        Some(libc::EEXIST) => FileErrorKind::AlreadyExists,
+        Some(libc::EACCES | libc::EPERM | libc::EROFS) => FileErrorKind::PermissionDenied,
+        Some(libc::EISDIR) => FileErrorKind::IsADirectory,
+        Some(libc::ENOTDIR) => FileErrorKind::NotADirectory,
+        Some(libc::ENOTEMPTY) => FileErrorKind::DirectoryNotEmpty,
+        Some(libc::EINVAL | libc::ENAMETOOLONG | libc::ELOOP) => FileErrorKind::InvalidInput,
+        Some(libc::ENOSPC | libc::EMFILE | libc::ENFILE | libc::EDQUOT) => {
+            FileErrorKind::ResourceExhausted
+        }
+        _ => match source.kind() {
+            io::ErrorKind::NotFound => FileErrorKind::NotFound,
+            io::ErrorKind::AlreadyExists => FileErrorKind::AlreadyExists,
+            io::ErrorKind::PermissionDenied => FileErrorKind::PermissionDenied,
+            _ => FileErrorKind::Other,
+        },
+    };
+    FileError { kind, source }
+}
+
+/// A regular host file, read and written at explicit offsets.
+struct DiskFile(fs::File);
+
+impl HostFile for DiskFile {
+    fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FileError> {
+        self.0.read_at(buf, offset).map_err(error)
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<usize, FileError> {
+        self.0.write_at(data, offset).map_err(error)
+    }
+
+    fn size(&self) -> Result<u64, FileError> {
+        self.0.metadata().map(|m| m.len()).map_err(error)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), FileError> {
+        self.0.set_len(len).map_err(error)
+    }
+
+    fn sync(&self) -> Result<(), FileError> {
+        self.0.sync_all().map_err(error)
+    }
+
+    fn kind(&self) -> FileKind {
+        FileKind::Disk
+    }
+}
+
+/// One of the process's standard streams, read and written sequentially
+/// with no user-space buffering, so output interleaves with the host
+/// process's own in the order it happened.
+struct StdStream {
+    fd: libc::c_int,
+}
+
+impl StdStream {
+    fn stat_mode(&self) -> Option<libc::mode_t> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // Safety: `st` is a valid destination for fstat.
+        let rc = unsafe { libc::fstat(self.fd, st.as_mut_ptr()) };
+        (rc == 0).then(|| unsafe { st.assume_init() }.st_mode & libc::S_IFMT)
+    }
+}
+
+impl HostFile for StdStream {
+    fn read(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FileError> {
+        // Safety: `buf` is valid for `buf.size()` bytes.
+        let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            return Err(error(io::Error::last_os_error()));
+        }
+        Ok(n as usize)
+    }
+
+    fn write(&self, _offset: u64, data: &[u8]) -> Result<usize, FileError> {
+        // Safety: `data` is valid for `data.size()` bytes.
+        let n = unsafe { libc::write(self.fd, data.as_ptr().cast(), data.len()) };
+        if n < 0 {
+            return Err(error(io::Error::last_os_error()));
+        }
+        Ok(n as usize)
+    }
+
+    fn size(&self) -> Result<u64, FileError> {
+        Err(error(io::Error::from_raw_os_error(libc::ESPIPE)))
+    }
+
+    fn set_len(&self, _len: u64) -> Result<(), FileError> {
+        Err(error(io::Error::from_raw_os_error(libc::EINVAL)))
+    }
+
+    fn sync(&self) -> Result<(), FileError> {
+        // Streams have no buffers of ours to flush.
+        Ok(())
+    }
+
+    fn kind(&self) -> FileKind {
+        // Safety: isatty only inspects the descriptor.
+        if unsafe { libc::isatty(self.fd) } == 1 {
+            return FileKind::Char;
+        }
+        match self.stat_mode() {
+            Some(libc::S_IFREG) => FileKind::Disk,
+            Some(libc::S_IFCHR) => FileKind::Char,
+            _ => FileKind::Pipe,
+        }
+    }
+
+    fn seekable(&self) -> bool {
+        false
+    }
+}
+
+/// The null device: reads end at once, writes are accepted and discarded.
+struct NullFile;
+
+impl HostFile for NullFile {
+    fn read(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FileError> {
+        Ok(0)
+    }
+
+    fn write(&self, _offset: u64, data: &[u8]) -> Result<usize, FileError> {
+        Ok(data.len())
+    }
+
+    fn size(&self) -> Result<u64, FileError> {
+        Ok(0)
+    }
+
+    fn set_len(&self, _len: u64) -> Result<(), FileError> {
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<(), FileError> {
+        Ok(())
+    }
+
+    fn kind(&self) -> FileKind {
+        FileKind::Null
+    }
+
+    fn seekable(&self) -> bool {
+        false
+    }
+}
+
+impl HostFiles for LinuxHost {
+    fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError> {
+        let mut options = OpenOptions::new();
+        // The host refuses to create or truncate a file it was not asked to
+        // write; Windows lets a caller create with read-only access, so the
+        // host handle is writable whenever the open may modify the file, and
+        // the access the *guest* asked for is enforced above this layer.
+        let needs_write = mode.write || mode.create || mode.create_new || mode.truncate;
+        options
+            .read(mode.read || !needs_write)
+            .write(needs_write)
+            .create(mode.create && !mode.create_new)
+            .create_new(mode.create_new)
+            .truncate(mode.truncate);
+        options
+            .open(path)
+            .map(|f| Box::new(DiskFile(f)) as Box<dyn HostFile>)
+            .map_err(error)
+    }
+
+    fn stat(&self, path: &Path) -> Result<Metadata, FileError> {
+        let m = fs::metadata(path).map_err(error)?;
+        Ok(Metadata {
+            kind: if m.is_dir() {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            size: m.len(),
+        })
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<String>, FileError> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            // A name that is not valid UTF-8 cannot be spelled in a
+            // Windows path here, so it does not exist for the guest.
+            if let Ok(name) = entry.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), FileError> {
+        fs::remove_file(path).map_err(error)
+    }
+
+    fn create_dir(&self, path: &Path) -> Result<(), FileError> {
+        fs::create_dir(path).map_err(error)
+    }
+
+    fn remove_dir(&self, path: &Path) -> Result<(), FileError> {
+        fs::remove_dir(path).map_err(error)
+    }
+
+    fn stdio(&self, which: Stdio) -> Box<dyn HostFile> {
+        let fd = match which {
+            Stdio::In => 0,
+            Stdio::Out => 1,
+            Stdio::Err => 2,
+        };
+        Box::new(StdStream { fd })
+    }
+
+    fn null(&self) -> Box<dyn HostFile> {
+        Box::new(NullFile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tequila-hostfiles-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const RW: OpenMode = OpenMode {
+        read: true,
+        write: true,
+        create: false,
+        create_new: false,
+        truncate: false,
+    };
+
+    #[test]
+    fn positional_io_keeps_no_cursor_and_two_opens_are_independent() {
+        let dir = scratch("io");
+        let path = dir.join("f");
+        let host = LinuxHost::new();
+        let a = host
+            .open(
+                &path,
+                OpenMode {
+                    create_new: true,
+                    ..RW
+                },
+            )
+            .unwrap();
+        assert_eq!(a.write(0, b"hello world").unwrap(), 11);
+        assert_eq!(a.write(6, b"WORLD").unwrap(), 5);
+        let mut buf = [0u8; 11];
+        assert_eq!(a.read(0, &mut buf).unwrap(), 11);
+        assert_eq!(&buf, b"hello WORLD");
+        assert_eq!(a.size().unwrap(), 11);
+
+        let b = host
+            .open(
+                &path,
+                OpenMode {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut tail = [0u8; 5];
+        assert_eq!(b.read(6, &mut tail).unwrap(), 5);
+        assert_eq!(&tail, b"WORLD");
+        assert_eq!(
+            b.read(11, &mut tail).unwrap(),
+            0,
+            "end of file reads zero bytes"
+        );
+        assert_eq!(
+            b.read(100, &mut tail).unwrap(),
+            0,
+            "and so does far past it"
+        );
+
+        a.set_len(5).unwrap();
+        assert_eq!(b.size().unwrap(), 5);
+        a.set_len(20).unwrap();
+        let mut grown = [9u8; 4];
+        assert_eq!(b.read(16, &mut grown).unwrap(), 4);
+        assert_eq!(grown, [0; 4], "extending zero-fills");
+        a.sync().unwrap();
+        assert!(a.seekable() && a.kind() == FileKind::Disk);
+    }
+
+    #[test]
+    fn open_modes_map_to_create_and_truncate_behaviors() {
+        let dir = scratch("modes");
+        let path = dir.join("f");
+        let host = LinuxHost::new();
+
+        let missing = host.open(&path, RW).err().unwrap();
+        assert_eq!(missing.kind, FileErrorKind::NotFound);
+
+        // create without write access requested still creates.
+        let f = host
+            .open(
+                &path,
+                OpenMode {
+                    read: true,
+                    create: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        f.write(0, b"data").unwrap();
+        drop(f);
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+
+        let exists = host
+            .open(
+                &path,
+                OpenMode {
+                    create_new: true,
+                    ..RW
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(exists.kind, FileErrorKind::AlreadyExists);
+
+        let f = host
+            .open(
+                &path,
+                OpenMode {
+                    truncate: true,
+                    ..RW
+                },
+            )
+            .unwrap();
+        assert_eq!(f.size().unwrap(), 0);
+        f.write(0, b"x").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+    }
+
+    #[test]
+    fn stat_list_and_directory_operations() {
+        let dir = scratch("dirs");
+        let host = LinuxHost::new();
+        fs::write(dir.join("b.txt"), b"12345").unwrap();
+        fs::write(dir.join("A.TXT"), b"").unwrap();
+        host.create_dir(&dir.join("sub")).unwrap();
+        assert_eq!(
+            host.create_dir(&dir.join("sub")).unwrap_err().kind,
+            FileErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            host.create_dir(&dir.join("x/y")).unwrap_err().kind,
+            FileErrorKind::NotFound
+        );
+
+        assert_eq!(host.list_dir(&dir).unwrap(), ["A.TXT", "b.txt", "sub"]);
+        assert_eq!(
+            host.stat(&dir.join("b.txt")).unwrap(),
+            Metadata {
+                kind: EntryKind::File,
+                size: 5
+            }
+        );
+        assert_eq!(
+            host.stat(&dir.join("sub")).unwrap().kind,
+            EntryKind::Directory
+        );
+        assert_eq!(
+            host.stat(&dir.join("nope")).unwrap_err().kind,
+            FileErrorKind::NotFound
+        );
+        assert_eq!(
+            host.list_dir(&dir.join("b.txt")).unwrap_err().kind,
+            FileErrorKind::NotADirectory
+        );
+
+        assert_eq!(
+            host.remove_dir(&dir).unwrap_err().kind,
+            FileErrorKind::DirectoryNotEmpty
+        );
+        host.remove_file(&dir.join("b.txt")).unwrap();
+        assert_eq!(
+            host.remove_file(&dir.join("b.txt")).unwrap_err().kind,
+            FileErrorKind::NotFound
+        );
+        host.remove_dir(&dir.join("sub")).unwrap();
+    }
+
+    #[test]
+    fn the_null_device_and_streams_report_what_they_are() {
+        let host = LinuxHost::new();
+        let null = host.null();
+        assert_eq!(null.write(0, b"gone").unwrap(), 4);
+        assert_eq!(null.read(0, &mut [0u8; 8]).unwrap(), 0);
+        assert_eq!(null.kind(), FileKind::Null);
+        assert!(!null.seekable());
+
+        let out = host.stdio(Stdio::Out);
+        assert!(!out.seekable());
+        assert!(out.size().is_err());
+        assert_eq!(out.write(0, b"").unwrap(), 0);
+    }
+}

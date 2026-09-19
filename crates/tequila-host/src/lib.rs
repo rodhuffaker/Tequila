@@ -4,14 +4,20 @@
 //! Only the primitives that real requirements have produced so far are
 //! defined here (see TEQUILA_DEVELOPMENT_PLAN_v0.1.md, "Unsafe Rule" in
 //! Phase 4): reserving address space, changing its protection, discarding
-//! its contents, releasing it, and reading and writing it without faulting. Concrete backends (`tequila-host-linux`, eventually a
-//! DivergentOS backend) implement [`HostMemory`]; nothing above this
+//! its contents, releasing it, and reading and writing it without faulting;
+//! and, in [`files`], opening, reading, writing and listing host files.
+//! Concrete backends (`tequila-host-linux`, eventually a DivergentOS
+//! backend) implement [`HostMemory`] and [`HostFiles`]; nothing above this
 //! crate should depend on a specific host.
 
 mod error;
+mod files;
 mod protection;
 
 pub use error::HostError;
+pub use files::{
+    EntryKind, FileError, FileErrorKind, FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,
+};
 pub use protection::Protection;
 
 /// Raw address-space primitives a host backend provides. Addresses are
@@ -55,3 +61,9 @@ pub trait HostMemory {
     /// use any address within that range afterward.
     unsafe fn release(&self, base: usize, len: usize) -> Result<(), HostError>;
 }
+
+/// A complete host: memory and files. The runtime is written against this so
+/// a backend is one type.
+pub trait Host: HostMemory + HostFiles {}
+
+impl<T: HostMemory + HostFiles> Host for T {}

@@ -1,11 +1,12 @@
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use tequila_host::HostMemory;
+use tequila_fs::{Namespace, WinCwd};
+use tequila_host::{Host, Stdio};
 use tequila_memory::{Heaps, VirtualSpace};
 use tequila_objects::{
-    HandleTable, KernelEvent, KernelLog, ObjectManager, ObjectRef, Process, Pseudo, Resolved,
-    Thread,
+    File, HandleAttributes, HandleTable, KernelEvent, KernelLog, ObjectManager, ObjectRef, Process,
+    Pseudo, Resolved, Thread,
 };
 
 use crate::registry::Telemetry;
@@ -20,11 +21,14 @@ pub(crate) const THREAD_ID: u32 = 0x1238;
 /// what a pseudo-handle stands for.
 const PSEUDO_ACCESS: u32 = 0x1F_FFFF;
 
+/// `FILE_GENERIC_READ | FILE_GENERIC_WRITE`: what the standard streams grant.
+const STD_ACCESS: u32 = 0x12_0089 | 0x12_0116;
+
 /// The state the built-in behaviors share: one process's address space,
 /// heaps, kernel objects, handle table and last-error value. Created by
 /// [`builtin_registry`](crate::builtin_registry), one per registry, so
 /// separate registries are separate processes.
-pub(crate) struct ProcessState<'h, H: HostMemory> {
+pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) host: &'h H,
     pub(crate) space: Arc<VirtualSpace<'h, H>>,
     pub(crate) heaps: Heaps<'h, H>,
@@ -35,24 +39,59 @@ pub(crate) struct ProcessState<'h, H: HostMemory> {
     process: ObjectRef,
     thread: ObjectRef,
     log: KernelLog,
+    /// Which host directory each drive letter is.
+    pub(crate) namespace: Namespace,
+    /// The process's current directory, as a Windows path.
+    pub(crate) cwd: Mutex<WinCwd>,
+    /// `GetStdHandle`'s answers for input, output and error: the handle
+    /// values guest code holds (0 when unset).
+    pub(crate) std_handles: Mutex<[u64; 3]>,
     /// `GetLastError`'s value. There is one thread; per-thread values
     /// arrive with threads (TQ17).
     last_error: AtomicU32,
 }
 
-impl<'h, H: HostMemory> ProcessState<'h, H> {
-    pub(crate) fn new(host: &'h H) -> Self {
+impl<'h, H: Host> ProcessState<'h, H> {
+    pub(crate) fn new(host: &'h H, namespace: Namespace) -> Self {
         let space = Arc::new(VirtualSpace::new(host));
         let log = KernelLog::new();
         let objects = ObjectManager::new(log.clone());
         let process = objects.create(Arc::new(Process::new(PROCESS_ID)));
         let thread = objects.create(Arc::new(Thread::new(THREAD_ID)));
+        let handles = HandleTable::windows(log.clone());
+
+        // The standard streams are the first handles a process has, and
+        // inheritable, as they are for a console program.
+        let mut std_handles = [0u64; 3];
+        for (slot, (which, name)) in [
+            (Stdio::In, "CONIN$"),
+            (Stdio::Out, "CONOUT$"),
+            (Stdio::Err, "CONOUT$"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = objects.create(Arc::new(File::new(host.stdio(which), false, name)));
+            std_handles[slot] = handles.insert(
+                file,
+                STD_ACCESS,
+                HandleAttributes {
+                    inherit: true,
+                    protect_from_close: false,
+                },
+            );
+        }
+
+        let cwd = WinCwd::root(namespace.first_drive().unwrap_or('C'));
         Self {
             host,
             heaps: Heaps::new(host, space.clone()),
             space,
             objects,
-            handles: HandleTable::windows(log.clone()),
+            handles,
+            namespace,
+            cwd: Mutex::new(cwd),
+            std_handles: Mutex::new(std_handles),
             process,
             thread,
             log,

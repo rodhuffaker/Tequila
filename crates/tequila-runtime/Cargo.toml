@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tequila-abi = { path = "../tequila-abi" }
+tequila-fs = { path = "../tequila-fs" }
 tequila-host = { path = "../tequila-host" }
 tequila-loader = { path = "../tequila-loader" }
 tequila-memory = { path = "../tequila-memory" }

@@ -3,3 +3,9 @@ name = "tequila-objects"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+tequila-host = { path = "../tequila-host" }
+
+[dev-dependencies]
+tequila-host-linux = { path = "../tequila-host-linux" }

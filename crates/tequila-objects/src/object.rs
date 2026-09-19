@@ -13,6 +13,7 @@ pub enum ObjectType {
     Event,
     Process,
     Thread,
+    File,
 }
 
 impl ObjectType {
@@ -21,6 +22,7 @@ impl ObjectType {
             ObjectType::Event => "Event",
             ObjectType::Process => "Process",
             ObjectType::Thread => "Thread",
+            ObjectType::File => "File",
         }
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tequila_abi::ImportCall;
-use tequila_host::HostMemory;
+use tequila_host::Host;
 use tequila_objects::{HandleError, Pseudo};
 
 use super::state::{ProcessState, PROCESS_ID, THREAD_ID};
@@ -25,7 +25,7 @@ const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x2;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 
-pub(super) fn register<'h, H: HostMemory + Sync>(
+pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
@@ -165,12 +165,12 @@ pub(super) fn register<'h, H: HostMemory + Sync>(
     );
 }
 
-fn fail<H: HostMemory>(state: &ProcessState<'_, H>, call: &mut ImportCall, code: u32) {
+fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, code: u32) {
     state.set_last_error(code);
     call.set_return_u64(0);
 }
 
-fn duplicate_handle<H: HostMemory>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+fn duplicate_handle<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     let (source_process, source, target_process) = (call.u64(0), call.u64(1), call.u64(2));
     let out = call.u64(3) as usize;
     let (desired, inherit, options) = (

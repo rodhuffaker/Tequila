@@ -10,8 +10,8 @@ use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
 
 use crate::{
-    builtin_registry, run_entry_point, Evidence, GuestStack, Registry, RuntimeError,
-    MAX_STACK_SIZE, MIN_STACK_SIZE,
+    builtin_registry, builtin_registry_with, run_entry_point, Evidence, GuestStack, Registry,
+    RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE,
 };
 
 const ENTRY_CONST: &[u8] = include_bytes!("../../../tests/pe/entry_const.exe");
@@ -21,6 +21,7 @@ const ENTRY_IMPORTS: &[u8] = include_bytes!("../../../tests/pe/entry_imports.exe
 const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
 const ENTRY_MEMORY: &[u8] = include_bytes!("../../../tests/pe/entry_memory.exe");
 const ENTRY_HANDLES: &[u8] = include_bytes!("../../../tests/pe/entry_handles.exe");
+const ENTRY_FILES: &[u8] = include_bytes!("../../../tests/pe/entry_files.exe");
 const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 
@@ -825,4 +826,106 @@ fn what_the_object_layer_does_is_traced_as_children_of_the_call_that_caused_it()
     assert_eq!(named("OBJECT.DESTROY", "tq_evt"), 1);
     assert_eq!(named("OBJECT.CREATE", "TQ_EVT"), 1);
     assert_eq!(named("OBJECT.DESTROY", "TQ_EVT"), 1);
+}
+
+// ---------------------------------------------------------------------
+// Files, through a real MinGW-built guest and a real directory
+// ---------------------------------------------------------------------
+
+/// A fresh directory that drive `C:` will be, holding `data/Input.TXT`, and
+/// a sibling directory that is *outside* the drive and must stay empty.
+fn file_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = std::env::temp_dir().join(format!("tequila-files-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (root, outside) = (base.join("drive"), base.join("outside"));
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root.join("data/Input.TXT"), b"Hello, Tequila!\n").unwrap();
+    (root, outside)
+}
+
+#[test]
+fn a_guest_using_files_directories_and_devices_passes_its_own_checks() {
+    let _guard = serial();
+    let (root, outside) = file_fixture("guest");
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_FILES, &host);
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', &root);
+    let registry = builtin_registry_with(&host, namespace);
+    let recorder = FlightRecorder::new(8192);
+    let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+    // 0 if every check held; otherwise 1 + the first that did not (see
+    // entry_files.c, which also names each failure on stderr).
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+
+    // The host's view, independent of what the guest believes.
+    let data = root.join("data");
+    assert_eq!(
+        std::fs::read(data.join("Input.TXT")).unwrap(),
+        b"Hello, Tequila!\n",
+        "the input was not modified"
+    );
+    assert_eq!(
+        std::fs::read(data.join("app.txt")).unwrap(),
+        b"start+X",
+        "appended at the end"
+    );
+    assert_eq!(
+        std::fs::read(data.join("dup.txt")).unwrap(),
+        b"1234",
+        "duplicated handles shared a position"
+    );
+    assert_eq!(std::fs::read(data.join("eof.txt")).unwrap(), b"0123");
+    assert!(
+        !data.join("Out.txt").exists() && !data.join("out.txt").exists(),
+        "deleted"
+    );
+    assert!(!data.join("big.bin").exists() && !data.join("sub").exists());
+    // Case: the file the guest created as Out.txt was never duplicated under
+    // another spelling, and nothing leaked outside the drive.
+    let names: std::collections::BTreeSet<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["Input.TXT", "app.txt", "dup.txt", "eof.txt"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing escaped the drive"
+    );
+
+    // The trace names the behaviors and the Windows name each file was
+    // opened by.
+    let events = recorder.snapshot();
+    let creates: Vec<_> = events
+        .iter()
+        .filter(|e| e.behavior == "FILE.CREATE")
+        .collect();
+    assert!(creates.len() > 20);
+    assert!(events
+        .iter()
+        .any(|e| e.behavior == "OBJECT.CREATE" && e.arguments["type"] == "File"));
+}
+
+#[test]
+fn with_no_drive_mapped_no_path_names_anything_but_devices_and_streams_work() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_FILES, &host);
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    // The very first check opens C:\DATA\input.txt, so it fails.
+    assert_eq!(outcome.exit_code, 1, "check 0 should be the first to fail");
 }

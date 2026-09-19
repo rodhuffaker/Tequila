@@ -35,6 +35,7 @@
 //! that expose these operations decide those.
 
 mod event;
+mod file;
 mod handles;
 mod log;
 mod manager;
@@ -42,6 +43,7 @@ mod object;
 mod process;
 
 pub use event::Event;
+pub use file::{File, SeekError, SeekMethod};
 pub use handles::{
     Handle, HandleAttributes, HandleEncoding, HandleError, HandleTable, Pseudo, Resolved,
     WindowsEncoding,

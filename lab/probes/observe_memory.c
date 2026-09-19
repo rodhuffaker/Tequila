@@ -100,7 +100,7 @@ unsigned entry(void) {
     /* A double free is the interesting one: on modern Windows this may
      * terminate the process (heap corruption) instead of returning. The
      * probe prints a marker first so that outcome is visible. */
-    emit_raw("heap.double_free.about_to_run=1\n");
+    emit("heap.double_free.about_to_run", 1);
     HeapFree(heap, 0, m);
     OBSERVE("heap.double_free", HeapFree(heap, 0, m));
     HeapDestroy(other); HeapDestroy(fixed);

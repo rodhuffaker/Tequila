@@ -1,0 +1,937 @@
+//! Files, devices, directories and the standard streams.
+//!
+//! The Windows namespace lives in `tequila-fs` and the file semantics in
+//! `tequila-objects`; what is here is the adapter: which argument is which,
+//! how a create/open disposition becomes an open mode, and which Windows
+//! error each failure is.
+
+use std::sync::Arc;
+
+use tequila_abi::ImportCall;
+use tequila_fs::{parse, resolve, AbsPath, Device, Parsed, PathError, Resolution, ResolveError};
+use tequila_host::{EntryKind, FileErrorKind, FileKind, Host, OpenMode, Stdio};
+use tequila_objects::{File, HandleAttributes, SeekError, SeekMethod};
+
+use super::guest::{read_ansi, read_wide, StringError};
+use super::state::ProcessState;
+use super::win32::*;
+use crate::evidence::Evidence;
+use crate::registry::Registry;
+
+pub const FILE_CREATE: &str = "FILE.CREATE";
+pub const FILE_READ: &str = "FILE.READ";
+pub const FILE_WRITE: &str = "FILE.WRITE";
+pub const FILE_SEEK: &str = "FILE.SEEK";
+pub const FILE_SIZE: &str = "FILE.SIZE";
+pub const FILE_SET_END: &str = "FILE.SET_END";
+pub const FILE_FLUSH: &str = "FILE.FLUSH";
+pub const FILE_TYPE: &str = "FILE.TYPE";
+pub const FILE_DELETE: &str = "FILE.DELETE";
+pub const FILE_ATTRIBUTES_GET: &str = "FILE.ATTRIBUTES.GET";
+pub const DIRECTORY_CREATE: &str = "DIRECTORY.CREATE";
+pub const DIRECTORY_REMOVE: &str = "DIRECTORY.REMOVE";
+pub const DIRECTORY_CURRENT_GET: &str = "DIRECTORY.CURRENT.GET";
+pub const DIRECTORY_CURRENT_SET: &str = "DIRECTORY.CURRENT.SET";
+pub const STDIO_GET: &str = "STDIO.GET";
+pub const STDIO_SET: &str = "STDIO.SET";
+
+const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
+
+const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const INVALID_SET_FILE_POINTER: u64 = 0xFFFF_FFFF;
+const INVALID_FILE_ATTRIBUTES: u64 = 0xFFFF_FFFF;
+/// Paths (and current-directory buffers) up to this many characters.
+const MAX_PATH_CHARS: usize = 32_767;
+/// Bytes moved between guest memory and a file at a time.
+const CHUNK: usize = 1 << 20;
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const FILE_GENERIC_READ: u32 = 0x12_0089;
+const FILE_GENERIC_WRITE: u32 = 0x12_0116;
+const FILE_GENERIC_EXECUTE: u32 = 0x12_00A0;
+const FILE_ALL_ACCESS: u32 = 0x1F_01FF;
+const FILE_READ_DATA: u32 = 0x1;
+const FILE_WRITE_DATA: u32 = 0x2;
+const FILE_APPEND_DATA: u32 = 0x4;
+
+const CREATE_NEW: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
+const OPEN_EXISTING: u32 = 3;
+const OPEN_ALWAYS: u32 = 4;
+const TRUNCATE_EXISTING: u32 = 5;
+
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
+const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x20;
+
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+
+/// What guest code hands over a name as: `char *` or `WCHAR *`.
+#[derive(Clone, Copy)]
+enum Text {
+    Ansi,
+    Wide,
+}
+
+/// Replaces `GENERIC_*` bits with the specific rights they stand for.
+fn map_generic(access: u32) -> u32 {
+    let mut mapped = access & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL);
+    if access & GENERIC_READ != 0 {
+        mapped |= FILE_GENERIC_READ;
+    }
+    if access & GENERIC_WRITE != 0 {
+        mapped |= FILE_GENERIC_WRITE;
+    }
+    if access & GENERIC_EXECUTE != 0 {
+        mapped |= FILE_GENERIC_EXECUTE;
+    }
+    if access & GENERIC_ALL != 0 {
+        mapped |= FILE_ALL_ACCESS;
+    }
+    mapped
+}
+
+fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, result: u64, code: u32) {
+    state.set_last_error(code);
+    call.set_return_u64(result);
+}
+
+/// A host failure as the Windows error that best describes it. `missing` is
+/// what "not found" means for the operation at hand.
+fn error_of_file(kind: FileErrorKind, missing: u32) -> u32 {
+    match kind {
+        FileErrorKind::NotFound => missing,
+        FileErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+        FileErrorKind::PermissionDenied | FileErrorKind::IsADirectory => ERROR_ACCESS_DENIED,
+        FileErrorKind::NotADirectory => ERROR_PATH_NOT_FOUND,
+        FileErrorKind::DirectoryNotEmpty => ERROR_DIR_NOT_EMPTY,
+        FileErrorKind::InvalidInput => ERROR_INVALID_PARAMETER,
+        FileErrorKind::ResourceExhausted => ERROR_DISK_FULL,
+        FileErrorKind::Other => ERROR_GEN_FAILURE,
+    }
+}
+
+fn read_path<H: Host>(state: &ProcessState<'_, H>, text: Text, ptr: usize) -> Result<String, u32> {
+    if ptr == 0 {
+        return Err(ERROR_PATH_NOT_FOUND);
+    }
+    let read = match text {
+        Text::Ansi => read_ansi(state.host, ptr, MAX_PATH_CHARS),
+        Text::Wide => read_wide(state.host, ptr, MAX_PATH_CHARS),
+    };
+    read.map_err(|e| match e {
+        StringError::Unreadable => ERROR_NOACCESS,
+        StringError::TooLong => ERROR_FILENAME_EXCED_RANGE,
+    })
+}
+
+/// Where a Windows name leads.
+enum Target {
+    Device(Device),
+    Path(AbsPath, Resolution),
+}
+
+/// Parses and resolves a Windows name against the process's drives and
+/// current directory. The error is the Windows code for why it failed.
+fn locate<H: Host>(state: &ProcessState<'_, H>, name: &str) -> Result<Target, u32> {
+    let cwd = state.cwd.lock().expect("cwd mutex").clone();
+    let parsed = parse(name, &cwd).map_err(|e| match e {
+        PathError::Empty => ERROR_PATH_NOT_FOUND,
+        PathError::InvalidName => ERROR_INVALID_NAME,
+        PathError::NameTooLong => ERROR_FILENAME_EXCED_RANGE,
+        PathError::Unsupported("UNC path") => ERROR_BAD_NETPATH,
+        PathError::Unsupported(_) => ERROR_NOT_SUPPORTED,
+    })?;
+    match parsed {
+        Parsed::Device(device) => Ok(Target::Device(device)),
+        Parsed::Path(path) => {
+            let resolution = resolve(&state.namespace, state.host, &path).map_err(|e| match e {
+                ResolveError::NoSuchDrive | ResolveError::PathNotFound => ERROR_PATH_NOT_FOUND,
+                ResolveError::InvalidName => ERROR_INVALID_NAME,
+                ResolveError::Host(e) => error_of_file(e.kind, ERROR_PATH_NOT_FOUND),
+            })?;
+            Ok(Target::Path(path, resolution))
+        }
+    }
+}
+
+/// Looks up `handle` as a file, and runs `use_file` with it and the access
+/// the handle grants. `Err` is the Windows code.
+fn with_file<H: Host, R>(
+    state: &ProcessState<'_, H>,
+    handle: u64,
+    use_file: impl FnOnce(&File, u32) -> R,
+) -> Result<R, u32> {
+    let resolved = state.resolve(handle).ok_or(ERROR_INVALID_HANDLE)?;
+    let file = resolved
+        .object
+        .object()
+        .as_any()
+        .downcast_ref::<File>()
+        .ok_or(ERROR_INVALID_HANDLE)?;
+    Ok(use_file(file, resolved.access))
+}
+
+/// Checks the first and last byte of `[addr, addr+len)` can be read and
+/// written back. Not exhaustive, but it catches a null, wild or
+/// too-short buffer before any file position moves.
+fn probe_writable<H: Host>(state: &ProcessState<'_, H>, addr: usize, len: usize) -> bool {
+    let probe = |at: usize| {
+        let mut byte = [0u8; 1];
+        state.host.read(at, &mut byte).is_ok() && state.host.write(at, &byte).is_ok()
+    };
+    len == 0 || (probe(addr) && probe(addr + len - 1))
+}
+
+fn probe_readable<H: Host>(state: &ProcessState<'_, H>, addr: usize, len: usize) -> bool {
+    let probe = |at: usize| state.host.read(at, &mut [0u8; 1]).is_ok();
+    len == 0 || (probe(addr) && probe(addr + len - 1))
+}
+
+pub(super) fn register<'h, H: Host + Sync>(
+    registry: &mut Registry<'h>,
+    state: &Arc<ProcessState<'h, H>>,
+) {
+    for (function, text) in [("CreateFileA", Text::Ansi), ("CreateFileW", Text::Wide)] {
+        let s = state.clone();
+        registry.register(
+            FILE_CREATE,
+            Evidence::Documented,
+            DLLS,
+            function,
+            7,
+            move |call| create_file(&s, call, text),
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        FILE_READ,
+        Evidence::Documented,
+        DLLS,
+        "ReadFile",
+        5,
+        move |call| read_file(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_WRITE,
+        Evidence::Documented,
+        DLLS,
+        "WriteFile",
+        5,
+        move |call| write_file(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_SEEK,
+        Evidence::Documented,
+        DLLS,
+        "SetFilePointerEx",
+        4,
+        move |call| set_file_pointer_ex(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_SEEK,
+        Evidence::Documented,
+        DLLS,
+        "SetFilePointer",
+        4,
+        move |call| set_file_pointer(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_SIZE,
+        Evidence::Documented,
+        DLLS,
+        "GetFileSizeEx",
+        2,
+        move |call| get_file_size_ex(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_SIZE,
+        Evidence::Documented,
+        DLLS,
+        "GetFileSize",
+        2,
+        move |call| get_file_size(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_SET_END,
+        Evidence::Documented,
+        DLLS,
+        "SetEndOfFile",
+        1,
+        move |call| {
+            let handle = call.u64(0);
+            match with_file(&s, handle, |f, access| {
+                if access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
+                    return Err(ERROR_ACCESS_DENIED);
+                }
+                f.set_end_of_file()
+                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))
+            }) {
+                Ok(Ok(())) => call.set_return_u64(1),
+                Ok(Err(code)) | Err(code) => fail(&s, call, 0, code),
+            }
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_FLUSH,
+        Evidence::Documented,
+        DLLS,
+        "FlushFileBuffers",
+        1,
+        move |call| {
+            let handle = call.u64(0);
+            match with_file(&s, handle, |f, access| {
+                if access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
+                    return Err(ERROR_ACCESS_DENIED);
+                }
+                f.flush()
+                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))
+            }) {
+                Ok(Ok(())) => call.set_return_u64(1),
+                Ok(Err(code)) | Err(code) => fail(&s, call, 0, code),
+            }
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        FILE_TYPE,
+        Evidence::Documented,
+        DLLS,
+        "GetFileType",
+        1,
+        move |call| {
+            // FILE_TYPE_UNKNOWN (0) with a last error for a handle that is not
+            // a file (documented for an invalid handle).
+            match with_file(&s, call.u64(0), |f, _| match f.kind() {
+                FileKind::Disk => 1,
+                FileKind::Char | FileKind::Null => 2,
+                FileKind::Pipe => 3,
+            }) {
+                Ok(kind) => call.set_return_u64(kind),
+                Err(code) => fail(&s, call, 0, code),
+            }
+        },
+    );
+    for (function, text) in [("DeleteFileA", Text::Ansi), ("DeleteFileW", Text::Wide)] {
+        let s = state.clone();
+        registry.register(
+            FILE_DELETE,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| delete_file(&s, call, text),
+        );
+    }
+    for (function, text) in [
+        ("GetFileAttributesA", Text::Ansi),
+        ("GetFileAttributesW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            FILE_ATTRIBUTES_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| get_file_attributes(&s, call, text),
+        );
+    }
+    for (function, text) in [
+        ("CreateDirectoryA", Text::Ansi),
+        ("CreateDirectoryW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            DIRECTORY_CREATE,
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| create_directory(&s, call, text),
+        );
+    }
+    for (function, text) in [
+        ("RemoveDirectoryA", Text::Ansi),
+        ("RemoveDirectoryW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            DIRECTORY_REMOVE,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| remove_directory(&s, call, text),
+        );
+    }
+    for (function, text) in [
+        ("GetCurrentDirectoryA", Text::Ansi),
+        ("GetCurrentDirectoryW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            DIRECTORY_CURRENT_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| get_current_directory(&s, call, text),
+        );
+    }
+    for (function, text) in [
+        ("SetCurrentDirectoryA", Text::Ansi),
+        ("SetCurrentDirectoryW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            DIRECTORY_CURRENT_SET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| set_current_directory(&s, call, text),
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        STDIO_GET,
+        Evidence::Documented,
+        DLLS,
+        "GetStdHandle",
+        1,
+        move |call| {
+            let slot = match call.u64(0) as u32 {
+                STD_INPUT_HANDLE => 0,
+                STD_OUTPUT_HANDLE => 1,
+                STD_ERROR_HANDLE => 2,
+                _ => return fail(&s, call, INVALID_HANDLE_VALUE, ERROR_INVALID_HANDLE),
+            };
+            call.set_return_u64(s.std_handles.lock().expect("std handles mutex")[slot]);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        STDIO_SET,
+        Evidence::Documented,
+        DLLS,
+        "SetStdHandle",
+        2,
+        move |call| {
+            let slot = match call.u64(0) as u32 {
+                STD_INPUT_HANDLE => 0,
+                STD_OUTPUT_HANDLE => 1,
+                STD_ERROR_HANDLE => 2,
+                _ => return fail(&s, call, 0, ERROR_INVALID_HANDLE),
+            };
+            s.std_handles.lock().expect("std handles mutex")[slot] = call.u64(1);
+            call.set_return_u64(1);
+        },
+    );
+}
+
+// ---- CreateFile -------------------------------------------------------------
+
+fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let name_ptr = call.u64(0) as usize;
+    let access = map_generic(call.u64(1) as u32);
+    let attributes_ptr = call.u64(3) as usize;
+    let disposition = call.u64(4) as u32;
+    let flags = call.u64(5) as u32;
+    let bad = |call: &mut ImportCall, code| fail(state, call, INVALID_HANDLE_VALUE, code);
+
+    let name = match read_path(state, text, name_ptr) {
+        Ok(n) => n,
+        Err(code) => return bad(call, code),
+    };
+    let inherit = match super::event::inherit_flag(state, attributes_ptr) {
+        Ok(v) => v,
+        Err(code) => return bad(call, code),
+    };
+    if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
+        return bad(call, ERROR_INVALID_PARAMETER);
+    }
+    // Asynchronous and delete-on-close files change what later calls mean;
+    // refusing them is safer than quietly behaving differently.
+    if flags & (FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE) != 0 {
+        return bad(call, ERROR_NOT_SUPPORTED);
+    }
+    let writes = access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
+    if disposition == TRUNCATE_EXISTING && !writes {
+        return bad(call, ERROR_INVALID_PARAMETER);
+    }
+
+    let target = match locate(state, &name) {
+        Ok(t) => t,
+        Err(code) => return bad(call, code),
+    };
+    let (host_file, display, already_existed) = match target {
+        Target::Device(device) => {
+            let reads = access & FILE_READ_DATA != 0;
+            let file = match device {
+                Device::Null => state.host.null(),
+                Device::ConsoleIn => state.host.stdio(Stdio::In),
+                Device::ConsoleOut => state.host.stdio(Stdio::Out),
+                Device::Console if reads && !writes => state.host.stdio(Stdio::In),
+                Device::Console => state.host.stdio(Stdio::Out),
+            };
+            (file, name.clone(), false)
+        }
+        Target::Path(path, resolution) => {
+            if resolution.existing == Some(EntryKind::Directory) {
+                // A directory can only be opened with backup semantics, and
+                // directory handles are not implemented.
+                let code = if flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
+                    ERROR_ACCESS_DENIED
+                } else {
+                    ERROR_NOT_SUPPORTED
+                };
+                return bad(call, code);
+            }
+            if path.trailing_separator {
+                return bad(call, ERROR_INVALID_NAME);
+            }
+            let exists = resolution.existing.is_some();
+            let mode = match disposition {
+                CREATE_NEW => {
+                    if exists {
+                        return bad(call, ERROR_FILE_EXISTS);
+                    }
+                    OpenMode {
+                        create_new: true,
+                        ..Default::default()
+                    }
+                }
+                CREATE_ALWAYS => OpenMode {
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+                OPEN_ALWAYS => OpenMode {
+                    create: true,
+                    ..Default::default()
+                },
+                OPEN_EXISTING => {
+                    if !exists {
+                        return bad(call, ERROR_FILE_NOT_FOUND);
+                    }
+                    OpenMode::default()
+                }
+                _ => {
+                    // TRUNCATE_EXISTING
+                    if !exists {
+                        return bad(call, ERROR_FILE_NOT_FOUND);
+                    }
+                    OpenMode {
+                        truncate: true,
+                        ..Default::default()
+                    }
+                }
+            };
+            let mode = OpenMode {
+                read: access & FILE_READ_DATA != 0,
+                write: writes,
+                ..mode
+            };
+            match state.host.open(&resolution.host, mode) {
+                Ok(f) => (f, path.to_windows(), exists),
+                Err(e) => return bad(call, error_of_file(e.kind, ERROR_FILE_NOT_FOUND)),
+            }
+        }
+    };
+
+    // Documented: with CREATE_ALWAYS or OPEN_ALWAYS the last error says
+    // whether the file was already there, even on success.
+    if disposition == CREATE_ALWAYS || disposition == OPEN_ALWAYS {
+        state.set_last_error(if already_existed {
+            ERROR_ALREADY_EXISTS
+        } else {
+            0
+        });
+    }
+    let append = access & FILE_APPEND_DATA != 0 && access & FILE_WRITE_DATA == 0;
+    let object = state
+        .objects
+        .create(Arc::new(File::new(host_file, append, display)));
+    let handle = state.handles.insert(
+        object,
+        access,
+        HandleAttributes {
+            inherit,
+            protect_from_close: false,
+        },
+    );
+    call.set_return_u64(handle);
+}
+
+// ---- ReadFile / WriteFile ---------------------------------------------------
+
+fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (handle, buffer, count) = (
+        call.u64(0),
+        call.u64(1) as usize,
+        call.u64(2) as u32 as usize,
+    );
+    let (read_out, overlapped) = (call.u64(3) as usize, call.u64(4) as usize);
+    if overlapped != 0 {
+        return fail(state, call, 0, ERROR_NOT_SUPPORTED);
+    }
+    // Documented: the count may be NULL only for an overlapped call.
+    if read_out == 0 {
+        return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+    }
+    if !probe_writable(state, read_out, 4) || !probe_writable(state, buffer, count) {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+
+    let outcome = with_file(state, handle, |file, access| {
+        // Documented: a handle opened without read access cannot read.
+        if access & FILE_READ_DATA == 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let mut chunk = vec![0u8; count.min(CHUNK)];
+        let mut total = 0;
+        while total < count {
+            let want = (count - total).min(chunk.len());
+            let got = file
+                .read(&mut chunk[..want])
+                .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+            if got == 0 {
+                break; // end of file: success with fewer bytes (or none)
+            }
+            if state.host.write(buffer + total, &chunk[..got]).is_err() {
+                return Err(ERROR_NOACCESS);
+            }
+            total += got;
+            // A stream returns what it has; a file is read until full or
+            // exhausted.
+            if !file.seekable() || got < want {
+                break;
+            }
+        }
+        Ok(total)
+    });
+    match outcome {
+        Ok(Ok(total)) => {
+            let _ = state.host.write(read_out, &(total as u32).to_le_bytes());
+            call.set_return_u64(1);
+        }
+        Ok(Err(code)) | Err(code) => fail(state, call, 0, code),
+    }
+}
+
+fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (handle, buffer, count) = (
+        call.u64(0),
+        call.u64(1) as usize,
+        call.u64(2) as u32 as usize,
+    );
+    let (written_out, overlapped) = (call.u64(3) as usize, call.u64(4) as usize);
+    if overlapped != 0 {
+        return fail(state, call, 0, ERROR_NOT_SUPPORTED);
+    }
+    if written_out == 0 {
+        return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+    }
+    if !probe_writable(state, written_out, 4) || !probe_readable(state, buffer, count) {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+
+    let outcome = with_file(state, handle, |file, access| {
+        if access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        let mut chunk = vec![0u8; count.min(CHUNK)];
+        let mut total = 0;
+        while total < count {
+            let n = (count - total).min(chunk.len());
+            if state.host.read(buffer + total, &mut chunk[..n]).is_err() {
+                return Err(ERROR_NOACCESS);
+            }
+            // A stream may take part of a write; keep going until it is all
+            // written, as a blocking Windows write does.
+            let mut done = 0;
+            while done < n {
+                let wrote = file
+                    .write(&chunk[done..n])
+                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+                if wrote == 0 {
+                    return Err(ERROR_GEN_FAILURE);
+                }
+                done += wrote;
+            }
+            total += n;
+        }
+        Ok(total)
+    });
+    match outcome {
+        Ok(Ok(total)) => {
+            let _ = state.host.write(written_out, &(total as u32).to_le_bytes());
+            call.set_return_u64(1);
+        }
+        Ok(Err(code)) | Err(code) => fail(state, call, 0, code),
+    }
+}
+
+// ---- positions and sizes ----------------------------------------------------
+
+fn seek_method(method: u32) -> Option<SeekMethod> {
+    match method {
+        0 => Some(SeekMethod::Begin),
+        1 => Some(SeekMethod::Current),
+        2 => Some(SeekMethod::End),
+        _ => None,
+    }
+}
+
+fn seek<H: Host>(
+    state: &ProcessState<'_, H>,
+    handle: u64,
+    distance: i64,
+    method: u32,
+) -> Result<u64, u32> {
+    let method = seek_method(method).ok_or(ERROR_INVALID_PARAMETER)?;
+    with_file(state, handle, |file, _| {
+        file.seek(distance, method).map_err(|e| match e {
+            SeekError::Negative => ERROR_NEGATIVE_SEEK,
+            SeekError::NotSeekable => ERROR_INVALID_FUNCTION,
+            SeekError::Host(e) => error_of_file(e.kind, ERROR_GEN_FAILURE),
+        })
+    })?
+}
+
+fn set_file_pointer_ex<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (handle, distance) = (call.u64(0), call.u64(1) as i64);
+    let (new_out, method) = (call.u64(2) as usize, call.u64(3) as u32);
+    if new_out != 0 && !probe_writable(state, new_out, 8) {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+    match seek(state, handle, distance, method) {
+        Ok(position) => {
+            if new_out != 0 {
+                let _ = state.host.write(new_out, &position.to_le_bytes());
+            }
+            call.set_return_u64(1);
+        }
+        Err(code) => fail(state, call, 0, code),
+    }
+}
+
+fn set_file_pointer<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (handle, low) = (call.u64(0), call.u64(1) as u32 as i32);
+    let (high_ptr, method) = (call.u64(2) as usize, call.u64(3) as u32);
+    // With no high part the distance is the signed low part; with one, the
+    // two form a signed 64-bit distance.
+    let distance = if high_ptr == 0 {
+        i64::from(low)
+    } else {
+        let mut high = [0u8; 4];
+        if state.host.read(high_ptr, &mut high).is_err() {
+            return fail(state, call, INVALID_SET_FILE_POINTER, ERROR_NOACCESS);
+        }
+        (i64::from(i32::from_le_bytes(high)) << 32) | i64::from(low as u32)
+    };
+    match seek(state, handle, distance, method) {
+        Ok(position) => {
+            if high_ptr != 0 {
+                let _ = state
+                    .host
+                    .write(high_ptr, &((position >> 32) as u32).to_le_bytes());
+            }
+            // A low part of 0xFFFFFFFF is a valid answer, so success must
+            // clear the error for the caller to tell it from failure.
+            state.set_last_error(0);
+            call.set_return_u64(position & 0xFFFF_FFFF);
+        }
+        Err(code) => fail(state, call, INVALID_SET_FILE_POINTER, code),
+    }
+}
+
+fn file_size<H: Host>(state: &ProcessState<'_, H>, handle: u64) -> Result<u64, u32> {
+    with_file(state, handle, |file, _| {
+        file.size().map_err(|e| match e.kind {
+            FileErrorKind::Other => ERROR_INVALID_FUNCTION,
+            kind => error_of_file(kind, ERROR_GEN_FAILURE),
+        })
+    })?
+}
+
+fn get_file_size_ex<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (handle, out) = (call.u64(0), call.u64(1) as usize);
+    if !probe_writable(state, out, 8) {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+    match file_size(state, handle) {
+        Ok(size) => {
+            let _ = state.host.write(out, &size.to_le_bytes());
+            call.set_return_u64(1);
+        }
+        Err(code) => fail(state, call, 0, code),
+    }
+}
+
+fn get_file_size<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (handle, high_ptr) = (call.u64(0), call.u64(1) as usize);
+    if high_ptr != 0 && !probe_writable(state, high_ptr, 4) {
+        return fail(state, call, INVALID_SET_FILE_POINTER, ERROR_NOACCESS);
+    }
+    match file_size(state, handle) {
+        Ok(size) => {
+            if high_ptr != 0 {
+                let _ = state
+                    .host
+                    .write(high_ptr, &((size >> 32) as u32).to_le_bytes());
+            }
+            state.set_last_error(0);
+            call.set_return_u64(size & 0xFFFF_FFFF);
+        }
+        Err(code) => fail(state, call, INVALID_SET_FILE_POINTER, code),
+    }
+}
+
+// ---- names: delete, attributes, directories ---------------------------------
+
+fn path_target<H: Host>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    text: Text,
+    failure: u64,
+) -> Option<(AbsPath, Resolution)> {
+    let name = match read_path(state, text, call.u64(0) as usize) {
+        Ok(n) => n,
+        Err(code) => {
+            fail(state, call, failure, code);
+            return None;
+        }
+    };
+    match locate(state, &name) {
+        Ok(Target::Path(path, resolution)) => Some((path, resolution)),
+        // A device name is not a file that can be deleted or listed.
+        Ok(Target::Device(_)) => {
+            fail(state, call, failure, ERROR_FILE_NOT_FOUND);
+            None
+        }
+        Err(code) => {
+            fail(state, call, failure, code);
+            None
+        }
+    }
+}
+
+fn delete_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let Some((path, resolution)) = path_target(state, call, text, 0) else {
+        return;
+    };
+    let code = match resolution.existing {
+        None => ERROR_FILE_NOT_FOUND,
+        Some(EntryKind::Directory) => ERROR_ACCESS_DENIED,
+        Some(EntryKind::File) if path.trailing_separator => ERROR_INVALID_NAME,
+        Some(EntryKind::File) => match state.host.remove_file(&resolution.host) {
+            Ok(()) => return call.set_return_u64(1),
+            Err(e) => error_of_file(e.kind, ERROR_FILE_NOT_FOUND),
+        },
+    };
+    fail(state, call, 0, code);
+}
+
+fn get_file_attributes<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let Some((path, resolution)) = path_target(state, call, text, INVALID_FILE_ATTRIBUTES) else {
+        return;
+    };
+    match resolution.existing {
+        None => fail(state, call, INVALID_FILE_ATTRIBUTES, ERROR_FILE_NOT_FOUND),
+        Some(EntryKind::Directory) => call.set_return_u64(FILE_ATTRIBUTE_DIRECTORY),
+        Some(EntryKind::File) if path.trailing_separator => {
+            fail(state, call, INVALID_FILE_ATTRIBUTES, ERROR_INVALID_NAME)
+        }
+        Some(EntryKind::File) => call.set_return_u64(FILE_ATTRIBUTE_ARCHIVE),
+    }
+}
+
+fn create_directory<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let Some((_, resolution)) = path_target(state, call, text, 0) else {
+        return;
+    };
+    if resolution.existing.is_some() {
+        return fail(state, call, 0, ERROR_ALREADY_EXISTS);
+    }
+    match state.host.create_dir(&resolution.host) {
+        Ok(()) => call.set_return_u64(1),
+        Err(e) => fail(state, call, 0, error_of_file(e.kind, ERROR_PATH_NOT_FOUND)),
+    }
+}
+
+fn remove_directory<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let Some((_, resolution)) = path_target(state, call, text, 0) else {
+        return;
+    };
+    let code = match resolution.existing {
+        None => ERROR_FILE_NOT_FOUND,
+        Some(EntryKind::File) => ERROR_DIRECTORY,
+        Some(EntryKind::Directory) => match state.host.remove_dir(&resolution.host) {
+            Ok(()) => return call.set_return_u64(1),
+            Err(e) => error_of_file(e.kind, ERROR_FILE_NOT_FOUND),
+        },
+    };
+    fail(state, call, 0, code);
+}
+
+fn get_current_directory<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let (capacity, buffer) = (call.u64(0) as u32 as usize, call.u64(1) as usize);
+    let cwd = state.cwd.lock().expect("cwd mutex").to_windows();
+    let bytes: Vec<u8> = match text {
+        Text::Ansi => cwd
+            .chars()
+            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+            .collect(),
+        Text::Wide => cwd.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+    };
+    let unit = match text {
+        Text::Ansi => 1,
+        Text::Wide => 2,
+    };
+    let length = bytes.len() / unit;
+    // Documented: if the buffer is too small the result is the size needed,
+    // including the terminator, and nothing is written.
+    if capacity < length + 1 {
+        return call.set_return_u64((length + 1) as u64);
+    }
+    let mut with_nul = bytes;
+    with_nul.extend(std::iter::repeat_n(0u8, unit));
+    if state.host.write(buffer, &with_nul).is_err() {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+    call.set_return_u64(length as u64);
+}
+
+fn set_current_directory<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let Some((path, resolution)) = path_target(state, call, text, 0) else {
+        return;
+    };
+    match resolution.existing {
+        Some(EntryKind::Directory) => {
+            *state.cwd.lock().expect("cwd mutex") = tequila_fs::WinCwd {
+                drive: path.drive,
+                dir: path.components,
+            };
+            call.set_return_u64(1);
+        }
+        Some(EntryKind::File) => fail(state, call, 0, ERROR_DIRECTORY),
+        None => fail(state, call, 0, ERROR_FILE_NOT_FOUND),
+    }
+}

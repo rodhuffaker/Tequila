@@ -106,11 +106,20 @@ name = "tequila-cli"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tequila-fs",
  "tequila-host-linux",
  "tequila-loader",
  "tequila-observe",
  "tequila-pe",
  "tequila-runtime",
+]
+
+[[package]]
+name = "tequila-fs"
+version = "0.1.0"
+dependencies = [
+ "tequila-host",
+ "tequila-host-linux",
 ]
 
 [[package]]
@@ -148,6 +157,10 @@ dependencies = [
 [[package]]
 name = "tequila-objects"
 version = "0.1.0"
+dependencies = [
+ "tequila-host",
+ "tequila-host-linux",
+]
 
 [[package]]
 name = "tequila-observe"
@@ -167,6 +180,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tequila-abi",
+ "tequila-fs",
  "tequila-host",
  "tequila-host-linux",
  "tequila-loader",

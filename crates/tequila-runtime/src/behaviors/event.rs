@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tequila_host::HostMemory;
+use tequila_host::Host;
 use tequila_objects::{Event, HandleAttributes, KernelObject, NameError, ObjectType};
 
 use super::guest::{read_ansi, read_wide, StringError};
@@ -23,7 +23,7 @@ const SECURITY_ATTRIBUTES_INHERIT_OFFSET: usize = 16;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 
-pub(super) fn register<'h, H: HostMemory + Sync>(
+pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
@@ -153,13 +153,20 @@ pub(super) fn register<'h, H: HostMemory + Sync>(
     }
 }
 
-fn fail<H: HostMemory>(state: &ProcessState<'_, H>, call: &mut tequila_abi::ImportCall, code: u32) {
+fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut tequila_abi::ImportCall, code: u32) {
     state.set_last_error(code);
     call.set_return_u64(0);
 }
 
 /// `SECURITY_ATTRIBUTES.bInheritHandle`, or false for a NULL pointer.
-fn inherit_of<H: HostMemory>(state: &ProcessState<'_, H>, attributes: usize) -> Result<bool, u32> {
+pub(super) fn inherit_flag<H: Host>(
+    state: &ProcessState<'_, H>,
+    attributes: usize,
+) -> Result<bool, u32> {
+    inherit_of(state, attributes)
+}
+
+fn inherit_of<H: Host>(state: &ProcessState<'_, H>, attributes: usize) -> Result<bool, u32> {
     if attributes == 0 {
         return Ok(false);
     }
@@ -173,7 +180,7 @@ fn inherit_of<H: HostMemory>(state: &ProcessState<'_, H>, attributes: usize) -> 
 
 /// An optional object name. NULL and the empty string both mean unnamed
 /// (INFERRED for the empty string).
-fn read_name<H: HostMemory>(
+fn read_name<H: Host>(
     state: &ProcessState<'_, H>,
     wide: bool,
     ptr: usize,

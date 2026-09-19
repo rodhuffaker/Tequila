@@ -5,7 +5,7 @@ mod run;
 fn print_usage() {
     eprintln!("usage: tequila inspect <file.exe|file.dll>");
     eprintln!("       tequila map <file.exe|file.dll>");
-    eprintln!("       tequila run [--trace] <file.exe>");
+    eprintln!("       tequila run [--trace] [--drive LETTER=DIR]... <file.exe>");
 }
 
 fn main() {

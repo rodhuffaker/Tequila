@@ -16,6 +16,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_exit` | `ExitProcess` from several frames deep: the exit code is its argument, and nothing after it runs |
 | `entry_memory` | virtual memory, heaps and last-error through kernel32; exits with a bitmask of self-checks that failed (0 = all passed) |
 | `entry_handles` | the handle model through kernel32: events, `DuplicateHandle`, pseudo-handles, per-handle access and attributes, named-object lifetime; exits with a bitmask of failed self-checks |
+| `entry_files` | files, devices, directories and stdio through kernel32 against a directory mapped as `C:` (which the harness prepares): name case, dispositions and error codes, shared position, append, current directory, extended paths, escape attempts, a 2.5 MB round trip; exits with 0, or 1 + the first failed check, and prints each failure to stderr |
 | `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 
 None of them use the C runtime: the entry point is `entry`, not

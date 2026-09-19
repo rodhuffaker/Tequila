@@ -34,6 +34,13 @@ covers loader and runtime decisions that are not import behaviors.
 | `PROCESS.CURRENT` / `THREAD.CURRENT` | `GetCurrentProcess`, `GetCurrentThread` | DOCUMENTED | `(HANDLE)-1` and `(HANDLE)-2`. |
 | `PROCESS.ID` / `THREAD.ID` | `GetCurrentProcessId`, `GetCurrentThreadId` | DOCUMENTED (existence) / INFERRED (values) | Fixed arbitrary values so runs are repeatable; Windows uses small multiples of four. |
 | `EVENT.CREATE` / `EVENT.OPEN` / `EVENT.SET` / `EVENT.RESET` | `CreateEvent{A,W}`, `OpenEvent{A,W}`, `SetEvent`, `ResetEvent` | DOCUMENTED | Names are case sensitive and limited to `MAX_PATH`; creating an existing name opens it and sets `ERROR_ALREADY_EXISTS`, ignoring the other arguments; `OpenEvent` of a missing name is `ERROR_FILE_NOT_FOUND`; a name owned by another type is `ERROR_INVALID_HANDLE`; a name is free when its last handle closes. INFERRED: an empty name is unnamed; a successful *named* create sets last-error to 0, an unnamed one leaves it; too-long name is `206`; an unreadable name pointer is `998` (Windows would more likely fault); `SetEvent` without `EVENT_MODIFY_STATE` is `5`. ANSI names are read as Latin-1, not the active code page. No security descriptors exist, so access requests on open are not checked against anything. |
+| `FILE.CREATE` | `CreateFile{A,W}` | DOCUMENTED | The five dispositions; `CREATE_ALWAYS`/`OPEN_ALWAYS` set last-error `183` when the file existed and `0` when it did not, even on success; `CREATE_NEW` on an existing file is `80`; `OPEN_EXISTING` on a missing file is `2`; `TRUNCATE_EXISTING` needs write access; `GENERIC_*` map to file rights; a directory needs `FILE_FLAG_BACKUP_SEMANTICS` (else `5`). INFERRED: a missing directory on the way is `3`, an illegal name `123`, a UNC path `53`, `TRUNCATE_EXISTING` without write access `87`, an unreadable name pointer `998`, a NULL name `3`. **Refused, not modeled** (`ERROR_NOT_SUPPORTED`): `FILE_FLAG_OVERLAPPED`, `FILE_FLAG_DELETE_ON_CLOSE`, and directory handles. Ignored: share modes (no sharing violations exist), security descriptors, the template file. |
+| `FILE.READ` / `FILE.WRITE` | `ReadFile`, `WriteFile` | DOCUMENTED | The count pointer is required without overlapped I/O; reading at end of file succeeds with zero bytes; a handle needs read (write) access; a stream read returns what is available, a write completes fully. INFERRED: a bad buffer is `998`; overlapped calls are refused with `50`. |
+| `FILE.SEEK` / `FILE.SIZE` / `FILE.SET_END` / `FILE.FLUSH` | `SetFilePointer{,Ex}`, `GetFileSize{,Ex}`, `SetEndOfFile`, `FlushFileBuffers` | DOCUMENTED | A position shared by duplicated handles; seeking past the end is allowed and before the start is `131`; `SetFilePointer` without a high part takes a signed 32-bit distance and clears last-error on success. INFERRED: seeking or sizing a stream is `1`. |
+| `FILE.TYPE` | `GetFileType` | DOCUMENTED | Disk, character and pipe types; `0` with `ERROR_INVALID_HANDLE` for a bad handle. NUL reports as a character device (INFERRED). A standard stream reports what the host descriptor is (terminal, file or pipe), as Windows does for redirected handles. |
+| `FILE.DELETE` / `FILE.ATTRIBUTES.GET` | `DeleteFile{A,W}`, `GetFileAttributes{A,W}` | DOCUMENTED (existence) / INFERRED (details) | Attributes are only `DIRECTORY` (`0x10`) for directories and `ARCHIVE` (`0x20`) for files: no timestamps, read-only, hidden or system bits. A file that is open can be deleted (Windows refuses without `FILE_SHARE_DELETE`). Deleting a directory is `5`. |
+| `DIRECTORY.CREATE` / `.REMOVE` / `.CURRENT.GET` / `.CURRENT.SET` | `CreateDirectory`, `RemoveDirectory`, `Get/SetCurrentDirectory` | DOCUMENTED | An existing name is `183`; a non-empty directory is `145`; `GetCurrentDirectory` with a small buffer returns the size needed including the terminator and writes nothing. The current directory is kept as typed, not canonicalized to the host's case (INFERRED). |
+| `STDIO.GET` / `STDIO.SET` | `GetStdHandle`, `SetStdHandle` | DOCUMENTED | `-10`/`-11`/`-12`; an unknown id is `ERROR_INVALID_HANDLE`. The standard streams are handles 4, 8 and 12 (INFERRED); a console program on Windows has small values of its own. Console-only APIs (`WriteConsole`, `ReadConsole`, console modes) are not implemented, so a program that uses them rather than `WriteFile` stops at the missing import. |
 | `ERROR.GET` / `ERROR.SET` | `GetLastError`, `SetLastError` | DOCUMENTED | One value for the whole process until threads exist (TQ17). |
 
 ## Loader and runtime decisions
@@ -59,9 +66,33 @@ covers loader and runtime decisions that are not import behaviors.
 | Handle values are nonzero multiples of four starting at four; the most recently freed value is reused first | INFERRED | The observable shape, kept in one place (`WindowsEncoding`); the table itself only knows slots. Whether applications depend on any of it beyond "opaque and nonzero" is unknown. `lab/probes/observe_handles.c` records how Windows reuses values. |
 | A handle entry is separate from its object; access and attributes belong to the entry | DOCUMENTED | The object dies when its last reference goes, and references are held by handle entries and by kernel-internal users (the process, later threads). |
 | A child created with handle inheritance gets the inheritable handles at the same values | DOCUMENTED | Implemented in the table (`inherit_into`) and tested, not yet wired to process creation, which does not exist. |
+| A Windows path is a name in a namespace; a drive letter exists only if it is mapped to a host directory | DOCUMENTED (the concept) / project design | Nothing else about a drive exists: no default `C:` tree, no `Windows` or `Program Files` directories. `tequila run` maps `C:` to the executable's own directory unless `--drive` says otherwise. |
+| Both `\` and `/` separate components; `.` and `..` collapse; `..` above the root stays at the root; empty components collapse; trailing dots and spaces are stripped from a name | DOCUMENTED | Win32 path normalization. `\\?\` paths are taken literally, with no normalization. |
+| Names in a path are matched case-insensitively against the host, an exact match winning, otherwise the first in name order | INFERRED | Windows compares with its own upcase table; this uses Unicode lowercase. Which of several host names differing only in case Windows would have kept is undefined, since NTFS holds one; the choice here is deterministic, not observed. |
+| A file created under a new name keeps the case the guest gave it | INFERRED | Directories on the way keep the host's spelling. |
+| Device names (`NUL`, `CON`, `CONIN$`, `CONOUT$`) are recognized as the last component in any directory, with or without an extension; `PRN`, `AUX`, `COM1`-`COM9`, `LPT1`-`LPT9` are recognized and unsupported | INFERRED | Newer Windows versions changed how devices with extensions and in directories are treated. |
+| `X:name` on a drive other than the current one is relative to that drive's root | INFERRED | Windows keeps a current directory per drive; only one exists here. |
+| A component of more than 255 UTF-16 units is refused; `MAX_PATH` (260) is **not** enforced | INFERRED | Long-path opt-in and manifests are not modeled. |
+| The host may not be reached through a name: `.`, `..`, or any component containing `/` or NUL is refused before any host access | Security requirement | Found by a test: an extended path's literal `..` (or a `/` inside a component) would otherwise walk out of the drive root. |
 | Executable exit status is truncated to 8 bits by the host | Host artifact | Windows exit codes are 32-bit; `tequila run` can only report the low byte. |
 
 ## Open: things Tequila does that Windows may not
+
+- **Symbolic links.** A host symlink inside a mapped directory can lead
+  outside it, and the resolver follows it. Windows has its own links, but
+  Tequila's promise is that a drive is *only* its directory. Decide how
+  links are treated (refused, or followed only inside the root) before
+  running untrusted programs.
+- **Sharing and locking.** Share modes, sharing violations
+  (`ERROR_SHARING_VIOLATION`), byte-range locks and delete-while-open are not
+  modeled, and applications that rely on them (installers, databases) will
+  behave differently.
+- **Not implemented yet:** directory enumeration (`FindFirstFile`), file
+  times and attributes beyond the two above, `GetFullPathName`,
+  `GetTempPath`, special folders, `MoveFile`/`CopyFile`, memory-mapped files,
+  overlapped I/O, and file handles for directories.
+- **Non-UTF-8 host names** are invisible to the guest, and ANSI (`A`)
+  names are read as Latin-1, not the active code page.
 
 - **Unrun observation probes.** `lab/probes/observe_handles.c` and
   `observe_memory.c` (built by `tools/build-lab-probes.sh`) report, one
@@ -69,8 +100,8 @@ covers loader and runtime decisions that are not import behaviors.
   (handle reuse order, pseudo-handle closes, protected closes, duplicating
   with too much access, empty and over-long names, memory misuse codes,
   what committing committed pages does, heap double free). They run on real
-  Windows today. They need console output (`GetStdHandle`/`WriteFile`) to run
-  on Tequila, which is the next milestone.
+  Windows and on Tequila alike; Tequila's current answers are recorded in
+  `lab/oracle/tequila/`, so the first Windows run yields a diff immediately.
 
 - **Memory it did not allocate.** `VirtualProtect`, `VirtualFree` and
   friends only know memory obtained through `VirtualAlloc` and heaps.
