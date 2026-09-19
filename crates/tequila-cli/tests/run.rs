@@ -1,0 +1,224 @@
+//! End-to-end qualification of `tequila run`: the real binary, run as a
+//! separate process against executables built by MinGW-w64 (`tests/pe`).
+//!
+//! Each run is a fresh process, so every run maps into a clean address
+//! space, as a user's would, and a guest that crashes the process shows up
+//! as a signal here rather than taking the test harness down with it.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/pe")
+        .join(name)
+}
+
+fn tequila(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tequila"))
+        .args(args)
+        .output()
+        .expect("spawn tequila")
+}
+
+fn run_path(path: &std::path::Path, extra: &[&str]) -> Output {
+    let mut args: Vec<&str> = vec!["run"];
+    args.extend_from_slice(extra);
+    args.push(path.to_str().unwrap());
+    tequila(&args)
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// The exit code, failing the test if the process died from a signal (a
+/// crash) instead of exiting.
+fn exit_code(output: &Output) -> i32 {
+    output.status.code().unwrap_or_else(|| {
+        panic!(
+            "tequila was killed by a signal: {:?}\n{}",
+            output.status,
+            stderr(output)
+        )
+    })
+}
+
+/// `(fixture, expected exit code)`: the guest's result, truncated to 8 bits
+/// as Linux does.
+const QUALIFICATION_SET: &[(&str, i32)] = &[
+    ("entry_const.exe", 0xC0DE_C0DEu32 as i32 & 0xff), // returns 0xC0DEC0DE
+    ("entry_reloc.exe", 10 + 20 + 30 + 2),             // depends on absolute addresses
+    ("entry_stack.exe", 20_100 & 0xff),                // recursion + 32 KiB of stack
+    ("entry_imports.exe", 3),                          // ExitProcess(3), then would return 0
+    ("entry_exit.exe", 42),                            // ExitProcess(42) from deep frames
+];
+
+#[test]
+fn each_fixture_exits_with_its_expected_code_and_says_nothing() {
+    for &(name, expected) in QUALIFICATION_SET {
+        let output = run_path(&fixture(name), &[]);
+        assert_eq!(exit_code(&output), expected, "{name}\n{}", stderr(&output));
+        assert!(output.stdout.is_empty(), "{name} wrote to stdout");
+        assert!(
+            output.stderr.is_empty(),
+            "{name} wrote to stderr: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// Campaign 1 asks for repeatable results across a clean-run set: the same
+/// answer every time, from fresh processes.
+#[test]
+fn results_are_identical_across_many_clean_runs() {
+    for &(name, expected) in QUALIFICATION_SET {
+        for run in 0..25 {
+            let output = run_path(&fixture(name), &[]);
+            assert_eq!(exit_code(&output), expected, "{name}, run {run}");
+        }
+    }
+}
+
+#[test]
+fn trace_is_valid_json_lines_naming_the_call_before_the_return() {
+    let output = run_path(&fixture("entry_exit.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 42);
+
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("bad JSON line {line:?}: {e}"))
+        })
+        .collect();
+    let behaviors: Vec<&str> = events
+        .iter()
+        .map(|e| e["behavior"].as_str().unwrap())
+        .collect();
+
+    let position = |name: &str| {
+        behaviors
+            .iter()
+            .position(|b| *b == name)
+            .unwrap_or_else(|| panic!("no {name} in {behaviors:?}"))
+    };
+    assert!(position("IMAGE.MAP") < position("IMPORT.BIND"));
+    assert!(position("IMPORT.BIND") < position("ENTRY.CALL"));
+    assert!(position("ENTRY.CALL") < position("PROCESS.EXIT"));
+    assert!(position("PROCESS.EXIT") < position("ENTRY.RETURN"));
+    let exit = &events[position("PROCESS.EXIT")];
+    assert_eq!(exit["arguments"]["symbol"], "kernel32.dll!ExitProcess");
+}
+
+// ---------------------------------------------------------------------
+// Failing safely and diagnostically
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_missing_file_is_reported_not_run() {
+    let output = tequila(&["run", "/nonexistent/definitely-not-here.exe"]);
+    assert_eq!(exit_code(&output), 127);
+    assert!(
+        stderr(&output).contains("cannot read"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn an_unimplemented_import_stops_the_guest_and_names_it() {
+    let output = run_path(&fixture("entry_import_calls.exe"), &[]);
+    assert_eq!(exit_code(&output), 126);
+    assert!(
+        stderr(&output).contains("kernel32.dll!GetTickCount"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn usage_errors_print_usage() {
+    for args in [
+        &["run"][..],
+        &["run", "--bogus", "x"],
+        &["run", "a", "b"],
+        &["frobnicate"],
+    ] {
+        let output = tequila(args);
+        assert_ne!(exit_code(&output), 0, "{args:?}");
+        assert!(
+            stderr(&output).contains("usage"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+fn scratch(name: &str, contents: &[u8]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tequila-cli-tests-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn files_that_are_not_pe_images_are_refused_with_a_diagnostic() {
+    let cases: &[(&str, Vec<u8>)] = &[
+        ("empty.exe", vec![]),
+        ("text.exe", b"#!/bin/sh\necho hello\n".to_vec()),
+        ("mz-only.exe", b"MZ".to_vec()),
+        ("zeros.exe", vec![0u8; 4096]),
+        (
+            "noise.exe",
+            (0..4096u32)
+                .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+                .collect(),
+        ),
+    ];
+    for (name, contents) in cases {
+        let output = run_path(&scratch(name, contents), &[]);
+        assert_eq!(exit_code(&output), 126, "{name}");
+        assert!(
+            stderr(&output).contains("failed to map"),
+            "{name}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// An executable cut off at any point must either be refused with a
+/// diagnostic or, if enough of it survives to be complete (a fixture's code
+/// is a few dozen bytes, so cutting off only its tail loses nothing that
+/// runs), give its correct result. It must never crash: running
+/// zero-filled pages where the code should be would be a crash, not a
+/// diagnostic.
+#[test]
+fn truncated_executables_are_refused_or_still_correct_never_a_crash() {
+    for (name, complete_result) in [
+        ("entry_const.exe", 0xC0DE_C0DEu32 as i32 & 0xff),
+        ("entry_stack.exe", 20_100 & 0xff),
+        ("entry_exit.exe", 42),
+        ("entry_import_calls.exe", 126), // stopped at an unimplemented import
+    ] {
+        let full = std::fs::read(fixture(name)).unwrap();
+        let (mut refused, mut ran) = (0, 0);
+        for len in (0..full.len()).step_by(16) {
+            let output = run_path(&scratch(&format!("trunc-{len}-{name}"), &full[..len]), &[]);
+            let code = exit_code(&output); // fails the test on a signal
+            if code == 126 && stderr(&output).contains("failed to map") {
+                refused += 1;
+            } else {
+                assert_eq!(
+                    code,
+                    complete_result,
+                    "{name} truncated to {len} bytes: {}",
+                    stderr(&output)
+                );
+                ran += 1;
+            }
+        }
+        assert!(refused > 0, "{name}: no truncation was refused");
+        assert!(ran > 0, "{name}: no truncation was complete enough to run");
+    }
+}
