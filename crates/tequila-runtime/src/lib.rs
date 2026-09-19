@@ -22,15 +22,21 @@
 mod behaviors;
 mod entry;
 mod error;
+mod evidence;
 mod imports;
+mod modules;
 mod registry;
 mod stack;
 
 pub use behaviors::{builtin_registry, ExitCode, PROCESS_EXIT};
-pub use entry::{run_entry_point, EntryOutcome};
+pub use entry::{run_entry_point, run_image, EntryOutcome};
 pub use error::RuntimeError;
+pub use evidence::Evidence;
+pub use modules::{DirectoryModules, ModuleProvider, NoModules};
 pub use registry::Registry;
 pub use stack::{GuestStack, MAX_STACK_SIZE, MIN_STACK_SIZE};
 
+#[cfg(test)]
+mod dll_tests;
 #[cfg(test)]
 mod tests;

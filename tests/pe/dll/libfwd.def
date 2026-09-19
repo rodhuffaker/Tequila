@@ -1,0 +1,5 @@
+LIBRARY libfwd.dll
+EXPORTS
+  fwd_add = libbase.base_add
+  fwd_value = libbase.base_value
+  fwd_sleep = kernel32.Sleep

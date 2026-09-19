@@ -24,3 +24,21 @@ binutils' `objdump -p` (`<dll> iat=<FirstThunk RVA>`, then one
 `<function> hint=<n>` line each). The parser's tests compare against it, so
 Tequila's reading of an import table is checked against a tool it does not
 share code with.
+
+## `dll/`: application DLLs
+
+A small dependency graph for testing DLL loading, built by the same script.
+Every DLL's `DllMain` reports through `Sleep(marker + reason)`, so a test
+that binds `Sleep` to a recorder observes the exact order of initialization,
+entry and detach.
+
+| module | what it checks |
+| --- | --- |
+| `libbase.dll` | leaf DLL; exports by name and by ordinal; imports a system function (`GetTickCount`) through its own IAT |
+| `libmid.dll` | imports `libbase`; its `DllMain` returns FALSE unless `libbase` is already initialized, so a wrong order fails the load |
+| `libfwd.dll` | forwarder exports: two to `libbase`, one to a system function (`kernel32.Sleep`) |
+| `libbad.dll` | `DllMain` returns FALSE on attach |
+| `libcyca.dll` / `libcycb.dll` | import each other; each `DllMain` calls the other |
+| `libpure.dll` | imports nothing; usable with only the built-in behaviors |
+| `app_chain` / `app_mid` | executables through `libmid` (`app_mid` imports only `libmid`, so `libbase` is discovered after it but must initialize first) |
+| `app_fwd` / `app_ordinal` / `app_cycle` / `app_bad` / `app_pure` | forwarders, an import by ordinal, the cycle, a failed load, and a DLL used with only built-in behaviors |

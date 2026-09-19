@@ -10,8 +10,8 @@ use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
 
 use crate::{
-    builtin_registry, run_entry_point, GuestStack, Registry, RuntimeError, MAX_STACK_SIZE,
-    MIN_STACK_SIZE,
+    builtin_registry, run_entry_point, Evidence, GuestStack, Registry, RuntimeError,
+    MAX_STACK_SIZE, MIN_STACK_SIZE,
 };
 
 const ENTRY_CONST: &[u8] = include_bytes!("../../../tests/pe/entry_const.exe");
@@ -28,13 +28,13 @@ const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import
 /// not depend on thread scheduling.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-fn serial() -> MutexGuard<'static, ()> {
+pub(crate) fn serial() -> MutexGuard<'static, ()> {
     SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn map<'h>(data: &[u8], host: &'h LinuxHostMemory) -> MappedImage<'h, LinuxHostMemory> {
+pub(crate) fn map<'h>(data: &[u8], host: &'h LinuxHostMemory) -> MappedImage<'h, LinuxHostMemory> {
     map_image(data, host, None).expect("fixture should map")
 }
 
@@ -309,13 +309,27 @@ fn guest_stack_is_clamped_page_aligned_and_writable_end_to_end() {
 /// (register or stack) changes the exit code.
 fn call_test_registry() -> Registry<'static> {
     let mut registry = Registry::new();
-    registry.register("TEST.TICK", &["kernel32.dll"], "GetTickCount", 0, |call| {
-        call.set_return_u64(1000);
-    });
-    registry.register("TEST.OPEN", &["kernel32.dll"], "CreateFileA", 7, |call| {
-        let sum: u64 = (0..7).map(|i| call.u64(i) * (i as u64 + 1)).sum();
-        call.set_return_u64(sum);
-    });
+    registry.register(
+        "TEST.TICK",
+        Evidence::Inferred,
+        &["kernel32.dll"],
+        "GetTickCount",
+        0,
+        |call| {
+            call.set_return_u64(1000);
+        },
+    );
+    registry.register(
+        "TEST.OPEN",
+        Evidence::Inferred,
+        &["kernel32.dll"],
+        "CreateFileA",
+        7,
+        |call| {
+            let sum: u64 = (0..7).map(|i| call.u64(i) * (i as u64 + 1)).sum();
+            call.set_return_u64(sum);
+        },
+    );
     registry
 }
 
@@ -403,6 +417,7 @@ fn dll_names_match_case_insensitively_and_by_alias() {
     let mut registry = Registry::new();
     registry.register(
         "TEST.TICK",
+        Evidence::Inferred,
         &["Kernel32", "KERNELBASE.DLL"],
         "GetTickCount",
         0,
@@ -410,10 +425,17 @@ fn dll_names_match_case_insensitively_and_by_alias() {
             call.set_return_u64(1000);
         },
     );
-    registry.register("TEST.OPEN", &["kernel32.DLL"], "CreateFileA", 7, |call| {
-        let sum: u64 = (0..7).map(|i| call.u64(i) * (i as u64 + 1)).sum();
-        call.set_return_u64(sum);
-    });
+    registry.register(
+        "TEST.OPEN",
+        Evidence::Inferred,
+        &["kernel32.DLL"],
+        "CreateFileA",
+        7,
+        |call| {
+            let sum: u64 = (0..7).map(|i| call.u64(i) * (i as u64 + 1)).sum();
+            call.set_return_u64(sum);
+        },
+    );
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
     assert_eq!(outcome.exit_code, 1000 + WEIGHTED);
 }
@@ -427,9 +449,16 @@ fn calling_an_unimplemented_import_stops_the_guest_and_names_it() {
     // Only GetTickCount is implemented; the guest goes on to call
     // CreateFileA. If it were resumed after that it would return a value.
     let mut registry = Registry::new();
-    registry.register("TEST.TICK", &["kernel32.dll"], "GetTickCount", 0, |call| {
-        call.set_return_u64(1000);
-    });
+    registry.register(
+        "TEST.TICK",
+        Evidence::Inferred,
+        &["kernel32.dll"],
+        "GetTickCount",
+        0,
+        |call| {
+            call.set_return_u64(1000);
+        },
+    );
     let recorder = FlightRecorder::new(64);
     let err = run_entry_point(&image, &host, &registry, Some(&recorder)).expect_err("stopped");
     match err {
@@ -475,6 +504,7 @@ fn imports_bind_lazily_so_only_a_called_unimplemented_one_stops_the_guest() {
     let mut registry = Registry::new();
     registry.register(
         "TEST.USERNAME",
+        Evidence::Inferred,
         &["Advapi32.DLL"],
         "GetUserNameA",
         2,
@@ -509,10 +539,17 @@ fn an_import_can_stop_the_guest_the_way_exit_process_does() {
     // entry_imports calls ExitProcess(3), then would return 0.
     let image = map(ENTRY_IMPORTS, &host);
     let mut registry = Registry::new();
-    registry.register("TEST.EXIT", &["kernel32.dll"], "ExitProcess", 1, |call| {
-        let code = call.u64(0) as u32;
-        call.request_exit(u64::from(code));
-    });
+    registry.register(
+        "TEST.EXIT",
+        Evidence::Inferred,
+        &["kernel32.dll"],
+        "ExitProcess",
+        1,
+        |call| {
+            let code = call.u64(0) as u32;
+            call.request_exit(u64::from(code));
+        },
+    );
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
     assert_eq!(outcome.exit_code, 3);
     assert!(outcome.exited, "the guest was stopped, not returned");
@@ -537,8 +574,22 @@ fn with_no_behaviors_registered_the_first_import_call_stops_the_guest() {
 #[should_panic(expected = "already bound")]
 fn registering_a_symbol_twice_panics() {
     let mut registry = Registry::new();
-    registry.register("A.ONE", &["kernel32.dll"], "Thing", 0, |_| {});
-    registry.register("A.TWO", &["KERNEL32"], "Thing", 0, |_| {});
+    registry.register(
+        "A.ONE",
+        Evidence::Inferred,
+        &["kernel32.dll"],
+        "Thing",
+        0,
+        |_| {},
+    );
+    registry.register(
+        "A.TWO",
+        Evidence::Inferred,
+        &["KERNEL32"],
+        "Thing",
+        0,
+        |_| {},
+    );
 }
 
 // ---------------------------------------------------------------------

@@ -32,3 +32,53 @@ for src in "$root"/tests/pe/entry_*.c; do
     ' > "$root/tests/pe/$name.imports"
     echo "built tests/pe/$name.exe ($(wc -c < "$root/tests/pe/$name.exe") bytes)"
 done
+
+# ---- Application DLL fixtures (tests/pe/dll) ------------------------------
+# A small dependency graph: app_chain -> libmid -> libbase; app_fwd -> libfwd
+# (forwarders) -> libbase; app_ordinal -> libbase by ordinal; app_bad ->
+# libbad (DllMain fails) -> libbase.
+dll="$root/tests/pe/dll"
+dllflags=(-O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident
+          -fno-stack-protector -Wall -Wextra -Wl,--dynamicbase)
+dlltool="${cc%gcc}dlltool"
+
+build_dll() {  # build_dll name [extra args...]
+    local name="$1"; shift
+    "$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/$name.c" "$@" -o "$dll/$name.dll"
+    echo "built tests/pe/dll/$name.dll ($(wc -c < "$dll/$name.dll") bytes)"
+}
+build_dll libbase "$dll/libbase.def" -lkernel32
+build_dll libmid "$dll/libbase.dll" -lkernel32
+build_dll libfwd "$dll/libfwd.def"
+build_dll libbad "$dll/libbase.dll" -lkernel32
+build_dll libpure
+
+build_app() {  # build_app name [extra args...]
+    local name="$1"; shift
+    "$cc" "${dllflags[@]}" -Wl,-e,entry -Wl,--subsystem,console "$dll/$name.c" "$@" -o "$dll/$name.exe"
+    x86_64-w64-mingw32-objdump -p "$dll/$name.exe" | awk '
+        /^ [0-9a-f]+\t[0-9a-f]+ [0-9a-f]+ [0-9a-f]+ [0-9a-f]+ [0-9a-f]+$/ { thunk = $6 }
+        /^\tDLL Name: /                                                   { print $3, "iat=0x" thunk }
+        /^\t[0-9a-f]+\t +[0-9]+ +[A-Za-z_]/                               { print "  " $3, "hint=" $2 }
+        /^\t +[0-9a-f]+\t +[0-9]+ *$/                                     { print "  #" $2 }
+    ' > "$dll/$name.imports"
+    echo "built tests/pe/dll/$name.exe ($(wc -c < "$dll/$name.exe") bytes)"
+}
+# A dependency cycle needs each side's import library before either DLL
+# exists, so they come from the .def files.
+"$dlltool" -d "$dll/libcyca.def" -l "$dll/libcyca.a"
+"$dlltool" -d "$dll/libcycb.def" -l "$dll/libcycb.a"
+build_dll libcyca "$dll/libcycb.a" -lkernel32
+build_dll libcycb "$dll/libcyca.a" -lkernel32
+rm -f "$dll/libcyca.a" "$dll/libcycb.a"
+
+build_app app_chain "$dll/libmid.dll" "$dll/libbase.dll" -lkernel32
+build_app app_mid "$dll/libmid.dll"
+build_app app_fwd "$dll/libfwd.dll"
+build_app app_bad "$dll/libbad.dll"
+build_app app_pure "$dll/libpure.dll" -lkernel32
+build_app app_cycle "$dll/libcyca.dll"
+# Ordinal-only import library for libbase's base_add (@2).
+"$dlltool" -d "$dll/ordinal.def" -l "$dll/libbase_ordinal.a"
+build_app app_ordinal "$dll/libbase_ordinal.a"
+rm -f "$dll/libbase_ordinal.a"

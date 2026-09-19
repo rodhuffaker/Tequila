@@ -222,3 +222,99 @@ fn truncated_executables_are_refused_or_still_correct_never_a_crash() {
         assert!(ran > 0, "{name}: no truncation was complete enough to run");
     }
 }
+
+// ---------------------------------------------------------------------
+// Application DLLs beside the executable
+// ---------------------------------------------------------------------
+
+fn dll_fixture(name: &str) -> PathBuf {
+    fixture("dll").join(name)
+}
+
+/// A fresh directory holding copies of the named `tests/pe/dll` files
+/// (each optionally renamed on the way in).
+fn install(files: &[(&str, &str)]) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "tequila-install-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (from, to) in files {
+        std::fs::copy(dll_fixture(from), dir.join(to)).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn an_executable_uses_the_dlls_installed_beside_it() {
+    // app_pure exits with pure_add(40, 2), computed by libpure.dll.
+    for _ in 0..10 {
+        let output = run_path(&dll_fixture("app_pure.exe"), &[]);
+        assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+        assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn dll_file_names_match_case_insensitively() {
+    let dir = install(&[
+        ("app_pure.exe", "app_pure.exe"),
+        ("libpure.dll", "LIBPURE.DLL"),
+    ]);
+    let output = run_path(&dir.join("app_pure.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
+fn a_missing_dll_stops_the_guest_at_its_first_call_and_names_it() {
+    // No libpure.dll beside the executable: it is treated as a system
+    // symbol nothing implements.
+    let dir = install(&[("app_pure.exe", "app_pure.exe")]);
+    let output = run_path(&dir.join("app_pure.exe"), &[]);
+    assert_eq!(exit_code(&output), 126);
+    assert!(
+        stderr(&output).contains("libpure.dll!pure_add"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_damaged_dll_is_refused_with_a_diagnostic_not_a_crash() {
+    let dir = install(&[("app_pure.exe", "app_pure.exe")]);
+    let dll = std::fs::read(dll_fixture("libpure.dll")).unwrap();
+    // Cut the DLL off at every 32-byte boundary: each is refused or, if
+    // the truncation only lost padding, still runs correctly.
+    for len in (0..dll.len()).step_by(32) {
+        std::fs::write(dir.join("libpure.dll"), &dll[..len]).unwrap();
+        let output = run_path(&dir.join("app_pure.exe"), &[]);
+        let code = exit_code(&output); // fails on a signal
+        assert!(
+            code == 42 || (code == 126 && !stderr(&output).is_empty()),
+            "libpure.dll cut to {len} bytes: exit {code}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn trace_shows_module_load_and_init_before_the_entry_call() {
+    let output = run_path(&dll_fixture("app_pure.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 42);
+    let text = stderr(&output);
+    let behaviors: Vec<String> = text
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["behavior"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let at = |name: &str| behaviors.iter().position(|b| b == name).unwrap();
+    assert!(at("MODULE.LOAD") < at("MODULE.INIT"));
+    assert!(at("MODULE.INIT") < at("ENTRY.CALL"));
+    assert!(at("PROCESS.EXIT") < at("MODULE.DETACH"));
+}

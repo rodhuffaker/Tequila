@@ -3,12 +3,15 @@ use std::sync::Arc;
 
 use tequila_abi::ImportCall;
 
+use crate::evidence::Evidence;
+
 /// The host side of one Windows import: the Tequila behavior it means, how
 /// many arguments the Windows function takes, and the adapter that
 /// translates the Win64 call into that behavior.
 #[derive(Clone)]
 pub(crate) struct Binding<'a> {
     pub(crate) behavior: &'static str,
+    pub(crate) evidence: Evidence,
     pub(crate) arity: usize,
     pub(crate) adapter: Arc<dyn Fn(&mut ImportCall) + Send + Sync + 'a>,
 }
@@ -47,7 +50,8 @@ impl<'a> Registry<'a> {
     }
 
     /// Binds `function` (case-sensitive, as in the import table), imported
-    /// from any of `dlls`, to `behavior`. `arity` is how many arguments the
+    /// from any of `dlls`, to `behavior`, whose implementation rests on
+    /// `evidence`. `arity` is how many arguments the
     /// Windows function takes; `adapter` reads them from the
     /// [`ImportCall`], performs the behavior, and sets the result.
     ///
@@ -58,6 +62,7 @@ impl<'a> Registry<'a> {
     pub fn register(
         &mut self,
         behavior: &'static str,
+        evidence: Evidence,
         dlls: &[&str],
         function: &str,
         arity: usize,
@@ -68,6 +73,7 @@ impl<'a> Registry<'a> {
             let key = (normalize_dll(dll), function.to_string());
             let binding = Binding {
                 behavior,
+                evidence,
                 arity,
                 adapter: adapter.clone(),
             };

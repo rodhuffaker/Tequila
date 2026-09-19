@@ -1,0 +1,6 @@
+KERNEL32.dll iat=0x00002080
+  Sleep hint=1407
+libbase.dll iat=0x00002090
+  base_tick hint=2
+libmid.dll iat=0x000020a0
+  mid_compute hint=0

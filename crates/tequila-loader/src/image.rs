@@ -1,7 +1,9 @@
 use tequila_host::{HostMemory, Protection};
 use tequila_memory::MappedRegion;
 use tequila_observe::{EventBuilder, FlightRecorder};
-use tequila_pe::{DataDirectoryIndex, ImportedModule, Machine, PeImage, SectionHeader};
+use tequila_pe::{
+    DataDirectoryIndex, ExportedFunction, ImportedModule, Machine, PeImage, SectionHeader,
+};
 
 use crate::error::LoaderError;
 use crate::relocate;
@@ -37,6 +39,25 @@ pub struct MappedImage<'h, H: HostMemory> {
     relocations_applied: usize,
     traits: ImageTraits,
     imports: Vec<ImportedModule>,
+    exports: Vec<ExportedFunction>,
+}
+
+/// What an export resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportTarget {
+    /// Code or data at this host address inside the image.
+    Address(usize),
+    /// Forwarded to `"OtherDll.Function"` (or `"OtherDll.#ordinal"`);
+    /// resolving it means resolving that in another module.
+    Forwarder(String),
+}
+
+/// How an import names the function it wants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKey<'a> {
+    Name(&'a str),
+    /// The export's ordinal as imports spell it: `Base` plus its index.
+    Ordinal(u32),
 }
 
 /// Header facts about an image that decide whether, and how, it can be
@@ -102,6 +123,29 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
     /// directory.
     pub fn imports(&self) -> &[ImportedModule] {
         &self.imports
+    }
+
+    /// The functions this image exports. Empty for an image with no
+    /// export directory.
+    pub fn exports(&self) -> &[ExportedFunction] {
+        &self.exports
+    }
+
+    /// Resolves an export, by name (case-sensitive, as Windows compares
+    /// export names) or by ordinal. `None` if the image exports no such
+    /// function.
+    pub fn export(&self, key: ExportKey<'_>) -> Option<ExportTarget> {
+        let found = self.exports.iter().find(|e| match key {
+            ExportKey::Name(name) => e.name.as_deref() == Some(name),
+            ExportKey::Ordinal(ordinal) => e.ordinal == ordinal,
+        })?;
+        match (&found.forwarder, found.rva) {
+            (Some(forwarder), _) => Some(ExportTarget::Forwarder(forwarder.clone())),
+            (None, Some(rva)) => self.rva_to_host(rva).map(ExportTarget::Address),
+            // A parsed export has one or the other; an RVA outside the
+            // image resolves to nothing rather than a wild address.
+            (None, None) => None,
+        }
     }
 
     /// Writes `value` at `rva`, which must lie wholly inside one mapped
@@ -308,6 +352,7 @@ pub fn map_image<'h, H: HostMemory>(
     // An image whose import table cannot be read cannot be run, and
     // Windows would refuse to load it, so it is refused here too.
     let imports = image.imports()?;
+    let exports = image.exports()?;
 
     if let Some(recorder) = recorder {
         let top_id = recorder.next_event_id();
@@ -365,5 +410,6 @@ pub fn map_image<'h, H: HostMemory>(
             has_tls: opt.data_directory(DataDirectoryIndex::Tls).is_some(),
         },
         imports,
+        exports,
     })
 }

@@ -1,0 +1,4 @@
+libfwd.dll iat=0x00002048
+  fwd_add hint=0
+  fwd_sleep hint=1
+  fwd_value hint=2

@@ -28,6 +28,29 @@ pub enum RuntimeError {
     EntryPointNotExecutable {
         rva: u32,
     },
+    /// An application DLL was found but could not be mapped.
+    ModuleLoad {
+        dll: String,
+        error: LoaderError,
+    },
+    /// An application DLL was mapped but cannot be run (wrong kind of
+    /// image, or a feature not supported yet).
+    InvalidModule {
+        dll: String,
+        reason: &'static str,
+    },
+    /// `importer` imports `function` from an application DLL that does not
+    /// export it. Windows refuses to start the process in this case.
+    ImportNotFound {
+        importer: String,
+        dll: String,
+        function: String,
+    },
+    /// An application DLL's `DllMain` returned FALSE for
+    /// `DLL_PROCESS_ATTACH`.
+    DllInitFailed {
+        dll: String,
+    },
     Memory(MemoryError),
     Loader(LoaderError),
     Abi(AbiError),
@@ -52,6 +75,23 @@ impl fmt::Display for RuntimeError {
                     "entry point {rva:#x} is not inside an executable section"
                 )
             }
+            RuntimeError::ModuleLoad { dll, error } => {
+                write!(f, "cannot load {dll}: {error}")
+            }
+            RuntimeError::InvalidModule { dll, reason } => {
+                write!(f, "cannot load {dll}: it {reason}")
+            }
+            RuntimeError::ImportNotFound {
+                importer,
+                dll,
+                function,
+            } => write!(
+                f,
+                "{importer} imports {dll}!{function}, which {dll} does not export"
+            ),
+            RuntimeError::DllInitFailed { dll } => {
+                write!(f, "{dll} failed to initialize (DllMain returned FALSE)")
+            }
             RuntimeError::Memory(e) => write!(f, "{e}"),
             RuntimeError::Loader(e) => write!(f, "{e}"),
             RuntimeError::Abi(e) => write!(f, "{e}"),
@@ -62,6 +102,7 @@ impl fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            RuntimeError::ModuleLoad { error, .. } => Some(error),
             RuntimeError::Memory(e) => Some(e),
             RuntimeError::Loader(e) => Some(e),
             RuntimeError::Abi(e) => Some(e),

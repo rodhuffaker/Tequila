@@ -14,7 +14,7 @@ mod image;
 mod relocate;
 
 pub use error::LoaderError;
-pub use image::{map_image, ImageTraits, MappedImage, MappedSection};
+pub use image::{map_image, ExportKey, ExportTarget, ImageTraits, MappedImage, MappedSection};
 
 #[cfg(test)]
 mod tests;

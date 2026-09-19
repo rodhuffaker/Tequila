@@ -1,13 +1,14 @@
 use std::time::Instant;
 
-use tequila_abi::{call_on_stack, Arg};
+use tequila_abi::{call_on_stack, Arg, ReturnValue};
 use tequila_host::HostMemory;
 use tequila_loader::MappedImage;
-use tequila_observe::{EventBuilder, FlightRecorder};
+use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 use tequila_pe::Machine;
 
 use crate::error::RuntimeError;
-use crate::imports::BoundImports;
+use crate::imports::{BoundImports, View};
+use crate::modules::{Loaded, ModuleProvider, ModuleSet, NoModules};
 use crate::registry::Registry;
 use crate::stack::GuestStack;
 
@@ -17,114 +18,154 @@ const MODULE: &str = "tequila-runtime";
 /// an image are attributed to this placeholder thread identifier.
 const MAIN_THREAD: u64 = 1;
 
-/// What running an image's entry point produced.
+/// What running an image produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntryOutcome {
-    /// The entry point's return value: `EAX`, as a Windows exit code.
+    /// The process exit code: the entry point's return value (`EAX`), or
+    /// what a call like `ExitProcess` asked for.
     pub exit_code: u32,
     /// True if the guest stopped by calling an import that requested an exit
     /// (`ExitProcess` and its kin) rather than by returning from its entry
     /// point. The exit code means the same either way.
     pub exited: bool,
-    /// Where the guest stack lived while the entry point ran. It is
+    /// Where the guest stack lived while the guest ran. It is
     /// released by the time this is returned; the addresses are for
     /// diagnostics.
     pub stack_limit: usize,
     pub stack_top: usize,
 }
 
+const DLL_PROCESS_DETACH: u64 = 0;
+const DLL_PROCESS_ATTACH: u64 = 1;
+const STATIC_LOAD_RESERVED: u64 = 1;
+
 /// Runs `image`'s entry point to completion on a fresh guest stack and
-/// returns what it returned.
-///
-/// The entry point is called the way Windows calls a process entry: no
-/// meaningful arguments (`RCX`, which holds the PEB address on Windows, is
-/// zero because there is no PEB yet) and an integer result taken as the
-/// exit code.
-///
-/// The image's imports are bound against `registry` first: each imported
-/// function that has a behavior registered runs it, and one that does not
-/// stops the guest if it is ever called, with
-/// [`RuntimeError::UnresolvedImportCalled`] naming it. An image that never
-/// calls an unimplemented import runs to completion however many it
-/// declares.
-///
-/// Refusals ([`RuntimeError`] other than `Memory`/`Abi`/`Loader`) happen
-/// before any guest code runs. Once it does, this function trusts the
-/// guest: a runaway or faulting guest takes the process down, and
-/// hardening against that is later work. What is recorded first is
-/// therefore the `ENTRY.CALL` event, so the flight recorder always names
-/// what was executing.
-///
-/// `host` must be the backend `image` was mapped with.
+/// returns what it returned. Equivalent to [`run_image`] for an image with
+/// no application DLLs.
 pub fn run_entry_point<'a, H: HostMemory>(
     image: &MappedImage<'_, H>,
     host: &'a H,
     registry: &'a Registry<'a>,
     recorder: Option<&'a FlightRecorder>,
 ) -> Result<EntryOutcome, RuntimeError> {
+    run_image(image, host, &NoModules, registry, recorder)
+}
+
+/// Runs a process: loads the application DLLs `image` depends on (asking
+/// `modules` for each by name), binds every module's imports, runs each
+/// DLL's `DllMain(DLL_PROCESS_ATTACH)` in dependency order, calls the
+/// image's entry point, and finally sends `DLL_PROCESS_DETACH` to the
+/// DLLs in reverse order.
+///
+/// The entry point is called the way Windows calls a process entry: no
+/// meaningful arguments (`RCX`, which holds the PEB address on Windows, is
+/// zero because there is no PEB yet) and an integer result taken as the
+/// exit code.
+///
+/// Imports from an application DLL are linked straight to its exports,
+/// following forwarders; a function it does not export is an error, as on
+/// Windows. Every other import is a Windows system symbol, bound against
+/// `registry`: one with a behavior runs it, and one without stops the guest
+/// if it is ever called, with [`RuntimeError::UnresolvedImportCalled`]
+/// naming it. An image that never calls an unimplemented import runs to
+/// completion however many it declares.
+///
+/// A `DllMain` that returns FALSE for attach fails the process with
+/// [`RuntimeError::DllInitFailed`], after the DLLs already initialized are
+/// detached. (INFERRED: that unwinding is what Windows does; see
+/// docs/BEHAVIOR_LEDGER.md.)
+///
+/// Refusals happen before any guest code runs. Once it does, this function
+/// trusts the guest: a runaway or faulting guest takes the process down,
+/// and hardening against that is later work. What is recorded first is
+/// therefore each guest call's event, so the flight recorder always names
+/// what was executing.
+///
+/// `host` must be the backend `image` was mapped with.
+pub fn run_image<'a, H: HostMemory>(
+    image: &MappedImage<'_, H>,
+    host: &'a H,
+    modules: &dyn ModuleProvider,
+    registry: &'a Registry<'a>,
+    recorder: Option<&'a FlightRecorder>,
+) -> Result<EntryOutcome, RuntimeError> {
     check_runnable(image)?;
-    let imports = BoundImports::bind(image, host, registry, recorder)?;
+    let set = ModuleSet::load(image, host, modules, recorder)?;
+
+    let mut views = vec![View { name: "exe", image }];
+    views.extend(set.modules.iter().map(|m| View {
+        name: &m.name,
+        image: &m.image,
+    }));
+    let app_index: std::collections::HashMap<String, usize> = set
+        .index()
+        .iter()
+        .map(|(name, &i)| (name.clone(), i + 1))
+        .collect();
+    let imports = BoundImports::bind(&views, &app_index, host, registry, recorder)?;
 
     let stack = GuestStack::create(host, image.traits().stack_reserve)?;
-    let entry = image.entry_point();
+    let stack_event = record(
+        recorder,
+        "STACK.CREATE",
+        None,
+        serde_json::json!({
+            "requested": image.traits().stack_reserve,
+            "limit": format!("{:#x}", stack.limit()),
+            "top": format!("{:#x}", stack.top()),
+            "size": stack.size(),
+        }),
+    );
 
-    let stack_event = recorder.map(|r| {
-        let id = r.next_event_id();
-        r.record(
-            EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, "STACK.CREATE")
-                .arguments(serde_json::json!({
-                    "requested": image.traits().stack_reserve,
-                    "limit": format!("{:#x}", stack.limit()),
-                    "top": format!("{:#x}", stack.top()),
-                    "size": stack.size(),
-                }))
-                .host_operation("mmap+mprotect")
-                .build(),
-        );
-        id
-    });
-
-    let call_event = recorder.map(|r| {
-        let id = r.next_event_id();
-        let mut event =
-            EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, "ENTRY.CALL").arguments(
-                serde_json::json!({
-                    "entry": format!("{entry:#x}"),
-                    "image_base": format!("{:#x}", image.base()),
-                    "rebased": image.needs_rebase(),
-                    "stack_top": format!("{:#x}", stack.top()),
-                }),
-            );
-        if let Some(parent) = stack_event {
-            event = event.parent(parent);
+    // DLL_PROCESS_ATTACH, dependencies first. A DllMain that stops the
+    // guest (ExitProcess, or an unimplemented import) ends the run there.
+    let mut attached: Vec<&Loaded<'_, H>> = Vec::new();
+    let mut ended: Option<u32> = None;
+    let mut failed: Option<&str> = None;
+    for &i in &set.init_order {
+        let module = &set.modules[i];
+        if module.image.entry_point_rva() == 0 {
+            continue; // no DllMain
         }
-        r.record(event.build());
-        id
-    });
-    imports.set_parent(call_event);
-
-    let started = Instant::now();
-    // Safety: `check_runnable` established that `entry` lies in an
-    // executable section of an x86-64 executable image with nothing left
-    // unresolved; `stack` is a private read-write range with a guard page
-    // below it.
-    let returned = unsafe { call_on_stack(stack.top(), entry, &[Arg::Int(0)]) }?;
-    let exit_code = returned.as_u32();
-
-    if let (Some(r), Some(call)) = (recorder, call_event) {
-        let id = r.next_event_id();
-        r.record(
-            EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, "ENTRY.RETURN")
-                .parent(call)
-                .result(serde_json::json!({
-                    "exit_code": exit_code,
-                    "exited": returned.exited(),
-                }))
-                .duration(started.elapsed())
-                .build(),
-        );
+        // `lpvReserved` for attach is non-NULL for a DLL loaded through an
+        // import table (documented), which every module here is. Windows
+        // passes a pointer to context; nothing here has one to give, so
+        // it is a non-null placeholder that must not be dereferenced.
+        let returned = call_dll_main(
+            &stack,
+            module,
+            DLL_PROCESS_ATTACH,
+            STATIC_LOAD_RESERVED,
+            recorder,
+            &imports,
+        )?;
+        if returned.exited() {
+            ended = Some(returned.as_u32());
+            break;
+        }
+        if returned.as_u32() == 0 {
+            failed = Some(&module.name);
+            break;
+        }
+        attached.push(module);
     }
 
+    let mut result = ended.map(|code| (code, true));
+    if result.is_none() && failed.is_none() {
+        result = Some(call_entry(image, &stack, stack_event, recorder, &imports)?);
+    }
+
+    // DLL_PROCESS_DETACH, dependents first. `lpvReserved` is non-null when
+    // the process is terminating, as it is here.
+    for module in attached.iter().rev() {
+        call_dll_main(&stack, module, DLL_PROCESS_DETACH, 1, recorder, &imports)?;
+    }
+
+    if let Some(dll) = failed {
+        return Err(RuntimeError::DllInitFailed {
+            dll: dll.to_string(),
+        });
+    }
     if let Some(unresolved) = imports.unresolved_call() {
         return Err(RuntimeError::UnresolvedImportCalled {
             dll: unresolved.dll,
@@ -132,12 +173,156 @@ pub fn run_entry_point<'a, H: HostMemory>(
         });
     }
 
+    let (exit_code, exited) = result.expect("a run that did not fail has a result");
     Ok(EntryOutcome {
         exit_code,
-        exited: returned.exited(),
+        exited,
         stack_limit: stack.limit(),
         stack_top: stack.top(),
     })
+}
+
+/// Calls the main image's entry point; returns `(exit code, exited)`.
+fn call_entry<H: HostMemory>(
+    image: &MappedImage<'_, H>,
+    stack: &GuestStack<'_, H>,
+    stack_event: Option<EventId>,
+    recorder: Option<&FlightRecorder>,
+    imports: &BoundImports<'_, H>,
+) -> Result<(u32, bool), RuntimeError> {
+    let entry = image.entry_point();
+    let call_event = record(
+        recorder,
+        "ENTRY.CALL",
+        stack_event,
+        serde_json::json!({
+            "entry": format!("{entry:#x}"),
+            "image_base": format!("{:#x}", image.base()),
+            "rebased": image.needs_rebase(),
+            "stack_top": format!("{:#x}", stack.top()),
+        }),
+    );
+    imports.set_parent(call_event);
+
+    let started = Instant::now();
+    // Safety: `check_runnable` established that `entry` lies in an
+    // executable section of an x86-64 executable image; its imports are
+    // bound; `stack` is a private read-write range with a guard page below.
+    let returned = unsafe { call_on_stack(stack.top(), entry, &[Arg::Int(0)]) }?;
+    record_return(
+        recorder,
+        "ENTRY.RETURN",
+        call_event,
+        serde_json::json!({
+            "exit_code": returned.as_u32(),
+            "exited": returned.exited(),
+        }),
+        started,
+    );
+    imports.set_parent(None);
+    Ok((returned.as_u32(), returned.exited()))
+}
+
+/// Calls a DLL's `DllMain(base, reason, reserved)` on the guest stack,
+/// recording the call before it runs and its result after.
+fn call_dll_main<H: HostMemory>(
+    stack: &GuestStack<'_, H>,
+    module: &Loaded<'_, H>,
+    reason: u64,
+    reserved: u64,
+    recorder: Option<&FlightRecorder>,
+    imports: &BoundImports<'_, H>,
+) -> Result<ReturnValue, RuntimeError> {
+    let (call_name, return_name, reason_name) = if reason == DLL_PROCESS_ATTACH {
+        ("MODULE.INIT", "MODULE.INIT.RETURN", "DLL_PROCESS_ATTACH")
+    } else {
+        (
+            "MODULE.DETACH",
+            "MODULE.DETACH.RETURN",
+            "DLL_PROCESS_DETACH",
+        )
+    };
+    let entry = module.image.entry_point();
+    let call_event = record(
+        recorder,
+        call_name,
+        None,
+        serde_json::json!({
+            "module": module.name,
+            "entry": format!("{entry:#x}"),
+            "reason": reason_name,
+        }),
+    );
+    imports.set_parent(call_event);
+
+    let started = Instant::now();
+    let args = [
+        Arg::Int(module.image.base() as u64),
+        Arg::Int(reason),
+        Arg::Int(reserved),
+    ];
+    // Safety: `check_loadable` established that the DLL's entry point lies
+    // in an executable section of an x86-64 DLL; its imports are bound;
+    // `stack` is a private read-write range with a guard page below.
+    let returned = unsafe { call_on_stack(stack.top(), entry, &args) }?;
+    record_return(
+        recorder,
+        return_name,
+        call_event,
+        serde_json::json!({
+            "returned": returned.as_u32(),
+            "exited": returned.exited(),
+        }),
+        started,
+    );
+    imports.set_parent(None);
+    Ok(returned)
+}
+
+fn record(
+    recorder: Option<&FlightRecorder>,
+    behavior: &str,
+    parent: Option<EventId>,
+    arguments: serde_json::Value,
+) -> Option<EventId> {
+    let r = recorder?;
+    let id = r.next_event_id();
+    let mut event = EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, behavior)
+        .arguments(arguments);
+    if let Some(parent) = parent {
+        event = event.parent(parent);
+    }
+    r.record(event.build());
+    Some(id)
+}
+
+fn record_return(
+    recorder: Option<&FlightRecorder>,
+    behavior: &str,
+    call: Option<EventId>,
+    result: serde_json::Value,
+    started: Instant,
+) {
+    let (Some(r), Some(call)) = (recorder, call) else {
+        return;
+    };
+    let id = r.next_event_id();
+    r.record(
+        EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, behavior)
+            .parent(call)
+            .result(result)
+            .duration(started.elapsed())
+            .build(),
+    );
+}
+
+/// Whether `image`'s entry point lies inside an executable section.
+pub(crate) fn entry_is_executable<H: HostMemory>(image: &MappedImage<'_, H>) -> bool {
+    let rva = image.entry_point_rva();
+    image
+        .sections()
+        .iter()
+        .any(|s| s.protection.execute && rva >= s.rva && (rva - s.rva) < s.size)
 }
 
 fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), RuntimeError> {
@@ -151,14 +336,10 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
     if traits.has_tls {
         return Err(RuntimeError::UnsupportedTls);
     }
-
-    let rva = image.entry_point_rva();
-    let in_executable_section = image
-        .sections()
-        .iter()
-        .any(|s| s.protection.execute && rva >= s.rva && (rva - s.rva) < s.size);
-    if !in_executable_section {
-        return Err(RuntimeError::EntryPointNotExecutable { rva });
+    if !entry_is_executable(image) {
+        return Err(RuntimeError::EntryPointNotExecutable {
+            rva: image.entry_point_rva(),
+        });
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 use tequila_abi::ImportCall;
 
+use crate::evidence::Evidence;
 use crate::registry::Registry;
 
 /// Terminate the process. Behavior identifier as it appears in traces.
@@ -21,6 +22,9 @@ pub(super) fn register(registry: &mut Registry<'_>) {
     // Windows implements it; kernel32.dll forwards there.
     registry.register(
         PROCESS_EXIT,
+        // Microsoft documents ExitProcess's signature and that its argument
+        // becomes the process exit code.
+        Evidence::Documented,
         &["kernel32.dll", "kernelbase.dll"],
         "ExitProcess",
         1,

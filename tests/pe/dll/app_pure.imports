@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x00002068
+  ExitProcess hint=364
+libpure.dll iat=0x00002078
+  pure_add hint=0
+  pure_attached_statically hint=1

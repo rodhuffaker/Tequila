@@ -1,14 +1,16 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tequila_abi::{ImportCall, ImportEntry, STUB_SIZE};
 use tequila_host::{HostMemory, Protection};
-use tequila_loader::MappedImage;
+use tequila_loader::{ExportKey, ExportTarget, MappedImage};
 use tequila_memory::MappedRegion;
 use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 
 use crate::error::RuntimeError;
+use crate::evidence::Evidence;
 use crate::registry::{normalize_dll, Registry};
 
 const MODULE: &str = "tequila-runtime";
@@ -18,6 +20,9 @@ const MAIN_THREAD: u64 = 1;
 /// DLLs do not have (`STATUS_ENTRYPOINT_NOT_FOUND`).
 const STATUS_ENTRYPOINT_NOT_FOUND: u64 = 0xC000_0139;
 
+/// A forwarder chain longer than this is a loop or an attack.
+const MAX_FORWARDER_DEPTH: usize = 32;
+
 /// The first call the guest made to an import nothing implements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnresolvedCall {
@@ -25,12 +30,27 @@ pub(crate) struct UnresolvedCall {
     pub(crate) function: String,
 }
 
+/// One image taking part in a run, for binding.
+pub(crate) struct View<'m, 'h, H: HostMemory> {
+    pub(crate) name: &'m str,
+    pub(crate) image: &'m MappedImage<'h, H>,
+}
+
+/// Where each loaded image lives, for saying who made a call.
+struct Span {
+    name: String,
+    base: usize,
+    size: usize,
+}
+
 /// State the import handlers share with the run that owns them.
 struct Shared {
-    /// The `ENTRY.CALL` event's ID plus one; zero until it exists. Import
-    /// events are its children.
+    /// The ID of the event import calls are currently children of, plus
+    /// one; zero when none. Moves as the run moves through DllMain calls
+    /// and the entry point.
     parent: AtomicU64,
     unresolved: Mutex<Option<UnresolvedCall>>,
+    spans: Vec<Span>,
 }
 
 impl Shared {
@@ -40,12 +60,45 @@ impl Shared {
             v => Some(EventId(v - 1)),
         }
     }
+
+    fn caller_fields(&self, return_address: u64) -> serde_json::Value {
+        let ra = return_address as usize;
+        let mut fields = serde_json::json!({ "caller": format!("{ra:#x}") });
+        if let Some(span) = self
+            .spans
+            .iter()
+            .find(|s| (s.base..s.base + s.size).contains(&ra))
+        {
+            fields["caller_module"] = span.name.clone().into();
+            fields["caller_rva"] = format!("{:#x}", ra - span.base).into();
+        }
+        fields
+    }
 }
 
-/// An image's imports, bound: every IAT slot points at a stub that enters
-/// the handler for the behavior it resolved to (or for "unimplemented").
-/// The stubs, and the entries they point at, live as long as this value;
-/// the image must not be run after it is dropped.
+/// What an import resolves to.
+enum Target {
+    /// Code inside an application module, called directly.
+    Guest(usize),
+    /// A Windows system symbol: DLL name (normalized) and function label
+    /// (a name, or `#<ordinal>`), reached through a stub.
+    Host { dll: String, function: String },
+}
+
+/// An import's function as an export key, or its label for messages.
+fn key_of(name: &Option<String>, ordinal: Option<u16>) -> Option<(String, Option<u32>)> {
+    match (name, ordinal) {
+        (Some(name), _) => Some((name.clone(), None)),
+        (None, Some(ordinal)) => Some((format!("#{ordinal}"), Some(u32::from(ordinal)))),
+        (None, None) => None,
+    }
+}
+
+/// Every image's imports, bound: each IAT slot points either straight at
+/// an application module's export, or at a stub that enters the handler
+/// for the Windows symbol's behavior (or for "unimplemented"). The stubs
+/// and the entries they point at live as long as this value; the images
+/// must not be run after it is dropped.
 pub(crate) struct BoundImports<'a, H: HostMemory> {
     // Field order is drop order: stubs first, so nothing can call an entry
     // that is already gone.
@@ -58,13 +111,22 @@ pub(crate) struct BoundImports<'a, H: HostMemory> {
 }
 
 impl<'a, H: HostMemory> BoundImports<'a, H> {
-    /// Resolves every import of `image` against `registry` and patches its
-    /// IAT. Nothing is refused: an import with no behavior gets a stub that
-    /// stops the guest, and only if the guest calls it. Applications
-    /// import far more than they use, and what they actually call is the
-    /// demand that drives what gets implemented.
+    /// Resolves every import of every view, and patches the IATs.
+    ///
+    /// An import from one of the application modules in `app_index` (name
+    /// -> index into `views`) is linked to that module's export, following
+    /// forwarders; a function it does not export is an error, as it is on
+    /// Windows, where the loader refuses the process. Everything else is a
+    /// Windows system symbol: looked up in `registry`, and where nothing
+    /// implements it, given a stub that stops the guest if it is ever
+    /// called. Applications import far more than they use, and what they
+    /// actually call is the demand that drives what gets implemented.
+    ///
+    /// Each distinct system symbol gets one stub, shared by every module
+    /// that imports it.
     pub(crate) fn bind(
-        image: &MappedImage<'_, H>,
+        views: &[View<'_, '_, H>],
+        app_index: &HashMap<String, usize>,
         host: &'a H,
         registry: &'a Registry<'a>,
         recorder: Option<&'a FlightRecorder>,
@@ -72,86 +134,140 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
         let shared = Arc::new(Shared {
             parent: AtomicU64::new(0),
             unresolved: Mutex::new(None),
+            spans: views
+                .iter()
+                .map(|v| Span {
+                    name: v.name.to_string(),
+                    base: v.image.base(),
+                    size: v.image.size(),
+                })
+                .collect(),
         });
-        let total: usize = image.imports().iter().map(|m| m.functions.len()).sum();
-        if total == 0 {
-            return Ok(Self {
-                _stubs: None,
-                _entries: Vec::new(),
-                shared,
-            });
+
+        // Pass 1: decide every slot's target.
+        struct Slot {
+            view: usize,
+            iat_rva: u32,
+            target: Target,
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        for (view_index, view) in views.iter().enumerate() {
+            for module in view.image.imports() {
+                let dll = normalize_dll(&module.name);
+                for function in &module.functions {
+                    let Some((label, ordinal)) = key_of(&function.name, function.ordinal) else {
+                        continue;
+                    };
+                    let key = match (&function.name, ordinal) {
+                        (Some(name), _) => ExportKey::Name(name),
+                        (None, Some(ordinal)) => ExportKey::Ordinal(ordinal),
+                        (None, None) => continue,
+                    };
+                    let target = resolve(views, app_index, &dll, key, &label, view.name, 0)?;
+                    slots.push(Slot {
+                        view: view_index,
+                        iat_rva: function.iat_rva,
+                        target,
+                    });
+                }
+            }
         }
 
-        let image_base = image.base();
-        let image_size = image.size();
-        let mut entries: Vec<Box<ImportEntry<'a>>> = Vec::with_capacity(total);
-        let mut slots: Vec<u32> = Vec::with_capacity(total);
+        // Pass 2: one entry per distinct system symbol.
+        let mut symbol_index: HashMap<(String, String), usize> = HashMap::new();
+        let mut entries: Vec<Box<ImportEntry<'a>>> = Vec::new();
         let mut unresolved_names: Vec<String> = Vec::new();
-
-        for module in image.imports() {
-            let dll = normalize_dll(&module.name);
-            for function in &module.functions {
-                let label = match (&function.name, function.ordinal) {
-                    (Some(name), _) => name.clone(),
-                    (None, Some(ordinal)) => format!("#{ordinal}"),
-                    (None, None) => "?".to_string(),
-                };
-                // Only imports by name can be looked up so far.
-                let binding = function
-                    .name
-                    .as_deref()
-                    .and_then(|name| registry.lookup(&dll, name));
-
-                let entry = match binding {
-                    Some(binding) => resolved_entry(
-                        binding.behavior,
-                        binding.arity,
-                        binding.adapter.clone(),
-                        format!("{dll}!{label}"),
-                        image_base,
-                        image_size,
-                        recorder,
-                        shared.clone(),
-                    ),
-                    None => {
-                        unresolved_names.push(format!("{dll}!{label}"));
-                        unresolved_entry(
-                            dll.clone(),
-                            label,
-                            image_base,
-                            image_size,
+        let mut unresolved_symbols: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut linked = 0usize;
+        for slot in &slots {
+            match &slot.target {
+                Target::Guest(_) => linked += 1,
+                Target::Host { dll, function } => {
+                    let key = (dll.clone(), function.clone());
+                    if symbol_index.contains_key(&key) {
+                        continue;
+                    }
+                    let binding = if function.starts_with('#') {
+                        None // only imports by name can be looked up so far
+                    } else {
+                        registry.lookup(dll, function)
+                    };
+                    let entry = match binding {
+                        Some(binding) => resolved_entry(
+                            binding.behavior,
+                            binding.evidence,
+                            binding.arity,
+                            binding.adapter.clone(),
+                            format!("{dll}!{function}"),
                             recorder,
                             shared.clone(),
-                        )
-                    }
-                };
-                entries.push(Box::new(entry));
-                slots.push(function.iat_rva);
+                        ),
+                        None => {
+                            unresolved_names.push(format!("{dll}!{function}"));
+                            unresolved_symbols.insert(key.clone());
+                            unresolved_entry(
+                                dll.clone(),
+                                function.clone(),
+                                recorder,
+                                shared.clone(),
+                            )
+                        }
+                    };
+                    symbol_index.insert(key, entries.len());
+                    entries.push(Box::new(entry));
+                }
             }
         }
 
         // One executable region for every stub.
-        let len = (total * STUB_SIZE).next_multiple_of(0x1000);
-        let stubs = MappedRegion::reserve(host, len, None)?;
-        stubs.protect(0, len, Protection::READ_WRITE)?;
-        for (i, entry) in entries.iter().enumerate() {
-            stubs.write_at(i * STUB_SIZE, &entry.stub())?;
-        }
-        stubs.protect(0, len, Protection::READ_EXECUTE)?;
+        let stubs = if entries.is_empty() {
+            None
+        } else {
+            let len = (entries.len() * STUB_SIZE).next_multiple_of(0x1000);
+            let region = MappedRegion::reserve(host, len, None)?;
+            region.protect(0, len, Protection::READ_WRITE)?;
+            for (i, entry) in entries.iter().enumerate() {
+                region.write_at(i * STUB_SIZE, &entry.stub())?;
+            }
+            region.protect(0, len, Protection::READ_EXECUTE)?;
+            Some(region)
+        };
 
-        for (i, iat_rva) in slots.iter().enumerate() {
-            let stub_address = (stubs.base() + i * STUB_SIZE) as u64;
-            image.write_u64(*iat_rva, stub_address)?;
+        // Pass 3: patch the IATs.
+        for slot in &slots {
+            let address = match &slot.target {
+                Target::Guest(address) => *address as u64,
+                Target::Host { dll, function } => {
+                    let i = symbol_index[&(dll.clone(), function.clone())];
+                    (stubs.as_ref().expect("stubs exist").base() + i * STUB_SIZE) as u64
+                }
+            };
+            views[slot.view].image.write_u64(slot.iat_rva, address)?;
         }
 
-        if let Some(recorder) = recorder {
+        // An image with no imports has nothing to report binding.
+        if let (Some(recorder), false) = (recorder, slots.is_empty()) {
+            let total = slots.len();
+            // Per slot, not per distinct symbol: two modules importing the
+            // same missing function are two unresolved imports.
+            let unresolved_slots = slots
+                .iter()
+                .filter(|slot| match &slot.target {
+                    Target::Host { dll, function } => {
+                        unresolved_symbols.contains(&(dll.clone(), function.clone()))
+                    }
+                    Target::Guest(_) => false,
+                })
+                .count();
             let id = recorder.next_event_id();
             recorder.record(
                 EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, "IMPORT.BIND")
                     .arguments(serde_json::json!({
-                        "modules": image.imports().len(),
+                        "modules": views.iter().map(|v| v.image.imports().len()).sum::<usize>(),
                         "imports": total,
-                        "resolved": total - unresolved_names.len(),
+                        "linked": linked,
+                        "resolved": total - linked - unresolved_slots,
                         "unresolved": unresolved_names,
                     }))
                     .host_operation("mmap+mprotect")
@@ -160,7 +276,7 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
         }
 
         Ok(Self {
-            _stubs: Some(stubs),
+            _stubs: stubs,
             _entries: entries,
             shared,
         })
@@ -178,23 +294,61 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
     }
 }
 
-fn caller_fields(call: &ImportCall, image_base: usize, image_size: usize) -> serde_json::Value {
-    let ra = call.return_address() as usize;
-    let mut fields = serde_json::json!({ "caller": format!("{ra:#x}") });
-    if (image_base..image_base + image_size).contains(&ra) {
-        fields["caller_rva"] = format!("{:#x}", ra - image_base).into();
+/// Resolves `dll`'s `key` for `importer`: into an application module's
+/// export (following forwarders), or to a system symbol.
+fn resolve<H: HostMemory>(
+    views: &[View<'_, '_, H>],
+    app_index: &HashMap<String, usize>,
+    dll: &str,
+    key: ExportKey<'_>,
+    label: &str,
+    importer: &str,
+    depth: usize,
+) -> Result<Target, RuntimeError> {
+    let not_found = || RuntimeError::ImportNotFound {
+        importer: importer.to_string(),
+        dll: dll.to_string(),
+        function: label.to_string(),
+    };
+    let Some(&module) = app_index.get(dll) else {
+        return Ok(Target::Host {
+            dll: dll.to_string(),
+            function: label.to_string(),
+        });
+    };
+    match views[module].image.export(key).ok_or_else(not_found)? {
+        ExportTarget::Address(address) => Ok(Target::Guest(address)),
+        ExportTarget::Forwarder(forwarder) => {
+            if depth >= MAX_FORWARDER_DEPTH {
+                return Err(not_found());
+            }
+            // "OtherDll.Function" or "OtherDll.#ordinal".
+            let (other_dll, other) = forwarder.split_once('.').ok_or_else(not_found)?;
+            let other_dll = normalize_dll(other_dll);
+            let ordinal = other.strip_prefix('#').and_then(|n| n.parse::<u32>().ok());
+            let key = match ordinal {
+                Some(ordinal) => ExportKey::Ordinal(ordinal),
+                None => ExportKey::Name(other),
+            };
+            resolve(
+                views,
+                app_index,
+                &other_dll,
+                key,
+                other,
+                importer,
+                depth + 1,
+            )
+        }
     }
-    fields
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resolved_entry<'a>(
     behavior: &'static str,
+    evidence: Evidence,
     arity: usize,
     adapter: Arc<dyn Fn(&mut ImportCall) + Send + Sync + 'a>,
     symbol: String,
-    image_base: usize,
-    image_size: usize,
     recorder: Option<&'a FlightRecorder>,
     shared: Arc<Shared>,
 ) -> ImportEntry<'a> {
@@ -207,8 +361,9 @@ fn resolved_entry<'a>(
         // a floating-point argument appears here as whatever its integer
         // register happened to contain.
         let arguments: Vec<String> = (0..arity).map(|i| format!("{:#x}", call.u64(i))).collect();
-        let mut args = caller_fields(call, image_base, image_size);
+        let mut args = shared.caller_fields(call.return_address());
         args["symbol"] = symbol.clone().into();
+        args["evidence"] = evidence.as_str().into();
         args["arguments"] = arguments.into();
         let id = recorder.next_event_id();
         let mut event = EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, behavior)
@@ -228,15 +383,13 @@ fn resolved_entry<'a>(
 fn unresolved_entry<'a>(
     dll: String,
     function: String,
-    image_base: usize,
-    image_size: usize,
     recorder: Option<&'a FlightRecorder>,
     shared: Arc<Shared>,
 ) -> ImportEntry<'a> {
     // Arity is unknown, so no argument is read.
     ImportEntry::new(0, move |call| {
         if let Some(recorder) = recorder {
-            let mut args = caller_fields(call, image_base, image_size);
+            let mut args = shared.caller_fields(call.return_address());
             args["symbol"] = format!("{dll}!{function}").into();
             let id = recorder.next_event_id();
             let mut event = EventBuilder::new(

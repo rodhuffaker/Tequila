@@ -1,0 +1,6 @@
+LIBRARY libbase.dll
+EXPORTS
+  base_value @1
+  base_add @2
+  base_attach_count @3
+  base_tick @4
