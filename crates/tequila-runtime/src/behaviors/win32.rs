@@ -8,6 +8,8 @@ use tequila_memory::{HeapError, SpaceError};
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_NOT_OWNER: u32 = 288;
+pub const ERROR_TOO_MANY_POSTS: u32 = 298;
 pub const ERROR_PATH_NOT_FOUND: u32 = 3;
 pub const ERROR_INVALID_FUNCTION: u32 = 1;
 pub const ERROR_BAD_NETPATH: u32 = 53;

@@ -34,6 +34,7 @@
 //! Nothing here knows Windows error codes or argument layouts; the adapters
 //! that expose these operations decide those.
 
+mod dispatcher;
 mod event;
 mod file;
 mod handles;
@@ -42,6 +43,9 @@ mod manager;
 mod object;
 mod process;
 
+pub use dispatcher::{
+    Dispatcher, KernelMutex, NotOwner, Poll, Semaphore, TooManyPosts, WaitOutcome, Waitable,
+};
 pub use event::Event;
 pub use file::{File, SeekError, SeekMethod};
 pub use handles::{
@@ -51,4 +55,4 @@ pub use handles::{
 pub use log::{KernelEvent, KernelLog};
 pub use manager::{NameError, ObjectManager, ObjectRef};
 pub use object::{KernelObject, ObjectId, ObjectType};
-pub use process::{Process, Thread};
+pub use process::{Process, Thread, STILL_ACTIVE};

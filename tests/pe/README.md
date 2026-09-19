@@ -17,6 +17,11 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_memory` | virtual memory, heaps and last-error through kernel32; exits with a bitmask of self-checks that failed (0 = all passed) |
 | `entry_handles` | the handle model through kernel32: events, `DuplicateHandle`, pseudo-handles, per-handle access and attributes, named-object lifetime; exits with a bitmask of failed self-checks |
 | `entry_files` | files, devices, directories and stdio through kernel32 against a directory mapped as `C:` (which the harness prepares): name case, dispositions and error codes, shared position, append, current directory, extended paths, escape attempts, a 2.5 MB round trip; exits with 0, or 1 + the first failed check, and prints each failure to stderr |
+| `entry_threads` | threads, waits, mutexes, semaphores, events, TLS and per-thread state through kernel32, with races built to expose a non-exclusive mutex or a wait-for-all that consumes early; exits with 0, or 1 + the first failed check |
+| `entry_thread_exit` | `ExitProcess` from a secondary thread while the main thread is blocked forever |
+| `entry_thread_sleeper` | the main thread returns while another sleeps for ten minutes: the process ends at once |
+| `entry_thread_spinner` | a thread that never calls into Tequila outlives the main thread: it is reported as abandoned |
+| `entry_unimplemented` | calls `user32!MessageBoxA`: a stable stand-in for "an import nothing implements" as more behaviors arrive |
 | `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 
 None of them use the C runtime: the entry point is `entry`, not

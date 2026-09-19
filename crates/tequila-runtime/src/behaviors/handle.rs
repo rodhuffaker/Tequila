@@ -4,9 +4,10 @@ use tequila_abi::ImportCall;
 use tequila_host::Host;
 use tequila_objects::{HandleError, Pseudo};
 
-use super::state::{ProcessState, PROCESS_ID, THREAD_ID};
+use super::state::ProcessState;
 use super::win32::*;
 use crate::evidence::Evidence;
+use crate::guest_thread::{self, PROCESS_ID};
 use crate::registry::Registry;
 
 pub const HANDLE_CLOSE: &str = "HANDLE.CLOSE";
@@ -160,7 +161,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         "GetCurrentThreadId",
         0,
         |call| {
-            call.set_return_u64(u64::from(THREAD_ID));
+            call.set_return_u64(u64::from(guest_thread::current_id()));
         },
     );
 }
@@ -203,7 +204,7 @@ fn duplicate_handle<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall)
         // thread itself; there is no source entry to close.
         let (object, granted) = match pseudo {
             Pseudo::CurrentProcess => (state.process_ref(), 0x1F_FFFF),
-            Pseudo::CurrentThread => (state.thread_ref(), 0x1F_FFFF),
+            Pseudo::CurrentThread => (state.current_thread_ref(), 0x1F_FFFF),
         };
         let attributes = tequila_objects::HandleAttributes {
             inherit,

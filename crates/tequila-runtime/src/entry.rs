@@ -11,6 +11,7 @@ use crate::imports::{BoundImports, View};
 use crate::modules::{Loaded, ModuleProvider, ModuleSet, NoModules};
 use crate::registry::Registry;
 use crate::stack::GuestStack;
+use std::mem::ManuallyDrop;
 
 const MODULE: &str = "tequila-runtime";
 
@@ -28,6 +29,13 @@ pub struct EntryOutcome {
     /// (`ExitProcess` and its kin) rather than by returning from its entry
     /// point. The exit code means the same either way.
     pub exited: bool,
+    /// How many guest threads were still running when the process ended and
+    /// could not be stopped: threads that never call into Tequila, which
+    /// nothing can interrupt. Their stacks and every image, DLL and stub
+    /// they might use are *leaked* rather than unmapped underneath them, so
+    /// the caller should end the host process (as `tequila run` does) rather
+    /// than carry on.
+    pub abandoned_threads: usize,
     /// Where the guest stack lived while the guest ran. It is
     /// released by the time this is returned; the addresses are for
     /// diagnostics.
@@ -90,6 +98,7 @@ pub fn run_image<'a, H: HostMemory>(
     recorder: Option<&'a FlightRecorder>,
 ) -> Result<EntryOutcome, RuntimeError> {
     check_runnable(image)?;
+    registry.begin_run(recorder);
     let set = ModuleSet::load(image, host, modules, recorder)?;
 
     let mut views = vec![View { name: "exe", image }];
@@ -103,8 +112,48 @@ pub fn run_image<'a, H: HostMemory>(
         .map(|(name, &i)| (name.clone(), i + 1))
         .collect();
     let imports = BoundImports::bind(&views, &app_index, host, registry, recorder)?;
-
+    drop(views);
     let stack = GuestStack::create(host, image.traits().stack_reserve)?;
+
+    // What guest threads might still be running when this returns is
+    // decided below; until then nothing here may be dropped early, and if
+    // any thread cannot be stopped none of it is dropped at all.
+    let set = ManuallyDrop::new(set);
+    let imports = ManuallyDrop::new(imports);
+    let stack = ManuallyDrop::new(stack);
+
+    let outcome = run_process(image, &set, &imports, &stack, registry, recorder);
+
+    // The process is over on every path, including errors: stop its
+    // threads (a no-op if the run already did).
+    let abandoned = registry.end_process(outcome.as_ref().map_or(0, |o| o.exit_code));
+    if abandoned == 0 {
+        let (mut set, mut imports, mut stack) = (set, imports, stack);
+        // Safety: no guest thread is running, so nothing uses these, and
+        // each is dropped once.
+        unsafe {
+            ManuallyDrop::drop(&mut stack);
+            ManuallyDrop::drop(&mut imports);
+            ManuallyDrop::drop(&mut set);
+        }
+    }
+    outcome.map(|mut o| {
+        o.abandoned_threads = abandoned;
+        o
+    })
+}
+
+/// Everything between "the modules are mapped and bound" and "the process is
+/// over": attach the DLLs, run the entry point, end the process's threads,
+/// detach.
+fn run_process<'a, H: HostMemory>(
+    image: &MappedImage<'_, H>,
+    set: &ModuleSet<'_, H>,
+    imports: &BoundImports<'_, H>,
+    stack: &GuestStack<'_, H>,
+    registry: &'a Registry<'a>,
+    recorder: Option<&'a FlightRecorder>,
+) -> Result<EntryOutcome, RuntimeError> {
     let stack_event = record(
         recorder,
         "STACK.CREATE",
@@ -132,12 +181,12 @@ pub fn run_image<'a, H: HostMemory>(
         // passes a pointer to context; nothing here has one to give, so
         // it is a non-null placeholder that must not be dereferenced.
         let returned = call_dll_main(
-            &stack,
+            stack,
             module,
             DLL_PROCESS_ATTACH,
             STATIC_LOAD_RESERVED,
             recorder,
-            &imports,
+            imports,
         )?;
         if returned.exited() {
             ended = Some(returned.as_u32());
@@ -152,13 +201,21 @@ pub fn run_image<'a, H: HostMemory>(
 
     let mut result = ended.map(|code| (code, true));
     if result.is_none() && failed.is_none() {
-        result = Some(call_entry(image, &stack, stack_event, recorder, &imports)?);
+        result = Some(call_entry(image, stack, stack_event, recorder, imports)?);
     }
+
+    // The main thread is done, so the process is ending: every other thread
+    // is woken and joined (or abandoned) before the DLLs are told, as
+    // Windows terminates the other threads first.
+    let abandoned = registry.end_process(result.map_or(0, |(code, _)| code));
+    // A code passed to ExitProcess by another thread wins over the main
+    // thread's own return value.
+    let result = result.map(|(code, exited)| (registry_exit_code(registry, code), exited));
 
     // DLL_PROCESS_DETACH, dependents first. `lpvReserved` is non-null when
     // the process is terminating, as it is here.
     for module in attached.iter().rev() {
-        call_dll_main(&stack, module, DLL_PROCESS_DETACH, 1, recorder, &imports)?;
+        call_dll_main(stack, module, DLL_PROCESS_DETACH, 1, recorder, imports)?;
     }
 
     if let Some(dll) = failed {
@@ -177,9 +234,19 @@ pub fn run_image<'a, H: HostMemory>(
     Ok(EntryOutcome {
         exit_code,
         exited,
+        abandoned_threads: abandoned,
         stack_limit: stack.limit(),
         stack_top: stack.top(),
     })
+}
+
+/// The process's exit code if something already began it exiting with one
+/// (`ExitProcess` from any thread), else `fallback`.
+fn registry_exit_code(registry: &Registry<'_>, fallback: u32) -> u32 {
+    registry
+        .process_hooks()
+        .and_then(|h| (h.exiting)())
+        .unwrap_or(fallback)
 }
 
 /// Calls the main image's entry point; returns `(exit code, exited)`.

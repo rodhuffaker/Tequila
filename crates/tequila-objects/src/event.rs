@@ -1,23 +1,25 @@
 use std::any::Any;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use crate::dispatcher::{Dispatcher, Poll, Waitable};
 use crate::object::{KernelObject, ObjectType};
 
 /// An event: a flag that is signaled or not. A manual-reset event stays
-/// signaled until reset; an auto-reset one is consumed by the wait it
-/// releases (waiting arrives with threads).
+/// signaled until reset; an auto-reset one is consumed by the single wait it
+/// releases.
 pub struct Event {
     manual_reset: bool,
-    signaled: Mutex<bool>,
-    changed: Condvar,
+    signaled: AtomicBool,
+    dispatcher: Arc<Dispatcher>,
 }
 
 impl Event {
-    pub fn new(manual_reset: bool, initially_signaled: bool) -> Self {
+    pub fn new(dispatcher: Arc<Dispatcher>, manual_reset: bool, initially_signaled: bool) -> Self {
         Self {
             manual_reset,
-            signaled: Mutex::new(initially_signaled),
-            changed: Condvar::new(),
+            signaled: AtomicBool::new(initially_signaled),
+            dispatcher,
         }
     }
 
@@ -26,16 +28,33 @@ impl Event {
     }
 
     pub fn is_signaled(&self) -> bool {
-        *self.signaled.lock().expect("event mutex")
+        self.signaled.load(Ordering::SeqCst)
     }
 
     pub fn set(&self) {
-        *self.signaled.lock().expect("event mutex") = true;
-        self.changed.notify_all();
+        self.dispatcher
+            .locked(|| self.signaled.store(true, Ordering::SeqCst));
     }
 
     pub fn reset(&self) {
-        *self.signaled.lock().expect("event mutex") = false;
+        self.dispatcher
+            .locked(|| self.signaled.store(false, Ordering::SeqCst));
+    }
+}
+
+impl Waitable for Event {
+    fn poll(&self, _waiter: u32) -> Poll {
+        if self.signaled.load(Ordering::SeqCst) {
+            Poll::Signaled
+        } else {
+            Poll::NotSignaled
+        }
+    }
+
+    fn acquire(&self, _waiter: u32) {
+        if !self.manual_reset {
+            self.signaled.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -46,5 +65,9 @@ impl KernelObject for Event {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn as_waitable(&self) -> Option<&dyn Waitable> {
+        Some(self)
     }
 }

@@ -29,7 +29,8 @@ impl World {
     }
 
     fn event(&self) -> ObjectRef {
-        self.manager.create(Arc::new(Event::new(true, false)))
+        self.manager
+            .create(Arc::new(Event::new(self.manager.dispatcher(), true, false)))
     }
 }
 
@@ -380,7 +381,8 @@ fn the_windows_encoding_is_nonzero_multiples_of_four_and_recycles_values() {
 fn names_are_case_sensitive_do_not_count_as_references_and_die_with_the_object() {
     let w = world();
     let table = w.table();
-    let make = || Arc::new(Event::new(true, false)) as Arc<dyn KernelObject>;
+    let dispatcher = w.manager.dispatcher();
+    let make = || Arc::new(Event::new(dispatcher.clone(), true, false)) as Arc<dyn KernelObject>;
 
     let (first, existed) = w
         .manager
@@ -435,17 +437,20 @@ fn a_name_belongs_to_one_type() {
     let w = world();
     let (_held, _) = w
         .manager
-        .create_named("Shared", ObjectType::Process, || Arc::new(Process::new(7)))
+        .create_named("Shared", ObjectType::Process, {
+            let d = w.manager.dispatcher();
+            move || Arc::new(Process::new(7, d.clone()))
+        })
         .unwrap();
     assert!(matches!(
         w.manager.open_named("Shared", ObjectType::Event),
         Err(NameError::TypeMismatch)
     ));
     assert!(matches!(
-        w.manager
-            .create_named("Shared", ObjectType::Event, || Arc::new(Event::new(
-                true, false
-            ))),
+        w.manager.create_named("Shared", ObjectType::Event, {
+            let d = w.manager.dispatcher();
+            move || Arc::new(Event::new(d.clone(), true, false))
+        }),
         Err(NameError::TypeMismatch)
     ));
     assert!(w
@@ -531,7 +536,8 @@ fn concurrent_use_of_one_table_and_manager_stays_consistent() {
             let (table, manager) = (table.clone(), manager.clone());
             std::thread::spawn(move || {
                 for i in 0..400 {
-                    let obj = manager.create(Arc::new(Event::new(true, false)));
+                    let obj =
+                        manager.create(Arc::new(Event::new(manager.dispatcher(), true, false)));
                     let h = table.insert(obj, ALL, PLAIN);
                     let d = table.duplicate(h, &table, None, false, i % 2 == 0).unwrap();
                     assert!(table.get(d).is_ok());

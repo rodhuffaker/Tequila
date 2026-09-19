@@ -45,8 +45,21 @@ mod tests {
         recorder.record(sample_event(&recorder, "FILE.READ"));
         recorder.record(sample_event(&recorder, "FILE.WRITE"));
 
-        assert!(recorder.explain(first_id).is_none(), "oldest event should have been evicted");
+        assert!(
+            recorder.explain(first_id).is_none(),
+            "oldest event should have been evicted"
+        );
         assert_eq!(recorder.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn clones_share_one_recorder() {
+        let recorder = FlightRecorder::new(16);
+        let clone = recorder.clone();
+        clone.record(sample_event(&recorder, "FILE.OPEN"));
+        assert_eq!(recorder.snapshot().len(), 1);
+        let (a, b) = (recorder.next_event_id(), clone.next_event_id());
+        assert_ne!(a, b, "ids come from one counter");
     }
 
     #[test]
@@ -64,7 +77,9 @@ mod tests {
         recorder.record(sample_event(&recorder, "FILE.CLOSE"));
 
         let mut buffer = Vec::new();
-        recorder.freeze_to_writer(&mut buffer).expect("freeze should succeed");
+        recorder
+            .freeze_to_writer(&mut buffer)
+            .expect("freeze should succeed");
 
         let text = String::from_utf8(buffer).expect("output should be valid utf-8");
         let lines: Vec<&str> = text.lines().collect();

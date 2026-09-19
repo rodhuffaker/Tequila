@@ -52,7 +52,13 @@ pub struct EventBuilder {
 }
 
 impl EventBuilder {
-    pub fn new(event_id: EventId, process: u32, thread: u64, module: impl Into<String>, behavior: impl Into<String>) -> Self {
+    pub fn new(
+        event_id: EventId,
+        process: u32,
+        thread: u64,
+        module: impl Into<String>,
+        behavior: impl Into<String>,
+    ) -> Self {
         Self {
             event: Event {
                 event_id,

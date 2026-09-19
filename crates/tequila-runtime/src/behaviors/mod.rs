@@ -19,6 +19,8 @@ mod heap;
 mod memory;
 mod process;
 mod state;
+mod sync;
+mod thread;
 mod win32;
 
 use std::sync::Arc;
@@ -26,7 +28,7 @@ use std::sync::Arc;
 use tequila_fs::Namespace;
 use tequila_host::Host;
 
-use crate::registry::Registry;
+use crate::registry::{ProcessHooks, Registry};
 
 pub use error::{ERROR_GET, ERROR_SET};
 pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
@@ -44,6 +46,14 @@ pub use heap::{
 };
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
 pub use process::{ExitCode, PROCESS_EXIT};
+pub use sync::{
+    MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
+    SYNC_WAIT, SYNC_WAIT_MULTIPLE,
+};
+pub use thread::{
+    THREAD_CREATE, THREAD_EXIT, THREAD_EXIT_CODE, THREAD_RESUME, THREAD_SLEEP, THREAD_YIELD,
+    TIME_TICKS, TLS_ALLOC, TLS_FREE, TLS_GET, TLS_SET,
+};
 
 /// A registry holding every behavior Tequila implements so far, over a
 /// fresh process's state: its own address space, heaps, last-error value,
@@ -63,16 +73,26 @@ pub fn builtin_registry_with<'h, H: Host + Sync + 'h>(
 ) -> Registry<'h> {
     let state = Arc::new(state::ProcessState::new(host, namespace));
     let mut registry = Registry::new();
-    process::register(&mut registry);
+    process::register(&mut registry, &state);
     error::register(&mut registry, &state);
     memory::register(&mut registry, &state);
     heap::register(&mut registry, &state);
     handle::register(&mut registry, &state);
     event::register(&mut registry, &state);
     file::register(&mut registry, &state);
+    thread::register(&mut registry, &state);
+    sync::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();
     registry.set_telemetry_source(move || s.drain_telemetry());
+    // How the runner tells this process's behaviors that a run is starting,
+    // and when and how it ends.
+    let (begin, end, exiting) = (state.clone(), state.clone(), state.clone());
+    registry.set_process_hooks(ProcessHooks {
+        begin: Box::new(move |recorder| begin.begin_run(recorder)),
+        end: Box::new(move |code, grace| end.end_process(code, grace)),
+        exiting: Box::new(move || exiting.exiting()),
+    });
     registry
 }

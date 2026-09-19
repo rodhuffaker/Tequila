@@ -64,7 +64,8 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
 /// drives exist. With none given, `C:` is the executable's own directory,
 /// as an installed application would see it. With `--trace` the flight
 /// recorder is written to stderr as newline-delimited JSON afterwards.
-/// Returns a process exit code.
+/// Exits the process itself with the guest's exit code, or a code of its
+/// own when the guest could not be run.
 pub fn run(args: &[String]) -> i32 {
     let options = match parse_args(args) {
         Ok(o) => o,
@@ -99,23 +100,23 @@ pub fn run(args: &[String]) -> i32 {
 
     let host = LinuxHost::new();
     let recorder = FlightRecorder::new(1024);
-    let code = execute(
+    execute(
         path,
         &data,
         &host,
         &DirectoryModules::new(dir),
         namespace,
         &recorder,
-    );
-
-    if options.trace {
-        if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
-            eprintln!("tequila: cannot write trace: {e}");
-        }
-    }
-    code
+        options.trace,
+    )
 }
 
+/// Runs the executable and ends the host process with its exit code.
+///
+/// It exits from inside, while the mapped image is still alive, without
+/// running destructors: a guest thread that could not be stopped may still
+/// be executing in the images and stacks those destructors would unmap, and
+/// the operating system reclaims everything anyway.
 fn execute(
     path: &str,
     data: &[u8],
@@ -123,21 +124,31 @@ fn execute(
     modules: &DirectoryModules,
     namespace: Namespace,
     recorder: &FlightRecorder,
-) -> i32 {
+    trace: bool,
+) -> ! {
+    let finish = |code: i32| -> ! {
+        if trace {
+            if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
+                eprintln!("tequila: cannot write trace: {e}");
+            }
+        }
+        std::process::exit(code)
+    };
+
     let image = match map_image(data, host, Some(recorder)) {
         Ok(image) => image,
         Err(e) => {
             eprintln!("tequila: '{path}' failed to map: {e}");
-            return EXIT_CANNOT_EXECUTE;
+            finish(EXIT_CANNOT_EXECUTE)
         }
     };
     // An image runs until it calls an import Tequila does not implement.
     let registry = builtin_registry_with(host, namespace);
     match run_image(&image, host, modules, &registry, Some(recorder)) {
-        Ok(outcome) => (outcome.exit_code & 0xff) as i32,
+        Ok(outcome) => finish((outcome.exit_code & 0xff) as i32),
         Err(e) => {
             eprintln!("tequila: cannot run '{path}': {e}");
-            EXIT_CANNOT_EXECUTE
+            finish(EXIT_CANNOT_EXECUTE)
         }
     }
 }

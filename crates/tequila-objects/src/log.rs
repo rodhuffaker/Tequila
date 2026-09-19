@@ -58,10 +58,13 @@ pub enum KernelEvent {
 }
 
 /// A bounded buffer of [`KernelEvent`]s, shared by the object manager and
-/// the handle tables. The runtime drains it after each guest call.
+/// the handle tables. The runtime drains it after each guest call. Each
+/// event is remembered with the host thread that caused it, and a drain
+/// returns only the calling thread's, so with several guest threads an
+/// event is never attributed to another thread's call.
 #[derive(Clone, Default)]
 pub struct KernelLog {
-    events: Arc<Mutex<Vec<KernelEvent>>>,
+    events: Arc<Mutex<Vec<(std::thread::ThreadId, KernelEvent)>>>,
 }
 
 /// Events beyond this many undrained are dropped, oldest first, so a
@@ -78,11 +81,15 @@ impl KernelLog {
         if events.len() >= MAX_UNDRAINED {
             events.remove(0);
         }
-        events.push(event);
+        events.push((std::thread::current().id(), event));
     }
 
-    /// Takes every event recorded since the last drain, in order.
+    /// Takes the calling thread's events since its last drain, in order.
     pub fn drain(&self) -> Vec<KernelEvent> {
-        std::mem::take(&mut *self.events.lock().expect("kernel log mutex"))
+        let me = std::thread::current().id();
+        let mut events = self.events.lock().expect("kernel log mutex");
+        let (mine, others): (Vec<_>, Vec<_>) = events.drain(..).partition(|(t, _)| *t == me);
+        *events = others;
+        mine.into_iter().map(|(_, e)| e).collect()
     }
 }

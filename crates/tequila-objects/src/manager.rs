@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::dispatcher::Dispatcher;
 use crate::log::{KernelEvent, KernelLog};
 use crate::object::{KernelObject, ObjectId, ObjectType};
 
@@ -34,6 +35,7 @@ struct Inner {
 pub struct ObjectManager {
     inner: Mutex<Inner>,
     log: KernelLog,
+    dispatcher: Arc<Dispatcher>,
 }
 
 impl ObjectManager {
@@ -44,7 +46,13 @@ impl ObjectManager {
                 ..Inner::default()
             }),
             log,
+            dispatcher: Dispatcher::new(),
         })
+    }
+
+    /// The dispatcher every waitable object of this manager uses.
+    pub fn dispatcher(&self) -> Arc<Dispatcher> {
+        self.dispatcher.clone()
     }
 
     /// Registers an unnamed object; the returned reference is the first.

@@ -41,7 +41,13 @@ covers loader and runtime decisions that are not import behaviors.
 | `FILE.DELETE` / `FILE.ATTRIBUTES.GET` | `DeleteFile{A,W}`, `GetFileAttributes{A,W}` | DOCUMENTED (existence) / INFERRED (details) | Attributes are only `DIRECTORY` (`0x10`) for directories and `ARCHIVE` (`0x20`) for files: no timestamps, read-only, hidden or system bits. A file that is open can be deleted (Windows refuses without `FILE_SHARE_DELETE`). Deleting a directory is `5`. |
 | `DIRECTORY.CREATE` / `.REMOVE` / `.CURRENT.GET` / `.CURRENT.SET` | `CreateDirectory`, `RemoveDirectory`, `Get/SetCurrentDirectory` | DOCUMENTED | An existing name is `183`; a non-empty directory is `145`; `GetCurrentDirectory` with a small buffer returns the size needed including the terminator and writes nothing. The current directory is kept as typed, not canonicalized to the host's case (INFERRED). |
 | `STDIO.GET` / `STDIO.SET` | `GetStdHandle`, `SetStdHandle` | DOCUMENTED | `-10`/`-11`/`-12`; an unknown id is `ERROR_INVALID_HANDLE`. The standard streams are handles 4, 8 and 12 (INFERRED); a console program on Windows has small values of its own. Console-only APIs (`WriteConsole`, `ReadConsole`, console modes) are not implemented, so a program that uses them rather than `WriteFile` stops at the missing import. |
-| `ERROR.GET` / `ERROR.SET` | `GetLastError`, `SetLastError` | DOCUMENTED | One value for the whole process until threads exist (TQ17). |
+| `ERROR.GET` / `ERROR.SET` | `GetLastError`, `SetLastError` | DOCUMENTED | One value per thread; a new thread starts at zero. |
+| `THREAD.CREATE` / `THREAD.EXIT` / `THREAD.RESUME` / `THREAD.EXIT_CODE` | `CreateThread`, `ExitThread`, `ResumeThread`, `GetExitCodeThread` | DOCUMENTED | A guest thread is a host thread on its own guest stack; `CREATE_SUSPENDED` and the previous suspend count; the exit code is `STILL_ACTIVE` (259) until it ends; a thread handle is signaled when the thread ends. INFERRED: a stack size of 0 is 1 MiB (Windows uses the image's recorded size); thread ids are small fixed multiples of four. **Not implemented** (an import of these stops the guest with a diagnostic): `SuspendThread`, `TerminateThread`, `SetThreadPriority`, thread contexts, `_beginthreadex`-only APIs, and fibers. |
+| `SYNC.WAIT` / `SYNC.WAIT_MULTIPLE` | `WaitForSingleObject{,Ex}`, `WaitForMultipleObjects{,Ex}` | DOCUMENTED | Wait-any takes the first signaled in list order and only that one; wait-all needs every object signaled at once and consumes none until then; `WAIT_TIMEOUT`, `WAIT_ABANDONED_0 + n`, `WAIT_FAILED`; a handle needs `SYNCHRONIZE`; up to 64 handles; wait-all with a duplicate fails with `87`. INFERRED: alertable waits are ordinary waits (no APCs exist); waiting on a file handle is invalid (Windows signals it). |
+| `MUTEX.*` | `CreateMutex{A,W}`, `OpenMutex{A,W}`, `ReleaseMutex` | DOCUMENTED | Owned by a thread, recursive, released only by its owner (`ERROR_NOT_OWNER`, `288`); a mutex whose owner ends without releasing is *abandoned* and the next wait acquires it and reports `WAIT_ABANDONED_0`, once. Named objects share one namespace across types (a name of another type is `6`). |
+| `SEMAPHORE.*` | `CreateSemaphore{A,W}`, `OpenSemaphore{A,W}`, `ReleaseSemaphore` | DOCUMENTED | Initial count within `0..=maximum`, maximum positive; releasing past the maximum fails with `ERROR_TOO_MANY_POSTS` (`298`) and changes nothing; the previous count is returned. |
+| `THREAD.SLEEP` / `THREAD.YIELD` / `TIME.TICKS` | `Sleep`, `SleepEx`, `SwitchToThread`, `GetTickCount{,64}` | DOCUMENTED (semantics) / INFERRED (values) | `Sleep(0)` yields; `INFINITE` sleeps until the process ends. Tick counts start at 65,536 ms plus the process's age, so they are never near zero and are monotonic; Windows counts from boot. |
+| `TLS.*` | `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue` | DOCUMENTED | 1088 slots; a new thread sees zero; a successful `TlsGetValue` sets last-error to zero; a freed slot is invalid (`87`) and loses every thread's value. The PE TLS directory (`__declspec(thread)`, the C runtime's TLS) is **not** implemented: an image with one is refused. |
 
 ## Loader and runtime decisions
 
@@ -74,9 +80,32 @@ covers loader and runtime decisions that are not import behaviors.
 | `X:name` on a drive other than the current one is relative to that drive's root | INFERRED | Windows keeps a current directory per drive; only one exists here. |
 | A component of more than 255 UTF-16 units is refused; `MAX_PATH` (260) is **not** enforced | INFERRED | Long-path opt-in and manifests are not modeled. |
 | The host may not be reached through a name: `.`, `..`, or any component containing `/` or NUL is refused before any host access | Security requirement | Found by a test: an extended path's literal `..` (or a `/` inside a component) would otherwise walk out of the drive root. |
+| One dispatcher lock and condition variable guard all waitable state; every change wakes every waiter | Project design | Windows keeps a single dispatcher database. It makes wait-for-all, abandonment and shutdown correct by construction; the cost is waking waiters that go back to sleep. Not a compatibility claim. |
+| `ExitProcess` from any thread ends the whole process: waits and sleeps are woken, and each other thread stops at its next call into Tequila | DOCUMENTED (the process ends) / Tequila-specific (how) | Windows terminates the other threads outright. Here a thread that never calls Tequila cannot be reached, and is *abandoned*: see below. |
+| When the main thread returns the process ends, its other threads are woken and joined (1 second by default) *before* DLLs get `DLL_PROCESS_DETACH` | DOCUMENTED (order) | Windows ends the threads first, then detaches DLLs. |
+| `ExitThread` on the main thread ends the process | INFERRED | Windows lets the process continue while other threads run. |
 | Executable exit status is truncated to 8 bits by the host | Host artifact | Windows exit codes are 32-bit; `tequila run` can only report the low byte. |
 
 ## Open: things Tequila does that Windows may not
+
+- **Abandoned threads.** A guest thread that never calls into Tequila (a
+  compute loop) cannot be stopped when the process ends. The runner reports
+  it (`EntryOutcome::abandoned_threads`) and *leaks* the stacks, images,
+  stubs and modules it might be executing rather than unmapping them under
+  it; the caller must then end the host process. `tequila run` does. Code
+  that runs many processes in one host process should treat a non-zero count
+  as fatal to that host process.
+- **No TEB.** There is no thread environment block, so guest code that reads
+  `gs:` (the C runtime, structured exception handling, `__declspec(thread)`)
+  faults. Everything here is CRT-free for that reason.
+- **Not implemented yet:** critical sections, `Interlocked*` imports (the
+  compiler emits these inline), condition variables and slim reader/writer
+  locks, timers, alertable waits and APCs, waiting on files and other
+  handle types, `WaitOnAddress`, thread pools, and `SuspendThread`.
+- **Lifetime of a registry.** A registry is one process. Running an image
+  again with the same registry restarts its dispatcher, but its process and
+  main-thread objects stay signaled from the first run; make a new registry
+  for a new process.
 
 - **Symbolic links.** A host symlink inside a mapped directory can lead
   outside it, and the resolver follows it. Windows has its own links, but

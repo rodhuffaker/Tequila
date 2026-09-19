@@ -52,7 +52,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                     Ok(n) => n,
                     Err(code) => return fail(&s, call, code),
                 };
-                let make = || Arc::new(Event::new(manual, initial)) as Arc<dyn KernelObject>;
+                let dispatcher = s.objects.dispatcher();
+                let make =
+                    || Arc::new(Event::new(dispatcher, manual, initial)) as Arc<dyn KernelObject>;
                 let (object, existed) = match &name {
                     // Documented: an existing event of that name is opened
                     // instead, the other arguments are ignored, and the last
@@ -180,7 +182,7 @@ fn inherit_of<H: Host>(state: &ProcessState<'_, H>, attributes: usize) -> Result
 
 /// An optional object name. NULL and the empty string both mean unnamed
 /// (INFERRED for the empty string).
-fn read_name<H: Host>(
+pub(super) fn read_name<H: Host>(
     state: &ProcessState<'_, H>,
     wide: bool,
     ptr: usize,

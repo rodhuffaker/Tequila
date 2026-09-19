@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use tequila_abi::ImportCall;
+use tequila_observe::FlightRecorder;
 
 use crate::evidence::Evidence;
 
@@ -28,10 +31,25 @@ pub(crate) struct Binding<'a> {
 /// The registry is what turns "the image imports 300 functions" into "the
 /// image imports 12 that Tequila implements": each behavior is added when
 /// an application first needs it.
-#[derive(Default)]
 pub struct Registry<'a> {
     bindings: HashMap<(String, String), Binding<'a>>,
     telemetry: Option<TelemetrySource<'a>>,
+    hooks: Option<Arc<ProcessHooks<'a>>>,
+    join_grace: Duration,
+}
+
+/// How the registry's behaviors take part in a process's life. The runner
+/// calls these; the behaviors (which own the process's state) implement
+/// them.
+pub(crate) struct ProcessHooks<'a> {
+    /// A run is starting: here is its recorder, if any.
+    pub(crate) begin: Box<dyn Fn(Option<FlightRecorder>) + Send + Sync + 'a>,
+    /// The process is ending with this exit code: stop and join its other
+    /// threads, waiting at most this long; returns how many did not stop.
+    pub(crate) end: Box<dyn Fn(u32, Duration) -> usize + Send + Sync + 'a>,
+    /// `Some(code)` once the process has begun to exit (`ExitProcess`, or
+    /// the main thread finishing): guest calls must stop, not run.
+    pub(crate) exiting: Box<dyn Fn() -> Option<u32> + Send + Sync + 'a>,
 }
 
 /// A structured record a behavior's supporting layers produced while it
@@ -57,9 +75,48 @@ pub(crate) fn normalize_dll(name: &str) -> String {
     }
 }
 
+impl Default for Registry<'_> {
+    fn default() -> Self {
+        Self {
+            bindings: HashMap::new(),
+            telemetry: None,
+            hooks: None,
+            join_grace: Duration::from_secs(1),
+        }
+    }
+}
+
 impl<'a> Registry<'a> {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How long ending a process waits for its other threads to stop before
+    /// abandoning them. Threads blocked in a wait or sleep stop at once; one
+    /// computing without calling into Tequila cannot be stopped.
+    pub fn set_thread_join_grace(&mut self, grace: Duration) {
+        self.join_grace = grace;
+    }
+
+    pub(crate) fn set_process_hooks(&mut self, hooks: ProcessHooks<'a>) {
+        self.hooks = Some(Arc::new(hooks));
+    }
+
+    pub(crate) fn begin_run(&self, recorder: Option<&FlightRecorder>) {
+        if let Some(hooks) = &self.hooks {
+            (hooks.begin)(recorder.cloned());
+        }
+    }
+
+    /// Ends the process's threads; returns how many were abandoned.
+    pub(crate) fn end_process(&self, exit_code: u32) -> usize {
+        self.hooks
+            .as_ref()
+            .map_or(0, |h| (h.end)(exit_code, self.join_grace))
+    }
+
+    pub(crate) fn process_hooks(&self) -> Option<Arc<ProcessHooks<'a>>> {
+        self.hooks.clone()
     }
 
     /// Binds `function` (case-sensitive, as in the import table), imported

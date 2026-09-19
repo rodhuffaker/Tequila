@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::event::{Event, EventId};
 
@@ -11,7 +11,15 @@ use crate::event::{Event, EventId};
 /// memory use is bounded regardless of run length. On crash, anomaly, or
 /// explicit diagnostic request, callers freeze the current contents with
 /// [`FlightRecorder::freeze_to_writer`].
+///
+/// Cloning is cheap and yields another handle to the *same* recorder, so a
+/// thread that outlives the call that started it can keep recording.
+#[derive(Clone)]
 pub struct FlightRecorder {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     capacity: usize,
     events: Mutex<VecDeque<Event>>,
     next_id: AtomicU64,
@@ -21,21 +29,27 @@ impl FlightRecorder {
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0, "flight recorder capacity must be positive");
         Self {
-            capacity,
-            events: Mutex::new(VecDeque::with_capacity(capacity)),
-            next_id: AtomicU64::new(0),
+            inner: Arc::new(Inner {
+                capacity,
+                events: Mutex::new(VecDeque::with_capacity(capacity)),
+                next_id: AtomicU64::new(0),
+            }),
         }
     }
 
     /// Allocates the next process-local, monotonically increasing event ID.
     pub fn next_event_id(&self) -> EventId {
-        EventId(self.next_id.fetch_add(1, Ordering::Relaxed))
+        EventId(self.inner.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Records an event, evicting the oldest recorded event if at capacity.
     pub fn record(&self, event: Event) {
-        let mut events = self.events.lock().expect("flight recorder mutex poisoned");
-        if events.len() == self.capacity {
+        let mut events = self
+            .inner
+            .events
+            .lock()
+            .expect("flight recorder mutex poisoned");
+        if events.len() == self.inner.capacity {
             events.pop_front();
         }
         events.push_back(event);
@@ -44,13 +58,21 @@ impl FlightRecorder {
     /// Returns the currently recorded event matching `id`, if it has not
     /// yet been evicted.
     pub fn explain(&self, id: EventId) -> Option<Event> {
-        let events = self.events.lock().expect("flight recorder mutex poisoned");
+        let events = self
+            .inner
+            .events
+            .lock()
+            .expect("flight recorder mutex poisoned");
         events.iter().find(|event| event.event_id == id).cloned()
     }
 
     /// Returns every currently recorded event, oldest first.
     pub fn snapshot(&self) -> Vec<Event> {
-        let events = self.events.lock().expect("flight recorder mutex poisoned");
+        let events = self
+            .inner
+            .events
+            .lock()
+            .expect("flight recorder mutex poisoned");
         events.iter().cloned().collect()
     }
 

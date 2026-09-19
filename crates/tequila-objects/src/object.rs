@@ -14,6 +14,8 @@ pub enum ObjectType {
     Process,
     Thread,
     File,
+    Mutex,
+    Semaphore,
 }
 
 impl ObjectType {
@@ -23,6 +25,8 @@ impl ObjectType {
             ObjectType::Process => "Process",
             ObjectType::Thread => "Thread",
             ObjectType::File => "File",
+            ObjectType::Mutex => "Mutex",
+            ObjectType::Semaphore => "Semaphore",
         }
     }
 }
@@ -35,4 +39,9 @@ pub trait KernelObject: Any + Send + Sync {
 
     /// For recovering the concrete type: `object.as_any().downcast_ref::<Event>()`.
     fn as_any(&self) -> &dyn Any;
+
+    /// The object as something a thread can wait on, if it is.
+    fn as_waitable(&self) -> Option<&dyn crate::dispatcher::Waitable> {
+        None
+    }
 }

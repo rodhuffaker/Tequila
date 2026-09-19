@@ -52,6 +52,8 @@ const QUALIFICATION_SET: &[(&str, i32)] = &[
     ("entry_stack.exe", 20_100 & 0xff),                // recursion + 32 KiB of stack
     ("entry_imports.exe", 3),                          // ExitProcess(3), then would return 0
     ("entry_exit.exe", 42),                            // ExitProcess(42) from deep frames
+    ("entry_thread_exit.exe", 23), // ExitProcess from a secondary thread; main blocked forever
+    ("entry_thread_sleeper.exe", 9), // a ten-minute sleeper is stopped when main returns
 ];
 
 #[test]
@@ -127,10 +129,10 @@ fn a_missing_file_is_reported_not_run() {
 
 #[test]
 fn an_unimplemented_import_stops_the_guest_and_names_it() {
-    let output = run_path(&fixture("entry_import_calls.exe"), &[]);
+    let output = run_path(&fixture("entry_unimplemented.exe"), &[]);
     assert_eq!(exit_code(&output), 126);
     assert!(
-        stderr(&output).contains("kernel32.dll!GetTickCount"),
+        stderr(&output).contains("user32.dll!MessageBoxA"),
         "{}",
         stderr(&output)
     );
@@ -199,7 +201,7 @@ fn truncated_executables_are_refused_or_still_correct_never_a_crash() {
         ("entry_const.exe", 0xC0DE_C0DEu32 as i32 & 0xff),
         ("entry_stack.exe", 20_100 & 0xff),
         ("entry_exit.exe", 42),
-        ("entry_import_calls.exe", 126), // stopped at an unimplemented import
+        ("entry_unimplemented.exe", 126), // stopped at an unimplemented import
     ] {
         let full = std::fs::read(fixture(name)).unwrap();
         let (mut refused, mut ran) = (0, 0);
@@ -478,4 +480,60 @@ fn observation_probes_run_to_completion_when_built() {
         ran += 1;
     }
     let _ = ran;
+}
+
+// ---------------------------------------------------------------------
+// Threads
+// ---------------------------------------------------------------------
+
+/// The big threads guest, several times over: each run is a fresh process
+/// with its own threads under real contention, so a race that shows one run
+/// in a dozen still shows here.
+#[test]
+fn the_threads_guest_passes_in_repeated_fresh_processes() {
+    for run in 0..6 {
+        let output = run_path(&fixture("entry_threads.exe"), &[]);
+        assert_eq!(exit_code(&output), 0, "run {run}: {}", stderr(&output));
+        assert!(output.stderr.is_empty(), "run {run}: {}", stderr(&output));
+    }
+}
+
+/// A thread that never calls into Tequila cannot be stopped. The process
+/// must still end with the main thread's value, without a crash from
+/// unmapping what that thread is executing.
+#[test]
+fn an_uninterruptible_thread_does_not_crash_the_process_at_exit() {
+    let output = run_path(&fixture("entry_thread_spinner.exe"), &[]);
+    assert_eq!(exit_code(&output), 5, "{}", stderr(&output));
+}
+
+#[test]
+fn a_thread_trace_names_each_thread_and_what_created_it() {
+    let output = run_path(&fixture("entry_thread_exit.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 23);
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let create = events
+        .iter()
+        .find(|e| e["behavior"] == "THREAD.CREATE")
+        .expect("THREAD.CREATE");
+    let start = events
+        .iter()
+        .find(|e| e["behavior"] == "THREAD.START")
+        .expect("THREAD.START");
+    assert_eq!(
+        start["parent_event_id"], create["event_id"],
+        "the start is caused by the create"
+    );
+    assert_ne!(start["thread"], create["thread"], "on another thread");
+    let exit = events
+        .iter()
+        .find(|e| e["behavior"] == "PROCESS.EXIT")
+        .unwrap();
+    assert_eq!(
+        exit["thread"], start["thread"],
+        "ExitProcess was called on the secondary thread"
+    );
 }

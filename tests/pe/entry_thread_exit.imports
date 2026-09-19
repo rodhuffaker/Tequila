@@ -1,0 +1,6 @@
+KERNEL32.dll iat=0x00002058
+  CreateEventW hint=200
+  CreateThread hint=250
+  ExitProcess hint=364
+  Sleep hint=1407
+  WaitForSingleObject hint=1500

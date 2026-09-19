@@ -1,21 +1,20 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tequila_fs::{Namespace, WinCwd};
 use tequila_host::{Host, Stdio};
 use tequila_memory::{Heaps, VirtualSpace};
 use tequila_objects::{
-    File, HandleAttributes, HandleTable, KernelEvent, KernelLog, ObjectManager, ObjectRef, Process,
-    Pseudo, Resolved, Thread,
+    Dispatcher, File, HandleAttributes, HandleTable, KernelEvent, KernelLog, ObjectManager,
+    ObjectRef, Process, Pseudo, Resolved, Thread,
 };
+use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 
+use crate::guest_thread::{self, MAIN_THREAD_ID, PROCESS_ID};
 use crate::registry::Telemetry;
-
-/// The identity the process and its one thread report. Windows ids are
-/// small multiples of four; these are arbitrary but fixed, so runs are
-/// repeatable (INFERRED; see docs/BEHAVIOR_LEDGER.md).
-pub(crate) const PROCESS_ID: u32 = 0x1234;
-pub(crate) const THREAD_ID: u32 = 0x1238;
 
 /// `PROCESS_ALL_ACCESS` / `THREAD_ALL_ACCESS` (Windows Vista and later):
 /// what a pseudo-handle stands for.
@@ -24,20 +23,54 @@ const PSEUDO_ACCESS: u32 = 0x1F_FFFF;
 /// `FILE_GENERIC_READ | FILE_GENERIC_WRITE`: what the standard streams grant.
 const STD_ACCESS: u32 = 0x12_0089 | 0x12_0116;
 
+/// Thread-local storage slots: `TLS_MINIMUM_AVAILABLE` (64) plus the
+/// expansion slots Windows 7 and later provide.
+pub(crate) const TLS_SLOTS: usize = 1088;
+
+/// The most guest threads at once. A guard against a runaway program
+/// exhausting the host, not a Windows limit.
+pub(crate) const MAX_THREADS: usize = 1024;
+
+/// A secondary guest thread: the kernel's own reference to its object (so
+/// the object outlives every handle while the thread runs) and the host
+/// thread to join at process end.
+pub(crate) struct ThreadRecord {
+    pub(crate) object: ObjectRef,
+    pub(crate) join: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct ExitState {
+    /// Set when the process begins to exit; the first code wins.
+    code: Option<u32>,
+    /// How many threads were abandoned when it ended; set once it has.
+    abandoned: Option<usize>,
+}
+
+#[derive(Default)]
+struct Tls {
+    allocated: Vec<bool>,
+    values: HashMap<(u32, u32), u64>,
+}
+
 /// The state the built-in behaviors share: one process's address space,
-/// heaps, kernel objects, handle table and last-error value. Created by
-/// [`builtin_registry`](crate::builtin_registry), one per registry, so
-/// separate registries are separate processes.
+/// heaps, kernel objects, handle table, threads and thread-local storage.
+/// Created by [`builtin_registry`](crate::builtin_registry), one per
+/// registry, so separate registries are separate processes.
 pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) host: &'h H,
     pub(crate) space: Arc<VirtualSpace<'h, H>>,
     pub(crate) heaps: Heaps<'h, H>,
     pub(crate) objects: Arc<ObjectManager>,
     pub(crate) handles: HandleTable,
+    pub(crate) dispatcher: Arc<Dispatcher>,
     /// The process and its main thread as objects. The process holds these
     /// references itself; a pseudo-handle resolves to them.
     process: ObjectRef,
-    thread: ObjectRef,
+    main_thread: ObjectRef,
+    /// The other threads, by id.
+    pub(crate) threads: Mutex<HashMap<u32, ThreadRecord>>,
+    pub(crate) next_thread_id: AtomicU32,
     log: KernelLog,
     /// Which host directory each drive letter is.
     pub(crate) namespace: Namespace,
@@ -46,9 +79,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// `GetStdHandle`'s answers for input, output and error: the handle
     /// values guest code holds (0 when unset).
     pub(crate) std_handles: Mutex<[u64; 3]>,
-    /// `GetLastError`'s value. There is one thread; per-thread values
-    /// arrive with threads (TQ17).
-    last_error: AtomicU32,
+    tls: Mutex<Tls>,
+    recorder: Mutex<Option<FlightRecorder>>,
+    exit: Mutex<ExitState>,
+    started: Instant,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
@@ -56,8 +90,9 @@ impl<'h, H: Host> ProcessState<'h, H> {
         let space = Arc::new(VirtualSpace::new(host));
         let log = KernelLog::new();
         let objects = ObjectManager::new(log.clone());
-        let process = objects.create(Arc::new(Process::new(PROCESS_ID)));
-        let thread = objects.create(Arc::new(Thread::new(THREAD_ID)));
+        let dispatcher = objects.dispatcher();
+        let process = objects.create(Arc::new(Process::new(PROCESS_ID, dispatcher.clone())));
+        let main_thread = objects.create(Arc::new(Thread::new(MAIN_THREAD_ID, dispatcher.clone())));
         let handles = HandleTable::windows(log.clone());
 
         // The standard streams are the first handles a process has, and
@@ -89,31 +124,52 @@ impl<'h, H: Host> ProcessState<'h, H> {
             space,
             objects,
             handles,
+            dispatcher,
+            process,
+            main_thread,
+            threads: Mutex::new(HashMap::new()),
+            next_thread_id: AtomicU32::new(MAIN_THREAD_ID + 4),
+            log,
             namespace,
             cwd: Mutex::new(cwd),
             std_handles: Mutex::new(std_handles),
-            process,
-            thread,
-            log,
-            last_error: AtomicU32::new(0),
+            tls: Mutex::new(Tls::default()),
+            recorder: Mutex::new(None),
+            exit: Mutex::new(ExitState::default()),
+            started: Instant::now(),
         }
     }
 
+    // ---- per-thread last error --------------------------------------------
+
     pub(crate) fn set_last_error(&self, code: u32) {
-        self.last_error.store(code, Ordering::SeqCst);
+        guest_thread::set_last_error(code);
     }
 
     pub(crate) fn last_error(&self) -> u32 {
-        self.last_error.load(Ordering::SeqCst)
+        guest_thread::last_error()
+    }
+
+    // ---- objects for pseudo-handles ----------------------------------------
+
+    /// The object for the calling guest thread.
+    pub(crate) fn current_thread_ref(&self) -> ObjectRef {
+        let id = guest_thread::current_id();
+        if id != MAIN_THREAD_ID {
+            if let Some(record) = self.threads.lock().expect("threads mutex").get(&id) {
+                return record.object.clone();
+            }
+        }
+        self.main_thread.clone()
     }
 
     /// What a handle value refers to: a pseudo-handle stands for the
-    /// process or thread itself, anything else is looked up in the table.
-    /// `None` if it is neither.
+    /// process or the *calling thread* itself, anything else is looked up in
+    /// the table. `None` if it is neither.
     pub(crate) fn resolve(&self, value: u64) -> Option<Resolved> {
         let object = match self.handles.pseudo(value) {
             Some(Pseudo::CurrentProcess) => self.process.clone(),
-            Some(Pseudo::CurrentThread) => self.thread.clone(),
+            Some(Pseudo::CurrentThread) => self.current_thread_ref(),
             None => return self.handles.get(value).ok(),
         };
         Some(Resolved {
@@ -134,13 +190,170 @@ impl<'h, H: Host> ProcessState<'h, H> {
         self.process.clone()
     }
 
-    pub(crate) fn thread_ref(&self) -> ObjectRef {
-        self.thread.clone()
-    }
+    // ---- telemetry -----------------------------------------------------------
 
-    /// The object-layer events since the last call, as telemetry.
+    /// The object-layer events the calling thread caused since its last
+    /// call, as telemetry.
     pub(crate) fn drain_telemetry(&self) -> Vec<Telemetry> {
         self.log.drain().iter().map(telemetry_of).collect()
+    }
+
+    /// Records an event attributed to the calling guest thread; `None` if
+    /// nothing is being recorded.
+    pub(crate) fn emit(
+        &self,
+        behavior: &str,
+        parent: Option<EventId>,
+        arguments: serde_json::Value,
+        result: serde_json::Value,
+    ) -> Option<EventId> {
+        let recorder = self.recorder.lock().expect("recorder mutex").clone()?;
+        let id = recorder.next_event_id();
+        let mut event = EventBuilder::new(
+            id,
+            std::process::id(),
+            u64::from(guest_thread::current_id()),
+            "tequila-runtime",
+            behavior,
+        )
+        .arguments(arguments)
+        .result(result);
+        if let Some(parent) = parent {
+            event = event.parent(parent);
+        }
+        recorder.record(event.build());
+        Some(id)
+    }
+
+    // ---- process life ----------------------------------------------------------
+
+    /// A run is starting: start from a clean slate.
+    pub(crate) fn begin_run(&self, recorder: Option<FlightRecorder>) {
+        *self.recorder.lock().expect("recorder mutex") = recorder;
+        *self.exit.lock().expect("exit mutex") = ExitState::default();
+        self.dispatcher.restart();
+        guest_thread::reset_for_process();
+    }
+
+    /// The process begins to exit with `code` (the first call's code wins):
+    /// every wait and sleep is woken, and every later guest call stops its
+    /// thread.
+    pub(crate) fn begin_process_exit(&self, code: u32) {
+        self.exit
+            .lock()
+            .expect("exit mutex")
+            .code
+            .get_or_insert(code);
+        self.dispatcher.shutdown();
+    }
+
+    /// `Some(code)` once the process has begun to exit.
+    pub(crate) fn exiting(&self) -> Option<u32> {
+        self.exit.lock().expect("exit mutex").code
+    }
+
+    /// The process ends with `code`: its other threads are woken and
+    /// joined, waiting at most `grace` in total; any still running are
+    /// abandoned (detached, and returned in the count). Idempotent.
+    pub(crate) fn end_process(&self, code: u32, grace: Duration) -> usize {
+        if let Some(done) = self.exit.lock().expect("exit mutex").abandoned {
+            return done;
+        }
+        self.begin_process_exit(code);
+        let code = self.exiting().unwrap_or(code);
+
+        let deadline = Instant::now() + grace;
+        let joins: Vec<JoinHandle<()>> = {
+            let mut threads = self.threads.lock().expect("threads mutex");
+            threads.values_mut().filter_map(|t| t.join.take()).collect()
+        };
+        let mut abandoned = 0;
+        for join in joins {
+            loop {
+                if join.is_finished() {
+                    let _ = join.join();
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    abandoned += 1; // dropping the handle detaches the thread
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        if let Some(p) = self.process.object().as_any().downcast_ref::<Process>() {
+            p.exit(code);
+        }
+        if let Some(t) = self.main_thread.object().as_any().downcast_ref::<Thread>() {
+            t.exit(code);
+        }
+        self.exit.lock().expect("exit mutex").abandoned = Some(abandoned);
+        abandoned
+    }
+
+    /// Milliseconds since the process started, plus a fixed offset so the
+    /// value is never near zero (INFERRED; see docs/BEHAVIOR_LEDGER.md).
+    pub(crate) fn tick_count(&self) -> u64 {
+        65_536 + self.started.elapsed().as_millis() as u64
+    }
+
+    // ---- thread-local storage ----------------------------------------------------
+
+    /// Allocates the lowest free slot, or `None` if all are in use.
+    pub(crate) fn tls_alloc(&self) -> Option<u32> {
+        let mut tls = self.tls.lock().expect("tls mutex");
+        if tls.allocated.is_empty() {
+            tls.allocated = vec![false; TLS_SLOTS];
+        }
+        let slot = tls.allocated.iter().position(|used| !used)?;
+        tls.allocated[slot] = true;
+        Some(slot as u32)
+    }
+
+    /// Frees a slot, discarding every thread's value in it. False if it was
+    /// not allocated.
+    pub(crate) fn tls_free(&self, slot: u32) -> bool {
+        let mut tls = self.tls.lock().expect("tls mutex");
+        match tls.allocated.get_mut(slot as usize) {
+            Some(used) if *used => {
+                *used = false;
+                tls.values.retain(|(_, s), _| *s != slot);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn tls_get(&self, slot: u32) -> Option<u64> {
+        let tls = self.tls.lock().expect("tls mutex");
+        tls.allocated
+            .get(slot as usize)
+            .filter(|used| **used)
+            .map(|_| {
+                tls.values
+                    .get(&(guest_thread::current_id(), slot))
+                    .copied()
+                    .unwrap_or(0)
+            })
+    }
+
+    pub(crate) fn tls_set(&self, slot: u32, value: u64) -> bool {
+        let mut tls = self.tls.lock().expect("tls mutex");
+        if !tls.allocated.get(slot as usize).is_some_and(|used| *used) {
+            return false;
+        }
+        tls.values.insert((guest_thread::current_id(), slot), value);
+        true
+    }
+
+    /// A thread ended: its thread-local values go with it.
+    pub(crate) fn tls_thread_exited(&self, thread: u32) {
+        self.tls
+            .lock()
+            .expect("tls mutex")
+            .values
+            .retain(|(t, _), _| *t != thread);
     }
 }
 

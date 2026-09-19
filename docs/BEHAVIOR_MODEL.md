@@ -183,3 +183,22 @@ guest path --parse--> normalized Windows path --resolve--> host path
   handle, so a read-only handle to a writable file cannot write.
 - The adapters (`behaviors/file.rs`) turn create/open dispositions into open
   modes and failures into Windows error codes.
+
+## Threads, Waits and the Process Lifecycle (implemented)
+
+- A guest thread is a host thread running guest code on a guest stack of its
+  own; `ExitThread` and `ExitProcess` reuse the guest-exit mechanism that
+  unwinds guest frames back to the call that started them. What belongs to a
+  thread (its id, last-error, which event its calls are children of) lives in
+  thread-locals, so a trace attributes every call to its thread, and a
+  thread's first event is caused by the `CreateThread` call that made it.
+- One **dispatcher** (a lock and a condition variable) guards all waitable
+  state: events, mutexes, semaphores, thread and process objects. Every
+  change wakes waiters, who re-examine what they wait for. Wait-for-all takes
+  every object atomically or none; a mutex whose owner ends is abandoned;
+  and shutting the dispatcher down wakes every wait and sleep at once.
+- Ending the process (`ExitProcess` from any thread, or the main thread
+  returning) shuts the dispatcher down, joins the other threads for a grace
+  period, and only then sends `DLL_PROCESS_DETACH`. A thread that cannot be
+  stopped is abandoned and everything it could touch is leaked, never
+  unmapped underneath it.

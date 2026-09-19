@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00003040
+  CreateThread hint=250
+  Sleep hint=1407

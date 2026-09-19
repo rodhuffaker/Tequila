@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,7 +10,8 @@ use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 
 use crate::error::RuntimeError;
 use crate::evidence::Evidence;
-use crate::registry::{normalize_dll, Registry, TelemetrySource};
+use crate::guest_thread;
+use crate::registry::{normalize_dll, ProcessHooks, Registry, TelemetrySource};
 
 const MODULE: &str = "tequila-runtime";
 const MAIN_THREAD: u64 = 1;
@@ -45,22 +45,11 @@ struct Span {
 
 /// State the import handlers share with the run that owns them.
 struct Shared {
-    /// The ID of the event import calls are currently children of, plus
-    /// one; zero when none. Moves as the run moves through DllMain calls
-    /// and the entry point.
-    parent: AtomicU64,
     unresolved: Mutex<Option<UnresolvedCall>>,
     spans: Vec<Span>,
 }
 
 impl Shared {
-    fn parent(&self) -> Option<EventId> {
-        match self.parent.load(Ordering::SeqCst) {
-            0 => None,
-            v => Some(EventId(v - 1)),
-        }
-    }
-
     fn caller_fields(&self, return_address: u64) -> serde_json::Value {
         let ra = return_address as usize;
         let mut fields = serde_json::json!({ "caller": format!("{ra:#x}") });
@@ -132,7 +121,6 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
         recorder: Option<&'a FlightRecorder>,
     ) -> Result<Self, RuntimeError> {
         let shared = Arc::new(Shared {
-            parent: AtomicU64::new(0),
             unresolved: Mutex::new(None),
             spans: views
                 .iter()
@@ -205,6 +193,7 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                             recorder,
                             shared.clone(),
                             registry.telemetry_source(),
+                            registry.process_hooks(),
                         ),
                         None => {
                             unresolved_names.push(format!("{dll}!{function}"));
@@ -214,6 +203,7 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                                 function.clone(),
                                 recorder,
                                 shared.clone(),
+                                registry.process_hooks(),
                             )
                         }
                     };
@@ -285,10 +275,10 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
         })
     }
 
-    /// Import events are recorded as children of `parent`.
+    /// Import events made by the calling thread are recorded as children
+    /// of `parent`.
     pub(crate) fn set_parent(&self, parent: Option<EventId>) {
-        let value = parent.map_or(0, |id| id.0 + 1);
-        self.shared.parent.store(value, Ordering::SeqCst);
+        guest_thread::set_parent(parent);
     }
 
     /// The unimplemented import the guest called, if it called one.
@@ -361,6 +351,7 @@ fn resolved_entry<'a>(
     recorder: Option<&'a FlightRecorder>,
     shared: Arc<Shared>,
     telemetry: Option<TelemetrySource<'a>>,
+    hooks: Option<Arc<ProcessHooks<'a>>>,
 ) -> ImportEntry<'a> {
     let Resolution {
         behavior,
@@ -368,12 +359,22 @@ fn resolved_entry<'a>(
         symbol,
     } = resolution;
     ImportEntry::new(arity, move |call| {
+        // Once the process is exiting, no guest call runs: the thread that
+        // made it is stopped instead (best effort: a thread that never
+        // calls Tequila cannot be reached).
+        if let Some(code) = hooks.as_ref().and_then(|h| (h.exiting)()) {
+            call.request_exit(u64::from(code));
+            return;
+        }
         let started = Instant::now();
         // The call's event id is taken before it runs so what happens
         // underneath (handles created, objects destroyed) can name it as
         // its parent; the call event itself is recorded once it is done.
         let call_id = recorder.map(|r| r.next_event_id());
+        let outer_call = guest_thread::call_event();
+        guest_thread::set_call_event(call_id);
         adapter(call);
+        guest_thread::set_call_event(outer_call);
         // Drained even when nothing is recorded, so the source's buffer
         // cannot grow without bound.
         let underneath = telemetry.as_ref().map(|t| t()).unwrap_or_default();
@@ -383,11 +384,17 @@ fn resolved_entry<'a>(
         for record in underneath {
             let id = recorder.next_event_id();
             recorder.record(
-                EventBuilder::new(id, std::process::id(), MAIN_THREAD, MODULE, record.behavior)
-                    .parent(call_id)
-                    .arguments(record.arguments)
-                    .result(record.result)
-                    .build(),
+                EventBuilder::new(
+                    id,
+                    std::process::id(),
+                    guest_thread::current_id().into(),
+                    MODULE,
+                    record.behavior,
+                )
+                .parent(call_id)
+                .arguments(record.arguments)
+                .result(record.result)
+                .build(),
             );
         }
 
@@ -399,15 +406,20 @@ fn resolved_entry<'a>(
         args["symbol"] = symbol.clone().into();
         args["evidence"] = evidence.as_str().into();
         args["arguments"] = arguments.into();
-        let mut event =
-            EventBuilder::new(call_id, std::process::id(), MAIN_THREAD, MODULE, behavior)
-                .arguments(args)
-                .result(serde_json::json!({
-                    "returned": format!("{:#x}", call.returned_u64()),
-                    "exit_requested": call.exit_requested(),
-                }))
-                .duration(started.elapsed());
-        if let Some(parent) = shared.parent() {
+        let mut event = EventBuilder::new(
+            call_id,
+            std::process::id(),
+            guest_thread::current_id().into(),
+            MODULE,
+            behavior,
+        )
+        .arguments(args)
+        .result(serde_json::json!({
+            "returned": format!("{:#x}", call.returned_u64()),
+            "exit_requested": call.exit_requested(),
+        }))
+        .duration(started.elapsed());
+        if let Some(parent) = guest_thread::parent() {
             event = event.parent(parent);
         }
         recorder.record(event.build());
@@ -419,9 +431,14 @@ fn unresolved_entry<'a>(
     function: String,
     recorder: Option<&'a FlightRecorder>,
     shared: Arc<Shared>,
+    hooks: Option<Arc<ProcessHooks<'a>>>,
 ) -> ImportEntry<'a> {
     // Arity is unknown, so no argument is read.
     ImportEntry::new(0, move |call| {
+        if let Some(code) = hooks.as_ref().and_then(|h| (h.exiting)()) {
+            call.request_exit(u64::from(code));
+            return;
+        }
         if let Some(recorder) = recorder {
             let mut args = shared.caller_fields(call.return_address());
             args["symbol"] = format!("{dll}!{function}").into();
@@ -429,13 +446,13 @@ fn unresolved_entry<'a>(
             let mut event = EventBuilder::new(
                 id,
                 std::process::id(),
-                MAIN_THREAD,
+                guest_thread::current_id().into(),
                 MODULE,
                 "IMPORT.UNRESOLVED",
             )
             .arguments(args)
             .status(format!("{STATUS_ENTRYPOINT_NOT_FOUND:#x}"));
-            if let Some(parent) = shared.parent() {
+            if let Some(parent) = guest_thread::parent() {
                 event = event.parent(parent);
             }
             recorder.record(event.build());

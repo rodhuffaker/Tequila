@@ -22,6 +22,10 @@ const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_impor
 const ENTRY_MEMORY: &[u8] = include_bytes!("../../../tests/pe/entry_memory.exe");
 const ENTRY_HANDLES: &[u8] = include_bytes!("../../../tests/pe/entry_handles.exe");
 const ENTRY_FILES: &[u8] = include_bytes!("../../../tests/pe/entry_files.exe");
+const ENTRY_THREADS: &[u8] = include_bytes!("../../../tests/pe/entry_threads.exe");
+const ENTRY_THREAD_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_thread_exit.exe");
+const ENTRY_THREAD_SLEEPER: &[u8] = include_bytes!("../../../tests/pe/entry_thread_sleeper.exe");
+const ENTRY_THREAD_SPINNER: &[u8] = include_bytes!("../../../tests/pe/entry_thread_spinner.exe");
 const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 
@@ -928,4 +932,172 @@ fn with_no_drive_mapped_no_path_names_anything_but_devices_and_streams_work() {
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
     // The very first check opens C:\DATA\input.txt, so it fails.
     assert_eq!(outcome.exit_code, 1, "check 0 should be the first to fail");
+}
+
+// ---------------------------------------------------------------------
+// Threads, waits and the process lifecycle, through real MinGW-built guests
+// ---------------------------------------------------------------------
+
+/// Runs one fresh process of `data` and returns its outcome.
+fn run_threads(data: &[u8], recorder: Option<&FlightRecorder>) -> crate::EntryOutcome {
+    let host = LinuxHostMemory::new();
+    let image = map(data, &host);
+    let registry = builtin_registry(&host);
+    run_entry_point(&image, &host, &registry, recorder).expect("run")
+}
+
+#[test]
+fn a_guest_using_threads_waits_and_synchronization_passes_its_own_checks() {
+    let _guard = serial();
+    let outcome = run_threads(ENTRY_THREADS, None);
+    // 0 if every check held, else 1 + the first that did not; entry_threads.c
+    // also names each failure on stderr.
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+    assert_eq!(outcome.abandoned_threads, 0);
+}
+
+/// Threading bugs are probabilistic: a race that shows one run in twenty
+/// passes a single run. Every run is a fresh process (its own threads, its
+/// own kernel objects) under real contention.
+#[test]
+fn the_threads_guest_is_stable_across_many_processes() {
+    let _guard = serial();
+    for run in 0..15 {
+        let outcome = run_threads(ENTRY_THREADS, None);
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "run {run}: first failed check {}",
+            outcome.exit_code.wrapping_sub(1)
+        );
+        assert_eq!(outcome.abandoned_threads, 0, "run {run}");
+    }
+}
+
+#[test]
+fn exit_process_from_a_secondary_thread_ends_the_whole_process_promptly() {
+    let _guard = serial();
+    let started = std::time::Instant::now();
+    let outcome = run_threads(ENTRY_THREAD_EXIT, None);
+    // The main thread was blocked forever; ExitProcess woke and stopped it.
+    assert_eq!(outcome.exit_code, 23);
+    assert!(outcome.exited);
+    assert_eq!(outcome.abandoned_threads, 0);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_thread_sleeping_when_the_main_thread_returns_is_woken_and_stopped() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_THREAD_SLEEPER, &host);
+    let registry = builtin_registry(&host);
+    let started = std::time::Instant::now();
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 9, "the main thread's value");
+    assert_eq!(outcome.abandoned_threads, 0, "the sleeper stopped");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+
+    let probe = image
+        .sections()
+        .iter()
+        .find(|s| s.name == ".probe")
+        .unwrap();
+    let bytes = image.region().read_at(probe.rva as usize, 16).unwrap();
+    let marker = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+    assert_eq!(marker(0), 1, "the sleeper started");
+    assert_eq!(marker(1), 0, "and never resumed after its sleep");
+}
+
+/// A thread that never calls into Tequila cannot be stopped. The process
+/// still ends, the thread is reported, and nothing it is executing is
+/// unmapped.
+#[test]
+fn an_uninterruptible_thread_is_abandoned_not_unmapped_from_under() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_THREAD_SPINNER, &host);
+    let mut registry = builtin_registry(&host);
+    registry.set_thread_join_grace(std::time::Duration::from_millis(100));
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 5);
+    assert_eq!(outcome.abandoned_threads, 1);
+
+    // It is still running in memory the runner leaked, not freed. Read its
+    // flag, then tell it to stop (through the image, which this test owns).
+    let probe = image
+        .sections()
+        .iter()
+        .find(|s| s.name == ".probe")
+        .unwrap();
+    let flags = |i: usize| {
+        let b = image
+            .region()
+            .read_at(probe.rva as usize + i * 8, 8)
+            .unwrap();
+        u64::from_le_bytes(b.try_into().unwrap())
+    };
+    assert_eq!(flags(0), 1, "the spinner started");
+    image
+        .region()
+        .write_at(probe.rva as usize + 8, &1u64.to_le_bytes())
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+#[test]
+fn thread_events_are_attributed_to_their_threads_and_caused_by_createthread() {
+    let _guard = serial();
+    let recorder = FlightRecorder::new(65_536);
+    let outcome = run_threads(ENTRY_THREADS, Some(&recorder));
+    assert_eq!(outcome.exit_code, 0);
+
+    let events = recorder.snapshot();
+    let by_id: std::collections::HashMap<_, _> = events.iter().map(|e| (e.event_id, e)).collect();
+
+    // Every THREAD.START is a child of a THREAD.CREATE call, made by a
+    // different thread than the one it starts.
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|e| e.behavior == "THREAD.START")
+        .collect();
+    // 1+1+8+1+1+4+1+1+1+1+1+1+32: what entry_threads.c creates.
+    assert_eq!(starts.len(), 54);
+    for start in &starts {
+        let parent = by_id[&start.parent_event_id.expect("a start has a cause")];
+        assert_eq!(parent.behavior, "THREAD.CREATE");
+        assert_ne!(parent.thread, start.thread, "the creator is another thread");
+    }
+
+    // Calls a thread makes are attributed to it: the events under one
+    // THREAD.START all carry that thread's id, and it is not the main one.
+    let threads: std::collections::BTreeSet<u64> = starts.iter().map(|e| e.thread).collect();
+    assert_eq!(threads.len(), starts.len(), "distinct ids");
+    let main_thread = 0x1238u64;
+    assert!(!threads.contains(&main_thread));
+    let waits_in_threads = events
+        .iter()
+        .filter(|e| e.behavior == "SYNC.WAIT" && threads.contains(&e.thread))
+        .count();
+    assert!(
+        waits_in_threads > 1000,
+        "the workers' mutex waits are attributed to them: {waits_in_threads}"
+    );
+
+    // Every thread that started also ended, with its exit code.
+    let ends = events.iter().filter(|e| e.behavior == "THREAD.END").count();
+    assert_eq!(ends, starts.len());
 }
