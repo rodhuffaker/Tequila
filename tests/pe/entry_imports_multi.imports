@@ -1,0 +1,9 @@
+ADVAPI32.dll iat=0x00003098
+  GetUserNameA hint=1380
+KERNEL32.dll iat=0x000030a8
+  ExitProcess hint=364
+  GetCurrentProcessId hint=551
+  GetTickCount hint=797
+  GetVersion hint=817
+USER32.dll iat=0x000030d0
+  MessageBoxA hint=613

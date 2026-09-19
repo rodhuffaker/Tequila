@@ -557,3 +557,222 @@ fn parses_two_level_resource_tree() {
     assert_eq!(leaf.data_rva, 0x1000);
     assert_eq!(leaf.size, 4);
 }
+
+/// Two modules: `ALPHA.dll` has a separate lookup table (INT) and IAT and
+/// imports by name, by ordinal, then by name again; `GAMMA.dll` has no INT,
+/// so its IAT doubles as the lookup table.
+fn build_multi_import_fixture() -> (Vec<u8>, u32) {
+    let rdata_rva = 0x2000u32;
+    let mut w = Writer::new();
+
+    let descriptors_pos = w.pos();
+    let a_int_field = w.pos();
+    w.u32(0); // A: OriginalFirstThunk
+    w.u32(0);
+    w.u32(0);
+    let a_name_field = w.pos();
+    w.u32(0);
+    let a_iat_field = w.pos();
+    w.u32(0);
+    w.u32(0); // B: OriginalFirstThunk absent
+    w.u32(0);
+    w.u32(0);
+    let b_name_field = w.pos();
+    w.u32(0);
+    let b_iat_field = w.pos();
+    w.u32(0);
+    for _ in 0..5 {
+        w.u32(0); // terminator descriptor
+    }
+
+    let a_int_pos = w.pos();
+    let a_int_slots = w.pos();
+    for _ in 0..4 {
+        w.u64(0);
+    }
+    let a_iat_pos = w.pos();
+    let a_iat_slots = w.pos();
+    for _ in 0..4 {
+        w.u64(0);
+    }
+    let b_iat_pos = w.pos();
+    let b_iat_slots = w.pos();
+    w.u64(0);
+    w.u64(0);
+
+    let ibn = |w: &mut Writer, name: &str| {
+        let pos = w.pos();
+        w.u16(0x11); // hint
+        w.cstr(name);
+        w.pad_to(2);
+        pos
+    };
+    let alpha = ibn(&mut w, "Alpha");
+    let beta = ibn(&mut w, "Beta");
+    let gamma = ibn(&mut w, "Gamma");
+
+    let a_name = w.pos();
+    w.cstr("ALPHA.dll");
+    let b_name = w.pos();
+    w.cstr("GAMMA.dll");
+
+    let ordinal_thunk = 0x8000_0000_0000_0000u64 | 7;
+    for slots in [a_int_slots, a_iat_slots] {
+        w.patch_u64(slots, (rdata_rva + alpha) as u64);
+        w.patch_u64(slots + 8, ordinal_thunk);
+        w.patch_u64(slots + 16, (rdata_rva + beta) as u64);
+    }
+    w.patch_u64(b_iat_slots, (rdata_rva + gamma) as u64);
+    w.patch_u32(a_int_field, rdata_rva + a_int_pos);
+    w.patch_u32(a_name_field, rdata_rva + a_name);
+    w.patch_u32(a_iat_field, rdata_rva + a_iat_pos);
+    w.patch_u32(b_name_field, rdata_rva + b_name);
+    w.patch_u32(b_iat_field, rdata_rva + b_iat_pos);
+
+    let mut dirs = HashMap::new();
+    dirs.insert(
+        DataDirectoryIndex::Import as usize,
+        DataDirectory {
+            virtual_address: rdata_rva + descriptors_pos,
+            size: 60,
+        },
+    );
+    let sections = [
+        SectionSpec {
+            name: ".text",
+            virtual_address: 0x1000,
+            data: vec![0xC3u8; 16],
+            characteristics: 0x6000_0020,
+        },
+        SectionSpec {
+            name: ".rdata",
+            virtual_address: rdata_rva,
+            data: w.buf,
+            characteristics: 0x4000_0040,
+        },
+    ];
+    (build_pe(&sections, &dirs), rdata_rva)
+}
+
+#[test]
+fn imports_record_where_each_function_lands_in_the_iat() {
+    let (data, rdata_rva) = build_multi_import_fixture();
+    let image = PeImage::parse(&data).expect("fixture should parse");
+    let modules = image.imports().expect("imports should parse");
+    assert_eq!(modules.len(), 2);
+
+    let alpha = &modules[0];
+    assert_eq!(alpha.name, "ALPHA.dll");
+    let names: Vec<_> = alpha.functions.iter().map(|f| (f.name.as_deref(), f.ordinal)).collect();
+    assert_eq!(names, [(Some("Alpha"), None), (None, Some(7)), (Some("Beta"), None)]);
+    assert_eq!(alpha.functions[1].hint, None, "an ordinal import has no hint");
+    let alpha_iat = alpha.iat_rva;
+    assert!(alpha_iat >= rdata_rva);
+    let slots: Vec<u32> = alpha.functions.iter().map(|f| f.iat_rva).collect();
+    assert_eq!(slots, [alpha_iat, alpha_iat + 8, alpha_iat + 16]);
+
+    let gamma = &modules[1];
+    assert_eq!(gamma.name, "GAMMA.dll");
+    assert_eq!(gamma.functions.len(), 1);
+    assert_eq!(gamma.functions[0].name.as_deref(), Some("Gamma"));
+    assert_eq!(gamma.functions[0].iat_rva, gamma.iat_rva);
+    assert_eq!(gamma.iat_rva, alpha_iat + 4 * 8, "GAMMA's IAT follows ALPHA's (3 slots + null)");
+}
+
+/// The parser must agree with binutils' `objdump -p` on a real MinGW-linked
+/// image. `.imports` files are produced by `tools/build-pe-fixtures.sh`
+/// from objdump's output, not from Tequila.
+#[test]
+fn imports_agree_with_objdump_on_a_real_multi_dll_executable() {
+    let exe = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
+    let oracle = include_str!("../../../tests/pe/entry_imports_multi.imports");
+
+    let image = PeImage::parse(exe).expect("fixture should parse");
+    let modules = image.imports().expect("imports should parse");
+
+    let mut ours = String::new();
+    for module in &modules {
+        ours.push_str(&format!("{} iat={:#010x}\n", module.name, module.iat_rva));
+        for f in &module.functions {
+            ours.push_str(&format!(
+                "  {} hint={}\n",
+                f.name.as_deref().expect("all fixture imports are by name"),
+                f.hint.expect("by-name imports have hints")
+            ));
+        }
+    }
+    assert_eq!(ours, oracle);
+
+    // Each function's slot follows from its module's IAT.
+    for module in &modules {
+        for (i, f) in module.functions.iter().enumerate() {
+            assert_eq!(f.iat_rva, module.iat_rva + 8 * i as u32);
+        }
+    }
+}
+
+fn import_directory_field(data: &[u8]) -> usize {
+    // PE signature offset + 4 (signature) + 20 (COFF header) puts us at the
+    // optional header; directories start 112 bytes in, and Import is #1.
+    let pe = u32::from_le_bytes(data[0x3c..0x40].try_into().unwrap()) as usize;
+    pe + 24 + 112 + 8
+}
+
+#[test]
+fn import_directory_without_a_null_terminator_is_malformed() {
+    let (mut data, _) = build_multi_import_fixture();
+    // Shrink the directory to exactly the two real descriptors.
+    let size_field = import_directory_field(&data) + 4;
+    data[size_field..size_field + 4].copy_from_slice(&40u32.to_le_bytes());
+    let image = PeImage::parse(&data).expect("headers are still valid");
+    assert!(matches!(image.imports(), Err(PeError::Malformed(_))));
+}
+
+#[test]
+fn import_directory_outside_every_section_is_malformed() {
+    let (mut data, _) = build_multi_import_fixture();
+    let rva_field = import_directory_field(&data);
+    data[rva_field..rva_field + 4].copy_from_slice(&0x0090_0000u32.to_le_bytes());
+    let image = PeImage::parse(&data).expect("headers are still valid");
+    assert!(matches!(image.imports(), Err(PeError::Malformed(_))));
+}
+
+#[test]
+fn import_name_pointing_outside_the_image_is_malformed() {
+    let (mut data, rdata_rva) = build_multi_import_fixture();
+    // The first descriptor's Name field is 12 bytes into it; the
+    // descriptors start at the beginning of .rdata's raw data.
+    let image = PeImage::parse(&data).unwrap();
+    let rdata = image.sections.0.iter().find(|s| s.name() == ".rdata").unwrap();
+    assert_eq!(rdata.virtual_address, rdata_rva);
+    let name_field = rdata.pointer_to_raw_data as usize + 12;
+    data[name_field..name_field + 4].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+    let image = PeImage::parse(&data).unwrap();
+    assert!(matches!(image.imports(), Err(PeError::Malformed(_))));
+}
+
+/// Truncating a real image at every possible length, and corrupting every
+/// byte of it in turn, may produce errors but must never panic or hang:
+/// the import walker follows attacker-controlled RVAs.
+#[test]
+fn import_parsing_survives_truncation_and_corruption_everywhere() {
+    let real = include_bytes!("../../../tests/pe/entry_imports_multi.exe").to_vec();
+    let (synthetic, _) = build_multi_import_fixture();
+
+    for data in [real, synthetic] {
+        for len in 0..data.len() {
+            if let Ok(image) = PeImage::parse(&data[..len]) {
+                let _ = image.imports();
+            }
+        }
+        for at in 0..data.len() {
+            for value in [0x00u8, 0xff, 0x80] {
+                let mut corrupted = data.clone();
+                corrupted[at] = value;
+                if let Ok(image) = PeImage::parse(&corrupted) {
+                    let _ = image.imports();
+                }
+            }
+        }
+    }
+}

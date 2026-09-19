@@ -12,6 +12,13 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |
 | `entry_imports` | an image with an import table is refused until imports are resolved (TQ8+) |
+| `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 
 None of them use the C runtime: the entry point is `entry`, not
 `mainCRTStartup`, since the CRT needs imports and a TEB.
+
+Each `.exe` also has a `.imports` file: its import table as reported by
+binutils' `objdump -p` (`<dll> iat=<FirstThunk RVA>`, then one
+`<function> hint=<n>` line each). The parser's tests compare against it, so
+Tequila's reading of an import table is checked against a tool it does not
+share code with.

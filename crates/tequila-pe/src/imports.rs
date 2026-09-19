@@ -16,11 +16,18 @@ pub struct ImportedFunction {
     pub name: Option<String>,
     pub ordinal: Option<u16>,
     pub hint: Option<u16>,
+    /// RVA of this function's slot in the Import Address Table: the 8-byte
+    /// cell a loader overwrites with the resolved address, and the one
+    /// the image's code calls through.
+    pub iat_rva: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedModule {
     pub name: String,
+    /// RVA of this module's Import Address Table (`FirstThunk`); function
+    /// `i` has its slot at `iat_rva + 8 * i`.
+    pub iat_rva: u32,
     pub functions: Vec<ImportedFunction>,
 }
 
@@ -28,7 +35,12 @@ fn rva_to_offset(sections: &SectionTable, rva: u32, context: &'static str) -> Re
     sections.rva_to_offset(rva).ok_or(PeError::Malformed(context))
 }
 
-fn read_thunk_chain(data: &[u8], sections: &SectionTable, thunk_table_rva: u32) -> Result<Vec<ImportedFunction>, PeError> {
+fn read_thunk_chain(
+    data: &[u8],
+    sections: &SectionTable,
+    thunk_table_rva: u32,
+    iat_rva: u32,
+) -> Result<Vec<ImportedFunction>, PeError> {
     let mut functions = Vec::new();
     let mut i = 0usize;
     loop {
@@ -42,11 +54,16 @@ fn read_thunk_chain(data: &[u8], sections: &SectionTable, thunk_table_rva: u32) 
             break;
         }
 
+        let iat_rva = iat_rva
+            .checked_add((i * THUNK_SIZE) as u32)
+            .ok_or(PeError::Malformed("import address table extends past 4 GiB"))?;
+
         if thunk & ORDINAL_FLAG != 0 {
             functions.push(ImportedFunction {
                 name: None,
                 ordinal: Some((thunk & 0xffff) as u16),
                 hint: None,
+                iat_rva,
             });
         } else {
             let ibn_rva = (thunk & 0x7fff_ffff) as u32;
@@ -57,6 +74,7 @@ fn read_thunk_chain(data: &[u8], sections: &SectionTable, thunk_table_rva: u32) 
                 name: Some(name),
                 ordinal: None,
                 hint: Some(hint),
+                iat_rva,
             });
         }
         i += 1;
@@ -91,9 +109,13 @@ pub fn parse_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -
         let name = read_cstr(data, name_offset as usize, "import module name")?;
 
         let thunk_table_rva = if original_first_thunk != 0 { original_first_thunk } else { first_thunk };
-        let functions = read_thunk_chain(data, sections, thunk_table_rva)?;
+        let functions = read_thunk_chain(data, sections, thunk_table_rva, first_thunk)?;
 
-        modules.push(ImportedModule { name, functions });
+        modules.push(ImportedModule {
+            name,
+            iat_rva: first_thunk,
+            functions,
+        });
         i += 1;
     }
     Ok(modules)

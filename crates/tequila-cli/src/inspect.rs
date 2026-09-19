@@ -85,7 +85,12 @@ pub fn run(path: &str) -> i32 {
         Ok(modules) => {
             println!("  imports: {} module(s)", modules.len());
             for module in &modules {
-                println!("    {} ({} function(s))", module.name, module.functions.len());
+                println!(
+                    "    {} ({} function(s), IAT at rva {:#x})",
+                    module.name,
+                    module.functions.len(),
+                    module.iat_rva
+                );
             }
         }
         Err(e) => println!("  imports: PARSE ERROR: {e}"),
