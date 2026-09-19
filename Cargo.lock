@@ -95,6 +95,11 @@ dependencies = [
 [[package]]
 name = "tequila-abi"
 version = "0.1.0"
+dependencies = [
+ "tequila-host",
+ "tequila-host-linux",
+ "tequila-memory",
+]
 
 [[package]]
 name = "tequila-cli"

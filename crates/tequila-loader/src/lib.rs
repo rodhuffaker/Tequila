@@ -5,7 +5,7 @@
 //! host address space: reserves `SizeOfImage`, copies in the header and
 //! each section, applies base relocations if the image did not land at its
 //! preferred `ImageBase`, and applies each section's final protection.
-//! Stack setup and entry-point transfer are later milestones (TQ6-TQ7);
+//! Stack setup and entry-point transfer are a later milestone (TQ7);
 //! this crate stops at "the bytes are in place, correctly addressed, with
 //! the right permissions."
 

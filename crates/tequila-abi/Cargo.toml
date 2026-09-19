@@ -3,3 +3,8 @@ name = "tequila-abi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dev-dependencies]
+tequila-host = { path = "../tequila-host" }
+tequila-host-linux = { path = "../tequila-host-linux" }
+tequila-memory = { path = "../tequila-memory" }
