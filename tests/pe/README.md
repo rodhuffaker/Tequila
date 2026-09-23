@@ -24,6 +24,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_unimplemented` | calls `user32!MessageBoxA`: a stable stand-in for "an import nothing implements" as more behaviors arrive |
 | `entry_imports_multi` | imports from three DLLs; the parser must agree with `objdump` |
 | `entry_cat` | TQ18's exhibit of useful work, not a self-check: a real `cat`, reading its own command line (`GetCommandLineA`, tokenized by hand) and concatenating the named files to standard output; exits with the count that could not be opened, or 1 with no names given |
+| `entry_registry` | the registry through advapi32 (TQ19): open/create/close keys under `HKEY_CURRENT_USER`, get/set/delete `REG_SZ` and `REG_DWORD` values, a value shared between two handles on the same key, a too-small query buffer, a key with subkeys refusing to delete; exits with 0, or 1 + the first failed check |
 
 None of them use the C runtime: the entry point is `entry`, not
 `mainCRTStartup`, since the CRT needs imports and a TEB.

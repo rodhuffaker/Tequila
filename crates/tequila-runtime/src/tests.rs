@@ -29,6 +29,7 @@ const ENTRY_THREAD_SPINNER: &[u8] = include_bytes!("../../../tests/pe/entry_thre
 const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 const ENTRY_CAT: &[u8] = include_bytes!("../../../tests/pe/entry_cat.exe");
+const ENTRY_REGISTRY: &[u8] = include_bytes!("../../../tests/pe/entry_registry.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1172,4 +1173,42 @@ fn with_no_arguments_the_guest_exits_1_without_opening_anything() {
     );
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
     assert_eq!(outcome.exit_code, 1);
+}
+
+// ---------------------------------------------------------------------
+// The registry (Phase 9 / TQ19), through a real MinGW-built guest
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_guest_using_the_registry_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_REGISTRY, &host);
+    let recorder = FlightRecorder::new(4096);
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+    // 0 if every check held; otherwise 1 + the first that did not (see
+    // entry_registry.c, which also names each failure on stderr).
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+#[test]
+fn two_registries_have_two_separate_windows_registries() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    // Two fresh processes writing and reading back under the same key name
+    // must not see each other: each ProcessState's registry is its own.
+    // (Sequential, not concurrent: one mapping must be dropped before the
+    // next occupies the same preferred base, as `map`'s other repeated-run
+    // tests do.)
+    for _ in 0..2 {
+        let image = map(ENTRY_REGISTRY, &host);
+        let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+        assert_eq!(outcome.exit_code, 0, "each process passes independently");
+    }
 }

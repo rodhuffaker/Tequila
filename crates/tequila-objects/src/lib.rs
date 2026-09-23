@@ -42,6 +42,7 @@ mod log;
 mod manager;
 mod object;
 mod process;
+mod regkey;
 
 pub use dispatcher::{
     Dispatcher, KernelMutex, NotOwner, Poll, Semaphore, TooManyPosts, WaitOutcome, Waitable,
@@ -56,3 +57,4 @@ pub use log::{KernelEvent, KernelLog};
 pub use manager::{NameError, ObjectManager, ObjectRef};
 pub use object::{KernelObject, ObjectId, ObjectType};
 pub use process::{Process, Thread, STILL_ACTIVE};
+pub use regkey::RegistryKey;

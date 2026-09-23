@@ -12,6 +12,7 @@ use tequila_objects::{
     ObjectRef, Process, Pseudo, Resolved, Thread,
 };
 use tequila_observe::{EventBuilder, EventId, FlightRecorder};
+use tequila_registry::Registry as WindowsRegistry;
 
 use crate::guest_thread::{self, MAIN_THREAD_ID, PROCESS_ID};
 use crate::registry::Telemetry;
@@ -93,6 +94,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Windows makes the same promise: one buffer, valid for the life of
     /// the process, returned again on every later call.
     command_line_ptrs: Mutex<(Option<u64>, Option<u64>)>,
+    /// The process's registry: begins with nothing in it but the five
+    /// predefined roots (`tequila_registry::Registry::new`'s own doc
+    /// comment). One per process, like everything else here.
+    pub(crate) registry: WindowsRegistry,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
@@ -149,6 +154,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             started: Instant::now(),
             command_line,
             command_line_ptrs: Mutex::new((None, None)),
+            registry: WindowsRegistry::new(),
         }
     }
 

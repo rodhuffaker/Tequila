@@ -49,6 +49,11 @@ covers loader and runtime decisions that are not import behaviors.
 | `SEMAPHORE.*` | `CreateSemaphore{A,W}`, `OpenSemaphore{A,W}`, `ReleaseSemaphore` | DOCUMENTED | Initial count within `0..=maximum`, maximum positive; releasing past the maximum fails with `ERROR_TOO_MANY_POSTS` (`298`) and changes nothing; the previous count is returned. |
 | `THREAD.SLEEP` / `THREAD.YIELD` / `TIME.TICKS` | `Sleep`, `SleepEx`, `SwitchToThread`, `GetTickCount{,64}` | DOCUMENTED (semantics) / INFERRED (values) | `Sleep(0)` yields; `INFINITE` sleeps until the process ends. Tick counts start at 65,536 ms plus the process's age, so they are never near zero and are monotonic; Windows counts from boot. |
 | `TLS.*` | `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue` | DOCUMENTED | 1088 slots; a new thread sees zero; a successful `TlsGetValue` sets last-error to zero; a freed slot is invalid (`87`) and loses every thread's value. The PE TLS directory (`__declspec(thread)`, the C runtime's TLS) is **not** implemented: an image with one is refused. |
+| `REGISTRY.KEY.OPEN` / `.CREATE` / `.CLOSE` / `.DELETE` | `RegOpenKeyExA/W`, `RegCreateKeyExA/W`, `RegCloseKey`, `RegDeleteKeyA/W` | DOCUMENTED (the calls return their error directly, not through `GetLastError`) / Tequila-specific (what exists to open) | A fresh registry starts with only the five predefined roots and nothing under them; there is no copied Windows registry, and nothing persists past the process. `RegCreateKeyEx` creates every missing component along the path, matching its documentation; closing one of the five root pseudo-handles is a documented no-op, since they were never really opened. |
+| `REGISTRY.VALUE.GET` / `.SET` / `.DELETE` | `RegQueryValueExA/W`, `RegSetValueExA/W`, `RegDeleteValueA/W` | DOCUMENTED | `REG_SZ`, `REG_EXPAND_SZ` (stored, never expanded — see Open, below), `REG_MULTI_SZ`, `REG_DWORD`, `REG_QWORD` and `REG_BINARY` are modeled; any other type code is refused, not reinterpreted. A `NULL` value name (or, since nothing distinguishes it from one once read, an empty string) means the key's own unnamed default value, unlike a file path, where an absent name is refused. A too-small buffer is `ERROR_MORE_DATA` (`234`) with the needed size reported; a `NULL` data buffer with a non-`NULL` size pointer reports only the size, copying nothing (both documented, and both common two-call idioms real programs use). |
+| `RegDeleteKeyEx` on a key with subkeys fails | INFERRED | Documented to fail, but the exact code (`ERROR_ACCESS_DENIED`, `5`) is recalled from widely repeated descriptions, not confirmed against a Windows SDK reference for every version. |
+| A value name and a key path component are matched case-insensitively; two spellings reach one key or value | DOCUMENTED | Windows registry names are case-insensitive, like Windows path names. |
+| Access rights (`samDesired`) are accepted and recorded on the handle but not enforced | Not implemented yet | No registry operation currently checks a handle's access before acting; every open handle can read and write whatever its key holds. |
 
 ## Loader and runtime decisions
 
@@ -155,3 +160,27 @@ covers loader and runtime decisions that are not import behaviors.
   until observed; the loader currently tolerates it.
 - **TLS** is refused for both executables and DLLs; Windows supports it.
   This is a missing feature, not a divergence.
+
+- **Registry keys as objects, not names.** Two independent
+  `RegOpenKeyExA` calls on the same path are given two separate kernel
+  objects (each its own `ObjectId`, closed independently), unlike a real
+  Windows `HKEY`, where they are reference-counted handles to *one*
+  object. Values and subkeys are still correctly shared either way, since
+  that sharing lives in `tequila_registry::Key` itself rather than in
+  object identity — but anything that depended on registry keys being the
+  same object (change notifications, `RegNotifyChangeKeyValue`, comparing
+  handle-derived identities) would not see that yet.
+- **Not implemented yet:** `RegEnumKeyEx`/`RegEnumValue` (enumeration),
+  `RegQueryInfoKey`, `RegFlushKey`, `RegLoadKey`/`RegSaveKey`, remote
+  registries, `KEY_WOW64_32KEY`/`_64KEY` view redirection, and registry
+  security descriptors (access is recorded but never checked). `REG_LINK`
+  and other unmodeled value types are refused by `RegSetValueEx` rather
+  than stored.
+- **`REG_EXPAND_SZ` is never expanded.** `ExpandEnvironmentStrings` is not
+  implemented (there is no environment-variable behavior yet at all), so a
+  `%ProgramFiles%`-style value round-trips as the literal string it was
+  given, never substituted.
+- **Nothing persists.** A registry is one process, like a handle table;
+  ending the process discards everything written to it. Real Windows
+  persists `HKLM`/`HKCU`/etc. across reboots. Whether anything needs that
+  before an application demands it is unknown.

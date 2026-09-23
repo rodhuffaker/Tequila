@@ -18,6 +18,7 @@ for src in "$root"/tests/pe/entry_*.c; do
         entry_imports | entry_import_calls | entry_exit | entry_memory | entry_handles | entry_files | entry_threads | entry_thread_exit | entry_thread_sleeper | entry_thread_spinner | entry_cat) extra=(-lkernel32) ;;
         entry_unimplemented) extra=(-luser32) ;;
         entry_imports_multi) extra=(-lkernel32 -luser32 -ladvapi32) ;;
+        entry_registry) extra=(-lkernel32 -ladvapi32) ;;
     esac
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \
         -fno-stack-protector -mno-stack-arg-probe -Wall -Wextra \

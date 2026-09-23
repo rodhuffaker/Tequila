@@ -16,6 +16,7 @@ pub enum ObjectType {
     File,
     Mutex,
     Semaphore,
+    Key,
 }
 
 impl ObjectType {
@@ -27,6 +28,7 @@ impl ObjectType {
             ObjectType::File => "File",
             ObjectType::Mutex => "Mutex",
             ObjectType::Semaphore => "Semaphore",
+            ObjectType::Key => "Key",
         }
     }
 }

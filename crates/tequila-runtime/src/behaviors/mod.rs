@@ -18,6 +18,7 @@ mod handle;
 mod heap;
 mod memory;
 mod process;
+mod registry;
 mod state;
 mod sync;
 mod thread;
@@ -46,6 +47,10 @@ pub use heap::{
 };
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
 pub use process::{ExitCode, COMMAND_LINE_GET, PROCESS_EXIT};
+pub use registry::{
+    REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
+    REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
+};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
@@ -95,6 +100,7 @@ pub fn builtin_registry_with_command_line<'h, H: Host + Sync + 'h>(
     file::register(&mut registry, &state);
     thread::register(&mut registry, &state);
     sync::register(&mut registry, &state);
+    self::registry::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

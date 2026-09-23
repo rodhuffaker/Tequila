@@ -81,6 +81,8 @@ tequila/
 │   ├── tequila-runtime
 │   ├── tequila-objects
 │   ├── tequila-memory
+│   ├── tequila-fs
+│   ├── tequila-registry
 │   ├── tequila-host
 │   ├── tequila-host-linux
 │   ├── tequila-observe

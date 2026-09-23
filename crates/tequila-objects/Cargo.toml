@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tequila-host = { path = "../tequila-host" }
+tequila-registry = { path = "../tequila-registry" }
 
 [dev-dependencies]
 tequila-host-linux = { path = "../tequila-host-linux" }

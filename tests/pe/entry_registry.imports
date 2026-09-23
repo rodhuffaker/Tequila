@@ -1,0 +1,12 @@
+ADVAPI32.dll iat=0x000040a0
+  RegCloseKey hint=1604
+  RegCreateKeyExA hint=1612
+  RegDeleteKeyA hint=1617
+  RegDeleteValueA hint=1627
+  RegOpenKeyExA hint=1652
+  RegQueryValueExA hint=1665
+  RegSetValueExA hint=1681
+KERNEL32.dll iat=0x000040e0
+  ExitProcess hint=364
+  GetStdHandle hint=744
+  WriteFile hint=1564

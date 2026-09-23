@@ -635,3 +635,42 @@ fn the_guests_command_line_is_traced_as_a_documented_kernel32_call() {
     assert_eq!(call["arguments"]["symbol"], "kernel32.dll!GetCommandLineA");
     assert_eq!(call["arguments"]["evidence"], "DOCUMENTED");
 }
+
+// ---------------------------------------------------------------------
+// The registry (Phase 9 / TQ19)
+// ---------------------------------------------------------------------
+
+/// Like `entry_memory`/`entry_handles`, `entry_registry` exits with 0 if
+/// every check held, else 1 + the first that did not, and names it on
+/// stderr.
+#[test]
+fn a_guest_exercising_the_registry_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_registry.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    for behavior in [
+        "REGISTRY.KEY.OPEN",
+        "REGISTRY.KEY.CREATE",
+        "REGISTRY.KEY.CLOSE",
+        "REGISTRY.KEY.DELETE",
+        "REGISTRY.VALUE.GET",
+        "REGISTRY.VALUE.SET",
+        "REGISTRY.VALUE.DELETE",
+    ] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior} in the trace"
+        );
+    }
+    let create = events
+        .iter()
+        .find(|e| e["behavior"] == "REGISTRY.KEY.CREATE")
+        .expect("REGISTRY.KEY.CREATE");
+    assert_eq!(
+        create["arguments"]["symbol"],
+        "advapi32.dll!RegCreateKeyExA"
+    );
+}

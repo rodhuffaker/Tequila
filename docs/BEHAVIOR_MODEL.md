@@ -220,3 +220,41 @@ each named file to standard output through `CreateFileA`/`ReadFile`/
 `WriteFile`, exiting with the count that could not be opened. It exercises
 command-line parsing, file I/O and the standard streams together, doing
 real work rather than reporting a bitmask of self-checks.
+
+## The Registry (implemented, TQ19, Campaign 2 begins)
+
+"Expose the Windows registry namespace without recreating an enormous
+Windows registry. Begin with an effectively empty logical registry"
+(`TEQUILA_DEVELOPMENT_PLAN_v0.1.md` §13). `tequila-registry` is a small,
+host-independent crate — no persistence, no host filesystem, nothing
+Linux-specific — holding exactly that: the five predefined roots
+(`HKEY_CLASSES_ROOT`, `_CURRENT_USER`, `_LOCAL_MACHINE`, `_USERS`,
+`_CURRENT_CONFIG`) and, under them, only what an application creates for
+itself. A key's subkeys and values are matched case-insensitively and
+shared by every handle opened on it, exactly as files are shared by
+duplicated handles (`docs/BEHAVIOR_MODEL.md`'s Files section); the split
+mirrors that one too, between a pure tree (`tequila_registry::Key`, no
+Windows byte-level encoding) and the ABI adapter that turns `HKEY`s,
+`REG_*` type codes and ANSI/wide value payloads into it and back
+(`tequila-runtime`'s `behaviors/registry.rs`).
+
+A `HKEY` is a kernel object like any other: `tequila-objects` gained a
+`Key` object type (`RegistryKey`, wrapping the tree node) that goes through
+the same `ObjectManager`/`HandleTable` every other handle does, so
+`RegOpenKeyEx`/`RegCreateKeyEx`/`RegCloseKey` needed no new handle
+machinery, only a new object to point one at. The five predefined roots
+are not handles at all — closing one is documented to do nothing, since
+they were never really opened — so they are recognized directly by their
+fixed constants (`0x8000_0000`..) before any handle lookup happens.
+
+Registry functions are unlike most of kernel32: they return their error
+code directly (`LSTATUS`, `0` for success) rather than a `BOOL` plus
+`GetLastError`, and this is carried through faithfully — no adapter here
+touches the thread's last-error value.
+
+`tests/pe/entry_registry.c` exercises it the way `entry_handles.c` and
+`entry_files.c` exercise their own foundations: open/create/close, get/set/
+delete a value, a key with subkeys refusing to delete, and a value visible
+through a second handle on the same key — a self-checking guest, not
+useful work, since Campaign 2 is building the next layer of foundation
+before its own "useful application" milestone.

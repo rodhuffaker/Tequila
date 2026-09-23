@@ -160,6 +160,7 @@ version = "0.1.0"
 dependencies = [
  "tequila-host",
  "tequila-host-linux",
+ "tequila-registry",
 ]
 
 [[package]]
@@ -172,6 +173,10 @@ dependencies = [
 
 [[package]]
 name = "tequila-pe"
+version = "0.1.0"
+
+[[package]]
+name = "tequila-registry"
 version = "0.1.0"
 
 [[package]]
@@ -188,6 +193,7 @@ dependencies = [
  "tequila-objects",
  "tequila-observe",
  "tequila-pe",
+ "tequila-registry",
 ]
 
 [[package]]

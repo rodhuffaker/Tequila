@@ -13,6 +13,7 @@ tequila-memory = { path = "../tequila-memory" }
 tequila-objects = { path = "../tequila-objects" }
 tequila-observe = { path = "../tequila-observe" }
 tequila-pe = { path = "../tequila-pe" }
+tequila-registry = { path = "../tequila-registry" }
 serde_json = "1"
 
 [dev-dependencies]

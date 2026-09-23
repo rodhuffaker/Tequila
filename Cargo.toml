@@ -8,6 +8,7 @@ members = [
     "crates/tequila-objects",
     "crates/tequila-memory",
     "crates/tequila-fs",
+    "crates/tequila-registry",
     "crates/tequila-host",
     "crates/tequila-host-linux",
     "crates/tequila-observe",
