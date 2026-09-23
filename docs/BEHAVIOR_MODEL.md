@@ -202,3 +202,21 @@ guest path --parse--> normalized Windows path --resolve--> host path
   period, and only then sends `DLL_PROCESS_DETACH`. A thread that cannot be
   stopped is abandoned and everything it could touch is leaked, never
   unmapped underneath it.
+
+## A Useful Console Application (implemented, TQ18)
+
+Campaign 1's final qualification asks for observable useful work, not only
+self-checks. That needs a way in: `GetCommandLineA`/`W` return the process's
+command line, `tequila run <path> [-- args...]` assembles it from what it
+was given (the image path as invoked, then each argument after a literal
+`--`, quoted so a word containing whitespace or a quote round-trips), and
+allocates it on the process heap the first time either encoding is asked
+for, at the same address on every later call, as Windows does.
+
+`tests/pe/entry_cat.c` is the exhibit: a freestanding `cat`, built
+independently by MinGW, that reads its own command line, tokenizes it by
+hand (there is no CRT to do it, so no argc/argv either), and concatenates
+each named file to standard output through `CreateFileA`/`ReadFile`/
+`WriteFile`, exiting with the count that could not be opened. It exercises
+command-line parsing, file I/O and the standard streams together, doing
+real work rather than reporting a bitmask of self-checks.

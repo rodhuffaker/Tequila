@@ -45,7 +45,7 @@ pub use heap::{
     HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
 };
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
-pub use process::{ExitCode, PROCESS_EXIT};
+pub use process::{ExitCode, COMMAND_LINE_GET, PROCESS_EXIT};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
@@ -66,12 +66,25 @@ pub fn builtin_registry<'h, H: Host + Sync + 'h>(host: &'h H) -> Registry<'h> {
 }
 
 /// Like [`builtin_registry`], for a process whose drives are mapped as
-/// `namespace` says.
+/// `namespace` says. Its command line (`GetCommandLineA`/`W`) is empty; use
+/// [`builtin_registry_with_command_line`] to give it one.
 pub fn builtin_registry_with<'h, H: Host + Sync + 'h>(
     host: &'h H,
     namespace: Namespace,
 ) -> Registry<'h> {
-    let state = Arc::new(state::ProcessState::new(host, namespace));
+    builtin_registry_with_command_line(host, namespace, String::new())
+}
+
+/// Like [`builtin_registry_with`], with `command_line` as the text
+/// `GetCommandLineA`/`W` return: the same, unparsed string a real process
+/// gets from whatever started it (conventionally the program's own path,
+/// then its arguments, `tequila run`'s job to assemble).
+pub fn builtin_registry_with_command_line<'h, H: Host + Sync + 'h>(
+    host: &'h H,
+    namespace: Namespace,
+    command_line: String,
+) -> Registry<'h> {
+    let state = Arc::new(state::ProcessState::new(host, namespace, command_line));
     let mut registry = Registry::new();
     process::register(&mut registry, &state);
     error::register(&mut registry, &state);

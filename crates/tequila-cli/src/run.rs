@@ -4,7 +4,7 @@ use tequila_fs::Namespace;
 use tequila_host_linux::LinuxHost;
 use tequila_loader::map_image;
 use tequila_observe::FlightRecorder;
-use tequila_runtime::{builtin_registry_with, run_image, DirectoryModules};
+use tequila_runtime::{builtin_registry_with_command_line, run_image, DirectoryModules};
 
 /// The command could not be started, as opposed to the guest running and
 /// exiting non-zero. Follows the shell convention.
@@ -16,6 +16,10 @@ struct Options<'a> {
     trace: bool,
     path: &'a str,
     drives: Vec<(char, &'a str)>,
+    /// Everything after a literal `--`: the guest's own arguments, passed
+    /// through untouched. `tequila`'s own flags must come before the path;
+    /// nothing after `--` is looked at.
+    guest_args: Vec<&'a str>,
 }
 
 /// `--drive C=/some/dir`: which host directory a drive letter is.
@@ -44,6 +48,14 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     })?,
                 );
             }
+            "--" if path.is_some() => {
+                return Ok(Options {
+                    trace,
+                    path: path.expect("checked above"),
+                    drives,
+                    guest_args: iter.map(String::as_str).collect(),
+                });
+            }
             other if path.is_none() && !other.starts_with("--") => path = Some(other),
             other => return Err(format!("unexpected argument '{other}'")),
         }
@@ -52,20 +64,55 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
         trace,
         path: path.ok_or("no executable given")?,
         drives,
+        guest_args: Vec::new(),
     })
 }
 
-/// Runs `tequila run [--trace] [--drive X=DIR]... <path>`: maps the PE32+
-/// executable and the application DLLs beside it, runs it, and exits with
-/// the process's exit code (Linux keeps only the low 8 bits of an exit
-/// status).
+/// The text `GetCommandLineA`/`W` hand back: the image name as it was
+/// invoked, then each argument, quoted enough to survive a round trip
+/// through a whitespace-and-quotes splitter (a word containing either is
+/// wrapped in quotes, with any quote inside it backslash-escaped). Real
+/// `CreateProcess` commits to no quoting convention at all: the command
+/// line is whatever the caller wrote, and a full re-implementation of the
+/// documented `CommandLineToArgvW` backslash rules is not attempted here
+/// (see docs/BEHAVIOR_LEDGER.md).
+fn build_command_line(path: &str, guest_args: &[&str]) -> String {
+    let mut line = quote_arg(path);
+    for arg in guest_args {
+        line.push(' ');
+        line.push_str(&quote_arg(arg));
+    }
+    line
+}
+
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c != ' ' && c != '\t' && c != '"') {
+        return arg.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for c in arg.chars() {
+        if c == '"' {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Runs `tequila run [--trace] [--drive X=DIR]... <path> [-- args...]`: maps
+/// the PE32+ executable and the application DLLs beside it, runs it, and
+/// exits with the process's exit code (Linux keeps only the low 8 bits of
+/// an exit status).
 ///
 /// `--drive` says which host directory a drive letter is; only mapped
 /// drives exist. With none given, `C:` is the executable's own directory,
 /// as an installed application would see it. With `--trace` the flight
 /// recorder is written to stderr as newline-delimited JSON afterwards.
-/// Exits the process itself with the guest's exit code, or a code of its
-/// own when the guest could not be run.
+/// Anything after a literal `--` is the guest's own command-line
+/// arguments: `GetCommandLineA`/`W` return `path` followed by them, quoted
+/// (see [`build_command_line`]). Exits the process itself with the guest's
+/// exit code, or a code of its own when the guest could not be run.
 pub fn run(args: &[String]) -> i32 {
     let options = match parse_args(args) {
         Ok(o) => o,
@@ -100,12 +147,14 @@ pub fn run(args: &[String]) -> i32 {
 
     let host = LinuxHost::new();
     let recorder = FlightRecorder::new(1024);
+    let command_line = build_command_line(path, &options.guest_args);
     execute(
         path,
         &data,
         &host,
         &DirectoryModules::new(dir),
         namespace,
+        command_line,
         &recorder,
         options.trace,
     )
@@ -117,12 +166,14 @@ pub fn run(args: &[String]) -> i32 {
 /// running destructors: a guest thread that could not be stopped may still
 /// be executing in the images and stacks those destructors would unmap, and
 /// the operating system reclaims everything anyway.
+#[allow(clippy::too_many_arguments)]
 fn execute(
     path: &str,
     data: &[u8],
     host: &LinuxHost,
     modules: &DirectoryModules,
     namespace: Namespace,
+    command_line: String,
     recorder: &FlightRecorder,
     trace: bool,
 ) -> ! {
@@ -143,7 +194,7 @@ fn execute(
         }
     };
     // An image runs until it calls an import Tequila does not implement.
-    let registry = builtin_registry_with(host, namespace);
+    let registry = builtin_registry_with_command_line(host, namespace, command_line);
     match run_image(&image, host, modules, &registry, Some(recorder)) {
         Ok(outcome) => finish((outcome.exit_code & 0xff) as i32),
         Err(e) => {
@@ -154,6 +205,6 @@ fn execute(
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: tequila run [--trace] [--drive LETTER=DIR]... <file.exe>");
+    eprintln!("usage: tequila run [--trace] [--drive LETTER=DIR]... <file.exe> [-- args...]");
     EXIT_USAGE
 }

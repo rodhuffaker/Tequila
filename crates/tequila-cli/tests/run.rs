@@ -28,6 +28,14 @@ fn run_path(path: &std::path::Path, extra: &[&str]) -> Output {
     tequila(&args)
 }
 
+/// `tequila run <path> -- <guest_args>...`: everything after `--` is the
+/// guest's own command line, not a flag of `tequila run` itself.
+fn run_with_args(path: &std::path::Path, guest_args: &[&str]) -> Output {
+    let mut args: Vec<&str> = vec!["run", path.to_str().unwrap(), "--"];
+    args.extend_from_slice(guest_args);
+    tequila(&args)
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -536,4 +544,94 @@ fn a_thread_trace_names_each_thread_and_what_created_it() {
         exit["thread"], start["thread"],
         "ExitProcess was called on the secondary thread"
     );
+}
+
+// ---------------------------------------------------------------------
+// A useful console application (TQ18): `cat`, taking its own argv
+// ---------------------------------------------------------------------
+
+/// A drive directory (the default `C:`, since it holds `entry_cat.exe`
+/// itself) with a couple of text files beside it.
+fn cat_install(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tequila-cli-cat-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(fixture("entry_cat.exe"), dir.join("entry_cat.exe")).unwrap();
+    std::fs::write(dir.join("a.txt"), b"hello ").unwrap();
+    std::fs::write(dir.join("b.txt"), b"world\n").unwrap();
+    dir
+}
+
+#[test]
+fn cat_concatenates_named_files_to_real_stdout() {
+    let dir = cat_install("basic");
+    let output = run_with_args(&dir.join("entry_cat.exe"), &["a.txt", "b.txt"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "hello world\n");
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn cat_reports_a_missing_file_by_name_and_keeps_going() {
+    let dir = cat_install("missing");
+    let output = run_with_args(&dir.join("entry_cat.exe"), &["a.txt", "nope.txt", "b.txt"]);
+    assert_eq!(
+        exit_code(&output),
+        1,
+        "one of three names could not be opened"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hello world\n",
+        "the other two were still concatenated"
+    );
+    assert!(
+        stderr(&output).contains("cannot open nope.txt"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn cat_with_no_arguments_prints_usage_and_exits_1() {
+    let dir = cat_install("noargs");
+    let output = run_path(&dir.join("entry_cat.exe"), &[]);
+    assert_eq!(exit_code(&output), 1);
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("usage"), "{}", stderr(&output));
+}
+
+/// The command line `tequila run` builds is quoted so a name containing a
+/// space survives the guest's own (simplified) tokenizing; see
+/// `build_command_line` in `src/run.rs` and `entry_cat.c`.
+#[test]
+fn cat_handles_an_argument_containing_a_space() {
+    let dir = cat_install("quoted");
+    std::fs::write(dir.join("name with space.txt"), b"spaced").unwrap();
+    let output = run_with_args(&dir.join("entry_cat.exe"), &["name with space.txt"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "spaced");
+}
+
+#[test]
+fn the_guests_command_line_is_traced_as_a_documented_kernel32_call() {
+    let dir = cat_install("trace");
+    let output = tequila(&[
+        "run",
+        "--trace",
+        dir.join("entry_cat.exe").to_str().unwrap(),
+        "--",
+        "a.txt",
+    ]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let call = events
+        .iter()
+        .find(|e| e["behavior"] == "PROCESS.COMMAND_LINE.GET")
+        .expect("PROCESS.COMMAND_LINE.GET");
+    assert_eq!(call["arguments"]["symbol"], "kernel32.dll!GetCommandLineA");
+    assert_eq!(call["arguments"]["evidence"], "DOCUMENTED");
 }

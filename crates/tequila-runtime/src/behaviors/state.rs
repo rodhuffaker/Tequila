@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tequila_fs::{Namespace, WinCwd};
 use tequila_host::{Host, Stdio};
-use tequila_memory::{Heaps, VirtualSpace};
+use tequila_memory::{HeapError, Heaps, VirtualSpace};
 use tequila_objects::{
     Dispatcher, File, HandleAttributes, HandleTable, KernelEvent, KernelLog, ObjectManager,
     ObjectRef, Process, Pseudo, Resolved, Thread,
@@ -83,10 +83,20 @@ pub(crate) struct ProcessState<'h, H: Host> {
     recorder: Mutex<Option<FlightRecorder>>,
     exit: Mutex<ExitState>,
     started: Instant,
+    /// The process's command line, exactly as `tequila run` was given it
+    /// (the image path, then any arguments after `--`). Windows hands a
+    /// process the same text it was invoked with, unparsed; splitting it
+    /// into words is the caller's job, not the kernel's.
+    command_line: String,
+    /// Where `command_line` has been copied for `GetCommandLineA`/`W`, on
+    /// the process heap, the first time each is asked for (ANSI, wide).
+    /// Windows makes the same promise: one buffer, valid for the life of
+    /// the process, returned again on every later call.
+    command_line_ptrs: Mutex<(Option<u64>, Option<u64>)>,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
-    pub(crate) fn new(host: &'h H, namespace: Namespace) -> Self {
+    pub(crate) fn new(host: &'h H, namespace: Namespace, command_line: String) -> Self {
         let space = Arc::new(VirtualSpace::new(host));
         let log = KernelLog::new();
         let objects = ObjectManager::new(log.clone());
@@ -137,6 +147,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             recorder: Mutex::new(None),
             exit: Mutex::new(ExitState::default()),
             started: Instant::now(),
+            command_line,
+            command_line_ptrs: Mutex::new((None, None)),
         }
     }
 
@@ -148,6 +160,39 @@ impl<'h, H: Host> ProcessState<'h, H> {
 
     pub(crate) fn last_error(&self) -> u32 {
         guest_thread::last_error()
+    }
+
+    // ---- the command line ---------------------------------------------------
+
+    /// The guest address of the command line, encoded as `wide` asks for;
+    /// allocated on the process heap the first time either encoding is
+    /// asked for, and the same address every time after.
+    pub(crate) fn command_line_ptr(&self, wide: bool) -> Result<u64, HeapError> {
+        let mut ptrs = self.command_line_ptrs.lock().expect("command line mutex");
+        let slot = if wide { &mut ptrs.1 } else { &mut ptrs.0 };
+        if let Some(ptr) = *slot {
+            return Ok(ptr);
+        }
+        let bytes: Vec<u8> = if wide {
+            self.command_line
+                .encode_utf16()
+                .chain(std::iter::once(0u16))
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        } else {
+            self.command_line
+                .chars()
+                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+                .chain(std::iter::once(0u8))
+                .collect()
+        };
+        let heap = self.heaps.process_heap()?;
+        let ptr = self.heaps.alloc(heap, bytes.len(), false)?;
+        self.host
+            .write(ptr, &bytes)
+            .expect("a block this heap just allocated is guest-writable");
+        *slot = Some(ptr as u64);
+        Ok(ptr as u64)
     }
 
     // ---- objects for pseudo-handles ----------------------------------------

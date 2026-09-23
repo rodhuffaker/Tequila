@@ -1,0 +1,8 @@
+KERNEL32.dll iat=0x00014068
+  CloseHandle hint=141
+  CreateFileA hint=204
+  ExitProcess hint=364
+  GetCommandLineA hint=485
+  GetStdHandle hint=744
+  ReadFile hint=1168
+  WriteFile hint=1564

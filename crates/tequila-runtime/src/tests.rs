@@ -10,8 +10,8 @@ use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
 
 use crate::{
-    builtin_registry, builtin_registry_with, run_entry_point, Evidence, GuestStack, Registry,
-    RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE,
+    builtin_registry, builtin_registry_with, builtin_registry_with_command_line, run_entry_point,
+    Evidence, GuestStack, Registry, RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE,
 };
 
 const ENTRY_CONST: &[u8] = include_bytes!("../../../tests/pe/entry_const.exe");
@@ -28,6 +28,7 @@ const ENTRY_THREAD_SLEEPER: &[u8] = include_bytes!("../../../tests/pe/entry_thre
 const ENTRY_THREAD_SPINNER: &[u8] = include_bytes!("../../../tests/pe/entry_thread_spinner.exe");
 const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
+const ENTRY_CAT: &[u8] = include_bytes!("../../../tests/pe/entry_cat.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1100,4 +1101,75 @@ fn thread_events_are_attributed_to_their_threads_and_caused_by_createthread() {
     // Every thread that started also ended, with its exit code.
     let ends = events.iter().filter(|e| e.behavior == "THREAD.END").count();
     assert_eq!(ends, starts.len());
+}
+
+// ---------------------------------------------------------------------
+// A useful console application (TQ18): `cat`, reading its own command line
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_guest_reads_its_own_command_line_and_cats_the_named_file() {
+    let _guard = serial();
+    let dir = std::env::temp_dir().join(format!("tequila-cat-{}-basic", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("greeting.txt"), b"hi").unwrap();
+
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_CAT, &host);
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', &dir);
+    // What `tequila run entry_cat.exe -- greeting.txt` would build: the
+    // guest never sees this crate's own argv, only what it is told.
+    let registry = builtin_registry_with_command_line(
+        &host,
+        namespace,
+        "C:\\entry_cat.exe greeting.txt".to_string(),
+    );
+    let recorder = FlightRecorder::new(1024);
+    let outcome = run_entry_point(&image, &host, &registry, Some(&recorder)).expect("run");
+    assert_eq!(
+        outcome.exit_code, 0,
+        "the named file exists and could be opened"
+    );
+
+    let events = recorder.snapshot();
+    let call = events
+        .iter()
+        .find(|e| e.behavior == "PROCESS.COMMAND_LINE.GET")
+        .expect("PROCESS.COMMAND_LINE.GET");
+    assert_eq!(call.arguments["symbol"], "kernel32.dll!GetCommandLineA");
+}
+
+#[test]
+fn a_missing_name_on_the_command_line_is_reported_not_a_crash() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_CAT, &host);
+    // No drive mapped at all, so even a well-formed name cannot resolve;
+    // this is exercising command-line parsing, not the filesystem.
+    let registry = builtin_registry_with_command_line(
+        &host,
+        tequila_fs::Namespace::new(),
+        "C:\\entry_cat.exe nope.txt".to_string(),
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(
+        outcome.exit_code, 1,
+        "one name given, one could not be opened"
+    );
+}
+
+#[test]
+fn with_no_arguments_the_guest_exits_1_without_opening_anything() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_CAT, &host);
+    let registry = builtin_registry_with_command_line(
+        &host,
+        tequila_fs::Namespace::new(),
+        "C:\\entry_cat.exe".to_string(),
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 1);
 }
