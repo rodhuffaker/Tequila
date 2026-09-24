@@ -1084,10 +1084,21 @@ routine) is not offered to frames outside it.
 
 Open / not implemented: unwinding out of the middle of an epilogue by decoding
 its instructions; faults whose instruction pointer is not in an image (a call
-through a null pointer) and stack overflows (`STATUS_STACK_OVERFLOW`); `setjmp`
-and `longjmp`; dynamic function tables (`RtlAddFunctionTable`); `EHANDLER`
+through a null pointer) and stack overflows (`STATUS_STACK_OVERFLOW`); dynamic function tables (`RtlAddFunctionTable`); `EHANDLER`
 handlers other than C's being tested (C++'s `__gxx_personality_seh0` should
 work through `RtlUnwindEx` but has not been run: there is no C++ compiler
 here); `EXCEPTION_COLLIDED_UNWIND`; `RtlUnwindEx`'s history table and the
 context it is asked to fill in; `__try`/`__finally` termination through
 `UHANDLER` for functions with both.
+
+## setjmp and longjmp (TQ62)
+
+DOCUMENTED: `_setjmp` saves the caller's non-volatile registers, its stack
+pointer and return address, and returns 0; `longjmp` makes the `_setjmp` return
+again with the value (1 if it was 0), from any depth of calls.
+
+INFERRED: the buffer uses the C runtime's `_JUMP_BUFFER` layout (frame, RBX,
+RSP, RBP, RSI, RDI, R12..R15, RIP, MXCSR, FP control word, XMM6..XMM15) so a
+program that reads it finds what it expects; `longjmp` does not unwind:
+termination handlers (`__finally`) of the frames it leaves are not run, where
+Windows' does run them; the frame argument of `_setjmp` is stored and ignored.

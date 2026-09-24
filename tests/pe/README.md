@@ -16,6 +16,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_seh_crash` | an unhandled exception ends the process with its code |
 | `entry_seh_faults` | hardware faults as exceptions: an access violation (read and write, with the address), an integer divide by zero, an `int3` continued after |
 | `entry_seh_segv` | an unhandled access violation ends the process, saying what and where |
+| `entry_setjmp` | `_setjmp`/`longjmp` from any depth, `longjmp`'s value (1 for 0) |
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |

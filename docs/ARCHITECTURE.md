@@ -95,7 +95,7 @@ Wine's Minesweeper and clock (see `lab/corpus/README.md`). What carries them:
 
 Known gaps, so the next session does not rediscover them: `LoadLibrary` cannot
 load an application DLL nothing imports; regions clip to their bounding box only; there is one built-in
-font; SEH works for C (`__try`/`__except`, `RaiseException`, hardware faults) but not `setjmp`/`longjmp`, stack overflow or a fault at an address outside any image, and C++ exceptions have never been run;
+font; SEH works for C (`__try`/`__except`, `RaiseException`, hardware faults) and `setjmp`/`longjmp`, but not stack overflow or a fault at an address outside any image, and C++ exceptions have never been run;
 no PEB `ProcessParameters` or `Ldr`; floating point is missing from `printf`;
 delay-load imports are bound when the image loads. `docs/BEHAVIOR_LEDGER.md`
 says, behavior by behavior, what is documented, inferred or open.

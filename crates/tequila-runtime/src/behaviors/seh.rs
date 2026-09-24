@@ -32,6 +32,8 @@ pub const EXCEPTION_FAULT: &str = "EXCEPTION.FAULT";
 /// The import a hardware fault is delivered to (see `tequila_host::HostFaults`).
 pub(super) const FAULT_DLL: &str = "tequila-internal.dll";
 pub(super) const FAULT_FUNCTION: &str = "__tequila_fault";
+pub const JUMP_SET: &str = "JUMP.SET";
+pub const JUMP_LONG: &str = "JUMP.LONG";
 pub const EXCEPTION_HANDLER_C: &str = "EXCEPTION.HANDLER.C";
 
 const DLLS: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
@@ -851,6 +853,68 @@ pub(super) fn register<'h, H: Host + Sync>(
         context[at::MXCSR..at::MXCSR + 4].copy_from_slice(&frame.mxcsr.to_le_bytes());
         context[at::EFLAGS..at::EFLAGS + 4].copy_from_slice(&(frame.eflags as u32).to_le_bytes());
         raise(&s, call, GuestRecord::new(code, 0, address, &parameters), context);
+    });
+
+    // int _setjmp(jmp_buf, frame), _setjmpex, setjmp, __intrinsic_setjmp(ex):
+    // saves what a caller's caller needs (the non-volatile registers, the
+    // stack pointer as it will be after the return, the return address, the
+    // floating-point control words and XMM6..XMM15) in the buffer, in the
+    // layout of the C runtime's `_JUMP_BUFFER` (256 bytes), and returns 0.
+    // `longjmp` continues from it.
+    const RUNTIMES: &[&str] = &["ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll"];
+    for name in ["_setjmp", "_setjmpex", "setjmp", "__intrinsic_setjmp", "__intrinsic_setjmpex"] {
+        let s = state.clone();
+        registry.register(JUMP_SET, Evidence::Documented, RUNTIMES, name, 2, move |call| {
+            let regs = call.guest_registers();
+            let mut buffer = vec![0u8; 256];
+            let quads = [
+                call.u64(1), regs.rbx, regs.rsp, regs.rbp, regs.rsi, regs.rdi, regs.r12,
+                regs.r13, regs.r14, regs.r15, call.return_address(),
+            ];
+            for (i, q) in quads.iter().enumerate() {
+                buffer[i * 8..i * 8 + 8].copy_from_slice(&q.to_le_bytes());
+            }
+            buffer[88..92].copy_from_slice(&0x1F80u32.to_le_bytes()); // MxCsr
+            buffer[92..94].copy_from_slice(&0x27Fu16.to_le_bytes()); // FpCsr
+            for (i, x) in regs.xmm.iter().enumerate() {
+                buffer[96 + i * 16..112 + i * 16].copy_from_slice(&x.to_le_bytes());
+            }
+            if s.host.write(call.u64(0) as usize, &buffer).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(0);
+        });
+    }
+    // void longjmp(jmp_buf, int value): the matching `_setjmp` returns again,
+    // with `value` (1 if it is 0). The frames between are abandoned; their
+    // termination handlers are not run.
+    let s = state.clone();
+    registry.register(JUMP_LONG, Evidence::Documented, RUNTIMES, "longjmp", 2, move |call| {
+        let Some(b) = read_bytes(&s, call.u64(0), 256) else {
+            return fail(&s, call, 0, ERROR_NOACCESS);
+        };
+        let quad = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+        let mut context = Context::default();
+        context.gpr[3] = quad(1); // rbx
+        context.gpr[tequila_unwind::RSP] = quad(2);
+        context.gpr[tequila_unwind::RBP] = quad(3);
+        context.gpr[6] = quad(4);
+        context.gpr[7] = quad(5);
+        for i in 0..4 {
+            context.gpr[12 + i] = quad(6 + i);
+        }
+        context.rip = quad(10);
+        let value = call.u64(1) as u32;
+        context.gpr[0] = u64::from(if value == 0 { 1 } else { value });
+        for i in 0..10 {
+            context.xmm[6 + i] = u128::from_le_bytes(b[96 + i * 16..112 + i * 16].try_into().expect("16 bytes"));
+        }
+        let mut bytes = [0u8; CONTEXT_SIZE];
+        context_into_bytes(&context, &mut bytes);
+        bytes[at::FLAGS..at::FLAGS + 4].copy_from_slice(&CONTEXT_CAPTURED.to_le_bytes());
+        bytes[at::MXCSR..at::MXCSR + 4].copy_from_slice(&0x1F80u32.to_le_bytes());
+        bytes[at::EFLAGS..at::EFLAGS + 4].copy_from_slice(&0x246u32.to_le_bytes());
+        resume(call, &bytes);
     });
 }
 

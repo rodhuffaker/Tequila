@@ -961,3 +961,14 @@ fn an_unhandled_access_violation_ends_the_process_and_says_why() {
     assert!(stderr(&output).contains("unhandled exception 0xc0000005"), "{}", stderr(&output));
     assert!(stderr(&output).contains("write to 0x10"), "{}", stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// setjmp and longjmp (TQ62)
+// ---------------------------------------------------------------------
+
+/// `_setjmp` returns again with `longjmp`'s value (1 for 0), from any depth.
+#[test]
+fn a_guest_using_setjmp_and_longjmp_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_setjmp.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}
