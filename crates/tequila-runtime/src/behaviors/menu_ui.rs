@@ -15,6 +15,7 @@ const MAX_VISIBLE_ROWS: usize = 8;
 pub(super) struct Interaction {
     point: (i32, i32),
     levels: Vec<Level>,
+    popup: bool,
     alt_pending: bool,
     swallowed: std::collections::HashSet<Key>,
     consume_release: bool,
@@ -299,13 +300,20 @@ pub(super) fn track<H: Host>(
     if s.menus.lock().expect("menus mutex").get(menu).is_none() {
         return false;
     }
+    let origin = s
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .client_origin(hwnd)
+        .unwrap_or_default();
     s.tracked_menus
         .lock()
         .expect("tracked menus mutex")
         .insert(hwnd, menu);
     let mut states = s.menu_ui.lock().expect("menu ui mutex");
     let ui = states.entry(hwnd).or_default();
-    ui.point = (x, y);
+    ui.point = (x - origin.0, y - origin.1);
+    ui.popup = true;
     ui.levels = vec![Level {
         menu,
         selected: first(&s.menus.lock().expect("menus mutex"), menu),
@@ -349,22 +357,21 @@ struct Cell {
 }
 fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
     let mut cells = Vec::new();
-    let mut x = 0;
+    let mut x = if ui.popup { ui.point.0 } else { 0 };
     if let Some(items) = menus.get(root) {
         for (index, item) in items.iter().enumerate() {
-            let w = (label(&item.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH
-                + 20)
-                .max(24);
-            cells.push(Cell {
-                rect: Rect::new(x, 0, x + w, BAR),
-                item: item.clone(),
-                bar: true,
-                depth: 0,
-                index,
-            });
-            x += w;
-            if x >= width {
-                break;
+            if ui.popup {
+                let w = items.iter().map(|i| label(&i.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 44).max().unwrap_or(80).max(80).min(width.max(0));
+                let scroll = ui.levels.first().map_or(0, |l| l.scroll.min(items.len()));
+                if index < scroll || index >= scroll + MAX_VISIBLE_ROWS { continue; }
+                let visible = index - scroll;
+                cells.push(Cell { rect: Rect::new(x, ui.point.1 + visible as i32 * ROW, x + w, ui.point.1 + (visible as i32 + 1) * ROW), item: item.clone(), bar: false, depth: 0, index });
+                if index + 1 >= scroll + MAX_VISIBLE_ROWS { break; }
+            } else {
+                let w = (label(&item.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 20).max(24);
+                cells.push(Cell { rect: Rect::new(x, 0, x + w, BAR), item: item.clone(), bar: true, depth: 0, index });
+                x += w;
+                if x >= width { break; }
             }
         }
     }
@@ -404,7 +411,7 @@ fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
                 width - w
             }
             .max(0);
-            let y = if depth == 1 { BAR } else { anchor.top };
+            let y = if depth == 1 && !ui.popup { BAR } else { anchor.top };
             let scroll = ui.levels[depth].scroll.min(items.len());
             for (visible, (index, item)) in items
                 .iter()
@@ -452,11 +459,17 @@ pub(super) fn compose<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, client: Bitma
         &ui,
         client.width() as i32,
     );
-    let mut frame = Bitmap::new(client.width(), client.height() + BAR as u32, 0xfff0f0f0);
+    let frame_height = client.height() + if ui.popup { 0 } else { BAR as u32 };
+    let mut frame = Bitmap::new(client.width(), frame_height, 0xfff0f0f0);
     let clip = frame.bounds();
     for y in 0..client.height() as i32 {
         for x in 0..client.width() as i32 {
-            frame.set_pixel(x, y + BAR, &clip, client.pixel(x, y).unwrap());
+            frame.set_pixel(
+                x,
+                y + if ui.popup { 0 } else { BAR },
+                &clip,
+                client.pixel(x, y).unwrap(),
+            );
         }
     }
     for cell in cells {
@@ -551,7 +564,7 @@ pub(super) fn host_event<H: Host>(
         DisplayEvent::PointerMoved { x, y } => {
             ui.point = (*x, *y);
             s.windows.lock().expect("windows mutex").input.cursor =
-                (origin.0 + x, origin.1 + y - BAR);
+                (origin.0 + x, origin.1 + y - if ui.popup { 0 } else { BAR });
             let active = !ui.levels.is_empty();
             if active {
                 let menus = s.menus.lock().expect("menus mutex");
@@ -573,7 +586,7 @@ pub(super) fn host_event<H: Host>(
                 }
             }
             redraw = active;
-            *y < BAR || active
+            if ui.popup { active } else { *y < BAR || active }
         }
         DisplayEvent::PointerButton {
             button: PointerButton::Left,

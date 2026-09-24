@@ -433,9 +433,12 @@ Windows oracle. MENUITEMINFO now stores and returns type, item data, checkmark
 bitmaps, item bitmap, state, ID, submenu, and text fields; the bitmap and
 owner-draw fields are data only and are not rendered. TrackPopupMenu records
 the requested coordinates and enters Tequila's existing per-window interaction
-state, but does not yet create a separate native popup surface or block until
-selection. Popup scrollbar chrome, exact placement flags, and full modal-loop
-return semantics remain open.
+state. TrackPopupMenu converts its screen coordinates to the owner client
+surface and renders the tracked root as a popup without reserving the menu bar;
+closing the interaction releases its routing state. It still does not block the
+calling guest thread, return TPM_RETURNCMD directly, or implement every
+alignment flag. Popup scrollbar chrome and full modal-loop return semantics
+remain open.
 
 
 ### Menu notifications and accelerator tables
