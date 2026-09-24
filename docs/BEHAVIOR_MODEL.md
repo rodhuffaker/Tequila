@@ -396,3 +396,17 @@ client area and clipped by every client area above it.
 `tests/pe/entry_paint.c` exercises all of it, and the runtime's tests read
 its pixels back one by one through the headless display.
 
+### Drawing (TQ22d)
+
+A DC carries Windows' drawing state: the selected pen, brush and font (as
+handles; `SelectObject` returns the one it replaced), text and background
+colors, background mode, and the current position. The primitives
+(`LineTo`, `Rectangle`, `SetPixel`, `TextOut`) rasterize in `tequila-gdi`
+following Windows' own pixel rules: a line leaves out its end point, and a
+rectangle's outline lies inside it with right and bottom exclusive. Text
+uses Tequila's one font, an 8×8 bitmap face. This is enough to show the
+text path works end to end, from the guest's string to glyph pixels in
+the right place and colors. It is explicitly not Windows' typography,
+which needs real font rendering later. `tests/pe/entry_draw.c` exercises
+all of it, and the runtime's tests check its pixels.
+

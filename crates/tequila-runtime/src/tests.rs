@@ -35,6 +35,7 @@ const ENTRY_ENVIRONMENT: &[u8] = include_bytes!("../../../tests/pe/entry_environ
 const ENTRY_WINDOW: &[u8] = include_bytes!("../../../tests/pe/entry_window.exe");
 const ENTRY_WINDOW_THREADS: &[u8] = include_bytes!("../../../tests/pe/entry_window_threads.exe");
 const ENTRY_PAINT: &[u8] = include_bytes!("../../../tests/pe/entry_paint.exe");
+const ENTRY_DRAW: &[u8] = include_bytes!("../../../tests/pe/entry_draw.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1309,8 +1310,19 @@ fn run_paint() -> (
     std::sync::Arc<tequila_display_headless::HeadlessDisplay>,
     tequila_display_headless::Surface,
 ) {
+    run_on_headless(ENTRY_PAINT)
+}
+
+/// Runs a fixture that must pass its own checks on a headless display of
+/// its own; returns the display and the first surface created.
+fn run_on_headless(
+    fixture: &[u8],
+) -> (
+    std::sync::Arc<tequila_display_headless::HeadlessDisplay>,
+    tequila_display_headless::Surface,
+) {
     let host = LinuxHostMemory::new();
-    let image = map(ENTRY_PAINT, &host);
+    let image = map(fixture, &host);
     let display = std::sync::Arc::new(tequila_display_headless::HeadlessDisplay::new());
     let registry = crate::builtin_registry_with_options(
         &host,
@@ -1385,4 +1397,79 @@ fn painting_is_deterministic_run_to_run() {
     let (_, first) = run_paint();
     let (_, second) = run_paint();
     assert_eq!(first.frame, second.frame);
+}
+
+// ---------------------------------------------------------------------
+// Drawing (TQ22d): pens, lines, rectangles, pixels and text
+// ---------------------------------------------------------------------
+
+#[test]
+fn lines_rectangles_pixels_and_text_land_where_windows_puts_them() {
+    let _guard = serial();
+    let (_, s) = run_on_headless(ENTRY_DRAW);
+    assert_eq!(
+        (s.width, s.height),
+        (120, 80),
+        "a pop-up's client area is the window"
+    );
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const RED: u32 = 0xFFFF_0000;
+    const GREEN: u32 = 0xFF00_FF00;
+    const BLUE: u32 = 0xFF00_00FF;
+    const YELLOW: u32 = 0xFFFF_FF00;
+    const GRAY: u32 = 0xFF80_8080;
+    const NAVY: u32 = 0xFF00_0080;
+    let at = |x, y| s.pixel(x, y).expect("inside the frame");
+
+    // LineTo stops short of its end point.
+    assert_eq!(
+        (at(10, 10), at(49, 10), at(50, 10), at(9, 10)),
+        (RED, RED, WHITE, WHITE)
+    );
+    // A 3-pixel pen: one pixel either side of the line.
+    assert_eq!((at(20, 19), at(20, 20), at(20, 21)), (GREEN, GREEN, GREEN));
+    assert_eq!((at(20, 18), at(20, 22)), (WHITE, WHITE));
+    // Rectangle: outline inside (60, 5)-(100, 25), right and bottom exclusive.
+    assert_eq!(
+        (at(60, 5), at(99, 24), at(60, 24), at(99, 5)),
+        (BLUE, BLUE, BLUE, BLUE)
+    );
+    assert_eq!(
+        (at(61, 6), at(98, 23)),
+        (YELLOW, YELLOW),
+        "filled with the brush"
+    );
+    assert_eq!((at(100, 5), at(60, 25)), (WHITE, WHITE));
+    // Null pen: the fill alone, one pixel smaller on the right and bottom.
+    assert_eq!((at(5, 40), at(13, 48)), (GRAY, GRAY));
+    assert_eq!((at(14, 48), at(13, 49)), (WHITE, WHITE));
+    assert_eq!(at(110, 5), 0xFF00_8000, "SetPixel");
+
+    // Opaque text: every pixel of its two 8x8 cells is text or background.
+    let opaque: Vec<u32> = (60..68)
+        .flat_map(|y| (10..26).map(move |x| (x, y)))
+        .map(|(x, y)| at(x, y))
+        .collect();
+    assert!(
+        opaque.iter().all(|&p| p == NAVY || p == YELLOW),
+        "only navy on yellow"
+    );
+    assert!(opaque.contains(&NAVY) && opaque.contains(&YELLOW));
+    // Transparent text: navy glyphs on the untouched white, no yellow.
+    let clear: Vec<u32> = (60..68)
+        .flat_map(|y| (40..56).map(move |x| (x, y)))
+        .map(|(x, y)| at(x, y))
+        .collect();
+    assert!(clear.iter().all(|&p| p == NAVY || p == WHITE) && clear.contains(&NAVY));
+    assert_eq!(
+        at(56, 60),
+        WHITE,
+        "two characters, not three: the count ends it"
+    );
+    // The wide call draws the very same glyphs.
+    let wide: Vec<u32> = (60..68)
+        .flat_map(|y| (70..86).map(move |x| (x, y)))
+        .map(|(x, y)| at(x, y))
+        .collect();
+    assert_eq!(wide, clear, "TextOutW and TextOutA agree");
 }

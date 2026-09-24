@@ -37,6 +37,13 @@ pub const GDI_FILL: &str = "GDI.FILL";
 pub const GDI_BRUSH_CREATE: &str = "GDI.BRUSH.CREATE";
 pub const GDI_STOCK_GET: &str = "GDI.STOCK.GET";
 pub const GDI_OBJECT_DELETE: &str = "GDI.OBJECT.DELETE";
+pub const GDI_OBJECT_SELECT: &str = "GDI.OBJECT.SELECT";
+pub const GDI_PEN_CREATE: &str = "GDI.PEN.CREATE";
+pub const GDI_DC_STATE: &str = "GDI.DC.STATE";
+pub const GDI_LINE: &str = "GDI.LINE";
+pub const GDI_SHAPE: &str = "GDI.SHAPE";
+pub const GDI_PIXEL: &str = "GDI.PIXEL";
+pub const GDI_TEXT: &str = "GDI.TEXT";
 pub const WINDOW_RECT_GET: &str = "WINDOW.RECT.GET";
 pub const WINDOW_RECT_ADJUST: &str = "WINDOW.RECT.ADJUST";
 pub const SYSTEM_METRICS_GET: &str = "SYSTEM.METRICS.GET";
@@ -63,20 +70,71 @@ const UNPAINTED: u32 = 0xFF00_0000;
 /// handles and window handles; these are fixed so runs repeat
 /// (Tequila-specific).
 const FIRST_DC: u64 = 0x0101_0010;
-const FIRST_BRUSH: u64 = 0x0190_0010;
+const FIRST_OBJECT: u64 = 0x0190_0010;
 const HANDLE_STEP: u64 = 4;
 
-/// `GetStockObject`'s brushes, `WHITE_BRUSH` (0) to `NULL_BRUSH` (5), at
-/// fixed handles.
-const STOCK_BRUSHES: [Option<u32>; 6] = [
-    Some(0x00FF_FFFF),
-    Some(0x00C0_C0C0),
-    Some(0x0080_8080),
-    Some(0x0040_4040),
-    Some(0x0000_0000),
-    None,
-];
+/// `GetStockObject`'s objects, at fixed handles: `FIRST_STOCK` + index ×
+/// `HANDLE_STEP`.
 const FIRST_STOCK: u64 = 0x0180_0010;
+const STOCK_COUNT: u64 = 18;
+const WHITE_BRUSH: u32 = 0;
+const BLACK_PEN: u32 = 7;
+const SYSTEM_FONT: u32 = 13;
+
+/// `GetStockObject(index)`: the six stock brushes, the three stock pens,
+/// and the stock fonts, which are all the one font Tequila has.
+/// `DEFAULT_PALETTE` (15) and anything else is not implemented.
+fn stock_object(index: u32) -> Option<Object> {
+    let solid = |color| {
+        Object::Pen(Pen {
+            style: PS_SOLID,
+            width: 1,
+            color,
+        })
+    };
+    Some(match index {
+        0 => Object::Brush(Some(0x00FF_FFFF)), // WHITE_BRUSH
+        1 => Object::Brush(Some(0x00C0_C0C0)), // LTGRAY_BRUSH
+        2 => Object::Brush(Some(0x0080_8080)), // GRAY_BRUSH
+        3 => Object::Brush(Some(0x0040_4040)), // DKGRAY_BRUSH
+        4 => Object::Brush(Some(0x0000_0000)), // BLACK_BRUSH
+        5 => Object::Brush(None),              // NULL_BRUSH
+        6 => solid(0x00FF_FFFF),               // WHITE_PEN
+        7 => solid(0x0000_0000),               // BLACK_PEN
+        8 => Object::Pen(Pen {
+            style: PS_NULL,
+            width: 1,
+            color: 0,
+        }), // NULL_PEN
+        10..=14 | 16 | 17 => Object::Font,     // OEM_FIXED_FONT .. DEFAULT_GUI_FONT
+        _ => return None,
+    })
+}
+
+const PS_SOLID: u32 = 0;
+const PS_NULL: u32 = 5;
+const TRANSPARENT: u32 = 1;
+const OPAQUE: u32 = 2;
+/// `CLR_INVALID`: what a color function returns on failure.
+const CLR_INVALID: u64 = 0xFFFF_FFFF;
+
+/// A pen: how lines and outlines are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pen {
+    style: u32,
+    width: i32,
+    color: u32,
+}
+
+/// A GDI object a DC can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Object {
+    /// A brush's `COLORREF`, or `None` for one that paints nothing.
+    Brush(Option<u32>),
+    Pen(Pen),
+    /// The font: Tequila has exactly one (see `tequila_gdi::GLYPH_WIDTH`).
+    Font,
+}
 
 /// `GetSysColorBrush`'s brushes, one per system color, at fixed handles.
 const FIRST_SYS_BRUSH: u64 = 0x0181_0010;
@@ -103,16 +161,26 @@ struct Dc {
     /// In the surface's coordinates: the window's client area, narrowed to
     /// the update region for a paint DC.
     clip: Rect,
+    /// The selected pen, brush and font, as handles.
+    pen: u64,
+    brush: u64,
+    font: u64,
+    /// `SetTextColor`, `SetBkColor`, `SetBkMode`.
+    text_color: u32,
+    bk_color: u32,
+    bk_mode: u32,
+    /// `MoveToEx`'s current position, in the window's client coordinates.
+    position: (i32, i32),
 }
 
-/// The process's GDI objects: device contexts and brushes.
+/// The process's GDI objects: device contexts, and the brushes and pens it
+/// created.
 #[derive(Default)]
 pub(crate) struct GdiObjects {
     dcs: HashMap<u64, Dc>,
     next_dc: u64,
-    /// Solid brushes from `CreateSolidBrush`: their `COLORREF`.
-    brushes: HashMap<u64, u32>,
-    next_brush: u64,
+    objects: HashMap<u64, Object>,
+    next_object: u64,
 }
 
 type State<'h, H> = ProcessState<'h, H>;
@@ -279,11 +347,20 @@ fn open_dc<H: Host>(state: &State<'_, H>, hwnd: u64, within: Option<Rect>) -> Op
             clip = clip.intersect(&ws.client_rect(up)?.offset(ox, oy));
             up = ws.window(up)?.parent;
         }
+        // A new DC's defaults, as documented: black pen, white brush, the
+        // system font, black text on an opaque white background.
         Dc {
             hwnd,
             top,
             origin,
             clip,
+            pen: FIRST_STOCK + u64::from(BLACK_PEN) * HANDLE_STEP,
+            brush: FIRST_STOCK + u64::from(WHITE_BRUSH) * HANDLE_STEP,
+            font: FIRST_STOCK + u64::from(SYSTEM_FONT) * HANDLE_STEP,
+            text_color: 0x0000_0000,
+            bk_color: 0x00FF_FFFF,
+            bk_mode: OPAQUE,
+            position: (0, 0),
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
@@ -311,6 +388,33 @@ fn close_dc<H: Host>(state: &State<'_, H>, hdc: u64) -> bool {
 
 // ---- brushes and fills ------------------------------------------------------------
 
+/// The object a GDI handle names, or `None` if it names none. Values below
+/// 32 are `COLOR_*` + 1 brushes (documented for `hbrBackground`, and
+/// accepted by `FillRect`).
+fn object_of<H: Host>(state: &State<'_, H>, handle: u64) -> Option<Object> {
+    if handle == 0 {
+        return None;
+    }
+    if handle < SYS_COLOR_BRUSH_LIMIT {
+        return sys_color(handle as u32 - 1).map(|c| Object::Brush(Some(c)));
+    }
+    let stock = FIRST_STOCK..FIRST_STOCK + HANDLE_STEP * STOCK_COUNT;
+    if stock.contains(&handle) && (handle - FIRST_STOCK).is_multiple_of(HANDLE_STEP) {
+        return stock_object(((handle - FIRST_STOCK) / HANDLE_STEP) as u32);
+    }
+    if (FIRST_SYS_BRUSH..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&handle) {
+        let index = ((handle - FIRST_SYS_BRUSH) / HANDLE_STEP) as u32;
+        return sys_color(index).map(|c| Object::Brush(Some(c)));
+    }
+    state
+        .gdi
+        .lock()
+        .expect("gdi mutex")
+        .objects
+        .get(&handle)
+        .copied()
+}
+
 /// The color a brush paints with: `Some(None)` for a brush that paints
 /// nothing (`NULL_BRUSH`, or no brush), `None` for a value that is not a
 /// brush at all.
@@ -318,22 +422,81 @@ fn brush_color<H: Host>(state: &State<'_, H>, brush: u64) -> Option<Option<u32>>
     if brush == 0 {
         return Some(None);
     }
-    if brush < SYS_COLOR_BRUSH_LIMIT {
-        return sys_color(brush as u32 - 1).map(Some); // COLOR_* + 1
+    match object_of(state, brush)? {
+        Object::Brush(color) => Some(color),
+        _ => None,
     }
-    if (FIRST_STOCK..FIRST_STOCK + HANDLE_STEP * STOCK_BRUSHES.len() as u64).contains(&brush) {
-        return Some(STOCK_BRUSHES[((brush - FIRST_STOCK) / HANDLE_STEP) as usize]);
+}
+
+/// A new GDI object's handle.
+fn insert_object<H: Host>(state: &State<'_, H>, object: Object) -> u64 {
+    let mut gdi = state.gdi.lock().expect("gdi mutex");
+    let handle = FIRST_OBJECT + gdi.next_object * HANDLE_STEP;
+    gdi.next_object += 1;
+    gdi.objects.insert(handle, object);
+    handle
+}
+
+/// Draws on the DC's surface bitmap, if it still has one.
+fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut Bitmap)) {
+    let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
+    if let Some(s) = surfaces.get_mut(&dc.top) {
+        f(&mut s.bitmap);
     }
-    if (FIRST_SYS_BRUSH..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&brush) {
-        return sys_color(((brush - FIRST_SYS_BRUSH) / HANDLE_STEP) as u32).map(Some);
+}
+
+/// The DC's pen, as a color and width to draw with; `None` for a pen that
+/// draws nothing. A pen deleted while selected draws as the default black
+/// pen.
+fn pen_of<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<(u32, i32)> {
+    match object_of(state, dc.pen) {
+        Some(Object::Pen(p)) if p.style == PS_NULL => None,
+        Some(Object::Pen(p)) => Some((pixel_of(p.color), p.width.max(1))),
+        _ => Some((pixel_of(0), 1)),
     }
+}
+
+/// Changes a DC's state; `None` if it is not a DC.
+fn update_dc<H: Host, R>(
+    state: &State<'_, H>,
+    hdc: u64,
+    f: impl FnOnce(&mut Dc) -> R,
+) -> Option<R> {
     state
         .gdi
         .lock()
         .expect("gdi mutex")
-        .brushes
-        .get(&brush)
-        .map(|c| Some(*c))
+        .dcs
+        .get_mut(&hdc)
+        .map(f)
+}
+
+/// Reads a string argument of `count` characters (`-1`: up to its
+/// terminator), ANSI or wide.
+fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, wide: bool) -> Option<String> {
+    const MAX: usize = 32_767;
+    if count < 0 {
+        let read = if wide {
+            super::guest::read_wide(state.host, ptr as usize, MAX)
+        } else {
+            super::guest::read_ansi(state.host, ptr as usize, MAX)
+        };
+        return read.ok();
+    }
+    let unit = if wide { 2 } else { 1 };
+    let mut bytes = vec![0u8; (count as usize).min(MAX) * unit];
+    if !bytes.is_empty() && state.host.read(ptr as usize, &mut bytes).is_err() {
+        return None;
+    }
+    Some(if wide {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.into_iter().map(char::from).collect()
+    })
 }
 
 /// Fills `rect` (the DC's window's client coordinates) with `colorref`,
@@ -706,16 +869,12 @@ pub(super) fn register<'h, H: Host + Sync>(
         1,
         move |call| {
             let color = call.u64(0) as u32 & 0x00FF_FFFF;
-            let mut gdi = s.gdi.lock().expect("gdi mutex");
-            let handle = FIRST_BRUSH + gdi.next_brush * HANDLE_STEP;
-            gdi.next_brush += 1;
-            gdi.brushes.insert(handle, color);
-            call.set_return_u64(handle);
+            call.set_return_u64(insert_object(&s, Object::Brush(Some(color))));
         },
     );
 
-    // HGDIOBJ GetStockObject(int): the stock brushes; any other stock
-    // object (pens, fonts, palettes) is not implemented and returns NULL.
+    // HGDIOBJ GetStockObject(int): brushes, pens and fonts (see
+    // stock_object); anything else returns NULL.
     registry.register(
         GDI_STOCK_GET,
         Evidence::Documented,
@@ -723,9 +882,9 @@ pub(super) fn register<'h, H: Host + Sync>(
         "GetStockObject",
         1,
         |call| {
-            let index = call.u64(0) as u32 as usize;
-            let handle = if index < STOCK_BRUSHES.len() {
-                FIRST_STOCK + index as u64 * HANDLE_STEP
+            let index = call.u64(0) as u32;
+            let handle = if stock_object(index).is_some() {
+                FIRST_STOCK + u64::from(index) * HANDLE_STEP
             } else {
                 0
             };
@@ -733,8 +892,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
-    // BOOL DeleteObject(HGDIOBJ): a solid brush is freed; stock and system
-    // brushes are documented to be harmless to delete, and stay.
+    // BOOL DeleteObject(HGDIOBJ): a brush or pen is freed; stock and
+    // system objects are documented to be harmless to delete, and stay.
     let s = state.clone();
     registry.register(
         GDI_OBJECT_DELETE,
@@ -748,7 +907,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .gdi
                 .lock()
                 .expect("gdi mutex")
-                .brushes
+                .objects
                 .remove(&handle)
                 .is_some();
             let stock = (FIRST_STOCK..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&handle);
@@ -869,4 +1028,315 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(system_metric(&s, call.u64(0) as u32) as i64 as u64);
         },
     );
+
+    // HPEN CreatePen(int iStyle, int cWidth, COLORREF): solid and null pens;
+    // the dashed and dotted styles draw solid (not implemented).
+    let s = state.clone();
+    registry.register(
+        GDI_PEN_CREATE,
+        Evidence::Documented,
+        GDI32,
+        "CreatePen",
+        3,
+        move |call| {
+            let (style, width, color) =
+                (call.u64(0) as u32, call.u64(1) as i32, call.u64(2) as u32);
+            let style = if style == PS_NULL { PS_NULL } else { PS_SOLID };
+            let pen = Pen {
+                style,
+                width: width.max(1),
+                color: color & 0x00FF_FFFF,
+            };
+            call.set_return_u64(insert_object(&s, Object::Pen(pen)));
+        },
+    );
+
+    // HGDIOBJ SelectObject(HDC, HGDIOBJ): returns what was selected before.
+    let s = state.clone();
+    registry.register(
+        GDI_OBJECT_SELECT,
+        Evidence::Documented,
+        GDI32,
+        "SelectObject",
+        2,
+        move |call| {
+            let (hdc, handle) = (call.u64(0), call.u64(1));
+            let Some(object) = object_of(&s, handle) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let previous = update_dc(&s, hdc, |dc| {
+                let slot = match object {
+                    Object::Brush(_) => &mut dc.brush,
+                    Object::Pen(_) => &mut dc.pen,
+                    Object::Font => &mut dc.font,
+                };
+                std::mem::replace(slot, handle)
+            });
+            match previous {
+                Some(p) => call.set_return_u64(p),
+                None => fail(&s, call, 0, ERROR_INVALID_HANDLE),
+            }
+        },
+    );
+
+    // COLORREF SetTextColor(HDC, COLORREF), SetBkColor(HDC, COLORREF);
+    // int SetBkMode(HDC, int): each returns the previous setting.
+    for (function, which) in [("SetTextColor", 0), ("SetBkColor", 1), ("SetBkMode", 2)] {
+        let s = state.clone();
+        registry.register(
+            GDI_DC_STATE,
+            Evidence::Documented,
+            GDI32,
+            function,
+            2,
+            move |call| {
+                let (hdc, value) = (call.u64(0), call.u64(1) as u32);
+                if which == 2 && value != TRANSPARENT && value != OPAQUE {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                }
+                let previous = update_dc(&s, hdc, |dc| {
+                    let slot = match which {
+                        0 => &mut dc.text_color,
+                        1 => &mut dc.bk_color,
+                        _ => &mut dc.bk_mode,
+                    };
+                    let new = if which == 2 {
+                        value
+                    } else {
+                        value & 0x00FF_FFFF
+                    };
+                    std::mem::replace(slot, new)
+                });
+                let failed = if which == 2 { 0 } else { CLR_INVALID };
+                call.set_return_u64(previous.map_or(failed, u64::from));
+            },
+        );
+    }
+
+    // BOOL MoveToEx(HDC, int x, int y, LPPOINT lppt): the previous position
+    // goes to lppt if given.
+    let s = state.clone();
+    registry.register(
+        GDI_LINE,
+        Evidence::Documented,
+        GDI32,
+        "MoveToEx",
+        4,
+        move |call| {
+            let (hdc, x, y, out) = (
+                call.u64(0),
+                call.u64(1) as i32,
+                call.u64(2) as i32,
+                call.u64(3),
+            );
+            let Some((px, py)) =
+                update_dc(&s, hdc, |dc| std::mem::replace(&mut dc.position, (x, y)))
+            else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            if out != 0 {
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&px.to_le_bytes());
+                b[4..].copy_from_slice(&py.to_le_bytes());
+                if s.host.write(out as usize, &b).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+            }
+            call.set_return_u64(1);
+        },
+    );
+
+    // BOOL LineTo(HDC, int x, int y): from the current position up to, not
+    // including, (x, y), which becomes the current position.
+    let s = state.clone();
+    registry.register(
+        GDI_LINE,
+        Evidence::Documented,
+        GDI32,
+        "LineTo",
+        3,
+        move |call| {
+            let (hdc, x, y) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32);
+            let Some(dc) = update_dc(&s, hdc, |dc| {
+                let before = *dc;
+                dc.position = (x, y);
+                before
+            }) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            if let Some((pixel, width)) = pen_of(&s, &dc) {
+                let (ox, oy) = dc.origin;
+                let (x0, y0) = dc.position;
+                draw(&s, &dc, |bm| {
+                    bm.line(x0 + ox, y0 + oy, x + ox, y + oy, &dc.clip, pixel, width)
+                });
+            }
+            call.set_return_u64(1);
+        },
+    );
+
+    // BOOL Rectangle(HDC, int left, int top, int right, int bottom):
+    // outlined with the pen, filled with the brush. The outline is inside
+    // the rectangle, right and bottom exclusive; with a null pen the
+    // filled area is one pixel smaller on the right and bottom (documented).
+    let s = state.clone();
+    registry.register(
+        GDI_SHAPE,
+        Evidence::Documented,
+        GDI32,
+        "Rectangle",
+        5,
+        move |call| {
+            let hdc = call.u64(0);
+            let r = Rect::new(
+                call.u64(1) as i32,
+                call.u64(2) as i32,
+                call.u64(3) as i32,
+                call.u64(4) as i32,
+            );
+            let Some(dc) = dc_of(&s, hdc) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let pen = pen_of(&s, &dc);
+            let brush = brush_color(&s, dc.brush).flatten();
+            let r = r.offset(dc.origin.0, dc.origin.1);
+            draw(&s, &dc, |bm| match pen {
+                None => {
+                    if let Some(color) = brush {
+                        let inner = Rect::new(r.left, r.top, r.right - 1, r.bottom - 1);
+                        bm.fill(&inner, &dc.clip, pixel_of(color));
+                    }
+                }
+                Some((pixel, width)) => {
+                    if let Some(color) = brush {
+                        let inner = Rect::new(
+                            r.left + width,
+                            r.top + width,
+                            r.right - width,
+                            r.bottom - width,
+                        );
+                        bm.fill(&inner, &dc.clip, pixel_of(color));
+                    }
+                    for edge in [
+                        Rect::new(r.left, r.top, r.right, r.top + width),
+                        Rect::new(r.left, r.bottom - width, r.right, r.bottom),
+                        Rect::new(r.left, r.top, r.left + width, r.bottom),
+                        Rect::new(r.right - width, r.top, r.right, r.bottom),
+                    ] {
+                        bm.fill(&edge, &dc.clip, pixel);
+                    }
+                }
+            });
+            call.set_return_u64(1);
+        },
+    );
+
+    // COLORREF SetPixel(HDC, int, int, COLORREF): the color set, or -1
+    // outside the clip; COLORREF GetPixel(HDC, int, int): CLR_INVALID
+    // outside it.
+    for (function, set) in [("SetPixel", true), ("GetPixel", false)] {
+        let s = state.clone();
+        let arity = if set { 4 } else { 3 };
+        registry.register(
+            GDI_PIXEL,
+            Evidence::Documented,
+            GDI32,
+            function,
+            arity,
+            move |call| {
+                let (hdc, x, y) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32);
+                let Some(dc) = dc_of(&s, hdc) else {
+                    return call.set_return_u64(CLR_INVALID);
+                };
+                let (sx, sy) = (x + dc.origin.0, y + dc.origin.1);
+                if !dc.clip.contains(&Rect::new(sx, sy, sx + 1, sy + 1)) {
+                    return call.set_return_u64(CLR_INVALID);
+                }
+                let mut result = CLR_INVALID;
+                draw(&s, &dc, |bm| {
+                    if set {
+                        let color = call.u64(3) as u32 & 0x00FF_FFFF;
+                        bm.set_pixel(sx, sy, &dc.clip, pixel_of(color));
+                        result = u64::from(color);
+                    } else if let Some(p) = bm.pixel(sx, sy) {
+                        // 0xAARRGGBB back to COLORREF 0x00BBGGRR.
+                        result = u64::from(((p >> 16) & 0xFF) | (p & 0xFF00) | ((p & 0xFF) << 16));
+                    }
+                });
+                call.set_return_u64(result);
+            },
+        );
+    }
+
+    // BOOL TextOutA/W(HDC, int x, int y, LPCSTR, int c): the text's top-left
+    // corner at (x, y), in the text color, on the background color unless
+    // the background mode is TRANSPARENT.
+    for (function, wide) in [("TextOutA", false), ("TextOutW", true)] {
+        let s = state.clone();
+        registry.register(
+            GDI_TEXT,
+            Evidence::Documented,
+            GDI32,
+            function,
+            5,
+            move |call| {
+                let (hdc, x, y, ptr, count) = (
+                    call.u64(0),
+                    call.u64(1) as i32,
+                    call.u64(2) as i32,
+                    call.u64(3),
+                    call.u64(4) as i32,
+                );
+                let Some(dc) = dc_of(&s, hdc) else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                };
+                let Some(text) = read_counted(&s, ptr, count.max(0), wide) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                let fg = pixel_of(dc.text_color);
+                let bg = (dc.bk_mode == OPAQUE).then(|| pixel_of(dc.bk_color));
+                let (sx, sy) = (x + dc.origin.0, y + dc.origin.1);
+                draw(&s, &dc, |bm| bm.text(sx, sy, &text, &dc.clip, fg, bg));
+                call.set_return_u64(1);
+            },
+        );
+    }
+
+    // BOOL GetTextExtentPoint32A/W(HDC, LPCSTR, int c, LPSIZE)
+    for (function, wide) in [
+        ("GetTextExtentPoint32A", false),
+        ("GetTextExtentPoint32W", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            GDI_TEXT,
+            Evidence::Documented,
+            GDI32,
+            function,
+            4,
+            move |call| {
+                let (hdc, ptr, count, out) =
+                    (call.u64(0), call.u64(1), call.u64(2) as i32, call.u64(3));
+                if dc_of(&s, hdc).is_none() {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                }
+                let Some(text) = read_counted(&s, ptr, count.max(0), wide) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                let units = if wide {
+                    text.encode_utf16().count()
+                } else {
+                    text.chars().count()
+                };
+                let (w, h) = tequila_gdi::text_extent(units);
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&w.to_le_bytes());
+                b[4..].copy_from_slice(&h.to_le_bytes());
+                if out == 0 || s.host.write(out as usize, &b).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
 }

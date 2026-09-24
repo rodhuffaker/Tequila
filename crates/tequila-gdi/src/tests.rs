@@ -53,3 +53,55 @@ fn resizing_keeps_the_overlap() {
     bm.resize(3, 1, 9);
     assert_eq!((bm.pixel(1, 0), bm.pixel(2, 0)), (Some(5), Some(9)));
 }
+
+#[test]
+fn lines_leave_out_their_last_point() {
+    let mut bm = Bitmap::new(10, 10, 0);
+    let all = bm.bounds();
+    bm.line(1, 1, 5, 1, &all, 9, 1);
+    assert_eq!(
+        (bm.pixel(1, 1), bm.pixel(4, 1), bm.pixel(5, 1)),
+        (Some(9), Some(9), Some(0))
+    );
+    bm.line(0, 0, 3, 3, &all, 7, 1);
+    assert_eq!(
+        (bm.pixel(2, 2), bm.pixel(3, 3)),
+        (Some(7), Some(0)),
+        "diagonal"
+    );
+    bm.line(8, 5, 8, 2, &all, 5, 1);
+    assert_eq!(
+        (bm.pixel(8, 5), bm.pixel(8, 3), bm.pixel(8, 2)),
+        (Some(5), Some(5), Some(0)),
+        "upward"
+    );
+}
+
+#[test]
+fn wide_lines_and_clipping() {
+    let mut bm = Bitmap::new(10, 10, 0);
+    bm.line(2, 5, 6, 5, &Rect::new(0, 0, 4, 10), 1, 3);
+    assert_eq!(
+        (bm.pixel(2, 4), bm.pixel(2, 6), bm.pixel(3, 5)),
+        (Some(1), Some(1), Some(1))
+    );
+    assert_eq!(bm.pixel(4, 5), Some(0), "clipped");
+}
+
+#[test]
+fn text_draws_glyphs_in_the_foreground_and_cells_in_the_background() {
+    let mut bm = Bitmap::new(16, 8, 0);
+    let all = bm.bounds();
+    bm.text(0, 0, "I", &all, 1, Some(2));
+    // font8x8's 'I' is a column two pixels wide at x = 2..=3 on row 1.
+    let row1: Vec<u32> = (0..8).map(|x| bm.pixel(x, 1).unwrap()).collect();
+    assert!(row1.contains(&1) && row1.contains(&2), "{row1:?}");
+    assert_eq!(bm.pixel(8, 0), Some(0), "only one cell");
+    let mut clear = Bitmap::new(8, 8, 0);
+    clear.text(0, 0, "I", &all, 1, None);
+    assert!(
+        (0..8).all(|x| clear.pixel(x, 1) != Some(2)),
+        "transparent: no background"
+    );
+    assert_eq!(text_extent(5), (40, 8));
+}
