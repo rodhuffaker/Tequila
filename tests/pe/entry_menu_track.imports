@@ -1,0 +1,14 @@
+USER32.dll iat=0x00004098
+  AppendMenuA hint=11
+  CreatePopupMenu hint=113
+  CreateWindowExA hint=115
+  DefWindowProcA hint=164
+  DestroyMenu hint=175
+  DestroyWindow hint=177
+  DispatchMessageA hint=185
+  GetMessageA hint=380
+  PostQuitMessage hint=656
+  RegisterClassA hint=696
+  ShowWindow hint=865
+  TrackPopupMenu hint=891
+  UpdateWindow hint=922
