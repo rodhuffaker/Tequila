@@ -49,6 +49,8 @@ __declspec(dllimport) LRESULT __stdcall DefWindowProcA(HWND, UINT, WPARAM, LPARA
 __declspec(dllimport) BOOL __stdcall DestroyWindow(HWND hwnd);
 __declspec(dllimport) BOOL __stdcall EnableWindow(HWND hwnd, BOOL enable);
 __declspec(dllimport) HWND __stdcall GetFocus(void);
+__declspec(dllimport) int64_t __stdcall GetWindowLongPtrA(HWND hwnd, int index);
+__declspec(dllimport) BOOL __stdcall GetClientRect(HWND hwnd, RECT *r);
 __declspec(dllimport) HWND __stdcall GetCapture(void);
 __declspec(dllimport) LRESULT __stdcall SendMessageA(HWND hwnd, UINT m, WPARAM w, LPARAM l);
 __declspec(dllimport) LRESULT __stdcall SendMessageW(HWND hwnd, UINT m, WPARAM w, LPARAM l);
@@ -75,6 +77,8 @@ __declspec(dllimport) BOOL __stdcall GetScrollRange(HWND hwnd, int bar, int *min
 #define WM_COMMAND 0x0111
 #define WM_HSCROLL 0x0114
 #define WM_VSCROLL 0x0115
+#define GWL_STYLE (-16)
+#define SB_BOTTOM 7
 #define WM_MOUSEMOVE 0x0200
 #define WM_LBUTTONDOWN 0x0201
 #define WM_LBUTTONUP 0x0202
@@ -375,17 +379,36 @@ unsigned entry(void) {
     /* Emptying it. */
     SendMessageA(quiet, LB_RESETCONTENT, 0, 0);
     CHECK(SendMessageA(quiet, LB_GETCOUNT, 0, 0) == 0 && SendMessageA(quiet, LB_GETCURSEL, 0, 0) == LB_ERR);
-    /* More items than fit: its own scroll bar, on the right, working with the mouse. */
+    /* More items than fit: the window has a scroll bar, which shows while there is
+       something to scroll, takes room from the client area, and is kept in step. */
     for (int i = 0; i < 10; i++) add(quiet, "row");
     HWND tall = child("LISTBOX", WS_BORDER | WS_VSCROLL, 0, 200, 30, 80, 60, 74, main);
+    RECT cr;
+    CHECK(GetClientRect(tall, &cr) && cr.right == 78); /* no items, no bar: the border only */
+    CHECK(!(GetWindowLongPtrA(tall, GWL_STYLE) & WS_VSCROLL));
     for (int i = 0; i < 20; i++) add(tall, "item");
+    CHECK((GetWindowLongPtrA(tall, GWL_STYLE) & WS_VSCROLL) && GetClientRect(tall, &cr) && cr.right == 78 - 16);
+    SCROLLINFO bar = {sizeof bar, SIF_RANGE | SIF_PAGE | SIF_POS, 0, 0, 0, 0, 0};
+    CHECK(GetScrollInfo(tall, SB_VERT, &bar) && bar.nMin == 0 && bar.nMax == 19 && bar.nPage == 4 && bar.nPos == 0);
     CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 0);
-    click(tall, 70, 50, 0); /* its down arrow: 78 wide, the bar is the last 16 */
+    SendMessageA(tall, WM_VSCROLL, SB_LINEDOWN, 0); /* what a click on its down arrow sends */
     CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 1 && SendMessageA(tall, LB_GETCURSEL, 0, 0) == LB_ERR);
-    click(tall, 70, 40, 0); /* below the thumb: a page down (four items fit) */
+    CHECK(GetScrollPos(tall, SB_VERT) == 1);
+    SendMessageA(tall, WM_VSCROLL, SB_PAGEDOWN, 0); /* a page: four items fit */
     CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 5);
-    click(tall, 70, 3, 0); /* its up arrow */
+    SendMessageA(tall, WM_VSCROLL, SB_LINEUP, 0);
     CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 4);
+    SendMessageA(tall, WM_VSCROLL, SB_THUMBTRACK | (10 << 16), 0); /* the thumb dragged to 10 */
+    CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 10 && GetScrollPos(tall, SB_VERT) == 10);
+    SendMessageA(tall, WM_VSCROLL, SB_BOTTOM, 0);
+    CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 16); /* the last page is full: 20 items, 4 fit */
+    SendMessageA(tall, WM_VSCROLL, SB_TOP, 0);
+    CHECK(SendMessageA(tall, LB_GETTOPINDEX, 0, 0) == 0);
+    /* Deleting items until they fit takes the bar away again, and the client area grows back. */
+    for (int i = 0; i < 17; i++) SendMessageA(tall, LB_DELETESTRING, 0, 0);
+    CHECK(!(GetWindowLongPtrA(tall, GWL_STYLE) & WS_VSCROLL) && GetClientRect(tall, &cr) && cr.right == 78);
+    for (int i = 0; i < 17; i++) add(tall, "item");
+    CHECK((GetWindowLongPtrA(tall, GWL_STYLE) & WS_VSCROLL) && GetClientRect(tall, &cr) && cr.right == 78 - 16);
 
     /* Multiple selection. */
     HWND multi = child("LISTBOX", WS_BORDER | LBS_NOTIFY | LBS_MULTIPLESEL, 0, 4, 100, 100, 60, 72, main);

@@ -621,10 +621,9 @@ with `SetScrollInfo`. Only dragging the thumb moves it, and only for the
 drawing: `SB_THUMBTRACK` as it goes, `SB_THUMBPOSITION` then `SB_ENDSCROLL`
 on release, after which the thumb is back at the position the program last
 set. `SetScrollInfo`, `GetScrollInfo`, `SetScrollPos`, `GetScrollPos`,
-`SetScrollRange` and `GetScrollRange` work on a control (`SB_CTL`) and,
-keeping the numbers without drawing anything, on an ordinary window's
-`SB_HORZ` and `SB_VERT`, since Tequila has no non-client area to draw
-those in.
+`SetScrollRange` and `GetScrollRange` work on a control (`SB_CTL`) and on an
+ordinary window's `SB_HORZ` and `SB_VERT`, which are drawn (see "Scroll bars
+of ordinary windows", below).
 
 A list box (`listbox.rs`) is a `List` (items, selection, caret, first item
 shown), whose rules are plain methods, unit-tested: sorted insertion,
@@ -638,8 +637,8 @@ for single, multiple (`LBS_MULTIPLESEL`) and extended (`LBS_EXTENDEDSEL`:
 shift extends from an anchor, control adds) selection. A list with
 `LBS_NOTIFY` tells its parent `LBN_SELCHANGE`, `LBN_DBLCLK` (from
 `WM_LBUTTONDBLCLK`) and `LBN_SETFOCUS`/`LBN_KILLFOCUS`, and only when the
-selection really changes. A list with `WS_VSCROLL` draws its own scroll bar
-inside its client area while there is more than fits.
+selection really changes. A list with `WS_VSCROLL` has the scroll bar of its
+window, shown while there is more than fits (see below).
 
 A message that carries a string (`LB_ADDSTRING`, `LB_INSERTSTRING`, the
 find and select messages) is converted between ANSI and Unicode callers
@@ -767,3 +766,49 @@ waits for the display, and the runtime test drives it as a person would:
 Alt+G to press a button, a click on a radio button, the Down arrow, Alt+L,
 and File then Exit with the mouse, and the guest checks the exact commands
 the dialog received.
+
+## Scroll bars of ordinary windows (implemented, TQ52)
+
+`WS_VSCROLL` and `WS_HSCROLL` are part of a window's non-client geometry: a
+vertical bar takes 16 pixels from the right of the client area, a horizontal
+one 16 from the bottom (`metrics::insets`), so `GetClientRect`,
+`AdjustWindowRect` and everything derived from a client size account for
+them. Nothing draws a bar into the window's own bitmap. Like the menu bar it
+is drawn onto the frame as it is presented (`winbars::compose`), from the
+range, page and position the program last set (`ControlState::bars`, which
+any window has), for the top-level window and every visible window under it,
+so the program's painting never has to know about them. A top-level window's
+surface is its client area plus its bars plus its menu bar, and the surface
+sizes (creation, resizing, the host's `Resized` events) all account for it.
+
+The mouse is handled before the program sees it (`winbars::route`, called
+from the input routing): a press on an arrow, the track or the thumb, and
+everything up to the button coming up, is turned into `WM_HSCROLL` and
+`WM_VSCROLL` messages for the window, and the mouse messages never reach the
+program. The bar does not move by itself: the program answers with
+`SetScrollInfo`. A dragged thumb follows the mouse, for the drawing, until it
+is let go. Which bar and what is held is remembered in `ControlState`
+(`nc_drag`, `nc_held`) and `ProcessState::nc_scroll`.
+
+Showing and hiding: a bar is shown while its style bit is set.
+`SetScrollInfo` and `SetScrollRange` set and clear the bit as Windows does (a
+bar with nothing to scroll is hidden unless `SIF_DISABLENOSCROLL`, and one
+that has something is shown, even on a window made without), and
+`ShowScrollBar` does so directly. Because the client area changes, the
+window's surface follows, everything is painted again, and the window gets
+`WM_SIZE` (`winbars::client_changed`).
+
+The list box uses the same bars rather than drawing its own: it keeps its
+window's range, page and position in step with its items after every message
+(`sync_bar`), so the bar shows exactly while there is more than fits, and it
+answers `WM_VSCROLL` (line, page, thumb, top, bottom). A combo box's
+drop-down list is the same list, so it has them too, and the mouse works on
+its bar while it is down. A combo box removes `WS_VSCROLL` from itself,
+since in Windows the style is for its list.
+
+`tests/pe/entry_winbars.c` checks the geometry, the showing and hiding, the
+`WM_SIZE`s, `ShowScrollBar`, the errors and a child's bars from a MinGW-built
+guest. Run with `host` on its command line it scrolls as programs do and the
+runtime test uses its bars with the mouse: an arrow, the track, a dragged
+thumb, on both bars, checking the positions the program reports and the
+pixels of what is left.

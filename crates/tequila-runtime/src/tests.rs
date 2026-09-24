@@ -43,6 +43,7 @@ const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe")
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
+const ENTRY_WINBARS: &[u8] = include_bytes!("../../../tests/pe/entry_winbars.exe");
 const ENTRY_DIALOG_KEYS: &[u8] = include_bytes!("../../../tests/pe/entry_dialog_keys.exe");
 const ENTRY_MSGBOX: &[u8] = include_bytes!("../../../tests/pe/entry_msgbox.exe");
 const ENTRY_COMBOS: &[u8] = include_bytes!("../../../tests/pe/entry_combos.exe");
@@ -2120,6 +2121,102 @@ fn a_user_who_does_what_the_program_waits_for_lets_it_finish() {
         },
     );
     assert_eq!(outcome.exit_code, 0);
+}
+
+/// The scroll bars of ordinary windows (TQ52): the guest's own checks.
+#[test]
+fn a_guest_using_window_scroll_bars_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_WINBARS, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "the first failed guest check is at line {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+/// A window's scroll bars used with the mouse (TQ52): the program, run in
+/// its "host" mode, answers `WM_VSCROLL` and `WM_HSCROLL` as programs do (it
+/// moves the position with `SetScrollInfo` and shows it in its title), and
+/// the display clicks an arrow, pages the track and drags a thumb. The
+/// surface is the client area and both bars (200 by 120: 184 by 104 and two
+/// 16-pixel bars).
+#[test]
+fn a_windows_scroll_bars_are_used_with_the_mouse() {
+    use tequila_host::{DisplayEvent, PointerButton};
+
+    let _guard = serial();
+    let (outcome, snapshot, _) = run_hosted(
+        ENTRY_WINBARS,
+        "entry_winbars.exe host",
+        FINISH_GRACE,
+        |display| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let wait_title = |title: &str| loop {
+                assert!(std::time::Instant::now() < deadline, "the title never became {title:?}");
+                let found = display
+                    .surfaces()
+                    .into_iter()
+                    .find(|(_, s)| s.title == title && s.visible && s.presents > 0);
+                if let Some(found) = found {
+                    break found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let button = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            let click = |id, x, y| {
+                for event in [DisplayEvent::PointerMoved { x, y }, button(true), button(false)] {
+                    display.inject(id, event);
+                }
+            };
+            let (id, first) = wait_title("v=0 h=0");
+            assert_eq!((first.width, first.height), (200, 120), "the client area and both bars");
+            // The vertical bar is the right 16 pixels: arrow at the top and
+            // bottom, the track between (16 to 88 down), the thumb at the top.
+            click(id, 192, 96); // the down arrow: SB_LINEDOWN
+            wait_title("v=1 h=0");
+            click(id, 192, 60); // the track below the thumb: SB_PAGEDOWN (a page is 10)
+            wait_title("v=11 h=0");
+            // Drag the thumb (now at 22 to 38) from 30 down to 70: SB_THUMBTRACK.
+            for event in [DisplayEvent::PointerMoved { x: 192, y: 30 }, button(true), DisplayEvent::PointerMoved { x: 192, y: 70 }] {
+                display.inject(id, event);
+            }
+            let (_, dragging) = wait_title("v=74 h=0");
+            // While it is held, the thumb is where the mouse took it.
+            assert_eq!(dragging.pixel(192, 70), Some(0xFFF0_F0F0), "the thumb");
+            display.inject(id, button(false));
+            // The horizontal bar is the bottom 16 pixels: its right arrow, then its track.
+            click(id, 176, 112);
+            wait_title("v=74 h=1");
+            click(id, 100, 112);
+            let (_, done) = wait_title("v=74 h=11");
+            display.inject(id, DisplayEvent::CloseRequested);
+            done
+        },
+    );
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "the first failed guest check is at line {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+    let at = |x, y| snapshot.pixel(x, y).expect("inside the window");
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const FACE: u32 = 0xFFF0_F0F0;
+    const TRACK: u32 = 0xFFC8_C8C8;
+    // The window's own client area is untouched (white), the vertical bar's
+    // track is gray with the thumb on it at 74 of 99, and the corner where
+    // the bars meet is button face.
+    assert_eq!(at(50, 50), WHITE);
+    assert_eq!((at(192, 40), at(192, 70)), (TRACK, FACE));
+    assert_eq!(at(192, 112), FACE, "the corner");
+    assert_eq!(at(100, 112), TRACK, "the horizontal bar's track, right of its thumb");
 }
 
 #[test]

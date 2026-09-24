@@ -25,7 +25,7 @@ for src in "$root"/tests/pe/entry_*.c; do
         entry_registry) extra=(-lkernel32 -ladvapi32) ;;
         entry_window | entry_window_threads | entry_timers | entry_window_query | entry_menu_ui | entry_menu_navigation | entry_menu_track) extra=(-lkernel32 -luser32) ;;
         entry_window_place | entry_gui_hello | entry_input) extra=(-lkernel32 -luser32 -lgdi32) ;;
-        entry_msgbox) extra=(-lkernel32 -luser32) ;;
+        entry_msgbox | entry_winbars) extra=(-lkernel32 -luser32) ;;
         entry_paint | entry_draw) extra=(-lkernel32 -luser32 -lgdi32) ;;
     esac
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \

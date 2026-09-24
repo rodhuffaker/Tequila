@@ -12,6 +12,8 @@ pub const WS_DISABLED: u32 = 0x0800_0000;
 pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_CAPTION: u32 = 0x00C0_0000;
+pub const WS_VSCROLL: u32 = 0x0020_0000;
+pub const WS_HSCROLL: u32 = 0x0010_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const WS_DLGFRAME: u32 = 0x0040_0000;
 pub const WS_THICKFRAME: u32 = 0x0004_0000;
@@ -30,6 +32,8 @@ pub const CAPTION_HEIGHT: i32 = 23;
 pub const SIZE_FRAME: i32 = 8;
 /// `SM_CXFIXEDFRAME`: a dialog frame's width.
 pub const FIXED_FRAME: i32 = 3;
+/// `SM_CXVSCROLL` and `SM_CYHSCROLL`: a scroll bar's thickness.
+pub const SCROLL_BAR: i32 = 16;
 /// `SM_CXBORDER`.
 pub const BORDER: i32 = 1;
 /// `SM_CXEDGE`: `WS_EX_CLIENTEDGE`'s sunken edge.
@@ -37,7 +41,8 @@ pub const EDGE: i32 = 2;
 
 /// How far the client area is inset from the window's edges on each side
 /// (left, top, right, bottom), for a window of this style: what
-/// `AdjustWindowRectEx` adds.
+/// `AdjustWindowRectEx` adds. A scroll bar (`WS_VSCROLL`, `WS_HSCROLL`)
+/// is part of it.
 pub fn insets(style: u32, ex_style: u32) -> Rect {
     let frame = if style & WS_THICKFRAME != 0 {
         SIZE_FRAME
@@ -59,7 +64,11 @@ pub fn insets(style: u32, ex_style: u32) -> Rect {
         0
     };
     let side = frame + edge;
-    Rect::new(side, side + caption, side, side)
+    // A scroll bar takes room from the client area, on the right for a
+    // vertical one and at the bottom for a horizontal one.
+    let vertical = if style & WS_VSCROLL != 0 { SCROLL_BAR } else { 0 };
+    let horizontal = if style & WS_HSCROLL != 0 { SCROLL_BAR } else { 0 };
+    Rect::new(side, side + caption, side + vertical, side + horizontal)
 }
 
 /// The style a new window really gets: an overlapped window (neither

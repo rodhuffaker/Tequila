@@ -7,9 +7,9 @@
 //! takes the mouse and keyboard, and tells its parent with `WM_COMMAND`
 //! (`LBN_SELCHANGE` and friends, for a list with `LBS_NOTIFY`, as Windows).
 //!
-//! A list with `WS_VSCROLL` draws its own scroll bar inside its client area
-//! (Tequila has no non-client scroll bars), taking 16 pixels of its width
-//! while there is more than fits. It is not owner-drawn: `LBS_OWNERDRAW*`
+//! A list with `WS_VSCROLL` has the scroll bar of its window (see
+//! `winbars.rs`): shown while there is more than fits, kept in step with the
+//! list after every message, and answering `WM_VSCROLL`. It is not owner-drawn: `LBS_OWNERDRAW*`
 //! is treated as an ordinary list of strings.
 
 use tequila_gdi::{Rect, GLYPH_HEIGHT};
@@ -18,7 +18,7 @@ use tequila_host::Host;
 use super::controls::*;
 use super::input;
 use super::paint::{self, Canvas};
-use super::scrollbar::{self, Bar, Drag, Part};
+use super::scrollbar::{Bar, SB_VERT, WM_VSCROLL};
 use super::state::ProcessState;
 use super::window::{read_text, send_here, write_truncated, GuestExit};
 
@@ -100,6 +100,10 @@ pub(super) struct List {
     pub top: usize,
     /// 0 for [`ITEM_HEIGHT`].
     pub height: i32,
+    /// The list was made with `WS_VSCROLL`: its window's scroll bar shows
+    /// while there is more than fits (the window's style bit says whether it
+    /// is showing now).
+    pub wants_bar: bool,
 }
 
 /// Case-insensitive, as a list box sorts and searches.
@@ -192,6 +196,7 @@ impl List {
     pub(super) fn clear(&mut self) {
         *self = List {
             height: self.height,
+            wants_bar: self.wants_bar,
             ..List::default()
         };
     }
@@ -224,6 +229,53 @@ fn client_size<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> (i32, i32) {
     ws.client_rect(hwnd).map_or((0, 0), |r| (r.width(), r.height()))
 }
 
+/// Keeps the list's scroll bar, which is its window's own, in step with the
+/// list: its range, page and position, and whether it shows (only while
+/// there is more than fits).
+fn sync_bar<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Result<(), GuestExit> {
+    if info(state, hwnd).is_none() {
+        return Ok(());
+    }
+    let height = client_size(state, hwnd).1;
+    let (wants, bar) = with(state, hwnd, |c| {
+        let l = &c.list;
+        (
+            l.wants_bar,
+            Bar {
+                min: 0,
+                max: l.items.len().saturating_sub(1) as i32,
+                page: l.visible(height) as u32,
+                pos: l.top as i32,
+            },
+        )
+    });
+    if !wants {
+        return Ok(());
+    }
+    let changed = with(state, hwnd, |c| {
+        std::mem::replace(&mut c.bars[SB_VERT as usize], bar) != bar
+    });
+    let shown = info(state, hwnd).is_some_and(|i| i.style & WS_VSCROLL != 0);
+    if changed || shown != bar.scrollable() {
+        super::winbars::update(state, hwnd, SB_VERT, false).map_err(GuestExit)?;
+    }
+    Ok(())
+}
+
+pub(super) fn listbox_proc<H: Host>(
+    state: &ProcessState<'_, H>,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> Result<u64, GuestExit> {
+    let result = listbox_inner(state, hwnd, message, wparam, lparam)?;
+    if !matches!(message, WM_PAINT | WM_NCCREATE) {
+        sync_bar(state, hwnd)?;
+    }
+    Ok(result)
+}
+
 /// The combo box whose drop-down list `hwnd` is, if it is one: a pop-up
 /// owned by a combo box.
 fn combo_owner<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
@@ -234,21 +286,6 @@ fn combo_owner<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
 
 fn multi(style: u32) -> bool {
     style & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL) != 0
-}
-
-/// The scroll bar a list draws inside itself, and the width left for items.
-fn bar_of(style: u32, list: &List, (width, height): (i32, i32)) -> Option<(Rect, Bar)> {
-    let visible = list.visible(height);
-    (style & WS_VSCROLL != 0 && list.items.len() > visible).then(|| {
-        let rect = Rect::new(width - scrollbar::THICKNESS, 0, width, height);
-        let bar = Bar {
-            min: 0,
-            max: list.items.len() as i32 - 1,
-            page: visible as u32,
-            pos: list.top as i32,
-        };
-        (rect, bar)
-    })
 }
 
 fn text_of<H: Host>(state: &ProcessState<'_, H>, i: &Info, ptr: u64) -> String {
@@ -323,18 +360,7 @@ fn choose(list: &mut List, style: u32, index: usize, flags: u64) -> bool {
     before != after || was != (list.sel, list.caret)
 }
 
-/// Whether the mouse, at client point (`x`, `y`), is on the list's own
-/// scroll bar, and which part.
-fn on_bar(bar: &Option<(Rect, Bar)>, x: i32, y: i32) -> Option<(Part, scrollbar::Geometry)> {
-    let (rect, bar) = bar.as_ref()?;
-    if x < rect.left {
-        return None;
-    }
-    let g = scrollbar::geometry(rect.width(), rect.height(), true, bar, bar.pos);
-    Some((g.hit(x - rect.left, y), g))
-}
-
-pub(super) fn listbox_proc<H: Host>(
+fn listbox_inner<H: Host>(
     state: &ProcessState<'_, H>,
     hwnd: u64,
     message: u32,
@@ -366,6 +392,38 @@ pub(super) fn listbox_proc<H: Host>(
             Ok(0)
         }
         WM_GETDLGCODE => Ok(DLGC_WANTARROWS | DLGC_WANTCHARS),
+        // The scroll bar belongs to the window, not to the list: it is
+        // hidden until there is more than fits, and its messages are ours.
+        WM_NCCREATE => {
+            let wants = style & WS_VSCROLL != 0;
+            with(state, hwnd, |c| c.list.wants_bar = wants);
+            if wants {
+                if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
+                    w.style &= !WS_VSCROLL;
+                }
+            }
+            other(state, hwnd, message, wparam, lparam)
+        }
+        WM_VSCROLL => {
+            let (code, thumb) = (wparam & 0xFFFF, (wparam >> 16) as u16 as usize);
+            edit(&mut |l| {
+                let visible = l.visible(size.1);
+                let top = match code {
+                    0 => l.top.saturating_sub(1),
+                    1 => l.top + 1,
+                    2 => l.top.saturating_sub(visible),
+                    3 => l.top + visible,
+                    4 | 5 => thumb,
+                    6 => 0,
+                    7 => l.items.len(),
+                    _ => l.top,
+                };
+                l.set_top(top, size.1);
+                0
+            });
+            repaint();
+            Ok(0)
+        }
         LB_ADDSTRING | LB_INSERTSTRING => {
             let text = text_of(state, &i, lparam);
             let at = if message == LB_ADDSTRING { None } else { index_of(wparam, usize::MAX) };
@@ -603,34 +661,6 @@ pub(super) fn listbox_proc<H: Host>(
                 input::set_focus(state, hwnd).map_err(GuestExit)?;
             }
             let list = with(state, hwnd, |c| c.list.clone());
-            let bar = bar_of(style, &list, size);
-            if let Some((part, g)) = on_bar(&bar, x, y) {
-                let Some((_, bar)) = bar else {
-                    return Ok(0);
-                };
-                let visible = list.visible(size.1);
-                let top = list.top;
-                let moved = match part {
-                    Part::ArrowA => Some(top.saturating_sub(1)),
-                    Part::ArrowB => Some(top + 1),
-                    Part::PageA => Some(top.saturating_sub(visible)),
-                    Part::PageB => Some(top + visible),
-                    _ => None,
-                };
-                input::set_capture(state, hwnd).map_err(GuestExit)?;
-                with(state, hwnd, |c| {
-                    if let Some(t) = moved {
-                        c.list.set_top(t, size.1);
-                    }
-                    c.held = if matches!(part, Part::ArrowA | Part::ArrowB) { part } else { Part::None };
-                    c.drag = (part == Part::Thumb).then(|| Drag {
-                        grab: y - g.thumb_start(),
-                        pos: bar.pos,
-                    });
-                });
-                repaint();
-                return Ok(0);
-            }
             let Some(index) = item_at(&list, y) else {
                 return Ok(0);
             };
@@ -654,10 +684,9 @@ pub(super) fn listbox_proc<H: Host>(
         input::WM_MOUSEMOVE => {
             let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
             // A drop-down list highlights what the mouse is over, silently.
-            if combo_owner(state, hwnd).is_some() && with(state, hwnd, |c| c.drag).is_none() {
+            if combo_owner(state, hwnd).is_some() {
                 let list = with(state, hwnd, |c| c.list.clone());
-                let items_width = bar_of(style, &list, size).map_or(size.0, |(rect, _)| rect.left);
-                if x >= 0 && x < items_width && y >= 0 && y < size.1 {
+                if x >= 0 && x < size.0 && y >= 0 && y < size.1 {
                     if let Some(index) = item_at(&list, y) {
                         with(state, hwnd, |c| {
                             c.list.sel = Some(index);
@@ -665,19 +694,6 @@ pub(super) fn listbox_proc<H: Host>(
                         });
                         repaint();
                     }
-                }
-                return Ok(0);
-            }
-            if let Some(drag) = with(state, hwnd, |c| c.drag) {
-                let list = with(state, hwnd, |c| c.list.clone());
-                if let Some((rect, bar)) = bar_of(style, &list, size) {
-                    let g = scrollbar::geometry(rect.width(), rect.height(), true, &bar, bar.pos);
-                    let pos = g.pos_at(&bar, y - drag.grab);
-                    with(state, hwnd, |c| {
-                        c.drag = Some(Drag { pos, ..drag });
-                        c.list.set_top(pos as usize, size.1);
-                    });
-                    repaint();
                 }
                 return Ok(0);
             }
@@ -707,25 +723,15 @@ pub(super) fn listbox_proc<H: Host>(
         input::WM_LBUTTONUP if combo_owner(state, hwnd).is_some() => {
             let owner = combo_owner(state, hwnd).expect("checked");
             let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
-            let list = with(state, hwnd, |c| c.list.clone());
-            let items_width = bar_of(style, &list, size).map_or(size.0, |(rect, _)| rect.left);
-            let tracking = with(state, hwnd, |c| {
-                c.drag = None;
-                c.held = Part::None;
-                std::mem::take(&mut c.tracking)
-            });
+            let tracking = with(state, hwnd, |c| std::mem::take(&mut c.tracking));
             repaint();
-            if tracking && x >= 0 && x < items_width && y >= 0 && y < size.1 {
+            if tracking && x >= 0 && x < size.0 && y >= 0 && y < size.1 {
                 send_here(state, owner, super::combobox::INTERNAL_COMMIT, 0, 0).map_err(GuestExit)?;
             }
             Ok(0)
         }
         input::WM_LBUTTONUP | input::WM_CAPTURECHANGED => {
-            with(state, hwnd, |c| {
-                c.tracking = false;
-                c.drag = None;
-                c.held = Part::None;
-            });
+            with(state, hwnd, |c| c.tracking = false);
             if state.windows.lock().expect("windows mutex").input.capture == hwnd {
                 input::set_capture(state, 0).map_err(GuestExit)?;
             }
@@ -853,8 +859,7 @@ fn paint_list<H: Host>(
 ) {
     paint_border(c, style, ex_style);
     let list = &control.list;
-    let bar = bar_of(style, list, size);
-    let text_width = bar.as_ref().map_or(size.0, |(rect, _)| rect.left);
+    let text_width = size.0;
     let height = list.item_height();
     c.fill(&Rect::new(0, 0, size.0, size.1), color(if disabled { COLOR_BTNFACE } else { COLOR_WINDOW }));
     let visible = list.visible(size.1) + 1;
@@ -874,19 +879,6 @@ fn paint_list<H: Host>(
         if control.focused && index == list.caret {
             focus_rect(c, &Rect::new(0, y, text_width, y + height));
         }
-    }
-    if let Some((rect, bar)) = bar {
-        let thumb = control.drag.map_or(bar.pos, |d| d.pos);
-        scrollbar::paint_bar(
-            c,
-            (rect.left, rect.top),
-            (rect.width(), rect.height()),
-            true,
-            &bar,
-            thumb,
-            control.held,
-            disabled,
-        );
     }
 }
 

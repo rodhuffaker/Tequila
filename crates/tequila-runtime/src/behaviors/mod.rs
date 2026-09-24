@@ -39,6 +39,7 @@ mod sync;
 mod thread;
 mod win32;
 mod window;
+mod winbars;
 
 use std::sync::Arc;
 
@@ -53,6 +54,7 @@ pub use accelerator::{
 };
 pub use controls::CONTROL_BUTTON_CHECK;
 pub use scrollbar::SCROLL_INFO;
+pub use winbars::SCROLL_SHOW;
 pub use dialog::{
     DIALOG_BOX, DIALOG_CREATE, DIALOG_END, DIALOG_ITEM, DIALOG_MESSAGE, DIALOG_NAVIGATE,
     DIALOG_PROC_DEFAULT, DIALOG_UNITS,
@@ -228,6 +230,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     msgbox::register(&mut registry, &state);
     controls::register(&mut registry, &state);
     scrollbar::register(&mut registry, &state);
+    winbars::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.

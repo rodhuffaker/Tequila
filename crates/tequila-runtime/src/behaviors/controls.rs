@@ -186,7 +186,7 @@ pub(super) struct ControlState {
     /// The first character shown, when the text is wider than the control.
     scroll: usize,
     /// Scroll bar ranges by `SB_HORZ`, `SB_VERT` and `SB_CTL`: any window's
-    /// (kept, not drawn) and a scroll bar control's own.
+    /// (drawn by `winbars.rs`) and a scroll bar control's own.
     pub(super) bars: [super::scrollbar::Bar; 3],
     /// A scroll bar's thumb being dragged, or a list box's own.
     pub(super) drag: Option<super::scrollbar::Drag>,
@@ -194,6 +194,10 @@ pub(super) struct ControlState {
     pub(super) held: super::scrollbar::Part,
     /// A list box's items.
     pub(super) list: super::listbox::List,
+    /// A window's own scroll bar being dragged with the mouse, or held on an
+    /// arrow: which bar (`SB_HORZ` or `SB_VERT`) and how.
+    pub(super) nc_drag: Option<(usize, super::scrollbar::Drag)>,
+    pub(super) nc_held: Option<(usize, super::scrollbar::Part)>,
     /// A static icon control's icon (`STM_SETICON`).
     pub(super) icon: u64,
     /// A combo box's parts and whether it is dropped down.
@@ -217,6 +221,8 @@ impl Default for ControlState {
             drag: None,
             held: Default::default(),
             list: Default::default(),
+            nc_drag: None,
+            nc_held: None,
             icon: 0,
             combo: Default::default(),
         }
@@ -382,6 +388,22 @@ pub(super) fn wrap(text: &str, columns: usize) -> Vec<String> {
 
 pub(super) fn text_width(text: &str) -> i32 {
     text.chars().count() as i32 * GLYPH_WIDTH
+}
+
+/// Something controls draw on: a window's `Canvas`, or the frame that is
+/// about to be presented (which is where scroll bars are drawn).
+pub(super) trait Drawing {
+    fn fill(&self, rect: &Rect, colorref: u32);
+    fn frame(&self, rect: &Rect, colorref: u32);
+}
+
+impl<H: Host> Drawing for Canvas<'_, '_, H> {
+    fn fill(&self, rect: &Rect, colorref: u32) {
+        Canvas::fill(self, rect, colorref);
+    }
+    fn frame(&self, rect: &Rect, colorref: u32) {
+        Canvas::frame(self, rect, colorref);
+    }
 }
 
 /// The combo box an edit control is the edit control of, if it is.
@@ -796,7 +818,7 @@ fn point_inside<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> bool {
 
 /// A 3-D rectangle: `top_left` along the top and left edges, `bottom_right`
 /// along the bottom and right.
-pub(super) fn bevel<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect, top_left: u32, bottom_right: u32) {
+pub(super) fn bevel(c: &impl Drawing, r: &Rect, top_left: u32, bottom_right: u32) {
     c.fill(&Rect::new(r.left, r.top, r.right - 1, r.top + 1), top_left);
     c.fill(&Rect::new(r.left, r.top, r.left + 1, r.bottom - 1), top_left);
     c.fill(&Rect::new(r.left, r.bottom - 1, r.right, r.bottom), bottom_right);

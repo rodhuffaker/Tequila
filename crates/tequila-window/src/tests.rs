@@ -785,3 +785,34 @@ fn hit_testing_passes_through_a_transparent_window_to_the_one_beneath() {
     assert_eq!(ws.window_at(top, ox + 15, oy + 15), under);
     assert_eq!(ws.window_at(top, ox + 60, oy + 60), top, "nothing beneath there");
 }
+
+#[test]
+fn scroll_bars_take_room_from_the_client_area() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let make = |ws: &mut WindowSystem, style| {
+        ws.create_window(
+            WindowSpec {
+                style: metrics::WS_POPUP | style,
+                placement: Placement { x: 0, y: 0, width: 100, height: 80 },
+                ..spec(ClassKey::Name("C"), 0)
+            },
+            1,
+        )
+        .unwrap()
+    };
+    let plain = make(&mut ws, 0);
+    let v = make(&mut ws, metrics::WS_VSCROLL);
+    let h = make(&mut ws, metrics::WS_HSCROLL);
+    let both = make(&mut ws, metrics::WS_VSCROLL | metrics::WS_HSCROLL);
+    let size = |ws: &WindowSystem, w| {
+        let r = ws.client_rect(w).unwrap();
+        (r.width(), r.height())
+    };
+    assert_eq!(size(&ws, plain), (100, 80));
+    assert_eq!(size(&ws, v), (84, 80), "a vertical bar is on the right");
+    assert_eq!(size(&ws, h), (100, 64), "a horizontal one at the bottom");
+    assert_eq!(size(&ws, both), (84, 64));
+    let inset = metrics::insets(metrics::WS_POPUP | metrics::WS_VSCROLL, 0);
+    assert_eq!((inset.left, inset.top, inset.right, inset.bottom), (0, 0, 16, 0));
+}

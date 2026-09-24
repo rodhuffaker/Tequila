@@ -226,11 +226,12 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             return;
         };
         let size = (client.width() as u32, client.height() as u32);
+        let (bars_w, bars_h) = super::winbars::extra_of(w.style);
         let spec = SurfaceSpec {
             x,
             y: y - w.menu_height(),
-            width: size.0,
-            height: size.1 + w.menu_height() as u32,
+            width: size.0 + bars_w as u32,
+            height: size.1 + w.menu_height() as u32 + bars_h as u32,
             title: w.text.clone(),
             visible: w.style & metrics::WS_VISIBLE != 0,
         };
@@ -316,7 +317,10 @@ pub(super) fn resize_surface<H: Host>(
     };
     if !from_host {
         let bar = super::menu_ui::height(state, hwnd);
-        let _ = state.display.resize_surface(id, width, height + bar as u32);
+        let (bars_w, bars_h) = super::winbars::extra(state, hwnd);
+        let _ = state
+            .display
+            .resize_surface(id, width + bars_w, height + bar as u32 + bars_h);
     }
 }
 
@@ -359,6 +363,7 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
         };
         (s.id, s.bitmap.clone())
     };
+    let bitmap = super::winbars::compose(state, top, bitmap);
     let bitmap = super::menu_ui::compose(state, top, bitmap);
     let (width, height, pixels, hash) = (
         bitmap.width(),

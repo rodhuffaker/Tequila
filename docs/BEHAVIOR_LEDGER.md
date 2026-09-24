@@ -236,10 +236,12 @@ covers loader and runtime decisions that are not import behaviors.
 - **Not implemented yet:** `GetEnvironmentStringsA` (an alias some SDKs
   declare), `SetEnvironmentStrings{,W}`, and the hidden per-drive current
   directory variables (`=C:=C:\...`).
-- **The non-client area is not drawn.** Captions, borders and scroll
-  bars are Windows' to paint (`WM_NCPAINT`). Tequila leaves them to the
-  display host's own decorations for a top-level window, and leaves them
-  unpainted for a child. Their size still follows Windows' metrics.
+- **The non-client area is mostly not drawn.** Captions and borders are
+  Windows' to paint (`WM_NCPAINT`). Tequila leaves them to the display host's
+  own decorations for a top-level window, and leaves them unpainted for a
+  child (an edit control draws its own border). Their size still follows
+  Windows' metrics. Scroll bars are the exception: they are drawn (TQ52,
+  below).
 - **Messages about size, position and activation are not sent yet.**
   `CreateWindowEx` sends only `WM_NCCREATE` and `WM_CREATE`. Windows also
   sends `WM_GETMINMAXINFO`, `WM_NCCALCSIZE`, `WM_SIZE`, `WM_MOVE` and, for
@@ -652,9 +654,9 @@ INFERRED (recalled or reasoned, not checked against Windows):
   setting to change it. A key that types a letter goes to the next item
   that starts with it, one letter at a time, where Windows collects a
   short run of letters typed in quick succession.
-- A list's own scroll bar is drawn inside its client area, taking 16 pixels
-  of its width only while there is more than fits, and it shows nothing
-  (rather than a disabled bar) when there is not.
+- A list's scroll bar is its window's own (TQ52), shown only while there is
+  more than fits, and hidden (rather than shown disabled) when there is not,
+  unless `LBS_DISABLENOSCROLL` (not implemented).
 - A page-size scroll of a list is one less than fits (for Page Up/Down) and
   a whole page of items for a click in the track.
 
@@ -665,8 +667,7 @@ ordinary list); `LB_DIR`, `LB_SETTABSTOPS`, `LB_SETHORIZONTALEXTENT`,
 `LB_SETCOUNT`, `LB_SELITEMRANGE` and `LB_SETLOCALE`; drag lists;
 double-click detection (`LBN_DBLCLK` is sent for a `WM_LBUTTONDBLCLK` a
 program sends, but nothing generates one); auto-repeat while an arrow or
-the track is held; scroll bars in the non-client area of ordinary windows
-(`WS_VSCROLL`, `WS_HSCROLL`), drawn or hit-tested; `SBS_SIZEBOX`,
+the track is held; `SBS_SIZEBOX`,
 `SBS_SIZEGRIP`, `SBS_*ALIGN`, `SBM_ENABLE_ARROWS` (accepted, does nothing)
 and `ESB_*`; a scroll bar taking the keyboard focus when clicked; and
 `WM_CTLCOLORLISTBOX` and `WM_CTLCOLORSCROLLBAR`.
@@ -803,3 +804,56 @@ nested dialog (`WS_EX_CONTROLPARENT`); a mnemonic that is a plain letter
 (without Alt) in a control that wants characters; and accelerator tables in a
 dialog's own modal loop, which Windows does not apply either (a program's own
 loop calls `TranslateAccelerator`).
+
+## Scroll bars of ordinary windows (TQ52)
+
+Behavior: `WS_VSCROLL` and `WS_HSCROLL`; `SetScrollInfo`, `GetScrollInfo`,
+`SetScrollPos`, `GetScrollPos`, `SetScrollRange` and `GetScrollRange` on
+`SB_HORZ` and `SB_VERT`; `SCROLL.SHOW` (`ShowScrollBar`, `EnableScrollBar`).
+
+DOCUMENTED, and checked by `entry_winbars` (and by `entry_lists`, whose list
+boxes now use the same bars): that a bar is 16 pixels and takes them from
+the client area (`GetClientRect`, `AdjustWindowRect`, the surface of a
+top-level window being its client area and its bars); that `SetScrollInfo`
+shows a bar that has something to scroll, even on a window made without one,
+and hides one that has nothing (a page as big as the range, or a range of
+nothing) unless `SIF_DISABLENOSCROLL`; that the window gets `WM_SIZE` when
+that changes its client area; that a position is clamped to `max - page + 1`;
+`ShowScrollBar` for `SB_HORZ`, `SB_VERT` and `SB_BOTH`; the errors for an
+invalid window (`1400`) and bar (`87`); that a child's bars are its own; and
+that a press on an arrow, on the track or on the thumb becomes `WM_HSCROLL`
+or `WM_VSCROLL` for the window (`SB_LINEUP` and its relatives, then
+`SB_THUMBTRACK` while a thumb is dragged, and `SB_THUMBPOSITION` and
+`SB_ENDSCROLL` on release) without the program seeing the mouse message,
+and that the bar does not move until the program says so.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- A shown bar is recorded by its style bit (`GetWindowLong(GWL_STYLE)` shows
+  `WS_VSCROLL` while it shows). Windows may keep the style bit and hide the
+  bar by other means; programs that test the bit see the same either way
+  in the ordinary cases.
+- Programs that change the bits themselves with `SetWindowLong(GWL_STYLE)`
+  do not get the client area changed: only `SetScrollInfo`, `SetScrollPos`
+  with a range, `SetScrollRange` and `ShowScrollBar` do.
+- `SetScrollPos` never shows or hides a bar; it only moves the thumb.
+- A combo box strips `WS_VSCROLL` from itself (it is for the drop-down
+  list), and a control that does not scroll (a button, a static) with
+  `WS_VSCROLL` gets a bar that is always disabled.
+- The bars are drawn in the classic 3-D colors with a small triangle for
+  each arrow, at 16 pixels, whatever the window's size; a thumb is at least
+  16 pixels.
+- `SB_THUMBTRACK`'s position is the 16 bits `wParam` has room for: a
+  program with a range beyond 65,535 must use `GetScrollInfo` with
+  `SIF_TRACKPOS`, which reports the position too.
+
+Open / not implemented: auto-repeat while an arrow or the track is held;
+keyboard scrolling (the program's own, as in Windows); the mouse wheel
+(`WM_MOUSEWHEEL` is the program's); `SetScrollInfo` with `SIF_TRACKPOS` set
+(read-only); `GetScrollBarInfo`; the size box in the corner when both bars
+show (a plain square is drawn); changing the style bits directly;
+scroll bars on a top-level window whose display host draws its own
+decorations, beyond the surface's own edge; `ESB_DISABLE_*` on
+`EnableScrollBar` (accepted, nothing is drawn differently); and
+`WM_NCLBUTTONDOWN` with `HTVSCROLL`/`HTHSCROLL` (the mouse is handled before
+the program can see it, so a program cannot forward or refuse the press).

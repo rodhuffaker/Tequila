@@ -127,6 +127,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) gdi: Mutex<GdiObjects>,
     /// What each live dialog box is doing (see `dialog.rs`).
     pub(super) dialogs: Mutex<HashMap<u64, super::dialog::DialogInfo>>,
+    /// A window's own scroll bar being used with the mouse: the window and
+    /// which bar (see `winbars.rs`).
+    pub(super) nc_scroll: Mutex<Option<(u64, usize)>>,
     /// What each standard control remembers (see `controls.rs`).
     pub(super) controls: Mutex<HashMap<u64, super::controls::ControlState>>,
     /// What the display host has reported and no guest thread has acted on
@@ -239,6 +242,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             gdi: Mutex::new(GdiObjects::default()),
             dialogs: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
+            nc_scroll: Mutex::new(None),
         }
     }
 

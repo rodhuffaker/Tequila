@@ -11,9 +11,8 @@
 //! only for the drawing until the mouse is let go.
 //!
 //! The scroll bars of ordinary windows (`SB_HORZ`, `SB_VERT`, `WS_VSCROLL`)
-//! are not drawn: Tequila has no non-client area to draw them in. Their
-//! range, page and position are still kept, so a program that sets and asks
-//! for them gets consistent answers.
+//! keep their range, page and position here too (the calls below), and are
+//! drawn and used with the mouse by `winbars.rs`.
 
 use std::sync::Arc;
 
@@ -23,7 +22,7 @@ use tequila_host::Host;
 
 use super::controls::*;
 use super::input;
-use super::paint::{self, Canvas};
+use super::paint;
 use super::state::ProcessState;
 use super::win32::*;
 use super::window::{fail, read_bytes, send_notice, GuestExit};
@@ -65,6 +64,7 @@ const SBM_GETSCROLLINFO: u32 = 0x00EA;
 const SIF_RANGE: u32 = 0x1;
 const SIF_PAGE: u32 = 0x2;
 const SIF_POS: u32 = 0x4;
+const SIF_DISABLENOSCROLL: u32 = 0x8;
 const SIF_TRACKPOS: u32 = 0x10;
 /// `sizeof(SCROLLINFO)`.
 const SCROLLINFO_SIZE: usize = 28;
@@ -227,8 +227,8 @@ pub(super) struct Drag {
 /// Draws a scroll bar of `width` by `height` pixels at (`x`, `y`) on the
 /// canvas. `thumb_pos` is where the thumb is drawn, and `held` the arrow
 /// that is being pressed.
-pub(super) fn paint_bar<H: Host>(
-    c: &Canvas<'_, '_, H>,
+pub(super) fn paint_bar(
+    c: &impl Drawing,
     at: (i32, i32),
     (width, height): (i32, i32),
     vertical: bool,
@@ -290,7 +290,7 @@ fn apply_info<H: Host>(
     hwnd: u64,
     which: usize,
     ptr: u64,
-) -> Option<i32> {
+) -> Option<(i32, u32)> {
     let raw = read_bytes(state, ptr, SCROLLINFO_SIZE)?;
     let word = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
     let mask = word(4) as u32;
@@ -307,7 +307,7 @@ fn apply_info<H: Host>(
     }
     bar.pos = bar.clamp(bar.pos);
     set_bar(state, hwnd, which, bar);
-    Some(bar.pos)
+    Some((bar.pos, mask))
 }
 
 /// Writes a `SCROLLINFO`'s fields that `mask` asks for.
@@ -401,7 +401,7 @@ pub(super) fn scrollbar_proc<H: Host>(
                 }
                 _ => {
                     set_bar(state, hwnd, which, bar);
-                    let pos = apply_info(state, hwnd, which, lparam).unwrap_or(bar.pos);
+                    let pos = apply_info(state, hwnd, which, lparam).map_or(bar.pos, |(pos, _)| pos);
                     if wparam != 0 {
                         paint::invalidate(state, hwnd);
                     }
@@ -513,7 +513,7 @@ pub(super) fn scrollbar_proc<H: Host>(
 // ---- SetScrollInfo and friends --------------------------------------------------------------------
 
 /// The scroll bar a call's `nBar` names on `hwnd`: the control itself for
-/// `SB_CTL`, else the window's own (kept, not drawn).
+/// `SB_CTL`, else the window's own (drawn by `winbars.rs`).
 fn which_bar(bar: u32) -> Option<usize> {
     matches!(bar, SB_HORZ | SB_VERT | SB_CTL).then_some(bar as usize)
 }
@@ -551,9 +551,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return;
             };
             match apply_info(&s, hwnd, which, call.u64(2)) {
-                Some(pos) => {
+                Some((pos, mask)) => {
                     if call.u64(3) as u32 != 0 {
                         paint::invalidate(&s, hwnd);
+                    }
+                    // A window's own bar is shown, hidden and redrawn to match.
+                    if let Err(code) = super::winbars::update(&s, hwnd, which as u32, mask & SIF_DISABLENOSCROLL != 0) {
+                        return call.request_exit(code);
                     }
                     call.set_return_u64(pos as u32 as u64);
                 }
@@ -602,6 +606,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             if call.u64(3) as u32 != 0 {
                 paint::invalidate(&s, hwnd);
             }
+            super::winbars::refresh(&s, hwnd);
             call.set_return_u64(before as u32 as u64);
         },
     );
@@ -640,6 +645,9 @@ pub(super) fn register<'h, H: Host + Sync>(
             set_bar(&s, hwnd, which, bar);
             if call.u64(4) as u32 != 0 {
                 paint::invalidate(&s, hwnd);
+            }
+            if let Err(code) = super::winbars::update(&s, hwnd, which as u32, false) {
+                return call.request_exit(code);
             }
             call.set_return_u64(1);
         },

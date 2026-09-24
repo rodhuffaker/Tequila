@@ -98,6 +98,8 @@ pub(super) const LIST_ID: u64 = 0x03E8;
 pub(super) const EDIT_ID: u64 = 0x03E9;
 
 const WM_SIZE: u32 = 0x0005;
+const WM_NCCREATE: u32 = 0x0081;
+const WS_HSCROLL: u32 = 0x0010_0000;
 const WM_CREATE: u32 = 0x0001;
 const WM_LBUTTONDBLCLK_CODE: u64 = 2;
 const WM_SETTEXT: u32 = 0x000C;
@@ -497,6 +499,14 @@ pub(super) fn combobox_proc<H: Host>(
     let (edit, dropped) = with(state, hwnd, |c| (c.combo.edit, c.combo.dropped));
     let unicode = i.unicode;
     match message {
+        // `WS_VSCROLL` on a combo box is for its drop-down list, which always
+        // has one when it needs it; the combo box itself has no scroll bars.
+        WM_NCCREATE => {
+            if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
+                w.style &= !(WS_VSCROLL | WS_HSCROLL);
+            }
+            other(state, hwnd, message, wparam, lparam)
+        }
         WM_CREATE => match create_parts(state, hwnd) {
             Ok(()) => Ok(0),
             Err(CreateError::Exit(code)) => Err(GuestExit(code)),

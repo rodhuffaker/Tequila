@@ -383,12 +383,17 @@ pub(super) fn host_event<H: Host>(
             state.dispatcher.locked(|| ws.post_input(owner, m));
         }
         DisplayEvent::PointerMoved { x, y } => {
-            let mut ws = state.windows.lock().expect("windows mutex");
-            let Some((ox, oy)) = ws.client_origin(top) else {
-                return Ok(());
+            let redraw = {
+                let mut ws = state.windows.lock().expect("windows mutex");
+                let Some((ox, oy)) = ws.client_origin(top) else {
+                    return Ok(());
+                };
+                ws.input.cursor = (ox + x, oy + y);
+                post_mouse(state, &mut ws, top, WM_MOUSEMOVE, time)
             };
-            ws.input.cursor = (ox + x, oy + y);
-            post_mouse(state, &mut ws, top, WM_MOUSEMOVE, time);
+            if redraw {
+                super::paint::present(state, top);
+            }
         }
         DisplayEvent::PointerButton { button, pressed } => {
             let (vk, down, up) = match button {
@@ -396,9 +401,14 @@ pub(super) fn host_event<H: Host>(
                 PointerButton::Right => (VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP),
                 PointerButton::Middle => (VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP),
             };
-            let mut ws = state.windows.lock().expect("windows mutex");
-            ws.input.set_key(vk, pressed);
-            post_mouse(state, &mut ws, top, if pressed { down } else { up }, time);
+            let redraw = {
+                let mut ws = state.windows.lock().expect("windows mutex");
+                ws.input.set_key(vk, pressed);
+                post_mouse(state, &mut ws, top, if pressed { down } else { up }, time)
+            };
+            if redraw {
+                super::paint::present(state, top);
+            }
         }
         DisplayEvent::Wheel { delta } => {
             // To the focus window, with the cursor in screen coordinates.
@@ -431,14 +441,23 @@ pub(super) fn host_event<H: Host>(
 }
 
 /// A mouse message to the window that captured the mouse, or else the one
-/// under the cursor, in that window's client coordinates.
+/// under the cursor, in that window's client coordinates. A press on a
+/// window's own scroll bar, and what follows it, is the scroll bar's and
+/// never reaches the program as a mouse message (see `winbars.rs`); the
+/// result says whether that changed how a bar looks, so the frame must be
+/// presented again.
 fn post_mouse<H: Host>(
     state: &State<'_, H>,
     ws: &mut tequila_window::WindowSystem,
     top: u64,
     message: u32,
     time: u32,
-) {
+) -> bool {
+    if let super::winbars::Route::Taken { redraw } =
+        super::winbars::route(state, ws, top, message, time)
+    {
+        return redraw;
+    }
     let (cx, cy) = ws.input.cursor;
     let target = if ws.input.capture != 0 {
         ws.input.capture
@@ -449,10 +468,10 @@ fn post_mouse<H: Host>(
         ws.window(target).map(|w| w.thread),
         ws.client_origin(target),
     ) else {
-        return;
+        return false;
     };
     if !ws.is_enabled(target) {
-        return; // a disabled window gets no mouse input
+        return false; // a disabled window gets no mouse input
     }
     let m = Message {
         hwnd: target,
@@ -463,6 +482,7 @@ fn post_mouse<H: Host>(
         pt: (cx, cy),
     };
     state.dispatcher.locked(|| ws.post_input(owner, m));
+    false
 }
 
 /// `TranslateMessage`'s work: for a key-down message whose key typed

@@ -96,6 +96,15 @@ fn size_and_move<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<(u64, u64)>
     Some((size, origin))
 }
 
+/// Sends `WM_SIZE` with the window's client size as it is now (its client
+/// area changed because a scroll bar came or went).
+pub(super) fn send_size<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<(), u64> {
+    if let Some((size, _)) = size_and_move(state, hwnd) {
+        super::window::send_here(state, hwnd, WM_SIZE, SIZE_RESTORED, size)?;
+    }
+    Ok(())
+}
+
 /// Sends `WM_SIZE` then `WM_MOVE`, as `CreateWindowEx` does after
 /// `WM_CREATE` so a window lays itself out before it is first shown.
 pub(super) fn send_initial_size<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<(), u64> {
@@ -184,9 +193,12 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64>
                     let (Some(w), Some(client)) = (ws.window(hwnd), ws.client_rect(hwnd)) else {
                         continue;
                     };
+                    // The surface is the client area, its scroll bars and its
+                    // menu bar.
+                    let (bars_w, bars_h) = super::winbars::extra_of(w.style);
                     if (
-                        client.width() as u32,
-                        (client.height() + w.menu_height()) as u32,
+                        (client.width() + bars_w) as u32,
+                        (client.height() + w.menu_height() + bars_h) as u32,
                     ) == (width, height)
                     {
                         continue; // an echo of a size the program set
@@ -195,8 +207,8 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64>
                     Rect::new(
                         w.rect.left,
                         w.rect.top,
-                        w.rect.left + inset.left + width as i32 + inset.right,
-                        w.rect.top + inset.top + height as i32 + inset.bottom,
+                        w.rect.left + inset.left + (width as i32 - bars_w) + inset.right,
+                        w.rect.top + inset.top + (height as i32 - bars_h) + inset.bottom,
                     )
                 };
                 let _ = place(state, hwnd, rect, true);
