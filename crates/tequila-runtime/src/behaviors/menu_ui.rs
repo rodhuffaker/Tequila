@@ -14,6 +14,7 @@ const MAX_VISIBLE_ROWS: usize = 8;
 #[derive(Default, Clone)]
 pub(super) struct Interaction {
     point: (i32, i32),
+    popup_origin: (i32, i32),
     levels: Vec<Level>,
     popup: bool,
     alt_pending: bool,
@@ -340,6 +341,7 @@ pub(super) fn track<H: Host>(
     let mut states = s.menu_ui.lock().expect("menu ui mutex");
     let ui = states.entry(hwnd).or_default();
     ui.point = (x, y);
+    ui.popup_origin = (x, y);
     ui.popup = true;
     ui.levels = vec![Level {
         menu,
@@ -389,7 +391,7 @@ struct Cell {
 }
 fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
     let mut cells = Vec::new();
-    let mut x = if ui.popup { ui.point.0 } else { 0 };
+    let mut x = if ui.popup { ui.popup_origin.0 } else { 0 };
     if let Some(items) = menus.get(root) {
         for (index, item) in items.iter().enumerate() {
             if ui.popup {
@@ -397,7 +399,7 @@ fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
                 let scroll = ui.levels.first().map_or(0, |l| l.scroll.min(items.len()));
                 if index < scroll || index >= scroll + MAX_VISIBLE_ROWS { continue; }
                 let visible = index - scroll;
-                cells.push(Cell { rect: Rect::new(x, ui.point.1 + visible as i32 * ROW, x + w, ui.point.1 + (visible as i32 + 1) * ROW), item: item.clone(), bar: false, depth: 0, index });
+                cells.push(Cell { rect: Rect::new(x, ui.popup_origin.1 + visible as i32 * ROW, x + w, ui.popup_origin.1 + (visible as i32 + 1) * ROW), item: item.clone(), bar: false, depth: 0, index });
                 if index + 1 >= scroll + MAX_VISIBLE_ROWS { break; }
             } else {
                 let w = (label(&item.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 20).max(24);
