@@ -35,6 +35,7 @@ mod registry;
 mod resource;
 mod scrollbar;
 mod state;
+mod strings;
 mod sync;
 mod thread;
 mod win32;
@@ -88,7 +89,7 @@ pub use menu::{
 pub use menu_ui::{MENU_ATTACH, MENU_DRAW};
 pub use msgbox::MESSAGE_BOX;
 pub use paint::{
-    DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
+    GDI_BITMAP, GDI_BLIT, DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
     GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
     PAINT_END, PAINT_INVALIDATE, PAINT_UPDATE, PAINT_VALIDATE, SYSTEM_COLOR_GET,
     SYSTEM_METRICS_GET, WINDOW_RECT_ADJUST, WINDOW_RECT_GET,
@@ -104,6 +105,7 @@ pub use registry::{
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
 };
 pub use resource::{MODULE_GET, RESOURCE_FIND, RESOURCE_LOAD, RESOURCE_STRING_LOAD};
+pub use strings::{STRING_COMPARE, STRING_COPY, STRING_FORMAT, STRING_LENGTH};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
@@ -226,6 +228,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     resource::register(&mut registry, &state);
     menu::register(&mut registry, &state);
     menu_ui::register(&mut registry, &state);
+    strings::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
     msgbox::register(&mut registry, &state);
     controls::register(&mut registry, &state);

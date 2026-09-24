@@ -349,6 +349,54 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    // BOOL CheckMenuRadioItem(hMenu, first, last, check, flags): among the
+    // items from `first` to `last` (command ids, or positions with
+    // MF_BYPOSITION), `check` becomes the checked radio item and the rest are
+    // unchecked. A radio item is drawn with a bullet rather than a check
+    // mark; it is marked MFT_RADIOCHECK so a program can tell.
+    {
+        let s = state.clone();
+        registry.register(
+            MENU_ITEM_STATE,
+            Evidence::Documented,
+            DLLS,
+            "CheckMenuRadioItem",
+            5,
+            move |call| {
+                const MFT_RADIOCHECK: u32 = 0x200;
+                let mut menus = s.menus.lock().expect("menus mutex");
+                let (menu, first, last, check) =
+                    (call.u64(0), call.u64(1) as u32, call.u64(2) as u32, call.u64(3) as u32);
+                let by_position = call.u64(4) as u32 & POSITION != 0;
+                let Some(len) = menus.get(menu).map(<[_]>::len) else {
+                    return fail(&s, call, 0, BAD_MENU);
+                };
+                let mut found = false;
+                for index in 0..len {
+                    let item = &menus.get(menu).unwrap()[index];
+                    let key = if by_position { index as u32 } else { item.command };
+                    let counted = if by_position { true } else { item.submenu.is_none() };
+                    if !counted || key < first || key > last {
+                        continue;
+                    }
+                    let chosen = key == check;
+                    found |= chosen;
+                    let item = menus.item_mut(menu, index).unwrap();
+                    item.checked = chosen;
+                    if chosen {
+                        item.item_type |= MFT_RADIOCHECK;
+                    } else {
+                        item.item_type &= !MFT_RADIOCHECK;
+                    }
+                }
+                if found {
+                    call.set_return_u64(1);
+                } else {
+                    fail(&s, call, 0, NOT_FOUND);
+                }
+            },
+        );
+    }
     // The classic MENUITEMINFO layout used by the Win64 ABI. Only the
     // fields represented by MenuItem are materialized; bitmap and owner-data
     // fields remain zero.

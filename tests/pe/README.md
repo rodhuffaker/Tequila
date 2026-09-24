@@ -116,3 +116,6 @@ program after a grace period and fails saying so. It returns how the program
 ended, what the script returned, and the display, for what was left on it.
 A fixture can tell it is being driven by a word on its command line
 (`entry_dialog_keys` waits for the real menu when given `host`).
+
+The milestone program is in `lab/corpus/tqdraw`, not here; its test is
+`the_milestone_drawing_program_is_used_like_a_person_would`.

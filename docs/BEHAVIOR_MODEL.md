@@ -843,3 +843,14 @@ resizing or moving the window), the pointer's position, and the screen's size
 
 The arithmetic (`scale_for`, `physical`, `logical`, `scale_into`) is pure and
 unit-tested without a display.
+
+## The milestone program (implemented, TQ56)
+
+`lab/corpus/tqdraw` is a drawing program built with MinGW, run under Tequila
+on the headless display and driven like a person drives it. To run it the GDI
+gained memory DCs with compatible bitmaps, `BitBlt` and `PatBlt` with the
+raster operations (`tequila_gdi::Rop`), and `Ellipse`; menus gained
+`CheckMenuRadioItem`; and kernel32's string functions and `wsprintf` (a pure,
+unit-tested formatter) were added. The behaviors are in
+`behaviors/paint.rs` and `behaviors/strings.rs`; the ledger says what each
+rests on.

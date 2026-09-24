@@ -44,6 +44,7 @@ const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
 const ENTRY_WINBARS: &[u8] = include_bytes!("../../../tests/pe/entry_winbars.exe");
+const TQDRAW: &[u8] = include_bytes!("../../../lab/corpus/tqdraw/tqdraw.exe");
 const ENTRY_DIALOG_KEYS: &[u8] = include_bytes!("../../../tests/pe/entry_dialog_keys.exe");
 const ENTRY_MSGBOX: &[u8] = include_bytes!("../../../tests/pe/entry_msgbox.exe");
 const ENTRY_COMBOS: &[u8] = include_bytes!("../../../tests/pe/entry_combos.exe");
@@ -2374,4 +2375,119 @@ fn exiting_from_accelerator_menu_initialization_stops_the_guest() {
     let registry=builtin_registry(&host);
     let outcome=run_entry_point(&image,&host,&registry,None).expect("run accelerator exit");
     assert_eq!(outcome.exit_code,77);
+}
+
+/// The milestone program (lab/corpus/tqdraw), a small drawing program built
+/// with MinGW and nothing of Tequila's, driven the way a person drives it:
+/// menus by keyboard, shapes by mouse, an About box, Undo, and New behind a
+/// confirmation box.
+#[test]
+fn the_milestone_drawing_program_is_used_like_a_person_would() {
+    use tequila_host::{DisplayEvent, Key, PointerButton};
+
+    let _guard = serial();
+    let (outcome, _, _) = run_hosted(TQDRAW, "tqdraw.exe", FINISH_GRACE, |display| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait = |what: &str, mut ready: Box<dyn FnMut() -> bool + '_>| {
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let find = |title: &str| {
+            display
+                .surfaces()
+                .into_iter()
+                .find(|(_, s)| s.title == title && s.visible && s.presents > 0)
+        };
+        wait("the program's window never showed", Box::new(|| find("Tequila Draw").is_some()));
+        let (id, surface) = find("Tequila Draw").unwrap();
+        // 640x400 canvas and a 20-pixel status line under a 19-pixel menu bar.
+        assert_eq!((surface.width, surface.height), (640, 400 + 20 + 19));
+        let pixel = |x: u32, y: u32| display.surface(id).and_then(|s| s.pixel(x, 19 + y));
+        const WHITE: u32 = 0xFFFF_FFFF;
+        const RED: u32 = 0xFFC8_1E1E;
+        const BLUE: u32 = 0xFF1E_50C8;
+        let settle = |what: &str, mut check: Box<dyn FnMut() -> bool + '_>| {
+            wait(what, Box::new(move || check()));
+        };
+        settle("the canvas was never painted", Box::new(|| pixel(300, 200) == Some(WHITE)));
+
+        let key = |key, scancode, text: Option<char>| {
+            for pressed in [true, false] {
+                display.inject(id, DisplayEvent::Key { key, scancode, pressed, text: if pressed { text } else { None } });
+            }
+        };
+        let letter = |c: char| key(Key::Letter(c), 0x10, Some(c.to_ascii_lowercase()));
+        let alt = |c: char| {
+            display.inject(id, DisplayEvent::Key { key: Key::Alt, scancode: 0x38, pressed: true, text: None });
+            letter(c);
+            display.inject(id, DisplayEvent::Key { key: Key::Alt, scancode: 0x38, pressed: false, text: None });
+        };
+        let ctrl = |c: char| {
+            display.inject(id, DisplayEvent::Key { key: Key::Control, scancode: 0x1D, pressed: true, text: None });
+            display.inject(id, DisplayEvent::Key { key: Key::Letter(c), scancode: 0x10, pressed: true, text: None });
+            display.inject(id, DisplayEvent::Key { key: Key::Letter(c), scancode: 0x10, pressed: false, text: None });
+            display.inject(id, DisplayEvent::Key { key: Key::Control, scancode: 0x1D, pressed: false, text: None });
+        };
+        let button = |pressed| DisplayEvent::PointerButton { button: PointerButton::Left, pressed };
+        let drag = |from: (i32, i32), to: (i32, i32)| {
+            display.inject(id, DisplayEvent::PointerMoved { x: from.0, y: 19 + from.1 });
+            display.inject(id, button(true));
+            display.inject(id, DisplayEvent::PointerMoved { x: (from.0 + to.0) / 2, y: 19 + (from.1 + to.1) / 2 });
+            display.inject(id, DisplayEvent::PointerMoved { x: to.0, y: 19 + to.1 });
+            display.inject(id, button(false));
+        };
+        // Tool > Rectangle, Color > Red: a rectangle outline from (100,100) to (200,180).
+        alt('T');
+        letter('R');
+        alt('C');
+        letter('R');
+        drag((100, 100), (200, 180));
+        settle("the rectangle never appeared", Box::new(|| pixel(100, 100) == Some(RED)));
+        assert_eq!(pixel(150, 100), Some(RED), "its top edge");
+        assert_eq!(pixel(199, 140), Some(RED), "its right edge");
+        assert_eq!(pixel(150, 140), Some(WHITE), "an outline, not a fill");
+
+        // Tool > Ellipse, Color > Blue: an ellipse in a box (300,100)-(400,180).
+        alt('T');
+        letter('E');
+        alt('C');
+        letter('L');
+        drag((300, 100), (400, 180));
+        settle("the ellipse never appeared", Box::new(|| pixel(350, 100) == Some(BLUE)));
+        assert_eq!(pixel(300, 140), Some(BLUE), "its left extreme");
+        assert_eq!(pixel(300, 100), Some(WHITE), "and not the corner of its box");
+
+        // Undo takes the ellipse back and leaves the rectangle.
+        ctrl('Z');
+        settle("Undo did nothing", Box::new(|| pixel(350, 100) == Some(WHITE)));
+        assert_eq!(pixel(100, 100), Some(RED), "the rectangle stays");
+
+        // Help > About opens a dialog of its own; Enter closes it.
+        alt('H');
+        letter('A');
+        wait("the About box never showed", Box::new(|| find("About Tequila Draw").is_some()));
+        let (about, _) = find("About Tequila Draw").unwrap();
+        for pressed in [true, false] {
+            display.inject(about, DisplayEvent::Key { key: Key::Enter, scancode: 0x1C, pressed, text: None });
+        }
+        wait("the About box never closed", Box::new(|| find("About Tequila Draw").is_none()));
+
+        // New asks first; Enter takes the default answer, Yes, and the canvas is blank again.
+        ctrl('N');
+        wait("the confirmation never showed", Box::new(|| {
+            display.surfaces().iter().any(|(sid, s)| *sid != id && s.visible && s.presents > 0)
+        }));
+        let (ask, _) = display.surfaces().into_iter().find(|(sid, s)| *sid != id && s.visible).unwrap();
+        for pressed in [true, false] {
+            display.inject(ask, DisplayEvent::Key { key: Key::Enter, scancode: 0x1C, pressed, text: None });
+        }
+        settle("New did not clear the canvas", Box::new(|| pixel(100, 100) == Some(WHITE)));
+
+        // File > Exit ends the program.
+        alt('F');
+        letter('X');
+    });
+    assert_eq!(outcome.exit_code, 0);
 }

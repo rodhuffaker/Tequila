@@ -1,0 +1,57 @@
+#include <windows.h>
+#include "tqdraw.h"
+
+IDM_MENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New\tCtrl+N", IDM_NEW
+        MENUITEM "&Undo\tCtrl+Z", IDM_UNDO
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", IDM_EXIT
+    END
+    POPUP "&Tool"
+    BEGIN
+        MENUITEM "&Pencil", IDM_PENCIL, CHECKED
+        MENUITEM "&Line", IDM_LINE
+        MENUITEM "&Rectangle", IDM_RECT
+        MENUITEM "&Ellipse", IDM_ELLIPSE
+    END
+    POPUP "&Color"
+    BEGIN
+        MENUITEM "&Black", IDM_BLACK, CHECKED
+        MENUITEM "&Red", IDM_RED
+        MENUITEM "&Green", IDM_GREEN
+        MENUITEM "B&lue", IDM_BLUE
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About Tequila Draw", IDM_ABOUT
+    END
+END
+
+IDA_ACCEL ACCELERATORS
+BEGIN
+    "N", IDM_NEW, VIRTKEY, CONTROL
+    "Z", IDM_UNDO, VIRTKEY, CONTROL
+    "Q", IDM_EXIT, VIRTKEY, CONTROL
+END
+
+IDD_ABOUT DIALOG 0, 0, 140, 60
+STYLE WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER
+CAPTION "About Tequila Draw"
+BEGIN
+    CTEXT "Tequila Draw 1.0\n\nA small drawing program.", -1, 5, 6, 130, 30
+    DEFPUSHBUTTON "OK", IDOK, 50, 40, 40, 14
+END
+
+STRINGTABLE
+BEGIN
+    IDS_TITLE "Tequila Draw"
+    IDS_TOOL_PENCIL "Pencil"
+    IDS_TOOL_LINE "Line"
+    IDS_TOOL_RECT "Rectangle"
+    IDS_TOOL_ELLIPSE "Ellipse"
+    IDS_CLEAR_ASK "Discard the drawing and start a new one?"
+    IDS_STATUS "%s   color %d   x=%d y=%d"
+END

@@ -16,7 +16,7 @@ mod draw;
 mod rect;
 
 pub use bitmap::Bitmap;
-pub use draw::{text_extent, GLYPH_HEIGHT, GLYPH_WIDTH};
+pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use rect::Rect;
 
 /// A Windows `COLORREF` (`0x00BBGGRR`) as a BGRA8 pixel (`0xAARRGGBB`),

@@ -915,3 +915,30 @@ INFERRED: that Windows opens no menu at all for such a key when the loop's
 `IsDialogMessage` handles it (the key's `WM_SYSCHAR` never reaches the default
 handling); and that a mnemonic on a label or group box, which only moves the
 focus, also takes the key from the menu, as here.
+
+## The milestone program: memory DCs, BitBlt, wsprintf (TQ56)
+
+`lab/corpus/tqdraw` (see its README) is a MinGW-built drawing program. What it
+needed is now implemented.
+
+DOCUMENTED: `CreateCompatibleDC` makes a memory DC (`DeleteDC` deletes only
+those); a bitmap is selected into a memory DC only, the previous one is
+returned (a 1 by 1 default bitmap at first), and a bitmap selected into a DC
+cannot be deleted. `CreateCompatibleBitmap` makes a bitmap of the given size.
+`BitBlt` and `PatBlt` copy or combine by a raster operation; `Ellipse` draws
+in the DC's pen and brush; `CheckMenuRadioItem` checks one item of a range and
+unchecks the rest; `lstrlen`, `lstrcpy`, `lstrcpyn`, `lstrcat`, `lstrcmp` and
+`lstrcmpi` in A and W forms; `wsprintfA/W` supports `%c %C %d %i %u %x %X %s
+%S %p %%`, the flags `- + space 0 #`, widths and precisions (also `*`), and the
+sizes `h l ll I64`, and writes at most 1024 characters.
+
+INFERRED: a new compatible bitmap is black (Windows: black for a monochrome
+DC and for a color one until it is drawn on, as recalled); `lstrcmp` compares
+by character rather than by the locale's word sort; a radio item is marked
+`MFT_RADIOCHECK` and drawn with the same mark as a check; the raster
+operations are the eleven that need no mask, and any other returns
+`ERROR_NOT_SUPPORTED`.
+
+Open / not implemented: `StretchBlt`, `MaskBlt`, `PlgBlt`, `SetDIBits`, `GetDIBits`,
+`CreateDIBSection`, palettes, `%f`-style conversions in `wsprintf`, `wvsprintf`,
+`GetObject` on a bitmap, drawing a bitmap in a menu.

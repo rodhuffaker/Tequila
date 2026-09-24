@@ -105,3 +105,86 @@ fn text_draws_glyphs_in_the_foreground_and_cells_in_the_background() {
     );
     assert_eq!(text_extent(5), (40, 8));
 }
+
+const INK: u32 = 0xFF11_2233;
+const PAPER: u32 = 0xFFEE_DDCC;
+
+#[test]
+fn an_ellipse_is_symmetric_stays_inside_its_rectangle_and_leaves_the_corners() {
+    let mut bm = Bitmap::new(12, 12, 0);
+    bm.ellipse(&Rect::new(1, 1, 11, 11), &bm.bounds(), Some(PAPER), None);
+    assert_eq!(bm.pixel(1, 1), Some(0), "the corner of the rectangle is outside the ellipse");
+    assert_eq!(bm.pixel(6, 6), Some(PAPER));
+    assert_eq!(bm.pixel(0, 6), Some(0), "nothing outside the rectangle");
+    assert_eq!(bm.pixel(11, 6), Some(0), "the right edge is excluded");
+    for y in 0..12 {
+        for x in 0..12 {
+            // Mirrored about the rectangle's center (x + x' = 11, y + y' = 11).
+            assert_eq!(bm.pixel(x, y), bm.pixel(11 - x, y), "left-right at ({x}, {y})");
+            assert_eq!(bm.pixel(x, y), bm.pixel(x, 11 - y), "top-bottom at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn an_ellipse_outline_is_a_ring_around_its_fill() {
+    let mut bm = Bitmap::new(20, 20, 0);
+    bm.ellipse(&Rect::new(0, 0, 20, 20), &bm.bounds(), Some(PAPER), Some((INK, 2)));
+    assert_eq!(bm.pixel(10, 10), Some(PAPER), "the inside is filled");
+    assert_eq!(bm.pixel(10, 0), Some(INK), "the ring at the top");
+    assert_eq!(bm.pixel(0, 10), Some(INK), "and the left");
+    assert_eq!(bm.pixel(10, 3), Some(PAPER), "the ring is only 2 wide");
+    // No fill: only the ring.
+    let mut ring = Bitmap::new(20, 20, 0);
+    ring.ellipse(&Rect::new(0, 0, 20, 20), &ring.bounds(), None, Some((INK, 1)));
+    assert_eq!((ring.pixel(10, 10), ring.pixel(10, 0)), (Some(0), Some(INK)));
+    // Clipped.
+    let mut clipped = Bitmap::new(20, 20, 0);
+    clipped.ellipse(&Rect::new(0, 0, 20, 20), &Rect::new(0, 0, 10, 20), Some(PAPER), None);
+    assert_eq!((clipped.pixel(5, 10), clipped.pixel(15, 10)), (Some(PAPER), Some(0)));
+    // Nothing to draw.
+    clipped.ellipse(&Rect::new(5, 5, 5, 9), &clipped.bounds(), Some(INK), None);
+}
+
+#[test]
+fn raster_operations_combine_source_destination_and_pattern() {
+    let (d, s, p) = (0xFF0F_0F0F, 0xFF33_3333, 0xFF55_5555);
+    assert_eq!(Rop::SrcCopy.apply(d, s, p), 0xFF33_3333);
+    assert_eq!(Rop::SrcPaint.apply(d, s, p), 0xFF3F_3F3F);
+    assert_eq!(Rop::SrcAnd.apply(d, s, p), 0xFF03_0303);
+    assert_eq!(Rop::SrcInvert.apply(d, s, p), 0xFF3C_3C3C);
+    assert_eq!(Rop::NotSrcCopy.apply(d, s, p), 0xFFCC_CCCC);
+    assert_eq!(Rop::DstInvert.apply(d, s, p), 0xFFF0_F0F0);
+    assert_eq!(Rop::PatCopy.apply(d, s, p), 0xFF55_5555);
+    assert_eq!(Rop::PatInvert.apply(d, s, p), 0xFF5A_5A5A);
+    assert_eq!((Rop::Blackness.apply(d, s, p), Rop::Whiteness.apply(d, s, p)), (0xFF00_0000, 0xFFFF_FFFF));
+    assert_eq!(Rop::from_code(0x00CC_0020), Some(Rop::SrcCopy));
+    assert_eq!(Rop::from_code(0x00FF_0062), Some(Rop::Whiteness));
+    assert_eq!(Rop::from_code(0x1234_5678), None);
+    assert!(Rop::SrcAnd.uses_source() && !Rop::PatCopy.uses_source());
+}
+
+#[test]
+fn a_blit_copies_a_region_clipped_and_leaves_what_the_source_lacks() {
+    let mut src = Bitmap::new(4, 4, 0);
+    src.fill(&Rect::new(0, 0, 4, 4), &src.bounds(), PAPER);
+    src.set_pixel(1, 1, &src.bounds(), INK);
+    let mut dst = Bitmap::new(8, 8, 0xFF00_0000);
+    // Copy the source's whole area to (2, 2), but only inside a narrower clip.
+    dst.blit(&Rect::new(2, 2, 6, 6), &Rect::new(0, 0, 5, 8), &src, (0, 0), Rop::SrcCopy, 0);
+    assert_eq!(dst.pixel(3, 3), Some(INK), "the source's (1, 1)");
+    assert_eq!(dst.pixel(2, 2), Some(PAPER));
+    assert_eq!(dst.pixel(5, 3), Some(0xFF00_0000), "outside the clip");
+    // Asking for more than the source has: the rest stays.
+    let mut big = Bitmap::new(8, 8, 0xFF00_0000);
+    big.blit(&Rect::new(0, 0, 8, 8), &big.bounds(), &src, (0, 0), Rop::SrcCopy, 0);
+    assert_eq!((big.pixel(3, 3), big.pixel(4, 4)), (Some(PAPER), Some(0xFF00_0000)));
+    // A source offset.
+    let mut shifted = Bitmap::new(2, 2, 0);
+    shifted.blit(&Rect::new(0, 0, 2, 2), &shifted.bounds(), &src, (1, 1), Rop::SrcCopy, 0);
+    assert_eq!(shifted.pixel(0, 0), Some(INK));
+    // A pattern operation needs no source.
+    let mut pat = Bitmap::new(2, 2, 0);
+    pat.blit(&Rect::new(0, 0, 2, 2), &pat.bounds(), &src, (100, 100), Rop::PatCopy, INK);
+    assert_eq!(pat.pixel(1, 1), Some(0xFF11_2233));
+}

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tequila_abi::ImportCall;
-use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect};
+use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect, Rop};
 use tequila_host::{Frame, Host, SurfaceId, SurfaceSpec};
 use tequila_window::metrics;
 use tequila_window::ClassKey;
@@ -42,6 +42,8 @@ pub const GDI_PEN_CREATE: &str = "GDI.PEN.CREATE";
 pub const GDI_DC_STATE: &str = "GDI.DC.STATE";
 pub const GDI_LINE: &str = "GDI.LINE";
 pub const GDI_SHAPE: &str = "GDI.SHAPE";
+pub const GDI_BITMAP: &str = "GDI.BITMAP";
+pub const GDI_BLIT: &str = "GDI.BLIT";
 pub const GDI_PIXEL: &str = "GDI.PIXEL";
 pub const GDI_TEXT: &str = "GDI.TEXT";
 pub const WINDOW_RECT_GET: &str = "WINDOW.RECT.GET";
@@ -77,6 +79,9 @@ const HANDLE_STEP: u64 = 4;
 /// `HANDLE_STEP`.
 const FIRST_STOCK: u64 = 0x0180_0010;
 const STOCK_COUNT: u64 = 18;
+/// The bitmap a new memory DC has selected: 1 by 1 in Windows, and here it
+/// holds nothing at all.
+const DEFAULT_BITMAP: u64 = FIRST_STOCK + STOCK_COUNT * HANDLE_STEP;
 const WHITE_BRUSH: u32 = 0;
 const BLACK_PEN: u32 = 7;
 const SYSTEM_FONT: u32 = 13;
@@ -134,6 +139,9 @@ enum Object {
     Pen(Pen),
     /// The font: Tequila has exactly one (see `tequila_gdi::GLYPH_WIDTH`).
     Font,
+    /// A bitmap (`CreateCompatibleBitmap`); its pixels are in
+    /// `GdiObjects::bitmaps`, since an object is a small copyable value.
+    Bitmap,
 }
 
 /// `GetSysColorBrush`'s brushes, one per system color, at fixed handles.
@@ -171,6 +179,12 @@ struct Dc {
     bk_mode: u32,
     /// `MoveToEx`'s current position, in the window's client coordinates.
     position: (i32, i32),
+    /// A memory DC (`CreateCompatibleDC`): it draws into the bitmap selected
+    /// into it, not on a window.
+    memory: bool,
+    /// The bitmap selected into a memory DC, 0 for the default one (which
+    /// holds nothing, so drawing on it goes nowhere).
+    bitmap: u64,
 }
 
 /// The process's GDI objects: device contexts, and the brushes and pens it
@@ -181,6 +195,8 @@ pub(crate) struct GdiObjects {
     next_dc: u64,
     objects: HashMap<u64, Object>,
     next_object: u64,
+    /// The pixels of every bitmap object.
+    bitmaps: HashMap<u64, Bitmap>,
 }
 
 type State<'h, H> = ProcessState<'h, H>;
@@ -447,6 +463,8 @@ fn open_dc<H: Host>(
             bk_color: 0x00FF_FFFF,
             bk_mode: OPAQUE,
             position: (0, 0),
+            memory: false,
+            bitmap: 0,
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
@@ -454,6 +472,31 @@ fn open_dc<H: Host>(
     gdi.next_dc += 1;
     gdi.dcs.insert(handle, dc);
     Some(handle)
+}
+
+/// A memory DC compatible with `hdc` (any DC, or none for the screen): the
+/// defaults of a new DC, and nowhere to draw until a bitmap is selected.
+fn open_memory_dc<H: Host>(state: &State<'_, H>) -> u64 {
+    let dc = Dc {
+        hwnd: 0,
+        top: 0,
+        origin: (0, 0),
+        clip: Rect::default(),
+        pen: FIRST_STOCK + u64::from(BLACK_PEN) * HANDLE_STEP,
+        brush: FIRST_STOCK + u64::from(WHITE_BRUSH) * HANDLE_STEP,
+        font: FIRST_STOCK + u64::from(SYSTEM_FONT) * HANDLE_STEP,
+        text_color: 0x0000_0000,
+        bk_color: 0x00FF_FFFF,
+        bk_mode: OPAQUE,
+        position: (0, 0),
+        memory: true,
+        bitmap: 0,
+    };
+    let mut gdi = state.gdi.lock().expect("gdi mutex");
+    let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
+    gdi.next_dc += 1;
+    gdi.dcs.insert(handle, dc);
+    handle
 }
 
 fn dc_of<H: Host>(state: &State<'_, H>, hdc: u64) -> Option<Dc> {
@@ -483,6 +526,9 @@ fn object_of<H: Host>(state: &State<'_, H>, handle: u64) -> Option<Object> {
     }
     if handle < SYS_COLOR_BRUSH_LIMIT {
         return sys_color(handle as u32 - 1).map(|c| Object::Brush(Some(c)));
+    }
+    if handle == DEFAULT_BITMAP {
+        return Some(Object::Bitmap);
     }
     let stock = FIRST_STOCK..FIRST_STOCK + HANDLE_STEP * STOCK_COUNT;
     if stock.contains(&handle) && (handle - FIRST_STOCK).is_multiple_of(HANDLE_STEP) {
@@ -523,12 +569,33 @@ fn insert_object<H: Host>(state: &State<'_, H>, object: Object) -> u64 {
     handle
 }
 
-/// Draws on the DC's surface bitmap, if it still has one.
+/// Draws on what the DC draws on: its window's surface bitmap, if it still
+/// has one, or for a memory DC the bitmap selected into it.
 fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut Bitmap)) {
+    if dc.memory {
+        let mut gdi = state.gdi.lock().expect("gdi mutex");
+        if let Some(bitmap) = gdi.bitmaps.get_mut(&dc.bitmap) {
+            f(bitmap);
+        }
+        return;
+    }
     let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
     if let Some(s) = surfaces.get_mut(&dc.top) {
         f(&mut s.bitmap);
     }
+}
+
+/// A copy of what the DC draws on, for reading from (a `BitBlt`'s source).
+fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap> {
+    if dc.memory {
+        return state.gdi.lock().expect("gdi mutex").bitmaps.get(&dc.bitmap).cloned();
+    }
+    state
+        .surfaces
+        .lock()
+        .expect("surfaces mutex")
+        .get(&dc.top)
+        .map(|s| s.bitmap.clone())
 }
 
 /// The DC's pen, as a color and width to draw with; `None` for a pen that
@@ -589,10 +656,7 @@ fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, wide: bool)
 /// within the DC's clip.
 fn fill<H: Host>(state: &State<'_, H>, dc: &Dc, rect: &Rect, colorref: u32) {
     let target = rect.offset(dc.origin.0, dc.origin.1);
-    let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
-    if let Some(s) = surfaces.get_mut(&dc.top) {
-        s.bitmap.fill(&target, &dc.clip, pixel_of(colorref));
-    }
+    draw(state, dc, |bitmap| bitmap.fill(&target, &dc.clip, pixel_of(colorref)));
 }
 
 /// `DefWindowProc`'s `WM_ERASEBKGND`: fills the client area (within the
@@ -1086,13 +1150,15 @@ pub(super) fn register<'h, H: Host + Sync>(
         1,
         move |call| {
             let handle = call.u64(0);
-            let removed = s
-                .gdi
-                .lock()
-                .expect("gdi mutex")
-                .objects
-                .remove(&handle)
-                .is_some();
+            let mut gdi = s.gdi.lock().expect("gdi mutex");
+            // A bitmap that is selected into a DC cannot be deleted (documented).
+            if gdi.bitmaps.contains_key(&handle) && gdi.dcs.values().any(|dc| dc.bitmap == handle) {
+                drop(gdi);
+                return call.set_return_u64(0);
+            }
+            gdi.bitmaps.remove(&handle);
+            let removed = gdi.objects.remove(&handle).is_some();
+            drop(gdi);
             let stock = (FIRST_STOCK..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&handle);
             call.set_return_u64(u64::from(removed || stock));
         },
@@ -1247,14 +1313,32 @@ pub(super) fn register<'h, H: Host + Sync>(
             let Some(object) = object_of(&s, handle) else {
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
+            // A bitmap goes into a memory DC only, and the DC then draws in it.
+            let size = s
+                .gdi
+                .lock()
+                .expect("gdi mutex")
+                .bitmaps
+                .get(&handle)
+                .map(|b| (b.width() as i32, b.height() as i32));
             let previous = update_dc(&s, hdc, |dc| {
                 let slot = match object {
                     Object::Brush(_) => &mut dc.brush,
                     Object::Pen(_) => &mut dc.pen,
                     Object::Font => &mut dc.font,
+                    Object::Bitmap if dc.memory => {
+                        dc.clip = size.map_or(Rect::default(), |(w, h)| Rect::sized(w, h));
+                        let before = std::mem::replace(
+                            &mut dc.bitmap,
+                            if handle == DEFAULT_BITMAP { 0 } else { handle },
+                        );
+                        return Some(if before == 0 { DEFAULT_BITMAP } else { before });
+                    }
+                    Object::Bitmap => return None, // a window's DC has no bitmap to swap
                 };
-                std::mem::replace(slot, handle)
-            });
+                Some(std::mem::replace(slot, handle))
+            })
+            .flatten();
             match previous {
                 Some(p) => call.set_return_u64(p),
                 None => fail(&s, call, 0, ERROR_INVALID_HANDLE),
@@ -1413,6 +1497,168 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(1);
         },
     );
+
+    // BOOL Ellipse(HDC, left, top, right, bottom): inscribed in the
+    // rectangle (right and bottom excluded), outlined with the pen and
+    // filled with the brush, as Rectangle is.
+    let s = state.clone();
+    registry.register(
+        GDI_SHAPE,
+        Evidence::Documented,
+        GDI32,
+        "Ellipse",
+        5,
+        move |call| {
+            let hdc = call.u64(0);
+            let r = Rect::new(
+                call.u64(1) as i32,
+                call.u64(2) as i32,
+                call.u64(3) as i32,
+                call.u64(4) as i32,
+            );
+            let Some(dc) = dc_of(&s, hdc) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let pen = pen_of(&s, &dc);
+            let brush = brush_color(&s, dc.brush).flatten().map(pixel_of);
+            let r = r.offset(dc.origin.0, dc.origin.1);
+            draw(&s, &dc, |bm| bm.ellipse(&r, &dc.clip, brush, pen));
+            call.set_return_u64(1);
+        },
+    );
+
+    // HDC CreateCompatibleDC(HDC): a memory DC, with nothing selected to
+    // draw on (the default bitmap holds nothing), until SelectObject puts a
+    // bitmap in it. The DC it is compatible with may be NULL (the screen).
+    let s = state.clone();
+    registry.register(
+        GDI_BITMAP,
+        Evidence::Documented,
+        GDI32,
+        "CreateCompatibleDC",
+        1,
+        move |call| {
+            let hdc = call.u64(0);
+            if hdc != 0 && dc_of(&s, hdc).is_none() {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
+            call.set_return_u64(open_memory_dc(&s));
+        },
+    );
+
+    // HBITMAP CreateCompatibleBitmap(HDC, int width, int height): black
+    // (the contents are unspecified in Windows), 32 bits a pixel. Zero or
+    // negative sizes, and sizes beyond 16,384, fail.
+    let s = state.clone();
+    registry.register(
+        GDI_BITMAP,
+        Evidence::Inferred,
+        GDI32,
+        "CreateCompatibleBitmap",
+        3,
+        move |call| {
+            let (hdc, w, h) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32);
+            if dc_of(&s, hdc).is_none() {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
+            if !(1..=16_384).contains(&w) || !(1..=16_384).contains(&h) {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let handle = insert_object(&s, Object::Bitmap);
+            s.gdi
+                .lock()
+                .expect("gdi mutex")
+                .bitmaps
+                .insert(handle, Bitmap::new(w as u32, h as u32, UNPAINTED));
+            call.set_return_u64(handle);
+        },
+    );
+
+    // BOOL DeleteDC(HDC): a memory DC goes (the bitmap selected into it is
+    // not deleted); a DC from GetDC does not (ReleaseDC does that).
+    let s = state.clone();
+    registry.register(
+        GDI_BITMAP,
+        Evidence::Documented,
+        GDI32,
+        "DeleteDC",
+        1,
+        move |call| {
+            let hdc = call.u64(0);
+            let mut gdi = s.gdi.lock().expect("gdi mutex");
+            let memory = gdi.dcs.get(&hdc).is_some_and(|dc| dc.memory);
+            if memory {
+                gdi.dcs.remove(&hdc);
+            }
+            drop(gdi);
+            if memory {
+                call.set_return_u64(1);
+            } else {
+                fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
+        },
+    );
+
+    // BOOL BitBlt(HDC dest, x, y, w, h, HDC src, xSrc, ySrc, DWORD rop)
+    // BOOL PatBlt(HDC, x, y, w, h, DWORD rop): the raster operations
+    // `tequila_gdi::Rop` does, of which SRCCOPY is the one programs use;
+    // anything else is ERROR_NOT_SUPPORTED. A pattern operation uses the
+    // destination DC's brush.
+    for (function, arity) in [("BitBlt", 9), ("PatBlt", 6)] {
+        let s = state.clone();
+        registry.register(
+            GDI_BLIT,
+            Evidence::Documented,
+            GDI32,
+            function,
+            arity,
+            move |call| {
+                let bitblt = function == "BitBlt";
+                let (hdc, x, y, w, h) = (
+                    call.u64(0),
+                    call.u64(1) as i32,
+                    call.u64(2) as i32,
+                    call.u64(3) as i32,
+                    call.u64(4) as i32,
+                );
+                let rop = call.u64(if bitblt { 8 } else { 5 }) as u32;
+                let Some(dest) = dc_of(&s, hdc) else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                };
+                let Some(rop) = Rop::from_code(rop) else {
+                    return fail(&s, call, 0, ERROR_NOT_SUPPORTED);
+                };
+                if !bitblt && rop.uses_source() {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                }
+                if w <= 0 || h <= 0 {
+                    return call.set_return_u64(1); // nothing to copy
+                }
+                // What is copied from, read first (it may be what is written to).
+                let source = if bitblt && rop.uses_source() {
+                    let Some(src_dc) = dc_of(&s, call.u64(5)) else {
+                        return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                    };
+                    let (sx, sy) = (
+                        call.u64(6) as i32 + src_dc.origin.0,
+                        call.u64(7) as i32 + src_dc.origin.1,
+                    );
+                    snapshot(&s, &src_dc).map(|b| (b, (sx, sy)))
+                } else {
+                    Some((Bitmap::new(1, 1, 0), (0, 0)))
+                };
+                let Some((source, from)) = source else {
+                    return call.set_return_u64(1); // drawing from nothing: nothing is drawn
+                };
+                let pattern = brush_color(&s, dest.brush)
+                    .flatten()
+                    .map_or(0, pixel_of);
+                let target = Rect::new(x, y, x + w, y + h).offset(dest.origin.0, dest.origin.1);
+                draw(&s, &dest, |bm| bm.blit(&target, &dest.clip, &source, from, rop, pattern));
+                call.set_return_u64(1);
+            },
+        );
+    }
 
     // COLORREF SetPixel(HDC, int, int, COLORREF): the color set, or -1
     // outside the clip; COLORREF GetPixel(HDC, int, int): CLR_INVALID
