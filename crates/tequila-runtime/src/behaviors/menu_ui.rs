@@ -178,6 +178,20 @@ impl Interaction {
             self.levels.clear();
             return (false, None);
         }
+        // Alt and a letter that no item of the bar has as its mnemonic is not
+        // the menu's: it goes on to the window (a dialog's own mnemonics, say)
+        // and the menu is not opened. The window is still told with
+        // `WM_MENUCHAR`, as Windows does for a key the menu does not want.
+        if let (true, true, Key::Letter(c)) = (self.levels.is_empty(), alt, key) {
+            let wanted = c.to_ascii_lowercase();
+            let bar_has = menus
+                .get(root)
+                .is_some_and(|items| items.iter().any(|i| enabled(i) && mnemonic(&i.text) == Some(wanted)));
+            if !bar_has {
+                self.menu_char = Some((root, c as u16));
+                return (false, None);
+            }
+        }
         let mut command = None;
         if key == Key::Function(10) {
             if self.levels.is_empty() {

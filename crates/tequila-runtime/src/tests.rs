@@ -43,6 +43,7 @@ const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe")
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
+const ENTRY_DIALOG_KEYS: &[u8] = include_bytes!("../../../tests/pe/entry_dialog_keys.exe");
 const ENTRY_MSGBOX: &[u8] = include_bytes!("../../../tests/pe/entry_msgbox.exe");
 const ENTRY_COMBOS: &[u8] = include_bytes!("../../../tests/pe/entry_combos.exe");
 const ENTRY_LISTS: &[u8] = include_bytes!("../../../tests/pe/entry_lists.exe");
@@ -1945,6 +1946,126 @@ fn a_guest_using_message_boxes_passes_its_own_checks() {
     let host = LinuxHostMemory::new();
     let image = map(ENTRY_MSGBOX, &host);
     let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "the first failed guest check is at line {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+/// Menus on dialogs, and the dialog keyboard (TQ51): the guest's own checks.
+#[test]
+fn a_guest_using_dialog_menus_and_keys_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_DIALOG_KEYS, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "the first failed guest check is at line {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+/// A menu on a dialog, used the way a person would: with the guest run in
+/// its "host" mode, the modal dialog waits for the display, which opens the
+/// File menu with a click and chooses Exit from it with another. That is a
+/// `WM_COMMAND` from a real menu, on a dialog, that ends `DialogBox`.
+#[test]
+fn a_dialog_menu_is_chosen_from_with_the_mouse() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent, PointerButton};
+
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_DIALOG_KEYS, &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            command_line: "entry_dialog_keys.exe host".to_string(),
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let user = {
+        let display = display.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let (id, surface) = loop {
+                assert!(std::time::Instant::now() < deadline, "the dialog never showed");
+                let found = display
+                    .surfaces()
+                    .into_iter()
+                    .find(|(_, s)| s.title == "Menu dialog" && s.visible && s.presents > 0);
+                if let Some(found) = found {
+                    break found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let button = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            // The bar is the top 19 pixels of the surface, above the 140-pixel client area.
+            assert_eq!((surface.width, surface.height), (240, 140 + 19));
+            assert_eq!(surface.pixel(200, 5), Some(0xFFF0_F0F0), "the bar");
+            let key = |key, scancode, pressed, text| DisplayEvent::Key {
+                key,
+                scancode,
+                pressed,
+                text,
+            };
+            // Alt+G is the Go button's mnemonic; a click on the radio button "One"
+            // (in client coordinates 10..74 by 44..64, under the 19-pixel bar); the
+            // Down arrow, which chooses the next radio button in its group; and Alt+L,
+            // the check box's mnemonic.
+            for event in [
+                key(tequila_host::Key::Alt, 0x38, true, None),
+                key(tequila_host::Key::Letter('G'), 0x22, true, Some('g')),
+                key(tequila_host::Key::Letter('G'), 0x22, false, None),
+                key(tequila_host::Key::Alt, 0x38, false, None),
+                DisplayEvent::PointerMoved { x: 20, y: 19 + 50 },
+                button(true),
+                button(false),
+                key(tequila_host::Key::Down, 0x150, true, None),
+                key(tequila_host::Key::Down, 0x150, false, None),
+                key(tequila_host::Key::Alt, 0x38, true, None),
+                key(tequila_host::Key::Letter('L'), 0x26, true, Some('l')),
+                key(tequila_host::Key::Letter('L'), 0x26, false, None),
+                key(tequila_host::Key::Alt, 0x38, false, None),
+            ] {
+                display.inject(id, event);
+            }
+            // "File" is the first item; its popup's second row, "Exit", is 22 pixels
+            // high under the bar.
+            for event in [
+                DisplayEvent::PointerMoved { x: 10, y: 8 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(id, event);
+            }
+            loop {
+                assert!(std::time::Instant::now() < deadline, "the File menu never opened");
+                if display.surface(id).is_some_and(|s| s.pixel(2, 25) == Some(0xFFF0_F0F0)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for event in [
+                DisplayEvent::PointerMoved { x: 30, y: 19 + 22 + 8 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(id, event);
+            }
+        })
+    };
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    user.join().expect("user thread");
     assert_eq!(
         outcome.exit_code,
         0,

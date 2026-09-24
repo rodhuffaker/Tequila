@@ -132,6 +132,7 @@ pub(super) const ES_NUMBER: u32 = 0x2000;
 
 pub(super) const WS_DISABLED: u32 = 0x0800_0000;
 pub(super) const WS_GROUP: u32 = 0x0002_0000;
+pub(super) const WS_TABSTOP: u32 = 0x0001_0000;
 
 pub(super) const VK_SPACE: u64 = 0x20;
 pub(super) const VK_END: u64 = 0x23;
@@ -598,6 +599,21 @@ fn radio_group<H: Host>(state: &State<'_, H>, hwnd: u64) -> Vec<u64> {
         .collect()
 }
 
+/// A radio button that has been chosen is the one Tab stops at in its
+/// group: it takes `WS_TABSTOP`, and the others in the group lose it.
+fn take_tab_stop<H: Host>(state: &State<'_, H>, hwnd: u64) {
+    let others = radio_group(state, hwnd);
+    let mut ws = state.windows.lock().expect("windows mutex");
+    for other in others {
+        if let Some(w) = ws.window_mut(other) {
+            w.style &= !WS_TABSTOP;
+        }
+    }
+    if let Some(w) = ws.window_mut(hwnd) {
+        w.style |= WS_TABSTOP;
+    }
+}
+
 /// A click on a button: what it does to itself, then `BN_CLICKED` to its
 /// parent. A check box toggles, an automatic radio button checks itself
 /// and unchecks the others in its group.
@@ -615,6 +631,7 @@ fn click<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<(), GuestExit> {
                     paint::invalidate(state, other);
                 }
             }
+            take_tab_stop(state, hwnd);
         }
         BS_GROUPBOX => return Ok(()),
         _ => {}
@@ -655,6 +672,9 @@ fn button_proc<H: Host>(
         BM_SETCHECK => {
             if is_check_like(kind) {
                 with(state, hwnd, |c| c.check = (wparam as u32).min(2));
+                if is_radio(kind) && wparam == 1 {
+                    take_tab_stop(state, hwnd);
+                }
                 paint::invalidate(state, hwnd);
             }
             Ok(0)

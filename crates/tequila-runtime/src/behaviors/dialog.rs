@@ -88,6 +88,13 @@ const DLGC_WANTALLKEYS: u64 = 0x0004;
 const VK_TAB: u64 = 0x09;
 const VK_RETURN: u64 = 0x0D;
 const VK_ESCAPE: u64 = 0x1B;
+const VK_LEFT: u64 = 0x25;
+const VK_UP: u64 = 0x26;
+const VK_RIGHT: u64 = 0x27;
+const VK_DOWN: u64 = 0x28;
+const WM_SYSCHAR: u32 = 0x0106;
+const DLGC_WANTARROWS: u64 = 0x0001;
+const DLGC_RADIOBUTTON: u64 = 0x0040;
 
 const IDOK: u32 = 1;
 const IDCANCEL: u32 = 2;
@@ -655,13 +662,19 @@ pub(super) fn default_dialog_proc<H: Host>(
 /// dispatch it. Tab and Shift+Tab move the focus, Enter presses the
 /// default button (the `DM_SETDEFID` one, else `IDOK`) and Escape presses
 /// `IDCANCEL`, unless the control with the focus asks for the key through
-/// `WM_GETDLGCODE`. Arrow keys and mnemonics are not handled yet.
+/// `WM_GETDLGCODE`. The arrow keys move round a group and Alt with a
+/// letter is a mnemonic; see below.
 pub(super) fn is_dialog_message<H: Host>(
     state: &State<'_, H>,
     dialog: u64,
     m: &Message,
 ) -> Result<bool, u64> {
-    if m.message != input::WM_KEYDOWN || !matches!(m.wparam, VK_TAB | VK_RETURN | VK_ESCAPE) {
+    let is_key = m.message == input::WM_KEYDOWN
+        && matches!(
+            m.wparam,
+            VK_TAB | VK_RETURN | VK_ESCAPE | VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN
+        );
+    if !is_key && m.message != WM_SYSCHAR {
         return Ok(false);
     }
     let (in_dialog, shift) = {
@@ -673,6 +686,9 @@ pub(super) fn is_dialog_message<H: Host>(
     };
     if !in_dialog {
         return Ok(false);
+    }
+    if m.message == WM_SYSCHAR {
+        return mnemonic(state, dialog, m);
     }
     // What the control with the focus says it wants of the keys.
     let mut code = 0;
@@ -688,10 +704,10 @@ pub(super) fn is_dialog_message<H: Host>(
         msg.extend(0u32.to_le_bytes());
         if let Ok(scratch) = Scratch::new(state, &msg) {
             code = send_here(state, m.hwnd, WM_GETDLGCODE, m.wparam, scratch.addr())?;
-            let keeps = if m.wparam == VK_TAB {
-                DLGC_WANTTAB | DLGC_WANTALLKEYS
-            } else {
-                DLGC_WANTALLKEYS
+            let keeps = match m.wparam {
+                VK_TAB => DLGC_WANTTAB | DLGC_WANTALLKEYS,
+                VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN => DLGC_WANTARROWS | DLGC_WANTALLKEYS,
+                _ => DLGC_WANTALLKEYS,
             };
             if code & keeps != 0 {
                 return Ok(false);
@@ -705,6 +721,20 @@ pub(super) fn is_dialog_message<H: Host>(
             let next = next_tab(state, dialog, from, shift);
             if next != 0 {
                 focus_control(state, next)?;
+            }
+        }
+        // The arrow keys go round the group the control is in (a run that
+        // starts at a control with `WS_GROUP`); on a radio button they also
+        // choose it.
+        VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN => {
+            let from = dialog_child(state, dialog, m.hwnd);
+            let back = matches!(m.wparam, VK_LEFT | VK_UP);
+            let next = next_group(state, dialog, from, back);
+            if next != 0 && next != from {
+                focus_control(state, next)?;
+                if send_here(state, next, WM_GETDLGCODE, 0, 0)? & DLGC_RADIOBUTTON != 0 {
+                    send_here(state, next, BM_CLICK, 0, 0)?;
+                }
             }
         }
         // Enter presses the push button that has the focus.
@@ -728,6 +758,80 @@ pub(super) fn is_dialog_message<H: Host>(
             let control = child_with_id(state, dialog, IDCANCEL).unwrap_or(0);
             send_here(state, dialog, WM_COMMAND, u64::from(IDCANCEL), control)?;
         }
+    }
+    Ok(true)
+}
+
+/// The control of `dialog` that `hwnd` is, or is inside (a combo box's edit
+/// control is inside the combo box).
+fn dialog_child<H: Host>(state: &State<'_, H>, dialog: u64, hwnd: u64) -> u64 {
+    let ws = state.windows.lock().expect("windows mutex");
+    let mut at = hwnd;
+    while at != 0 && ws.window(at).is_some_and(|w| w.parent != dialog && w.parent != 0) {
+        at = ws.window(at).map_or(0, |w| w.parent);
+    }
+    at
+}
+
+/// The character a control's text marks as its mnemonic (`&` before it,
+/// `&&` being a plain `&`), folded to lower case.
+pub(super) fn mnemonic_of(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            match chars.next() {
+                Some('&') => {}
+                Some(mark) => return mark.to_lowercase().next(),
+                None => return None,
+            }
+        }
+    }
+    None
+}
+
+/// `IsDialogMessage`'s handling of Alt and a letter: the first control after
+/// the one with the focus (wrapping) whose text has that mnemonic. A button
+/// is pressed, and takes the focus; a label or group box passes the focus to
+/// the control after it that can be tabbed to. `false` if no control has it,
+/// so the message is left for the menu.
+fn mnemonic<H: Host>(state: &State<'_, H>, dialog: u64, m: &Message) -> Result<bool, u64> {
+    let Some(wanted) = char::from_u32(m.wparam as u32).and_then(|c| c.to_lowercase().next()) else {
+        return Ok(false);
+    };
+    let focus = state.windows.lock().expect("windows mutex").input.focus;
+    let current = dialog_child(state, dialog, if focus != 0 { focus } else { m.hwnd });
+    let found = {
+        let ws = state.windows.lock().expect("windows mutex");
+        let children = ws.children(dialog);
+        let start = children.iter().position(|&h| h == current).map_or(0, |i| i + 1);
+        (0..children.len())
+            .map(|i| children[(start + i) % children.len()])
+            .find(|&h| {
+                ws.window(h).is_some_and(|w| {
+                    w.style & metrics::WS_VISIBLE != 0
+                        && w.style & metrics::WS_DISABLED == 0
+                        && matches!(w.class_atom, super::controls::BUTTON_ATOM | super::controls::STATIC_ATOM)
+                        && mnemonic_of(&w.text) == Some(wanted)
+                })
+            })
+            .map(|h| {
+                let w = ws.window(h).expect("found above");
+                let label = w.class_atom == super::controls::STATIC_ATOM
+                    || super::controls::button_type(w.style) == super::controls::BS_GROUPBOX;
+                (h, label)
+            })
+    };
+    let Some((control, label)) = found else {
+        return Ok(false);
+    };
+    if label {
+        let next = next_tab(state, dialog, control, false);
+        if next != 0 {
+            focus_control(state, next)?;
+        }
+    } else {
+        focus_control(state, control)?;
+        send_here(state, control, BM_CLICK, 0, 0)?;
     }
     Ok(true)
 }
@@ -1560,6 +1664,17 @@ mod tests {
         assert_eq!(parsed.items[0].title, NameOrId::None);
         assert!(parse(&t[..t.len() - 12]).is_err());
         assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn a_mnemonic_is_the_character_after_an_ampersand() {
+        assert_eq!(mnemonic_of("&Open"), Some('o'));
+        assert_eq!(mnemonic_of("Thre&e"), Some('e'));
+        assert_eq!(mnemonic_of("Fish && &Chips"), Some('c'), "&& is a plain ampersand");
+        assert_eq!(mnemonic_of("Fish && Chips"), None);
+        assert_eq!(mnemonic_of("Trailing&"), None);
+        assert_eq!(mnemonic_of("no mark"), None);
+        assert_eq!(mnemonic_of("&\u{C9}t\u{E9}"), Some('\u{e9}'), "folded to lower case");
     }
 
     #[test]

@@ -726,3 +726,44 @@ centered on the screen, buttons 76 by 24 pixels.
 `tests/pe/entry_msgbox.c` shows every button set and default, the icons, a
 box without a caption, the close box and Escape, Enter, wrapping, Unicode
 and an invalid owner from a MinGW-built guest.
+
+## Menus on dialogs, and the dialog keyboard (implemented, TQ51)
+
+A dialog template's `MENU` was already loaded when a dialog was created
+(`menu_resource`), and a menu bar is a property of any window that is not a
+child, so a dialog with a menu has the same bar as any window: drawn on its
+surface, above the client area (the template's rectangle is the client area,
+so the window is that much taller), used with the mouse and keyboard, changed
+with `SetMenu`/`GetMenu`/`DrawMenuBar`, and answered with `WM_COMMAND` to the
+dialog procedure, modal or not. Nothing about that needed to change.
+
+`IsDialogMessage` gained the keys a real dialog is used with:
+
+- **Arrow keys** go round the group the control is in (a run of controls
+  starting at one with `WS_GROUP`), wrapping, skipping any that is hidden or
+  disabled. Landing on a radio button chooses it (a `BM_CLICK`, so its
+  parent is told too); landing on anything else only moves the focus. A
+  control that asks for the arrows in `WM_GETDLGCODE` (an edit control, a
+  list, a drop-down list combo box, a scroll bar) keeps them.
+- **Mnemonics**: `WM_SYSCHAR`, which is Alt with a letter, goes to the first
+  button or label after the control with the focus (wrapping) whose text has
+  `&` before that letter. A button takes the focus and is pressed (a check
+  box toggles, a radio button is chosen); a label or group box passes the
+  focus to the next control that can be tabbed to. If nothing has it, the
+  message is left for the window's default handling.
+- **Radio buttons and Tab**: the radio button that is chosen is the one Tab
+  stops at in its group, so choosing one (a click, an arrow, `BM_SETCHECK`)
+  gives it `WS_TABSTOP` and takes it from the others.
+
+Alt with a letter no item of a menu bar has as its mnemonic no longer
+belongs to the menu: it is not swallowed, the bar is not opened, and the key
+goes on as an ordinary `WM_SYSKEYDOWN` and `WM_SYSCHAR`, so a dialog's
+mnemonics work in a dialog that has a menu. The window is still sent
+`WM_MENUCHAR`, as before.
+
+`tests/pe/entry_dialog_keys.c` checks the menu and the keys from a
+MinGW-built guest. Run with `host` on its command line, its modal dialog
+waits for the display, and the runtime test drives it as a person would:
+Alt+G to press a button, a click on a radio button, the Down arrow, Alt+L,
+and File then Exit with the mouse, and the guest checks the exact commands
+the dialog received.

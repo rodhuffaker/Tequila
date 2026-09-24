@@ -534,7 +534,7 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - The initial default button is unset (`DM_GETDEFID` is 0) because no
   push button exists to be the default.
 
-Open / not implemented: arrow-key and mnemonic navigation in `IsDialogMessage`;
+Open / not implemented: 
 `WS_EX_CONTROLPARENT` and nested dialogs; `DS_CENTERMOUSE`, `DS_SYSMODAL`,
 `DS_CONTEXTHELP`; template titles given as ordinals (a picture's resource)
 make a control with no text; `WM_ENTERIDLE`; `DialogBox` from another
@@ -766,3 +766,40 @@ Open / not implemented: `MB_HELP`, `MB_RIGHT`, `MB_RTLREADING`,
 `MessageBoxIndirect` and `MessageBoxTimeout`; `WM_HELP`; the box being resized
 by the user or moved off the center; and the message box class being found by
 a name other than `#32770`.
+
+## Menus on dialogs, and the dialog keyboard (TQ51)
+
+DOCUMENTED, and checked by `entry_dialog_keys`: that a dialog template's
+`MENU` gives the dialog a menu bar, and that its client area is the
+template's rectangle with the bar above it; `SetMenu`, `GetMenu` and
+`DrawMenuBar` on a dialog; `WM_COMMAND` from a menu reaching the dialog
+procedure; that a dialog is shown by `DialogBox` only if its template says
+`WS_VISIBLE`; that the arrow keys go round a group and choose a radio
+button they land on, and that a control keeps them if it asks for them in
+`WM_GETDLGCODE`; mnemonics (Alt and a letter) pressing a button, toggling a
+check box, choosing a radio button, and a label passing the focus on; and
+that the chosen radio button is the one Tab stops at.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- Arrow keys on a control that is not a radio button (a push button, a
+  check box) only move the focus within its group; they do not press it.
+- A mnemonic that appears on several controls takes the first after the one
+  with the focus, and pressing it again goes on to the next. Windows does the
+  same for buttons; how it treats a static control and a button with the same
+  letter is not certain.
+- A mnemonic on a group box or a static control moves the focus to the
+  next control that can be tabbed to, and does nothing if there is none.
+- Alt with a letter that no bar item has, on a window that has a menu, is
+  offered to the window first and `WM_MENUCHAR` is sent either way. In
+  Windows it is `WM_SYSCHAR`'s default handling that sends `WM_MENUCHAR`, so
+  a program that handles the key never sees it.
+- Where a mnemonic is both a dialog control's and a menu item's, the menu
+  wins, because the bar is looked at before the message loop sees the key.
+  In Windows the dialog's `IsDialogMessage` would see it first.
+
+Open / not implemented: keyboard navigation between the controls of a
+nested dialog (`WS_EX_CONTROLPARENT`); a mnemonic that is a plain letter
+(without Alt) in a control that wants characters; and accelerator tables in a
+dialog's own modal loop, which Windows does not apply either (a program's own
+loop calls `TranslateAccelerator`).
