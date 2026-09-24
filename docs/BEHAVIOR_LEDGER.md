@@ -753,9 +753,11 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - A box with no owner is modal to nothing else (Windows disables only the
   owner, and with `MB_TASKMODAL` the thread's windows; that flag is not
   implemented).
-- The close box of an abort/retry/ignore, yes/no, or cancel/try/continue
-  box does nothing (documented for boxes without a Cancel button; here the
-  cancel/try/continue box has Cancel, so it closes with `IDCANCEL`).
+- The close box of a yes/no or abort/retry/ignore box does nothing (a box
+  without a Cancel button has no close box to use, except OK-only); one with
+  a Cancel button, including cancel/try/continue, closes with `IDCANCEL`.
+  That the box is not simply refused the close, as a disabled close box
+  would look, is Tequila's simplification.
 - The sound (`MessageBeep`) is not played.
 
 Open / not implemented: `MB_HELP`, `MB_RIGHT`, `MB_RTLREADING`,
