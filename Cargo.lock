@@ -1499,8 +1499,13 @@ dependencies = [
  "tequila-observe",
  "tequila-pe",
  "tequila-registry",
+ "tequila-unwind",
  "tequila-window",
 ]
+
+[[package]]
+name = "tequila-unwind"
+version = "0.1.0"
 
 [[package]]
 name = "tequila-window"

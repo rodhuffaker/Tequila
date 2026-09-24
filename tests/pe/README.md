@@ -11,6 +11,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_teb` | the TEB and PEB read through `gs`: stack bounds, ids, image base, process heap, a second thread's own block |
 | `entry_procaddr` | `LoadLibrary`, `GetModuleHandle`, `GetProcAddress`, `FreeLibrary` on system DLLs: callable, the import's own address, errors 126 and 127 |
 | `entry_tls` | the PE TLS directory: a copy of the template per thread through `gs:[0x58]`, the zero-filled tail, TLS callbacks for the process and each thread |
+| `entry_unwind` | walking the stack back with `RtlLookupFunctionEntry`/`RtlVirtualUnwind` on the compiler's own unwind tables, and `RtlRestoreContext` jumping back to a capture |
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |

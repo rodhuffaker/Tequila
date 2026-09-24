@@ -909,3 +909,16 @@ fn a_guest_with_thread_local_storage_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_tls.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// Stack unwinding (TQ61)
+// ---------------------------------------------------------------------
+
+/// A guest captures its context, walks back through its callers with the
+/// unwind information its own compiler wrote, and jumps back to the capture
+/// with RtlRestoreContext.
+#[test]
+fn a_guest_unwinding_its_own_stack_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_unwind.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

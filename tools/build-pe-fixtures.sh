@@ -20,6 +20,7 @@ cc="${CC:-x86_64-w64-mingw32-gcc}"
 for src in "$root"/tests/pe/entry_*.c; do
     name="$(basename "$src" .c)"
     extra=()
+    cflags=()
     case "$name" in
         entry_teb | entry_tls | entry_procaddr | entry_imports | entry_import_calls | entry_exit | entry_memory | entry_handles | entry_files | entry_threads | entry_thread_exit | entry_thread_sleeper | entry_thread_spinner | entry_cat | entry_environment) extra=(-lkernel32) ;;
         entry_resources | entry_menus | entry_accelerators | entry_accelerator_exit | entry_dialog | entry_controls | entry_gui_form | entry_lists | entry_combos | entry_dialog_keys)
@@ -33,9 +34,11 @@ for src in "$root"/tests/pe/entry_*.c; do
         entry_window_place | entry_gui_hello | entry_input) extra=(-lkernel32 -luser32 -lgdi32) ;;
         entry_msgbox | entry_winbars) extra=(-lkernel32 -luser32) ;;
         entry_paint | entry_draw) extra=(-lkernel32 -luser32 -lgdi32) ;;
+        # Unwinding needs the .pdata/.xdata the other fixtures leave out.
+        entry_unwind | entry_seh*) extra=(-lkernel32); cflags=(-fasynchronous-unwind-tables) ;;
     esac
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \
-        -fno-stack-protector -mno-stack-arg-probe -Wall -Wextra \
+        -fno-stack-protector -mno-stack-arg-probe -Wall -Wextra "${cflags[@]}" \
         -Wl,-e,entry -Wl,--subsystem,console -Wl,--dynamicbase \
         -Wl,--stack,0x40000 -Wl,--file-alignment,0x200 -Wl,--no-insert-timestamp \
         "$src" "${extra[@]}" -o "$root/tests/pe/$name.exe"

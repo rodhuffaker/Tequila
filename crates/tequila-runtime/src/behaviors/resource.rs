@@ -409,6 +409,8 @@ mod tests {
             size: 4096,
             resources: Some(resources),
             exports: Vec::new(),
+            functions: Vec::new(),
+            function_table_rva: 0,
         };
         assert_eq!(
             find(&module, &ResourceId::Id(10), &ResourceId::Id(101), 0),
@@ -441,6 +443,8 @@ mod tests {
             size: 4096,
             resources: Some(tree(4, ResourceNode::Directory(tree(1, ResourceNode::Directory(names(langs)))))),
             exports: Vec::new(),
+            functions: Vec::new(),
+            function_table_rva: 0,
         };
         let chosen = |m: &ModuleInfo, language| {
             find(m, &ResourceId::Id(4), &ResourceId::Id(1), language).map(|d| d.data_rva)

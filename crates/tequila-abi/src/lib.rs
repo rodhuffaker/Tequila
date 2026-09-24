@@ -43,7 +43,7 @@ mod import;
 pub use arg::{Arg, ReturnValue};
 pub use call::{call, call_on_stack, MAX_ARGS};
 pub use error::AbiError;
-pub use import::{ImportCall, ImportEntry, STUB_SIZE};
+pub use import::{GuestRegisters, ImportCall, ImportEntry, CONTEXT_SIZE, STUB_SIZE};
 
 #[cfg(test)]
 mod tests;

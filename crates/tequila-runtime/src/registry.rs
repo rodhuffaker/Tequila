@@ -80,6 +80,9 @@ pub(crate) struct ModuleInfo {
     pub(crate) resources: Option<tequila_pe::ResourceDirectory>,
     /// What it exports, for `GetProcAddress`.
     pub(crate) exports: Vec<tequila_pe::ExportedFunction>,
+    /// Its `.pdata`, for `RtlLookupFunctionEntry`, and where the table is.
+    pub(crate) functions: Vec<tequila_unwind::RuntimeFunction>,
+    pub(crate) function_table_rva: u32,
 }
 
 /// A structured record a behavior's supporting layers produced while it

@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x00005050
+  RtlCaptureContext hint=1221
+  RtlLookupFunctionEntry hint=1228
+  RtlRestoreContext hint=1232
+  RtlVirtualUnwind hint=1235

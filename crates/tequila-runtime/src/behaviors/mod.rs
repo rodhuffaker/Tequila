@@ -36,6 +36,7 @@ mod query;
 mod registry;
 mod resource;
 mod scrollbar;
+mod seh;
 mod state;
 mod strings;
 mod sync;
@@ -111,6 +112,7 @@ pub use registry::{
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
 };
 pub use resource::{MODULE_GET, RESOURCE_FIND, RESOURCE_LOAD, RESOURCE_STRING_LOAD};
+pub use seh::{CONTEXT_CAPTURE, CONTEXT_RESTORE, UNWIND_FUNCTION_FIND, UNWIND_STEP};
 pub use strings::{STRING_COMPARE, STRING_COPY, STRING_FORMAT, STRING_LENGTH};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
@@ -237,6 +239,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     menu_ui::register(&mut registry, &state);
     strings::register(&mut registry, &state);
     library::register(&mut registry, &state);
+    seh::register(&mut registry, &state);
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);

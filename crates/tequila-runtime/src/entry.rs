@@ -107,6 +107,8 @@ pub fn run_image<'a, H: HostMemory>(
         size: image.size(),
         resources: image.resources().cloned(),
         exports: image.exports().to_vec(),
+        functions: functions_of(image),
+        function_table_rva: image.exception_table().1,
     }];
     infos.extend(set.modules.iter().map(|m| crate::registry::ModuleInfo {
         name: m.name.clone(),
@@ -114,6 +116,8 @@ pub fn run_image<'a, H: HostMemory>(
         size: m.image.size(),
         resources: m.image.resources().cloned(),
         exports: m.image.exports().to_vec(),
+        functions: functions_of(&m.image),
+        function_table_rva: m.image.exception_table().1,
     }));
 
     let mut views = vec![View { name: "exe", image }];
@@ -460,4 +464,18 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
         });
     }
     Ok(())
+}
+
+/// An image's `.pdata` as the unwinder's own type.
+fn functions_of<H: HostMemory>(image: &MappedImage<'_, H>) -> Vec<tequila_unwind::RuntimeFunction> {
+    image
+        .exception_table()
+        .0
+        .iter()
+        .map(|f| tequila_unwind::RuntimeFunction {
+            begin: f.begin_address,
+            end: f.end_address,
+            unwind_info: f.unwind_info_address,
+        })
+        .collect()
 }

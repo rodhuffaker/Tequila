@@ -113,14 +113,18 @@ global_asm!(
 // stack is exactly as at the guest's `call`: [rsp] return address, 32
 // bytes of shadow space, stack arguments from rsp+40. r10 = ImportEntry.
 //
-// Local frame (rsp-relative, 288 bytes, rsp 16-aligned):
+// Local frame (rsp-relative, 368 bytes, rsp 16-aligned):
 //    0 rcx   8 rdx  16 r8  24 r9          register arguments
 //   32 xmm0..56 xmm3 (low 64 bits)        floating-point arguments
 //   64 stack args pointer                 80 entry
 //   72 return address                     88 result rax   96 result xmm0
 //  104 exit rbp (0 = plain return)       112 exit code
 //  128..288 saved xmm6-xmm15
-// `RawImportCall` in import.rs mirrors offsets 0..120.
+//  288 rbx  296 rbp  304 rsi  312 rdi  320 r12  328 r13  336 r14  344 r15
+//                                        (the guest's, as it called)
+//  352 resume: 0, or the address of a Windows x64 CONTEXT to continue from
+//      instead of returning (see the `6:` path)
+// `RawImportCall` in import.rs mirrors offsets 0..360.
 global_asm!(
     ".text",
     ".globl tequila_import_dispatch",
@@ -130,7 +134,7 @@ global_asm!(
     "mov rbp, rsp",
     "push rsi",
     "push rdi",
-    "sub rsp, 288",
+    "sub rsp, 368",
     "movaps xmmword ptr [rsp + 128], xmm6",
     "movaps xmmword ptr [rsp + 144], xmm7",
     "movaps xmmword ptr [rsp + 160], xmm8",
@@ -141,6 +145,17 @@ global_asm!(
     "movaps xmmword ptr [rsp + 240], xmm13",
     "movaps xmmword ptr [rsp + 256], xmm14",
     "movaps xmmword ptr [rsp + 272], xmm15",
+    "mov [rsp + 288], rbx",
+    "mov rax, [rbp]",
+    "mov [rsp + 296], rax",
+    "mov [rsp + 304], rsi",
+    "mov [rsp + 312], rdi",
+    "mov [rsp + 320], r12",
+    "mov [rsp + 328], r13",
+    "mov [rsp + 336], r14",
+    "mov [rsp + 344], r15",
+    "xor eax, eax",
+    "mov [rsp + 352], rax",
     "mov [rsp], rcx",
     "mov [rsp + 8], rdx",
     "mov [rsp + 16], r8",
@@ -161,6 +176,9 @@ global_asm!(
     "mov [rsp + 112], rax",
     "mov rdi, rsp",
     "call {dispatch}",
+    "mov rax, [rsp + 352]",
+    "test rax, rax",
+    "jnz 6f",
     "mov rax, [rsp + 104]",
     "test rax, rax",
     "jnz 5f",
@@ -188,6 +206,39 @@ global_asm!(
     "mov rax, [rsp + 112]",
     "xorps xmm0, xmm0",
     "jmp tequila_win64_call_return",
+    // Resume: continue the guest from a Windows x64 CONTEXT (rax): every
+    // general register and XMM6-XMM15, then rsp and rip. The instruction
+    // pointer is pushed on the new stack and `ret` takes it, so no register
+    // is needed to hold it. The CONTEXT is never on the stack it resumes.
+    "6:",
+    "movaps xmm6, xmmword ptr [rax + 0x200]",
+    "movaps xmm7, xmmword ptr [rax + 0x210]",
+    "movaps xmm8, xmmword ptr [rax + 0x220]",
+    "movaps xmm9, xmmword ptr [rax + 0x230]",
+    "movaps xmm10, xmmword ptr [rax + 0x240]",
+    "movaps xmm11, xmmword ptr [rax + 0x250]",
+    "movaps xmm12, xmmword ptr [rax + 0x260]",
+    "movaps xmm13, xmmword ptr [rax + 0x270]",
+    "movaps xmm14, xmmword ptr [rax + 0x280]",
+    "movaps xmm15, xmmword ptr [rax + 0x290]",
+    "mov rcx, [rax + 0x80]",
+    "mov rdx, [rax + 0x88]",
+    "mov rbx, [rax + 0x90]",
+    "mov rbp, [rax + 0xA0]",
+    "mov rsi, [rax + 0xA8]",
+    "mov rdi, [rax + 0xB0]",
+    "mov r8, [rax + 0xB8]",
+    "mov r9, [rax + 0xC0]",
+    "mov r10, [rax + 0xC8]",
+    "mov r11, [rax + 0xD0]",
+    "mov r12, [rax + 0xD8]",
+    "mov r13, [rax + 0xE0]",
+    "mov r14, [rax + 0xE8]",
+    "mov r15, [rax + 0xF0]",
+    "mov rsp, [rax + 0x98]",
+    "push qword ptr [rax + 0xF8]",
+    "mov rax, [rax + 0x78]",
+    "ret",
     ".size tequila_import_dispatch, . - tequila_import_dispatch",
     dispatch = sym crate::import::dispatch,
 );

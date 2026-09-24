@@ -69,7 +69,50 @@ pub(crate) struct RawImportCall {
     ret_xmm0: u64,
     exit_rbp: u64,
     exit_code: u64,
+    _pad: u64,
+    /// The guest's XMM6..XMM15 as it called.
+    xmm_saved: [[u64; 2]; 10],
+    /// The guest's RBX, RBP, RSI, RDI, R12..R15 as it called.
+    regs: [u64; 8],
+    /// Nonzero: continue the guest from this Windows x64 `CONTEXT`.
+    resume: u64,
 }
+
+/// The size of a Windows x64 `CONTEXT`.
+pub const CONTEXT_SIZE: usize = 0x4D0;
+
+/// The registers a Win64 callee must preserve, as the guest had them when it
+/// called an import, and its stack pointer as it was after the call
+/// returned: what a function's caller sees, and so what `RtlCaptureContext`
+/// records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestRegisters {
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    /// The stack pointer after the call returns.
+    pub rsp: u64,
+    /// XMM6..XMM15 as raw bits.
+    pub xmm: [u128; 10],
+}
+
+thread_local! {
+    /// Where a `request_resume` context is kept until the dispatcher's
+    /// assembly has loaded it: not on the guest's stack, which is what is
+    /// about to be moved, and not owned by a frame that is about to be
+    /// abandoned.
+    static RESUME_BUFFER: std::cell::UnsafeCell<AlignedContext> =
+        const { std::cell::UnsafeCell::new(AlignedContext([0; CONTEXT_SIZE / 8])) };
+}
+
+/// A `CONTEXT` buffer aligned as the resume code's `movaps` needs.
+#[repr(align(16))]
+struct AlignedContext([u64; CONTEXT_SIZE / 8]);
 
 /// One call from guest code into an import handler: the arguments as the
 /// Win64 convention delivered them, and where the handler puts its result.
@@ -118,6 +161,49 @@ impl ImportCall<'_> {
 
     pub fn f32(&self, index: usize) -> f32 {
         f32::from_bits(self.slot(index, true) as u32)
+    }
+
+    /// The registers the guest had when it made this call.
+    pub fn guest_registers(&self) -> GuestRegisters {
+        let r = &self.raw.regs;
+        GuestRegisters {
+            rbx: r[0],
+            rbp: r[1],
+            rsi: r[2],
+            rdi: r[3],
+            r12: r[4],
+            r13: r[5],
+            r14: r[6],
+            r15: r[7],
+            // The 5th argument's slot is at [rsp + 40] at the call, the
+            // return address at [rsp]: after the return, rsp is 32 bytes
+            // below the stack arguments.
+            rsp: self.raw.stack_args as u64 - 32,
+            xmm: std::array::from_fn(|i| {
+                u128::from(self.raw.xmm_saved[i][0]) | (u128::from(self.raw.xmm_saved[i][1]) << 64)
+            }),
+        }
+    }
+
+    /// Makes the guest continue from `context`, a Windows x64 `CONTEXT`
+    /// (`CONTEXT_SIZE` bytes), when this handler returns, instead of
+    /// returning to its caller: every general register, XMM6..XMM15, the
+    /// stack pointer and the instruction pointer are loaded from it. The
+    /// frames between here and there (the guest's and the handler's own)
+    /// are abandoned without running any code, which is what a `longjmp` or
+    /// an exception handler's unwind is. The handler must have released
+    /// everything it holds by then; it returns normally.
+    pub fn request_resume(&mut self, context: &[u8; CONTEXT_SIZE]) {
+        RESUME_BUFFER.with(|buffer| {
+            // Safety: the buffer is this thread's own, and is only touched
+            // here and by the dispatcher's assembly on the way out of this
+            // very call.
+            let words = &mut unsafe { &mut *buffer.get() }.0;
+            for (i, chunk) in context.chunks_exact(8).enumerate() {
+                words[i] = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
+            }
+            self.raw.resume = words.as_ptr() as u64;
+        });
     }
 
     /// The address in the guest the import will return to: who called.

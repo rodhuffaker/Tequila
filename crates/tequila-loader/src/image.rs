@@ -43,6 +43,8 @@ pub struct MappedImage<'h, H: HostMemory> {
     exports: Vec<ExportedFunction>,
     resources: Option<ResourceDirectory>,
     tls: Option<TlsInfo>,
+    exception_table: Vec<tequila_pe::RuntimeFunction>,
+    exception_table_rva: u32,
 }
 
 /// An image's thread-local storage template (its TLS directory), with every
@@ -145,6 +147,14 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
 
     /// The image's resource tree (menus, dialogs, icons, strings, …),
     /// if it has one that parses. Data entries name RVAs in this image.
+    /// The image's `RUNTIME_FUNCTION`s (its `.pdata`), sorted as the linker
+    /// wrote them, and where that table is (an RVA), for `RtlLookupFunctionEntry`
+    /// to hand out pointers into. Empty for an image with none, or whose table
+    /// does not parse.
+    pub fn exception_table(&self) -> (&[tequila_pe::RuntimeFunction], u32) {
+        (&self.exception_table, self.exception_table_rva)
+    }
+
     /// The image's TLS template, if it has a TLS directory.
     pub fn tls(&self) -> Option<TlsInfo> {
         self.tls
@@ -389,6 +399,10 @@ pub fn map_image<'h, H: HostMemory>(
     // with the image (the linker lists them among the relocations, which
     // have been applied to the mapped memory but not to this parse of the
     // file).
+    let exception_table = image.exception_table().unwrap_or_default();
+    let exception_table_rva = opt
+        .data_directory(DataDirectoryIndex::Exception)
+        .map_or(0, |d| d.virtual_address);
     let tls = image.tls_directory()?.map(|t| {
         let moved = |a: u64| if a == 0 { 0 } else { a.wrapping_add(delta as u64) };
         TlsInfo {
@@ -459,5 +473,7 @@ pub fn map_image<'h, H: HostMemory>(
         exports,
         resources,
         tls,
+        exception_table,
+        exception_table_rva,
     })
 }
