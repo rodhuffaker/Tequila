@@ -476,3 +476,51 @@ fn showing_a_window_invalidates_it_and_its_visible_children() {
         "parents first"
     );
 }
+
+#[test]
+fn resizing_repaints_all_with_redraw_styles_and_only_the_new_area_without() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("Plain")).unwrap();
+    ws.register_class(Class {
+        style: metrics::CS_HREDRAW | metrics::CS_VREDRAW,
+        ..class("Redraw")
+    })
+    .unwrap();
+    let popup = metrics::WS_POPUP | metrics::WS_VISIBLE;
+    let plain = ws
+        .create_window(placed(ClassKey::Name("Plain"), popup, 0, 0, 0, 10, 10), 1)
+        .unwrap();
+    let redraw = ws
+        .create_window(placed(ClassKey::Name("Redraw"), popup, 0, 0, 0, 10, 10), 1)
+        .unwrap();
+    ws.validate(plain, None);
+    ws.validate(redraw, None);
+
+    let moved = ws.place_window(plain, Rect::new(5, 5, 15, 15)).unwrap();
+    assert_eq!(
+        moved,
+        Placed {
+            moved: true,
+            resized: false
+        }
+    );
+    assert!(
+        ws.window(plain).unwrap().update.is_empty(),
+        "moving alone repaints nothing"
+    );
+
+    ws.place_window(plain, Rect::new(5, 5, 25, 15)).unwrap();
+    assert_eq!(
+        ws.window(plain).unwrap().update,
+        Rect::new(10, 0, 20, 10),
+        "only the new strip"
+    );
+    ws.place_window(redraw, Rect::new(0, 0, 20, 10)).unwrap();
+    assert_eq!(
+        ws.window(redraw).unwrap().update,
+        Rect::new(0, 0, 20, 10),
+        "all of it"
+    );
+    assert!(ws.window(redraw).unwrap().erase);
+    assert_eq!(ws.place_window(0x9999, Rect::default()), None);
+}

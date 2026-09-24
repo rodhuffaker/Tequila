@@ -36,6 +36,8 @@ const ENTRY_WINDOW: &[u8] = include_bytes!("../../../tests/pe/entry_window.exe")
 const ENTRY_WINDOW_THREADS: &[u8] = include_bytes!("../../../tests/pe/entry_window_threads.exe");
 const ENTRY_PAINT: &[u8] = include_bytes!("../../../tests/pe/entry_paint.exe");
 const ENTRY_DRAW: &[u8] = include_bytes!("../../../tests/pe/entry_draw.exe");
+const ENTRY_WINDOW_PLACE: &[u8] = include_bytes!("../../../tests/pe/entry_window_place.exe");
+const ENTRY_GUI_HELLO: &[u8] = include_bytes!("../../../tests/pe/entry_gui_hello.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1472,4 +1474,127 @@ fn lines_rectangles_pixels_and_text_land_where_windows_puts_them() {
         .map(|(x, y)| at(x, y))
         .collect();
     assert_eq!(wide, clear, "TextOutW and TextOutA agree");
+}
+
+// ---------------------------------------------------------------------
+// Placement and the display host's events (TQ22e)
+// ---------------------------------------------------------------------
+
+/// `entry_window_place` checks placement itself, then waits in its message
+/// loop while this test plays the user through the headless display:
+/// resize, move, close, each after the repaint that shows the step
+/// before arrived.
+#[test]
+fn a_user_resizing_moving_and_closing_a_window_reaches_the_program() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent, SurfaceId};
+
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_WINDOW_PLACE, &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+
+    let user = {
+        let display = display.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            // Waits until the window has been presented `n` times.
+            let wait_for = |n: u64| -> Option<(SurfaceId, tequila_display_headless::Surface)> {
+                while std::time::Instant::now() < deadline {
+                    if let Some((id, s)) = display.surfaces().into_iter().next() {
+                        if s.presents >= n {
+                            return Some((id, s));
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                None
+            };
+            let (id, _) = wait_for(1).expect("the first paint");
+            display.inject(
+                id,
+                DisplayEvent::Resized {
+                    width: 300,
+                    height: 150,
+                },
+            );
+            let (_, resized) = wait_for(2).expect("the repaint after the resize");
+            display.inject(id, DisplayEvent::Moved { x: 400, y: 300 });
+            wait_for(3).expect("the repaint the move asked for");
+            display.inject(id, DisplayEvent::CloseRequested);
+            resized
+        })
+    };
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    let resized = user.join().expect("the user thread");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+    // The repaint after the resize filled the new, larger client area.
+    let (w, h, _) = resized.frame.as_ref().expect("a frame");
+    assert_eq!((*w, *h), (300, 150));
+    assert_eq!(
+        resized.pixel(299, 149),
+        Some(0xFFC0_C0C0),
+        "LTGRAY all the way to the corner"
+    );
+    assert!(
+        display.surfaces().is_empty(),
+        "closing destroyed the window and its surface"
+    );
+}
+
+/// The GUI exhibit, run headless: it paints its window, and closing the
+/// window (as a user would, through the display) ends it with exit code 0.
+#[test]
+fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::DisplayEvent;
+
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_GUI_HELLO, &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let user = {
+        let display = display.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.presents > 0 {
+                        display.inject(id, DisplayEvent::CloseRequested);
+                        return Some(s);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            None
+        })
+    };
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    let shown = user.join().expect("user thread").expect("it painted");
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(shown.title, "Hello from Tequila");
+    // 480x260 overall, less an overlapped window's frame and caption.
+    assert_eq!((shown.width, shown.height), (464, 221));
+    assert_eq!(shown.pixel(2, 2), Some(0xFF00_78D7), "the banner");
+    assert_eq!(shown.pixel(2, 100), Some(0xFFFF_FFFF), "the background");
+    assert_eq!(shown.pixel(440, 200), Some(0xFF10_7C10), "the corner box");
 }

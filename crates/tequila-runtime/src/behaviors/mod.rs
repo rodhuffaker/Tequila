@@ -19,6 +19,7 @@ mod handle;
 mod heap;
 mod memory;
 mod paint;
+mod place;
 mod process;
 mod registry;
 mod state;
@@ -53,6 +54,7 @@ pub use heap::{
     HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
 };
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
+pub use place::WINDOW_PLACE;
 pub use paint::{
     DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
     GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
@@ -179,6 +181,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     self::environment::register(&mut registry, &state);
     window::register(&mut registry, &state);
     paint::register(&mut registry, &state);
+    place::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

@@ -829,3 +829,23 @@ fn a_painting_guest_presents_the_same_frame_every_time() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Choosing a display (TQ22e)
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_bad_display_option_is_a_usage_error() {
+    for args in [
+        &["run", "--display", "x.exe"][..],
+        &["run", "--display", "vga", "x.exe"],
+    ] {
+        let output = tequila(args);
+        assert_ne!(exit_code(&output), 0, "{args:?}");
+        assert!(
+            stderr(&output).contains("--display"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}

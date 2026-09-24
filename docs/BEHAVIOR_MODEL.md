@@ -410,3 +410,25 @@ the right place and colors. It is explicitly not Windows' typography,
 which needs real font rendering later. `tests/pe/entry_draw.c` exercises
 all of it, and the runtime's tests check its pixels.
 
+### A real display (TQ22e)
+
+`tequila-display-linux` is the visible backend. It uses winit (X11 or
+Wayland) for windows and softbuffer to put Tequila's finished frames in
+them. winit wants its event loop on a thread of its own, and guest
+threads must never wait on it, so the backend starts that thread itself.
+The `DisplayHost` methods send it commands, and what the user does comes
+back through `DisplayHost::set_event_handler` on that thread. The runtime
+only queues those events and wakes the dispatcher. The next guest thread
+to look at its message queue turns them into Windows behavior
+(`behaviors/place.rs`): geometry, repainting, and `WM_SIZE`/`WM_MOVE`/
+`WM_SYSCOMMAND` sent to the thread that owns the window. The headless
+backend has `inject()`, so the same path is tested with no screen:
+`entry_window_place.c` is resized, moved and closed by a test acting as
+the user.
+
+`tequila run --display linux` opens real windows. Headless stays the
+default, so nothing needs a desktop unless asked. `tests/pe/entry_gui_hello.c`
+is the exhibit, an ordinary Win32 program (class, overlapped window,
+message loop, `WM_PAINT`) that closes when its window does. It is the
+first Windows GUI executable to appear on a Linux desktop under Tequila.
+

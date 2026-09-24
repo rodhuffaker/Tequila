@@ -32,6 +32,7 @@ use tequila_window::{
 
 use super::guest::{read_ansi, read_wide};
 use super::paint;
+use super::place;
 use super::state::ProcessState;
 use super::sync::resolve_waitables;
 use super::win32::*;
@@ -596,6 +597,12 @@ fn default_proc<H: Host>(
         }
         WM_GETTEXTLENGTH => Ok(window_text(state, hwnd).map_or(0, |t| text_units(&t, wide))),
         WM_CLOSE => destroy(state, hwnd).map(|_| 0),
+        // The window menu's (or the host's) close: WM_CLOSE, which the
+        // program may refuse. Other system commands do nothing yet.
+        place::WM_SYSCOMMAND if wparam & 0xFFF0 == place::SC_CLOSE => {
+            send_here(state, hwnd, WM_CLOSE, 0, 0).map_err(GuestExit)?;
+            Ok(0)
+        }
         paint::WM_PAINT => {
             let send_erase = |h: u64, hdc: u64| send_here(state, h, paint::WM_ERASEBKGND, hdc, 0);
             paint::default_paint(state, hwnd, &send_erase).map_err(GuestExit)?;
@@ -815,6 +822,8 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             let _ = destroy(state, hwnd)?;
             return Ok(false);
         }
+        // WM_SIZE and WM_MOVE, so it lays itself out before it shows.
+        place::send_initial_size(state, hwnd).map_err(GuestExit)?;
         // Created visible: shown now, so it needs painting all over.
         state.dispatcher.locked(|| {
             let mut ws = state.windows.lock().expect("windows mutex");
@@ -867,6 +876,22 @@ fn quit_message<H: Host>(state: &State<'_, H>, code: i32) -> Message {
         lparam: 0,
         time: state.tick_count() as u32,
     }
+}
+
+/// Shows or hides `hwnd` (`ShowWindow`, `SetWindowPos`'s show/hide
+/// flags); returns whether it was visible, or `None` for a window that is
+/// gone. Under the dispatcher lock: a shown window needs painting, which
+/// wakes its thread's GetMessage.
+pub(super) fn show<H: Host>(state: &State<'_, H>, hwnd: u64, visible: bool) -> Option<bool> {
+    let (was_visible, top_level) = state.dispatcher.locked(|| {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        let was = ws.set_visible(hwnd, visible)?;
+        Some((was, ws.window(hwnd).is_some_and(|w| w.parent == 0)))
+    })?;
+    if top_level {
+        paint::set_surface_visible(state, hwnd, visible);
+    }
+    Some(was_visible)
 }
 
 /// `WM_PAINT` for `hwnd`: made up when asked for, never queued.
@@ -927,7 +952,13 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     let next = loop {
         let found = RefCell::new(None);
         let incoming = RefCell::new(None);
+        place::pump_host_events(state);
+        let host = RefCell::new(false);
         let arrived = state.dispatcher.wait_for(|| {
+            if place::host_events_pending(state) {
+                *host.borrow_mut() = true;
+                return true;
+            }
             let mut ws = state.windows.lock().expect("windows mutex");
             if let Some(s) = ws.take_sent(thread) {
                 *incoming.borrow_mut() = Some(s);
@@ -944,6 +975,9 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
                 call.request_exit(u64::from(code));
             }
             return;
+        }
+        if host.into_inner() {
+            continue; // pumped at the top of the loop
         }
         if let Some(s) = incoming.into_inner() {
             if let Err(GuestExit(code)) = run_sent(state, s) {
@@ -977,6 +1011,7 @@ fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         .lock()
         .expect("windows mutex")
         .ensure_queue(thread);
+    place::pump_host_events(state);
     if let Err(GuestExit(code)) = run_all_sent(state) {
         return call.request_exit(code);
     }
@@ -1008,7 +1043,11 @@ fn wait_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         .expect("windows mutex")
         .ensure_queue(thread);
     let incoming = RefCell::new(None);
+    place::pump_host_events(state);
     let arrived = state.dispatcher.wait_for(|| {
+        if place::host_events_pending(state) {
+            return true; // the caller's next look at its queue acts on it
+        }
         let mut ws = state.windows.lock().expect("windows mutex");
         if let Some(s) = ws.take_sent(thread) {
             *incoming.borrow_mut() = Some(s);
@@ -1040,12 +1079,16 @@ fn wait_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
 /// waited on changes nothing.
 struct QueueInput<'a> {
     windows: &'a Mutex<WindowSystem>,
+    host_events: &'a place::HostEvents,
     thread: u32,
     only_new: bool,
 }
 
 impl Waitable for QueueInput<'_> {
     fn poll(&self, _waiter: u32) -> Poll {
+        if !self.host_events.lock().expect("host events mutex").is_empty() {
+            return Poll::Signaled;
+        }
         let ws = self.windows.lock().expect("windows mutex");
         if ws.has_input(self.thread, self.only_new) {
             Poll::Signaled
@@ -1079,6 +1122,7 @@ fn msg_wait<H: Host>(
         .ensure_queue(thread);
     let queue = QueueInput {
         windows: &state.windows,
+        host_events: &state.host_events,
         thread,
         only_new: flags & MWMO_INPUTAVAILABLE == 0,
     };
@@ -1342,21 +1386,10 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let (hwnd, command) = (call.u64(0), call.u64(1) as u32);
-            let visible = command != SW_HIDE;
-            // Under the dispatcher lock: a shown window needs painting,
-            // which wakes its thread's GetMessage.
-            let change = s.dispatcher.locked(|| {
-                let mut ws = s.windows.lock().expect("windows mutex");
-                let was = ws.set_visible(hwnd, visible)?;
-                Some((was, ws.window(hwnd).is_some_and(|w| w.parent == 0)))
-            });
-            let Some((was_visible, top_level)) = change else {
-                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
-            };
-            if top_level {
-                paint::set_surface_visible(&s, hwnd, visible);
+            match show(&s, hwnd, command != SW_HIDE) {
+                Some(was_visible) => call.set_return_u64(u64::from(was_visible)),
+                None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),
             }
-            call.set_return_u64(u64::from(was_visible));
         },
     );
 

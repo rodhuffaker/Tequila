@@ -12,7 +12,9 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use tequila_host::{DisplayError, DisplayHost, Frame, SurfaceId, SurfaceSpec};
+use tequila_host::{
+    DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, SurfaceId, SurfaceSpec,
+};
 
 /// The screen size a headless display reports unless told otherwise.
 /// Fixed, so default window sizes (derived from it) are repeatable.
@@ -50,6 +52,7 @@ impl Surface {
 pub struct HeadlessDisplay {
     screen: (u32, u32),
     state: Mutex<State>,
+    handler: Mutex<Option<EventHandler>>,
 }
 
 #[derive(Default)]
@@ -73,7 +76,34 @@ impl HeadlessDisplay {
         Self {
             screen: (width, height),
             state: Mutex::new(State::default()),
+            handler: Mutex::new(None),
         }
+    }
+
+    /// Acts as the user would on surface `id`, and tells the program: a
+    /// resize or move changes the surface first, as a real host's would.
+    /// This is how the host side of a GUI is tested with no screen.
+    /// Returns whether the surface exists (the program is told either way,
+    /// as a real host may report on a surface it has just lost).
+    pub fn inject(&self, id: SurfaceId, event: DisplayEvent) -> bool {
+        let exists = self
+            .with(id, |s| match event {
+                DisplayEvent::Resized { width, height } => {
+                    s.width = width;
+                    s.height = height;
+                }
+                DisplayEvent::Moved { x, y } => {
+                    s.x = x;
+                    s.y = y;
+                }
+                DisplayEvent::CloseRequested => {}
+            })
+            .is_ok();
+        let handler = self.handler.lock().expect("headless mutex").clone();
+        if let Some(handler) = handler {
+            handler(id, event);
+        }
+        exists
     }
 
     /// A copy of surface `id` as it is now.
@@ -154,6 +184,17 @@ impl DisplayHost for HeadlessDisplay {
         self.with(id, |s| s.visible = visible)
     }
 
+    fn move_surface(&self, id: SurfaceId, x: i32, y: i32) -> Result<(), DisplayError> {
+        self.with(id, |s| {
+            s.x = x;
+            s.y = y;
+        })
+    }
+
+    fn set_event_handler(&self, handler: EventHandler) {
+        *self.handler.lock().expect("headless mutex") = Some(handler);
+    }
+
     fn present(&self, id: SurfaceId, frame: Frame<'_>) -> Result<(), DisplayError> {
         if frame.pixels.len() != frame.width as usize * frame.height as usize * 4 {
             return Err(DisplayError::BadFrame);
@@ -203,6 +244,29 @@ mod tests {
         );
         assert_eq!(s.pixel(1, 0), Some(0xFF06_0504));
         assert_eq!(s.pixel(2, 0), None);
+    }
+
+    #[test]
+    fn injected_events_change_the_surface_and_reach_the_handler() {
+        let d = HeadlessDisplay::new();
+        let id = d.create_surface(&spec()).unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        d.set_event_handler(std::sync::Arc::new(move |id, e| {
+            sink.lock().unwrap().push((id, e))
+        }));
+        let resize = DisplayEvent::Resized {
+            width: 7,
+            height: 9,
+        };
+        assert!(d.inject(id, resize));
+        assert_eq!(
+            (d.surface(id).unwrap().width, d.surface(id).unwrap().height),
+            (7, 9)
+        );
+        d.move_surface(id, 3, 4).unwrap();
+        assert_eq!((d.surface(id).unwrap().x, d.surface(id).unwrap().y), (3, 4));
+        assert_eq!(*seen.lock().unwrap(), vec![(id, resize)]);
     }
 
     #[test]

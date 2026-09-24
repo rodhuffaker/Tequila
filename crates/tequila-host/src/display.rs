@@ -13,11 +13,13 @@
 //! borders) is modeled by `tequila-window`, not drawn here.
 //!
 //! Only what a real requirement has produced is defined: creating,
-//! resizing, titling, showing and destroying surfaces and presenting
-//! frames. Input and host-initiated events arrive with the first backend
-//! that has any.
+//! moving, resizing, titling, showing and destroying surfaces, presenting
+//! frames, and the few things a user does to a surface that the program
+//! must hear about ([`DisplayEvent`]). Input arrives with the backend work
+//! that needs it.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// A host surface, as a display host numbers them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -43,6 +45,22 @@ pub struct Frame<'a> {
     pub height: u32,
     pub pixels: &'a [u8],
 }
+
+/// Something that happened to a surface on the host's side, which the
+/// program that owns it must be told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayEvent {
+    /// The user asked to close it (the window manager's close button).
+    CloseRequested,
+    /// It is now this size (the user resized it, or the host did).
+    Resized { width: u32, height: u32 },
+    /// Its top-left corner is now here, in screen coordinates.
+    Moved { x: i32, y: i32 },
+}
+
+/// Where a display host delivers [`DisplayEvent`]s. It may be called from
+/// any thread, including one of the host's own, and must not block.
+pub type EventHandler = Arc<dyn Fn(SurfaceId, DisplayEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayError {
@@ -85,6 +103,17 @@ pub trait DisplayHost: Send + Sync {
     fn set_title(&self, id: SurfaceId, title: &str) -> Result<(), DisplayError>;
 
     fn set_visible(&self, id: SurfaceId, visible: bool) -> Result<(), DisplayError>;
+
+    /// Moves a surface's top-left corner to (`x`, `y`) on the screen. A
+    /// host may place it elsewhere; if it does, it reports where with
+    /// [`DisplayEvent::Moved`].
+    fn move_surface(&self, id: SurfaceId, x: i32, y: i32) -> Result<(), DisplayError>;
+
+    /// Where to deliver [`DisplayEvent`]s from now on, replacing any
+    /// handler set before. A host may also report changes the program
+    /// asked for itself (a resize it requested, say), so the handler must
+    /// treat an event that changes nothing as nothing.
+    fn set_event_handler(&self, handler: EventHandler);
 
     /// Shows `frame` on the surface. The frame's size is the surface's
     /// size from Tequila's side; a host whose surface is momentarily

@@ -1,10 +1,14 @@
 use std::path::Path;
 
+use std::sync::Arc;
 use tequila_fs::Namespace;
 use tequila_host_linux::LinuxHost;
 use tequila_loader::map_image;
 use tequila_observe::FlightRecorder;
-use tequila_runtime::{builtin_registry_with_environment, run_image, DirectoryModules};
+
+use tequila_display_linux::LinuxDisplay;
+use tequila_host::DisplayHost;
+use tequila_runtime::{builtin_registry_with_options, run_image, DirectoryModules, ProcessOptions};
 
 /// The command could not be started, as opposed to the guest running and
 /// exiting non-zero. Follows the shell convention.
@@ -16,6 +20,10 @@ struct Options<'a> {
     trace: bool,
     path: &'a str,
     drives: Vec<(char, &'a str)>,
+    /// `--display headless|linux`: where windows are shown. Headless (the
+    /// default) needs no desktop and shows nothing; `linux` opens real
+    /// windows on the session's X11 or Wayland display.
+    display: &'a str,
     /// `--env NAME=VALUE`: the guest's starting environment variables. Not
     /// a default: with none given, the guest's environment is empty, as a
     /// fresh registry's is (see `builtin_registry_with_environment`).
@@ -46,6 +54,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut path = None;
     let mut drives = Vec::new();
     let mut env = Vec::new();
+    let mut display = "headless";
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -60,6 +69,17 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     })?,
                 );
             }
+            "--display" => {
+                display = match iter.next().map(String::as_str) {
+                    Some(d @ ("headless" | "linux")) => d,
+                    Some(other) => {
+                        return Err(format!(
+                            "bad --display '{other}': expected headless or linux"
+                        ))
+                    }
+                    None => return Err("--display needs headless or linux".into()),
+                };
+            }
             "--env" => {
                 let spec = iter.next().ok_or("--env needs a value like NAME=VALUE")?;
                 env.push(
@@ -72,6 +92,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     trace,
                     path: path.expect("checked above"),
                     drives,
+                    display,
                     env,
                     guest_args: iter.map(String::as_str).collect(),
                 });
@@ -84,6 +105,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
         trace,
         path: path.ok_or("no executable given")?,
         drives,
+        display,
         env,
         guest_args: Vec::new(),
     })
@@ -122,6 +144,7 @@ fn quote_arg(arg: &str) -> String {
 }
 
 /// Runs `tequila run [--trace] [--drive X=DIR]... [--env NAME=VALUE]...
+/// [--display headless|linux]
 /// <path> [-- args...]`: maps the PE32+ executable and the application DLLs
 /// beside it, runs it, and exits with the process's exit code (Linux keeps
 /// only the low 8 bits of an exit status).
@@ -168,6 +191,16 @@ pub fn run(args: &[String]) -> i32 {
         namespace.map_drive(*letter, host_dir);
     }
 
+    let display: Option<Arc<dyn DisplayHost>> = match options.display {
+        "linux" => match LinuxDisplay::new() {
+            Ok(d) => Some(Arc::new(d)),
+            Err(e) => {
+                eprintln!("tequila: cannot open the display: {e}");
+                return EXIT_CANNOT_EXECUTE;
+            }
+        },
+        _ => None, // a fresh headless display
+    };
     let host = LinuxHost::new();
     let recorder = FlightRecorder::new(1024);
     let command_line = build_command_line(path, &options.guest_args);
@@ -181,9 +214,12 @@ pub fn run(args: &[String]) -> i32 {
         &data,
         &host,
         &DirectoryModules::new(dir),
-        namespace,
-        command_line,
-        environment,
+        ProcessOptions {
+            namespace,
+            command_line,
+            environment,
+            display,
+        },
         &recorder,
         options.trace,
     )
@@ -195,15 +231,12 @@ pub fn run(args: &[String]) -> i32 {
 /// running destructors: a guest thread that could not be stopped may still
 /// be executing in the images and stacks those destructors would unmap, and
 /// the operating system reclaims everything anyway.
-#[allow(clippy::too_many_arguments)]
 fn execute(
     path: &str,
     data: &[u8],
     host: &LinuxHost,
     modules: &DirectoryModules,
-    namespace: Namespace,
-    command_line: String,
-    environment: Vec<(String, String)>,
+    process: ProcessOptions,
     recorder: &FlightRecorder,
     trace: bool,
 ) -> ! {
@@ -224,7 +257,7 @@ fn execute(
         }
     };
     // An image runs until it calls an import Tequila does not implement.
-    let registry = builtin_registry_with_environment(host, namespace, command_line, environment);
+    let registry = builtin_registry_with_options(host, process);
     match run_image(&image, host, modules, &registry, Some(recorder)) {
         Ok(outcome) => finish((outcome.exit_code & 0xff) as i32),
         Err(e) => {
@@ -236,7 +269,7 @@ fn execute(
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--drive LETTER=DIR]... [--env NAME=VALUE]... <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }

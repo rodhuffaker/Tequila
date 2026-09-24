@@ -286,6 +286,37 @@ pub(super) fn set_surface_visible<H: Host>(state: &State<'_, H>, hwnd: u64, visi
     }
 }
 
+/// The top-level window a host surface belongs to.
+pub(super) fn window_of_surface<H: Host>(state: &State<'_, H>, id: SurfaceId) -> Option<u64> {
+    let surfaces = state.surfaces.lock().expect("surfaces mutex");
+    surfaces.iter().find(|(_, s)| s.id == id).map(|(hwnd, _)| *hwnd)
+}
+
+/// A top-level window's client area is now `width` × `height`: its bitmap
+/// keeps what still fits (the rest starts unpainted, until the repaint
+/// the resize asked for), and the host surface follows unless the host
+/// made the change itself.
+pub(super) fn resize_surface<H: Host>(state: &State<'_, H>, hwnd: u64, width: u32, height: u32, from_host: bool) {
+    let id = {
+        let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
+        let Some(s) = surfaces.get_mut(&hwnd) else {
+            return;
+        };
+        s.bitmap.resize(width, height, UNPAINTED);
+        s.id
+    };
+    if !from_host {
+        let _ = state.display.resize_surface(id, width, height);
+    }
+}
+
+pub(super) fn move_surface<H: Host>(state: &State<'_, H>, hwnd: u64, x: i32, y: i32) {
+    let id = state.surfaces.lock().expect("surfaces mutex").get(&hwnd).map(|s| s.id);
+    if let Some(id) = id {
+        let _ = state.display.move_surface(id, x, y);
+    }
+}
+
 /// Shows `top`'s bitmap on its surface, and records the frame's hash.
 fn present<H: Host>(state: &State<'_, H>, top: u64) {
     let frame = {

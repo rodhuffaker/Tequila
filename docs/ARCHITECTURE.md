@@ -93,6 +93,7 @@ tequila/
 │   ├── tequila-window
 │   ├── tequila-gdi
 │   ├── tequila-display-headless
+│   ├── tequila-display-linux
 │   ├── tequila-host
 │   ├── tequila-host-linux
 │   ├── tequila-observe

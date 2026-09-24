@@ -20,6 +20,7 @@ for src in "$root"/tests/pe/entry_*.c; do
         entry_imports_multi) extra=(-lkernel32 -luser32 -ladvapi32) ;;
         entry_registry) extra=(-lkernel32 -ladvapi32) ;;
         entry_window | entry_window_threads) extra=(-lkernel32 -luser32) ;;
+        entry_window_place | entry_gui_hello) extra=(-lkernel32 -luser32 -lgdi32) ;;
         entry_paint | entry_draw) extra=(-lkernel32 -luser32 -lgdi32) ;;
     esac
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \

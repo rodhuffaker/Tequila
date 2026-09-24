@@ -39,6 +39,13 @@ use metrics::{WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE};
 
 use queue::Queue;
 
+/// What [`WindowSystem::place_window`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub moved: bool,
+    pub resized: bool,
+}
+
 /// Why an operation on a [`WindowSystem`] was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowError {
@@ -376,6 +383,40 @@ impl WindowSystem {
             self.invalidate_shown(hwnd);
         }
         Some(was)
+    }
+
+    /// Moves and/or resizes `hwnd` to `rect` (the whole window, in its
+    /// parent's client coordinates, or the screen's for a top-level
+    /// window). What needs painting afterwards is invalidated with
+    /// erasing: all of it if its class has `CS_HREDRAW`/`CS_VREDRAW` and its
+    /// size changed that way, otherwise only the area that is newly
+    /// exposed. `None` for a window that is gone.
+    pub fn place_window(&mut self, hwnd: u64, rect: Rect) -> Option<Placed> {
+        let before = self.client_rect(hwnd)?;
+        let w = self.window_mut(hwnd)?;
+        let old = std::mem::replace(&mut w.rect, rect);
+        let class_style = self
+            .class(&ClassKey::Atom(self.windows[&hwnd].class_atom))
+            .map_or(0, |c| c.style);
+        let after = self.client_rect(hwnd).expect("still there");
+        let placed = Placed {
+            moved: (old.left, old.top) != (rect.left, rect.top),
+            resized: before != after,
+        };
+        if placed.resized && self.is_visible(hwnd) {
+            let redraw_all = (class_style & metrics::CS_HREDRAW != 0
+                && before.width() != after.width())
+                || (class_style & metrics::CS_VREDRAW != 0 && before.height() != after.height());
+            if redraw_all {
+                self.invalidate(hwnd, None, true, true);
+            } else {
+                // The strips to the right of and below what was there.
+                let right = Rect::new(before.right, 0, after.right, after.bottom);
+                let below = Rect::new(0, before.bottom, after.right, after.bottom);
+                self.invalidate(hwnd, Some(right.union(&below)), true, true);
+            }
+        }
+        Some(placed)
     }
 
     /// Invalidates (with erasing) all of `hwnd` and the windows under it

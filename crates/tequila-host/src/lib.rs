@@ -19,7 +19,9 @@ mod error;
 mod files;
 mod protection;
 
-pub use display::{DisplayError, DisplayHost, Frame, SurfaceId, SurfaceSpec};
+pub use display::{
+    DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, SurfaceId, SurfaceSpec,
+};
 pub use error::HostError;
 pub use files::{
     EntryKind, FileError, FileErrorKind, FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,

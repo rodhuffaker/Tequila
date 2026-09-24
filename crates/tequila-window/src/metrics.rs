@@ -16,6 +16,10 @@ pub const WS_DLGFRAME: u32 = 0x0040_0000;
 pub const WS_THICKFRAME: u32 = 0x0004_0000;
 pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 
+/// Class styles: repaint all of a window when its width / height changes.
+pub const CS_VREDRAW: u32 = 0x0001;
+pub const CS_HREDRAW: u32 = 0x0002;
+
 /// `CW_USEDEFAULT`, as the `int` `CreateWindowEx` receives.
 pub const CW_USEDEFAULT: i32 = i32::MIN;
 
