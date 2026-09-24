@@ -849,3 +849,25 @@ fn a_bad_display_option_is_a_usage_error() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Timers (TQ23)
+// ---------------------------------------------------------------------
+
+/// A thread timer's TIMERPROC is called back from DispatchMessage; the
+/// trace shows it as a TIMER.SET and the calls the callback led to.
+#[test]
+fn a_guest_using_timers_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_timers.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    for behavior in ["TIMER.SET", "TIMER.KILL", "MESSAGE.DISPATCH"] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior} in the trace"
+        );
+    }
+}

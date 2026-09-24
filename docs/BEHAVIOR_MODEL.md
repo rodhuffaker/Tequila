@@ -456,3 +456,21 @@ input on the headless display. The exhibit, `entry_gui_hello`, shows typed
 text and click marks, and was checked on a real X11 desktop with real
 (XTEST) keystrokes and clicks.
 
+## Timers and the window tree (implemented, TQ23)
+
+`WM_TIMER`, like `WM_PAINT`, is never queued. `tequila-window` keeps each
+timer's owner, window, id, interval, `TIMERPROC` and next due time, in
+milliseconds the caller supplies, so the model never reads a clock. It
+produces `WM_TIMER` last, after posted messages, quit, input and paint,
+for a timer that has fallen due. Queue waits (`GetMessage`, `WaitMessage`,
+`MsgWaitForMultipleObjects`) go through `wait_with_timers`, which sleeps
+on the dispatcher only until the thread's next timer is due and re-reads
+the deadline when timers change. Guest callbacks of every kind (window
+procedures, `TIMERPROC`s, `EnumWindows` callbacks) now share one
+`call_guest`, with the same nesting, exit propagation and trace parenting.
+
+Z-order follows Windows' creation rules: a new child goes to the bottom of
+its siblings, so children are in creation order, first on top. The same
+order drives hit-testing, `GetWindow`, `EnumChildWindows` and, later, a
+dialog's tab order. A new top-level window goes on top.
+

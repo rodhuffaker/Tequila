@@ -61,6 +61,8 @@ pub const MESSAGE_PEEK: &str = "MESSAGE.PEEK";
 pub const MESSAGE_TRANSLATE: &str = "MESSAGE.TRANSLATE";
 pub const MESSAGE_DISPATCH: &str = "MESSAGE.DISPATCH";
 pub const MESSAGE_REPLY: &str = "MESSAGE.REPLY";
+pub const TIMER_SET: &str = "TIMER.SET";
+pub const TIMER_KILL: &str = "TIMER.KILL";
 pub const MESSAGE_WAIT: &str = "MESSAGE.WAIT";
 
 const DLLS: &[&str] = &["user32.dll"];
@@ -141,12 +143,12 @@ impl From<GuestExit> for SendError {
 
 type State<'h, H> = ProcessState<'h, H>;
 
-fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, result: u64, code: u32) {
+pub(super) fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, result: u64, code: u32) {
     state.set_last_error(code);
     call.set_return_u64(result);
 }
 
-fn error_code(e: WindowError) -> u32 {
+pub(super) fn error_code(e: WindowError) -> u32 {
     match e {
         WindowError::ClassExists => ERROR_CLASS_ALREADY_EXISTS,
         WindowError::ClassNotFound => ERROR_CLASS_DOES_NOT_EXIST,
@@ -158,20 +160,20 @@ fn error_code(e: WindowError) -> u32 {
 
 // ---- guest memory -------------------------------------------------------------
 
-fn read_bytes<H: Host>(state: &State<'_, H>, ptr: u64, len: usize) -> Option<Vec<u8>> {
+pub(super) fn read_bytes<H: Host>(state: &State<'_, H>, ptr: u64, len: usize) -> Option<Vec<u8>> {
     let mut bytes = vec![0u8; len];
     (ptr != 0 && state.host.read(ptr as usize, &mut bytes).is_ok()).then_some(bytes)
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
+pub(super) fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub(super) fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
-fn read_text<H: Host>(state: &State<'_, H>, wide: bool, ptr: u64) -> Option<String> {
+pub(super) fn read_text<H: Host>(state: &State<'_, H>, wide: bool, ptr: u64) -> Option<String> {
     let read = if wide {
         read_wide(state.host, ptr as usize, MAX_CHARS)
     } else {
@@ -182,7 +184,7 @@ fn read_text<H: Host>(state: &State<'_, H>, wide: bool, ptr: u64) -> Option<Stri
 
 /// A class named by a string or an atom (`MAKEINTATOM`), as `lpClassName`
 /// arguments are.
-fn class_name<H: Host>(state: &State<'_, H>, wide: bool, ptr: u64) -> Option<ClassName> {
+pub(super) fn class_name<H: Host>(state: &State<'_, H>, wide: bool, ptr: u64) -> Option<ClassName> {
     if ptr == 0 {
         None
     } else if ptr < ATOM_LIMIT {
@@ -192,13 +194,13 @@ fn class_name<H: Host>(state: &State<'_, H>, wide: bool, ptr: u64) -> Option<Cla
     }
 }
 
-enum ClassName {
+pub(super) enum ClassName {
     Name(String),
     Atom(u16),
 }
 
 impl ClassName {
-    fn key(&self) -> ClassKey<'_> {
+    pub(super) fn key(&self) -> ClassKey<'_> {
         match self {
             ClassName::Name(n) => ClassKey::Name(n),
             ClassName::Atom(a) => ClassKey::Atom(*a),
@@ -208,7 +210,7 @@ impl ClassName {
 
 /// `text` in the guest's encoding, without a terminator: Latin-1 bytes
 /// (anything past U+00FF becomes `?`) or UTF-16LE units.
-fn encode(text: &str, wide: bool) -> Vec<u8> {
+pub(super) fn encode(text: &str, wide: bool) -> Vec<u8> {
     if wide {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     } else {
@@ -220,7 +222,7 @@ fn encode(text: &str, wide: bool) -> Vec<u8> {
 
 /// How many characters (`char`s or `WCHAR`s) `text` is in that encoding:
 /// what `WM_GETTEXTLENGTH` answers.
-fn text_units(text: &str, wide: bool) -> u64 {
+pub(super) fn text_units(text: &str, wide: bool) -> u64 {
     if wide {
         text.encode_utf16().count() as u64
     } else {
@@ -232,7 +234,7 @@ fn text_units(text: &str, wide: bool) -> u64 {
 /// `buffer`, always terminated; returns the characters copied, not counting
 /// the terminator (`WM_GETTEXT`'s and `GetWindowText`'s documented result).
 /// `None` if the buffer is not writable.
-fn write_truncated<H: Host>(
+pub(super) fn write_truncated<H: Host>(
     state: &State<'_, H>,
     wide: bool,
     text: &str,
@@ -303,25 +305,30 @@ fn call_proc(
     wparam: u64,
     lparam: u64,
 ) -> Result<u64, GuestExit> {
+    call_guest(proc, &[hwnd, u64::from(message), wparam, lparam]).map_err(GuestExit)
+}
+
+/// Calls a guest callback (a window procedure, `TIMERPROC`, `WNDENUMPROC`,
+/// …) with integer arguments, from inside an import handler on this guest
+/// thread's own stack. Import calls the guest makes from inside it are
+/// recorded as children of the call that is calling it. `Err` is a guest
+/// exit's code.
+pub(super) fn call_guest(proc: u64, args: &[u64]) -> Result<u64, u64> {
     if proc == 0 {
         return Ok(0);
     }
     let outer = guest_thread::parent();
     guest_thread::set_parent(guest_thread::call_event().or(outer));
-    let args = [
-        Arg::Int(hwnd),
-        Arg::Int(u64::from(message)),
-        Arg::Int(wparam),
-        Arg::Int(lparam),
-    ];
-    // Safety: `proc` is a window procedure the guest registered (or passed
-    // to `CallWindowProc`); Win64 `LRESULT CALLBACK (HWND, UINT, WPARAM,
-    // LPARAM)`, called on this guest thread's own stack from inside an
-    // import handler, the nesting `tequila_abi::call` documents.
+    let args: Vec<Arg> = args.iter().map(|&a| Arg::Int(a)).collect();
+    // Safety: `proc` is a callback the guest handed Tequila for exactly
+    // this (a window procedure it registered, a TIMERPROC, an enumeration
+    // callback), a Win64 function taking these integer arguments, called
+    // on this guest thread's own stack from inside an import handler, the
+    // nesting `tequila_abi::call` documents.
     let returned = unsafe { tequila_abi::call(proc as usize, &args) };
     guest_thread::set_parent(outer);
     match returned {
-        Ok(r) if r.exited() => Err(GuestExit(r.as_u64())),
+        Ok(r) if r.exited() => Err(r.as_u64()),
         Ok(r) => Ok(r.as_u64()),
         Err(_) => Ok(0),
     }
@@ -970,7 +977,7 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         let incoming = RefCell::new(None);
         place::pump_host_events(state);
         let host = RefCell::new(false);
-        let arrived = state.dispatcher.wait_for(|| {
+        let arrived = wait_with_timers(state, thread, || {
             if place::host_events_pending(state) {
                 *host.borrow_mut() = true;
                 return true;
@@ -980,7 +987,7 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
                 *incoming.borrow_mut() = Some(s);
                 return true;
             }
-            let next = ws.next(thread, &filter, true);
+            let next = ws.next(thread, &filter, true, state.tick_count());
             let got = next.is_some();
             *found.borrow_mut() = next;
             got
@@ -1031,12 +1038,12 @@ fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     if let Err(GuestExit(code)) = run_all_sent(state) {
         return call.request_exit(code);
     }
-    let next =
-        state
-            .windows
-            .lock()
-            .expect("windows mutex")
-            .next(thread, &filter, flags & PM_REMOVE != 0);
+    let next = state.windows.lock().expect("windows mutex").next(
+        thread,
+        &filter,
+        flags & PM_REMOVE != 0,
+        state.tick_count(),
+    );
     let message = match next {
         None => return call.set_return_u64(0),
         Some(Next::Message(m)) => m,
@@ -1047,6 +1054,49 @@ fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         return fail(state, call, 0, ERROR_NOACCESS);
     }
     call.set_return_u64(1);
+}
+
+/// Waits (through the dispatcher) until `condition` holds, waking in time
+/// for `thread`'s next timer to fall due, and whenever its timers change,
+/// so `condition` sees it. `false` if the process is ending.
+fn wait_with_timers<H: Host>(
+    state: &State<'_, H>,
+    thread: u32,
+    condition: impl Fn() -> bool,
+) -> bool {
+    loop {
+        let due = state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .next_timer_due(thread);
+        let deadline = due.map(|due| {
+            Instant::now() + Duration::from_millis(due.saturating_sub(state.tick_count()))
+        });
+        // `condition` may take what it finds (GetMessage's does), so it is
+        // asked once per wake-up and its answer remembered, never asked
+        // again to find out why the wait ended.
+        let held = std::cell::Cell::new(false);
+        let outcome = state.dispatcher.wait_for_until(
+            || {
+                held.set(condition());
+                held.get()
+                    || state
+                        .windows
+                        .lock()
+                        .expect("windows mutex")
+                        .next_timer_due(thread)
+                        != due
+            },
+            deadline,
+        );
+        match outcome {
+            WaitOutcome::Shutdown => return false,
+            _ if held.get() => return true,
+            // A timer fell due, or the timers changed: look again.
+            _ => continue,
+        }
+    }
 }
 
 /// `WaitMessage`: waits until something new arrives in this thread's queue
@@ -1060,7 +1110,7 @@ fn wait_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         .ensure_queue(thread);
     let incoming = RefCell::new(None);
     place::pump_host_events(state);
-    let arrived = state.dispatcher.wait_for(|| {
+    let arrived = wait_with_timers(state, thread, || {
         if place::host_events_pending(state) {
             return true; // the caller's next look at its queue acts on it
         }
@@ -1069,7 +1119,7 @@ fn wait_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
             *incoming.borrow_mut() = Some(s);
             return true;
         }
-        let fresh = ws.has_input(thread, true);
+        let fresh = ws.has_input(thread, true, state.tick_count());
         if fresh {
             ws.mark_seen(thread);
         }
@@ -1098,6 +1148,8 @@ struct QueueInput<'a> {
     host_events: &'a place::HostEvents,
     thread: u32,
     only_new: bool,
+    /// The tick count the wait started at: a timer due by then counts.
+    now: u64,
 }
 
 impl Waitable for QueueInput<'_> {
@@ -1111,7 +1163,7 @@ impl Waitable for QueueInput<'_> {
             return Poll::Signaled;
         }
         let ws = self.windows.lock().expect("windows mutex");
-        if ws.has_input(self.thread, self.only_new) {
+        if ws.has_input(self.thread, self.only_new, self.now) {
             Poll::Signaled
         } else {
             Poll::NotSignaled
@@ -1141,26 +1193,51 @@ fn msg_wait<H: Host>(
         .lock()
         .expect("windows mutex")
         .ensure_queue(thread);
-    let queue = QueueInput {
-        windows: &state.windows,
-        host_events: &state.host_events,
-        thread,
-        only_new: flags & MWMO_INPUTAVAILABLE == 0,
+    // Waited for in slices that end when the thread's next timer falls due,
+    // so a due timer counts as input like anything else.
+    let deadline = (milliseconds != INFINITE)
+        .then(|| Instant::now() + Duration::from_millis(u64::from(milliseconds)));
+    let outcome = loop {
+        let now = state.tick_count();
+        let queue = QueueInput {
+            windows: &state.windows,
+            host_events: &state.host_events,
+            thread,
+            only_new: flags & MWMO_INPUTAVAILABLE == 0,
+            now,
+        };
+        let mut objects: Vec<&dyn Waitable> = resolved
+            .iter()
+            .map(|r| r.object.object().as_waitable().expect("checked"))
+            .collect();
+        // A wake mask of 0 asks for no kind of input, so the queue never
+        // satisfies the wait (INFERRED).
+        if wake_mask != 0 {
+            objects.push(&queue);
+        }
+        let timer = (wake_mask != 0)
+            .then(|| {
+                state
+                    .windows
+                    .lock()
+                    .expect("windows mutex")
+                    .next_timer_due(thread)
+            })
+            .flatten()
+            .map(|due| Instant::now() + Duration::from_millis(due.saturating_sub(now).max(1)));
+        let until = match (deadline, timer) {
+            (Some(d), Some(t)) => Some(d.min(t)),
+            (d, t) => d.or(t),
+        };
+        let slice = until.map(|u| u.saturating_duration_since(Instant::now()));
+        match state
+            .dispatcher
+            .wait(&objects, flags & MWMO_WAITALL != 0, slice, thread)
+        {
+            WaitOutcome::Timeout if deadline.is_none_or(|d| Instant::now() < d) => continue,
+            outcome => break outcome,
+        }
     };
-    let mut objects: Vec<&dyn Waitable> = resolved
-        .iter()
-        .map(|r| r.object.object().as_waitable().expect("checked"))
-        .collect();
-    // A wake mask of 0 asks for no kind of input, so the queue never
-    // satisfies the wait (INFERRED).
-    if wake_mask != 0 {
-        objects.push(&queue);
-    }
-    let timeout =
-        (milliseconds != INFINITE).then(|| Duration::from_millis(u64::from(milliseconds)));
-    let outcome = state
-        .dispatcher
-        .wait(&objects, flags & MWMO_WAITALL != 0, timeout, thread);
     match outcome {
         WaitOutcome::Signaled(i) => call.set_return_u64(i as u64),
         WaitOutcome::Abandoned(i) => call.set_return_u64(WAIT_ABANDONED_0 + i as u64),
@@ -1277,6 +1354,7 @@ fn read_class<H: Host>(state: &State<'_, H>, ptr: u64, ex: bool, wide: bool) -> 
         background: u64_at(&b, 48),
         menu_name: u64_at(&b, 56),
         small_icon: if ex { u64_at(&b, 72) } else { 0 },
+        extra_bytes: Vec::new(), // zeroed by register_class
         unicode: wide,
     })
 }
@@ -1929,6 +2007,25 @@ pub(super) fn register<'h, H: Host + Sync>(
                     u64_at(&msg, 16),
                     u64_at(&msg, 24),
                 );
+                // WM_TIMER with a TIMERPROC: the procedure is called instead
+                // of the window's, window or not, as long as it really is
+                // that timer's (Windows checks, so a forged WM_TIMER cannot
+                // call arbitrary code).
+                if message == tequila_window::TIMER_MESSAGE && lparam != 0 {
+                    let known = s
+                        .windows
+                        .lock()
+                        .expect("windows mutex")
+                        .has_timer_proc(hwnd, wparam, lparam);
+                    if !known {
+                        return call.set_return_u64(0);
+                    }
+                    let now = s.tick_count() & 0xFFFF_FFFF;
+                    return match call_guest(lparam, &[hwnd, u64::from(message), wparam, now]) {
+                        Ok(_) => call.set_return_u64(0),
+                        Err(code) => call.request_exit(code),
+                    };
+                }
                 if hwnd == 0 {
                     return call.set_return_u64(0); // a thread message: no window to go to
                 }
@@ -1942,4 +2039,63 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+
+    // UINT_PTR SetTimer(HWND, UINT_PTR nIDEvent, UINT uElapse, TIMERPROC):
+    // a window timer returns its id (1 if that is 0), a thread timer
+    // (HWND NULL) a new id of its own; 0 on failure. Under the dispatcher
+    // lock, so a thread waiting for messages wakes to wait the new
+    // interval.
+    let s = state.clone();
+    registry.register(
+        TIMER_SET,
+        Evidence::Documented,
+        DLLS,
+        "SetTimer",
+        4,
+        move |call| {
+            let (hwnd, id, elapse, proc) =
+                (call.u64(0), call.u64(1), call.u64(2) as u32, call.u64(3));
+            let thread = guest_thread::current_id();
+            let now = s.tick_count();
+            let set = s.dispatcher.locked(|| {
+                s.windows.lock().expect("windows mutex").set_timer(
+                    thread,
+                    hwnd,
+                    id,
+                    u64::from(elapse),
+                    proc,
+                    now,
+                )
+            });
+            match set {
+                Ok(id) => call.set_return_u64(if hwnd != 0 && id == 0 { 1 } else { id }),
+                Err(e) => fail(&s, call, 0, error_code(e)),
+            }
+        },
+    );
+
+    // BOOL KillTimer(HWND, UINT_PTR uIDEvent)
+    let s = state.clone();
+    registry.register(
+        TIMER_KILL,
+        Evidence::Documented,
+        DLLS,
+        "KillTimer",
+        2,
+        move |call| {
+            let (hwnd, id) = (call.u64(0), call.u64(1));
+            let thread = guest_thread::current_id();
+            let killed = s.dispatcher.locked(|| {
+                s.windows
+                    .lock()
+                    .expect("windows mutex")
+                    .kill_timer(thread, hwnd, id)
+            });
+            if killed {
+                call.set_return_u64(1);
+            } else {
+                fail(&s, call, 0, ERROR_INVALID_PARAMETER); // INFERRED
+            }
+        },
+    );
 }

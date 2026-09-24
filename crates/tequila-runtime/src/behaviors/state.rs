@@ -123,6 +123,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// What the display host has reported and no guest thread has acted on
     /// yet (see behaviors/place.rs).
     pub(crate) host_events: HostEvents,
+    /// `SetCursor`'s cursor: the arrow to begin with.
+    pub(crate) cursor: Mutex<u64>,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
@@ -211,6 +213,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
                 ws
             }),
             host_events,
+            cursor: Mutex::new(super::query::FIRST_CURSOR),
             display,
             surfaces: Mutex::new(HashMap::new()),
             gdi: Mutex::new(GdiObjects::default()),

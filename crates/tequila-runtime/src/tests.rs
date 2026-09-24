@@ -39,6 +39,8 @@ const ENTRY_DRAW: &[u8] = include_bytes!("../../../tests/pe/entry_draw.exe");
 const ENTRY_WINDOW_PLACE: &[u8] = include_bytes!("../../../tests/pe/entry_window_place.exe");
 const ENTRY_GUI_HELLO: &[u8] = include_bytes!("../../../tests/pe/entry_gui_hello.exe");
 const ENTRY_INPUT: &[u8] = include_bytes!("../../../tests/pe/entry_input.exe");
+const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe");
+const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1677,4 +1679,36 @@ fn typing_clicking_dragging_and_alt_f4_reach_the_program() {
         outcome.exit_code.wrapping_sub(1)
     );
     assert!(display.surfaces().is_empty(), "Alt+F4 destroyed the window");
+}
+
+// ---------------------------------------------------------------------
+// Timers and the small USER gaps (TQ23)
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_guest_using_timers_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_TIMERS, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+#[test]
+fn a_guest_asking_about_windows_and_classes_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_WINDOW_QUERY, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
 }

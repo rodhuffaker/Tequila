@@ -53,7 +53,7 @@ impl Filter {
         })
     }
 
-    fn accepts(&self, m: &Message) -> bool {
+    pub(crate) fn accepts(&self, m: &Message) -> bool {
         let window = match self.window {
             WindowFilter::Any => true,
             WindowFilter::ThreadOnly => m.hwnd == 0,

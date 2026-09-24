@@ -25,12 +25,14 @@ mod class;
 mod input;
 pub mod metrics;
 mod queue;
+mod timer;
 mod window;
 
 pub use class::{Class, ClassKey};
 pub use input::InputState;
 pub use metrics::CW_USEDEFAULT;
 pub use queue::{Filter, Message, Next, Sent, WindowFilter, PAINT_MESSAGE};
+pub use timer::{Timer, MAX_INTERVAL, MIN_INTERVAL, TIMER_MESSAGE};
 pub use window::{Placement, Window, WindowSpec};
 
 use std::collections::HashMap;
@@ -97,6 +99,9 @@ pub struct WindowSystem {
     /// cascade.
     cascade: u32,
     next_sent: u64,
+    /// Every timer, in the order set.
+    timers: Vec<Timer>,
+    next_thread_timer: u64,
     /// Focus, activation, capture, the cursor and the keyboard.
     pub input: InputState,
     /// What each keyboard message types, for `TranslateMessage` to find:
@@ -142,6 +147,7 @@ impl WindowSystem {
         }
         self.next_atom = atom.checked_add(1).unwrap_or(0);
         class.atom = atom;
+        class.extra_bytes = vec![0; class.class_extra as usize];
         self.classes.push(class);
         Ok(atom)
     }
@@ -159,6 +165,10 @@ impl WindowSystem {
 
     pub fn class(&self, key: &ClassKey<'_>) -> Option<&Class> {
         self.find_class(key).map(|i| &self.classes[i])
+    }
+
+    pub fn class_mut(&mut self, key: &ClassKey<'_>) -> Option<&mut Class> {
+        self.find_class(key).map(|i| &mut self.classes[i])
     }
 
     fn find_class(&self, key: &ClassKey<'_>) -> Option<usize> {
@@ -262,6 +272,7 @@ impl WindowSystem {
     pub fn remove_window(&mut self, hwnd: u64) -> Option<Window> {
         let window = self.windows.remove(&hwnd)?;
         self.input.forget(hwnd);
+        self.timers.retain(|t| t.hwnd != hwnd);
         self.order.retain(|&h| h != hwnd);
         for queue in self.queues.values_mut() {
             queue.discard_window(hwnd);
@@ -319,22 +330,16 @@ impl WindowSystem {
     }
 
     /// The window the mouse is over at screen point (`x`, `y`) inside
-    /// top-level window `top`: the deepest visible window there, the most
-    /// recently created of overlapping siblings, since it is drawn last.
-    /// `top` itself if no child is there.
+    /// top-level window `top`: the deepest visible window there, the
+    /// topmost in Z-order of overlapping siblings. `top` itself if no child
+    /// is there.
     pub fn window_at(&self, top: u64, x: i32, y: i32) -> u64 {
+        let point = Rect::new(x, y, x + 1, y + 1);
         let mut here = top;
         'down: loop {
-            for &child in self.order.iter().rev() {
-                let Some(w) = self.windows.get(&child) else {
-                    continue;
-                };
-                if w.parent != here || !self.is_visible(child) {
-                    continue;
-                }
-                if self
-                    .window_rect(child)
-                    .is_some_and(|r| r.contains(&Rect::new(x, y, x + 1, y + 1)))
+            for child in self.children(here) {
+                if self.is_visible(child)
+                    && self.window_rect(child).is_some_and(|r| r.contains(&point))
                 {
                     here = child;
                     continue 'down;
@@ -342,6 +347,36 @@ impl WindowSystem {
             }
             return here;
         }
+    }
+
+    /// `hwnd`'s children in Z-order, topmost first. Windows puts a new child
+    /// at the bottom of its siblings (which is why a dialog's tab order is
+    /// the order its controls were made in), so this is creation order.
+    pub fn children(&self, hwnd: u64) -> Vec<u64> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|h| self.windows.get(h).is_some_and(|w| w.parent == hwnd))
+            .collect()
+    }
+
+    /// Every top-level window in Z-order, topmost first. A new top-level
+    /// window goes on top, so this is newest first (activation does not
+    /// reorder them yet; see docs/BEHAVIOR_LEDGER.md).
+    pub fn top_levels_z(&self) -> Vec<u64> {
+        let mut tops = self.top_levels();
+        tops.reverse();
+        tops
+    }
+
+    /// Every window under `hwnd`, depth first: each child, then the windows
+    /// under it (`EnumChildWindows`' order).
+    pub fn descendants(&self, hwnd: u64) -> Vec<u64> {
+        let mut out = self.subtree(hwnd);
+        if !out.is_empty() {
+            out.remove(0);
+        }
+        out
     }
 
     /// Asks `thread` to quit with `code` once its queue has nothing else
@@ -357,9 +392,130 @@ impl WindowSystem {
     /// a window that needs painting. `WM_PAINT` is never queued: it is
     /// made up whenever a window's update region is not empty, and stops
     /// once the window is validated (by `BeginPaint`, typically).
-    pub fn next(&mut self, thread: u32, filter: &Filter, remove: bool) -> Option<Next> {
+    ///
+    /// Last of all comes `WM_TIMER`, for a timer of the thread that is due
+    /// at `now`; taking it (`remove`) makes the timer due again one interval
+    /// from `now`, so a timer that fell behind produces one message, not a
+    /// backlog (documented).
+    pub fn next(&mut self, thread: u32, filter: &Filter, remove: bool, now: u64) -> Option<Next> {
         let queued = self.queues.get_mut(&thread)?.next(filter, remove);
-        queued.or_else(|| self.needs_paint(thread, filter).map(Next::Paint))
+        queued
+            .or_else(|| self.needs_paint(thread, filter).map(Next::Paint))
+            .or_else(|| self.due_timer(thread, filter, remove, now))
+    }
+
+    // ---- timers ----------------------------------------------------------------------
+
+    /// `SetTimer`: a timer for `hwnd` (0: for the thread itself) that is due
+    /// every `interval` ms from `now`. Setting a timer that exists (the same
+    /// window and id, or the same thread timer) restarts it. Returns the
+    /// timer's id: `id` for a window timer, a new one for a new thread
+    /// timer.
+    pub fn set_timer(
+        &mut self,
+        thread: u32,
+        hwnd: u64,
+        id: u64,
+        interval: u64,
+        proc: u64,
+        now: u64,
+    ) -> Result<u64, WindowError> {
+        if hwnd != 0 && !self.is_window(hwnd) {
+            return Err(WindowError::InvalidWindow);
+        }
+        let interval = interval.clamp(MIN_INTERVAL, MAX_INTERVAL);
+        let existing = self
+            .timers
+            .iter()
+            .position(|t| t.hwnd == hwnd && t.id == id && (hwnd != 0 || t.thread == thread));
+        let id = match (existing, hwnd) {
+            (Some(_), _) | (None, 1..) => id,
+            (None, 0) => {
+                self.queues.entry(thread).or_default();
+                self.next_thread_timer += 1;
+                timer::FIRST_THREAD_TIMER + self.next_thread_timer
+            }
+        };
+        let owner = if hwnd == 0 {
+            thread
+        } else {
+            self.windows[&hwnd].thread
+        };
+        let t = Timer {
+            thread: owner,
+            hwnd,
+            id,
+            interval,
+            proc,
+            due: now + interval,
+        };
+        match existing {
+            Some(i) => self.timers[i] = t,
+            None => self.timers.push(t),
+        }
+        Ok(id)
+    }
+
+    /// `KillTimer`: whether there was such a timer. Its `WM_TIMER`s stop,
+    /// including one that was due but not yet taken.
+    pub fn kill_timer(&mut self, thread: u32, hwnd: u64, id: u64) -> bool {
+        let before = self.timers.len();
+        self.timers
+            .retain(|t| !(t.hwnd == hwnd && t.id == id && (hwnd != 0 || t.thread == thread)));
+        self.timers.len() != before
+    }
+
+    /// Whether a timer for `hwnd` with this id has `proc` as its
+    /// `TIMERPROC`: what `DispatchMessage` checks before calling one.
+    pub fn has_timer_proc(&self, hwnd: u64, id: u64, proc: u64) -> bool {
+        self.timers
+            .iter()
+            .any(|t| t.hwnd == hwnd && t.id == id && t.proc == proc)
+    }
+
+    /// When `thread`'s next timer is due, if it has any: how long a thread
+    /// waiting for a message may sleep.
+    pub fn next_timer_due(&self, thread: u32) -> Option<u64> {
+        self.timers
+            .iter()
+            .filter(|t| t.thread == thread)
+            .map(|t| t.due)
+            .min()
+    }
+
+    /// The earliest of `thread`'s timers that is due at `now` and that
+    /// `filter` accepts, as `WM_TIMER`: `wParam` its id, `lParam` its
+    /// `TIMERPROC`.
+    fn due_timer(&mut self, thread: u32, filter: &Filter, remove: bool, now: u64) -> Option<Next> {
+        let i = self
+            .timers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.thread == thread && t.due <= now)
+            .filter(|(_, t)| {
+                filter.accepts(&Message {
+                    hwnd: t.hwnd,
+                    message: TIMER_MESSAGE,
+                    wparam: 0,
+                    lparam: 0,
+                    time: 0,
+                    pt: (0, 0),
+                })
+            })
+            .min_by_key(|(_, t)| t.due)
+            .map(|(i, _)| i)?;
+        let t = self.timers[i];
+        if remove {
+            self.timers[i].due = now + t.interval;
+        }
+        Some(Next::Message(Message {
+            hwnd: t.hwnd,
+            message: TIMER_MESSAGE,
+            wparam: t.id,
+            lparam: t.proc,
+            time: now as u32,
+            pt: self.input.cursor,
+        }))
     }
 
     // ---- geometry ------------------------------------------------------------------
@@ -645,11 +801,15 @@ impl WindowSystem {
 
     /// Whether `thread` has anything in its queue, or (`only_new`) whether
     /// anything has arrived since it last looked.
-    pub fn has_input(&self, thread: u32, only_new: bool) -> bool {
+    ///
+    /// A timer due at `now` counts as input, like a window that needs
+    /// painting.
+    pub fn has_input(&self, thread: u32, only_new: bool, now: u64) -> bool {
         self.queues
             .get(&thread)
             .is_some_and(|q| q.has_input(only_new))
             || self.needs_paint(thread, &Filter::ALL).is_some()
+            || self.next_timer_due(thread).is_some_and(|due| due <= now)
     }
 
     /// `thread` has looked at its queue: nothing in it is new any more.
@@ -666,6 +826,7 @@ impl WindowSystem {
     /// thread that is gone, so nothing is sent to them. Returns the
     /// destroyed windows.
     pub fn thread_exited(&mut self, thread: u32) -> Vec<u64> {
+        self.timers.retain(|t| t.thread != thread);
         if let Some(queue) = self.queues.remove(&thread) {
             for id in queue.unanswered() {
                 self.answer(id, 0);

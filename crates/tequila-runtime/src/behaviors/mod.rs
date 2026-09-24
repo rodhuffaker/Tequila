@@ -22,6 +22,7 @@ mod memory;
 mod paint;
 mod place;
 mod process;
+mod query;
 mod registry;
 mod state;
 mod sync;
@@ -64,6 +65,10 @@ pub use paint::{
 };
 pub use place::WINDOW_PLACE;
 pub use process::{ExitCode, COMMAND_LINE_GET, PROCESS_EXIT};
+pub use query::{
+    CURSOR_SET, RESOURCE_SYSTEM_LOAD, SOUND_BEEP, WINDOW_CLASS_GET, WINDOW_CLASS_SET,
+    WINDOW_CONTROL, WINDOW_ENUM, WINDOW_FIND, WINDOW_TREE,
+};
 pub use registry::{
     REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
@@ -78,9 +83,10 @@ pub use thread::{
 };
 pub use window::{
     MESSAGE_DISPATCH, MESSAGE_GET, MESSAGE_PEEK, MESSAGE_POST, MESSAGE_QUIT, MESSAGE_REPLY,
-    MESSAGE_SEND, MESSAGE_TRANSLATE, MESSAGE_WAIT, WINDOW_CLASS_REGISTER, WINDOW_CLASS_UNREGISTER,
-    WINDOW_CREATE, WINDOW_DESTROY, WINDOW_LONG_GET, WINDOW_LONG_SET, WINDOW_PROC_CALL,
-    WINDOW_PROC_DEFAULT, WINDOW_QUERY, WINDOW_SHOW, WINDOW_TEXT_GET, WINDOW_TEXT_SET,
+    MESSAGE_SEND, MESSAGE_TRANSLATE, MESSAGE_WAIT, TIMER_KILL, TIMER_SET, WINDOW_CLASS_REGISTER,
+    WINDOW_CLASS_UNREGISTER, WINDOW_CREATE, WINDOW_DESTROY, WINDOW_LONG_GET, WINDOW_LONG_SET,
+    WINDOW_PROC_CALL, WINDOW_PROC_DEFAULT, WINDOW_QUERY, WINDOW_SHOW, WINDOW_TEXT_GET,
+    WINDOW_TEXT_SET,
 };
 
 /// A registry holding every behavior Tequila implements so far, over a
@@ -185,6 +191,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     paint::register(&mut registry, &state);
     place::register(&mut registry, &state);
     input::register(&mut registry, &state);
+    query::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

@@ -118,7 +118,7 @@ fn messages_come_out_in_order_through_the_filter_and_quit_comes_last() {
         ..Filter::ALL
     };
     assert_eq!(
-        ws.next(1, &only_20, true),
+        ws.next(1, &only_20, true, 0),
         Some(Next::Message(message(0x20, 0x401)))
     );
     let thread_only = Filter {
@@ -126,7 +126,7 @@ fn messages_come_out_in_order_through_the_filter_and_quit_comes_last() {
         ..Filter::ALL
     };
     assert_eq!(
-        ws.next(1, &thread_only, false),
+        ws.next(1, &thread_only, false, 0),
         Some(Next::Message(message(0, 0x402))),
         "not removed"
     );
@@ -136,17 +136,17 @@ fn messages_come_out_in_order_through_the_filter_and_quit_comes_last() {
         ..Filter::ALL
     };
     assert_eq!(
-        ws.next(1, &range, true),
+        ws.next(1, &range, true, 0),
         Some(Next::Message(message(0, 0x402)))
     );
     // Quit ignores the filter, but only once nothing it accepts is left.
-    assert_eq!(ws.next(1, &only_20, true), Some(Next::Quit(5)));
+    assert_eq!(ws.next(1, &only_20, true, 0), Some(Next::Quit(5)));
     assert_eq!(
-        ws.next(1, &Filter::ALL, true),
+        ws.next(1, &Filter::ALL, true, 0),
         Some(Next::Message(message(0x10, 0x400)))
     );
-    assert_eq!(ws.next(1, &Filter::ALL, true), None);
-    assert_eq!(ws.next(2, &Filter::ALL, true), None, "no queue at all");
+    assert_eq!(ws.next(1, &Filter::ALL, true, 0), None);
+    assert_eq!(ws.next(2, &Filter::ALL, true, 0), None, "no queue at all");
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn a_removed_windows_posted_messages_are_discarded() {
     ws.post(1, message(0, 0x401));
     ws.remove_window(hwnd);
     assert_eq!(
-        ws.next(1, &Filter::ALL, true),
+        ws.next(1, &Filter::ALL, true, 0),
         Some(Next::Message(message(0, 0x401)))
     );
     assert!(!ws.is_window(hwnd));
@@ -251,15 +251,15 @@ fn a_threads_end_answers_its_senders_and_destroys_its_windows() {
 fn input_is_new_until_the_thread_looks() {
     let mut ws = WindowSystem::new();
     ws.ensure_queue(1);
-    assert!(!ws.has_input(1, false) && !ws.has_input(1, true));
+    assert!(!ws.has_input(1, false, 0) && !ws.has_input(1, true, 0));
     ws.post(1, message(0, 0x400));
-    assert!(ws.has_input(1, true));
-    ws.next(1, &Filter::ALL, false); // looked, but left it there
-    assert!(ws.has_input(1, false) && !ws.has_input(1, true));
+    assert!(ws.has_input(1, true, 0));
+    ws.next(1, &Filter::ALL, false, 0); // looked, but left it there
+    assert!(ws.has_input(1, false, 0) && !ws.has_input(1, true, 0));
     ws.post_quit(1, 0);
-    assert!(ws.has_input(1, true));
+    assert!(ws.has_input(1, true, 0));
     ws.mark_seen(1);
-    assert!(!ws.has_input(1, true));
+    assert!(!ws.has_input(1, true, 0));
 }
 
 #[test]
@@ -267,12 +267,12 @@ fn a_waiting_sent_message_is_new_input_until_it_runs() {
     let mut ws = WindowSystem::new();
     ws.ensure_queue(2);
     ws.send_to(2, sent(0x10, 1, true)).unwrap();
-    assert!(ws.has_input(2, true));
+    assert!(ws.has_input(2, true, 0));
     ws.mark_seen(2);
-    assert!(ws.has_input(2, true), "looking does not run it");
+    assert!(ws.has_input(2, true, 0), "looking does not run it");
     ws.take_sent(2).unwrap();
     ws.finish_sent(2, 0);
-    assert!(!ws.has_input(2, true));
+    assert!(!ws.has_input(2, true, 0));
 }
 
 fn placed(
@@ -387,16 +387,20 @@ fn only_visible_invalid_windows_get_wm_paint_and_only_after_posted_messages() {
         )
         .unwrap();
     ws.invalidate(h, None, true, true);
-    assert_eq!(ws.next(1, &Filter::ALL, true), None, "hidden: no WM_PAINT");
+    assert_eq!(
+        ws.next(1, &Filter::ALL, true, 0),
+        None,
+        "hidden: no WM_PAINT"
+    );
     ws.set_visible(h, true);
     ws.post(1, message(h, 0x400));
     assert_eq!(
-        ws.next(1, &Filter::ALL, true),
+        ws.next(1, &Filter::ALL, true, 0),
         Some(Next::Message(message(h, 0x400)))
     );
-    assert_eq!(ws.next(1, &Filter::ALL, true), Some(Next::Paint(h)));
+    assert_eq!(ws.next(1, &Filter::ALL, true, 0), Some(Next::Paint(h)));
     assert_eq!(
-        ws.next(1, &Filter::ALL, true),
+        ws.next(1, &Filter::ALL, true, 0),
         Some(Next::Paint(h)),
         "until validated"
     );
@@ -406,14 +410,14 @@ fn only_visible_invalid_windows_get_wm_paint_and_only_after_posted_messages() {
         ..Filter::ALL
     };
     assert_eq!(
-        ws.next(1, &above_paint, true),
+        ws.next(1, &above_paint, true, 0),
         None,
         "the range filter applies"
     );
     assert!(ws.window(h).unwrap().erase);
     ws.validate(h, None);
-    assert_eq!(ws.next(1, &Filter::ALL, true), None);
-    assert!(!ws.has_input(1, false));
+    assert_eq!(ws.next(1, &Filter::ALL, true, 0), None);
+    assert!(!ws.has_input(1, false, 0));
 }
 
 #[test]
@@ -472,7 +476,7 @@ fn showing_a_window_invalidates_it_and_its_visible_children() {
     assert_eq!(ws.window(top).unwrap().update, Rect::new(0, 0, 30, 30));
     assert_eq!(ws.window(kid).unwrap().update, Rect::new(0, 0, 5, 5));
     assert_eq!(
-        ws.next(1, &Filter::ALL, false),
+        ws.next(1, &Filter::ALL, false, 0),
         Some(Next::Paint(top)),
         "parents first"
     );
@@ -533,13 +537,13 @@ fn input_messages_come_after_posted_ones_and_the_quit() {
     ws.post(1, message(0x10, 0x400));
     assert!(ws.input_pending());
     assert_eq!(
-        ws.next(1, &Filter::ALL, true),
+        ws.next(1, &Filter::ALL, true, 0),
         Some(Next::Message(message(0x10, 0x400)))
     );
     ws.post_quit(1, 0);
-    assert_eq!(ws.next(1, &Filter::ALL, true), Some(Next::Quit(0)));
+    assert_eq!(ws.next(1, &Filter::ALL, true, 0), Some(Next::Quit(0)));
     assert_eq!(
-        ws.next(1, &Filter::ALL, true),
+        ws.next(1, &Filter::ALL, true, 0),
         Some(Next::Message(message(0x10, 0x100)))
     );
     assert!(!ws.input_pending());
@@ -582,9 +586,11 @@ fn hit_testing_finds_the_deepest_visible_topmost_window() {
     assert_eq!(ws.window_at(top, 115, 115), a);
     assert_eq!(
         ws.window_at(top, 145, 145),
-        b,
-        "b was created later: on top"
+        a,
+        "a was created first: on top"
     );
+    assert_eq!(ws.window_at(top, 175, 175), b);
+    assert_eq!(ws.children(top), vec![a, b, hidden]);
     assert_eq!(ws.window_at(top, 195, 105), top);
     assert_ne!(ws.window_at(top, 101, 101), hidden);
     ws.input.focus = a;
@@ -600,4 +606,83 @@ fn key_text_is_found_once_for_its_own_message() {
     assert_eq!(ws.take_key_text(&message(0x10, 0x101)), None);
     assert_eq!(ws.take_key_text(&m), Some('h'));
     assert_eq!(ws.take_key_text(&m), None);
+}
+
+#[test]
+fn a_timer_is_due_every_interval_and_comes_after_everything_else() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let h = ws.create_window(spec(ClassKey::Name("C"), 0), 1).unwrap();
+    assert_eq!(ws.set_timer(1, h, 7, 100, 0, 1000), Ok(7));
+    assert_eq!(ws.next(1, &Filter::ALL, true, 1099), None, "not due yet");
+    assert!(!ws.has_input(1, false, 1099));
+    assert!(ws.has_input(1, false, 1100));
+    ws.post(1, message(h, 0x400));
+    assert_eq!(
+        ws.next(1, &Filter::ALL, true, 1100),
+        Some(Next::Message(message(h, 0x400))),
+        "posted messages first"
+    );
+    let timer = |time: u32| {
+        Some(Next::Message(Message {
+            hwnd: h,
+            message: TIMER_MESSAGE,
+            wparam: 7,
+            lparam: 0,
+            time,
+            pt: (0, 0),
+        }))
+    };
+    // Late by three intervals: one WM_TIMER, and the next an interval later.
+    assert_eq!(ws.next(1, &Filter::ALL, true, 1350), timer(1350));
+    assert_eq!(ws.next(1, &Filter::ALL, true, 1449), None);
+    assert_eq!(ws.next_timer_due(1), Some(1450));
+    assert!(ws.kill_timer(1, h, 7));
+    assert!(!ws.kill_timer(1, h, 7));
+    assert_eq!(ws.next(1, &Filter::ALL, true, 5000), None);
+}
+
+#[test]
+fn thread_timers_get_their_own_ids_and_setting_again_restarts() {
+    let mut ws = WindowSystem::new();
+    ws.ensure_queue(1);
+    let a = ws.set_timer(1, 0, 0, 1, 0x1234, 0).unwrap();
+    let b = ws.set_timer(1, 0, 0, 50, 0, 0).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(
+        ws.next_timer_due(1),
+        Some(MIN_INTERVAL),
+        "clamped to the minimum"
+    );
+    assert_eq!(
+        ws.set_timer(1, 0, a, 500, 0x1234, 100),
+        Ok(a),
+        "restarted, same id"
+    );
+    assert_eq!(ws.next_timer_due(1), Some(50));
+    let only_thread = Filter {
+        window: WindowFilter::ThreadOnly,
+        ..Filter::ALL
+    };
+    let Some(Next::Message(m)) = ws.next(1, &only_thread, false, 700) else {
+        panic!("a thread timer");
+    };
+    assert_eq!((m.hwnd, m.wparam), (0, b), "the earliest due first");
+    assert_eq!(
+        ws.set_timer(1, 0x9999, 1, 10, 0, 0),
+        Err(WindowError::InvalidWindow)
+    );
+}
+
+#[test]
+fn timers_go_with_their_window_and_thread() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let h = ws.create_window(spec(ClassKey::Name("C"), 0), 1).unwrap();
+    ws.set_timer(1, h, 1, 10, 0, 0).unwrap();
+    ws.set_timer(2, 0, 0, 10, 0, 0).unwrap();
+    ws.remove_window(h);
+    assert_eq!(ws.next_timer_due(1), None);
+    ws.thread_exited(2);
+    assert_eq!(ws.next_timer_due(2), None);
 }

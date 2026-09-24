@@ -19,6 +19,8 @@ pub struct Class {
     pub background: u64,
     pub menu_name: u64,
     pub small_icon: u64,
+    /// `cbClsExtra` bytes, zeroed at registration.
+    pub extra_bytes: Vec<u8>,
     /// Registered through a wide (`W`) function: its windows' procedures
     /// expect UTF-16 text in messages, not ANSI.
     pub unicode: bool,
