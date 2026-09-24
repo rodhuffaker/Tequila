@@ -27,6 +27,9 @@ pub enum FaultKind {
     /// A misaligned or otherwise impossible access (`SIGBUS`).
     DataMisaligned = 11,
     SingleStep = 12,
+    /// The stack ran into its guard page. The frame is on the thread's
+    /// alternate stack, not the guest's.
+    StackOverflow = 13,
 }
 
 impl FaultKind {
@@ -35,7 +38,7 @@ impl FaultKind {
         [
             AccessViolation, IntegerDivideByZero, IntegerOverflow, FloatDivideByZero,
             FloatInvalidOperation, FloatOverflow, FloatUnderflow, FloatInexact,
-            IllegalInstruction, Breakpoint, DataMisaligned, SingleStep,
+            IllegalInstruction, Breakpoint, DataMisaligned, SingleStep, StackOverflow,
         ]
         .into_iter()
         .find(|k| *k as u32 == v)
@@ -78,8 +81,10 @@ pub trait HostFaults {
     /// Stops delivering faults.
     fn stop_delivering_faults(&self) {}
 
-    /// The calling thread is about to run guest code: give it whatever it
-    /// needs to be able to take a fault (an alternate stack, so a fault on
-    /// an overflowed stack can still be handled).
-    fn prepare_faulting_thread(&self) {}
+    /// The calling thread is about to run guest code on the stack that
+    /// reaches from `stack_limit` (its lowest usable address; a guard page
+    /// lies below) up to `stack_top`: give it whatever it needs to be able
+    /// to take a fault (an alternate stack, so a fault on an overflowed
+    /// stack can still be handled) and note where its stack ends.
+    fn prepare_faulting_thread(&self, _stack_limit: u64, _stack_top: u64) {}
 }

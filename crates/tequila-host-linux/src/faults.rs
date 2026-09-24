@@ -44,6 +44,8 @@ static INSTALL: Once = Once::new();
 static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 5] = [const { std::mem::MaybeUninit::zeroed() }; 5];
 
 thread_local! {
+    /// The lowest usable address of this thread's guest stack (0: unknown).
+    static STACK_LIMIT: Cell<u64> = const { Cell::new(0) };
     static ALT_STACK: Cell<*mut libc::c_void> = const { Cell::new(std::ptr::null_mut()) };
 }
 
@@ -145,24 +147,49 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut l
         let rip = gregs[libc::REG_RIP as usize] as u64;
         let entry = ENTRY.load(Ordering::Acquire);
         let fd = ZERO_FD.load(Ordering::Relaxed);
-        if entry == 0 || fd < 0 || !in_guest_code(rip) {
+        let rsp = gregs[libc::REG_RSP as usize] as u64;
+        // A fault in guest code, or the guest calling somewhere it cannot
+        // execute (the fault is at the target, so the return address is
+        // what is in guest code).
+        let guest = in_guest_code(rip)
+            || (sig == libc::SIGSEGV
+                && (*info).si_addr() as u64 == rip
+                && in_guest_code(*(rsp as *const u64)));
+        if entry == 0 || fd < 0 || !guest {
             return chain(index, sig, info, ctx);
         }
-        let rsp = gregs[libc::REG_RSP as usize] as u64;
         let size = size_of::<FaultFrame>() as u64;
-        let frame_at = (rsp.wrapping_sub(STACK_GAP + size)) & !0xF;
+        let mut frame_at = (rsp.wrapping_sub(STACK_GAP + size)) & !0xF;
+        // Did the stack run out? A fault at or below its limit (within 64 KiB
+        // of it: a frame may skip the guard page), or the stack pointer already
+        // past it. Then the frame goes on this thread's alternate stack, which
+        // is where the handler runs, since the guest's has no room.
+        let limit = STACK_LIMIT.with(Cell::get);
+        let at = (*info).si_addr() as u64;
+        let overflow = sig == libc::SIGSEGV
+            && limit != 0
+            && (rsp < limit || (at < limit + 4096 && at + 65536 >= limit));
+        if overflow {
+            // Well below where this handler and what it calls are using.
+            let sp: u64;
+            std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+            frame_at = (sp.wrapping_sub(4096 + size)) & !0xF;
+        }
         // Is the place for the frame writable? `read` from /dev/zero fails
         // with EFAULT where it is not, without taking a fault of its own.
         if libc::read(fd, frame_at as *mut libc::c_void, size as usize) != size as isize {
             return chain(index, sig, info, ctx);
         }
-        let (kind, access, address) = classify(
+        let (mut kind, access, address) = classify(
             sig,
             (*info).si_code,
             rip,
             (*info).si_addr() as u64,
             gregs[libc::REG_ERR as usize] as u64,
         );
+        if overflow {
+            kind = FaultKind::StackOverflow;
+        }
         let frame = &mut *(frame_at as *mut FaultFrame);
         for (i, r) in GREGS.iter().enumerate() {
             frame.gpr[i] = gregs[*r as usize] as u64;
@@ -232,8 +259,9 @@ impl HostFaults for LinuxHost {
         ENTRY.store(0, Ordering::Release);
     }
 
-    fn prepare_faulting_thread(&self) {
+    fn prepare_faulting_thread(&self, stack_limit: u64, _stack_top: u64) {
         install();
+        STACK_LIMIT.with(|l| l.set(stack_limit));
         ALT_STACK.with(|slot| {
             if !slot.get().is_null() {
                 return;

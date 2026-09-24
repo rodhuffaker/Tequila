@@ -246,6 +246,22 @@ enum Step {
     Frame { found: Found, next: Context, unwound: tequila_unwind::Unwound },
 }
 
+/// A context whose instruction pointer is in no image (a call through a
+/// null or wild pointer) is a frame with no code: its caller is at the top
+/// of the stack, and that is where the walk starts, as Windows' does.
+fn skip_codeless_frame<H: Host>(s: &ProcessState<'_, H>, context: &mut Context) {
+    if module_of(s, context.rip).is_some() {
+        return;
+    }
+    let rsp = context.gpr[tequila_unwind::RSP];
+    if let Some(rip) = GuestMemory(s.host).read_u64(rsp) {
+        if module_of(s, rip).is_some() {
+            context.rip = rip;
+            context.gpr[tequila_unwind::RSP] = rsp + 8;
+        }
+    }
+}
+
 fn step<H: Host>(s: &ProcessState<'_, H>, context: &Context, kind: u32) -> Step {
     let pc = context.rip;
     let Some(found) = function_at(s, pc) else {
@@ -333,6 +349,7 @@ fn dispatch<H: Host>(s: &ProcessState<'_, H>, record: &mut GuestRecord, context_
     }
 
     let mut walk = context_from_bytes(context_bytes);
+    skip_codeless_frame(s, &mut walk);
     for _ in 0..MAX_FRAMES {
         let pc = walk.rip;
         match step(s, &walk, 1) {
@@ -494,6 +511,7 @@ fn unwind_ex<H: Host>(
     set_flags(flags, &mut given, &mut own);
 
     let mut walk = context_from_bytes(&start);
+    skip_codeless_frame(s, &mut walk);
     for _ in 0..MAX_FRAMES {
         let pc = walk.rip;
         match step(s, &walk, 2) {
@@ -841,6 +859,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             Some(FaultKind::Breakpoint) => (0x8000_0003, frame.rip.wrapping_sub(1), vec![]),
             Some(FaultKind::DataMisaligned) => (0x8000_0002, frame.rip, vec![]),
             Some(FaultKind::SingleStep) => (0x8000_0004, frame.rip, vec![]),
+            Some(FaultKind::StackOverflow) => (0xC000_00FD, frame.rip, vec![]),
             None => (0xC000_0005, frame.rip, vec![]),
         };
         let mut context = vec![0u8; CONTEXT_SIZE];

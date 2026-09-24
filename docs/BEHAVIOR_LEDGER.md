@@ -1083,8 +1083,7 @@ so an exception raised inside a callback (a window procedure, a thread
 routine) is not offered to frames outside it.
 
 Open / not implemented: unwinding out of the middle of an epilogue by decoding
-its instructions; faults whose instruction pointer is not in an image (a call
-through a null pointer) and stack overflows (`STATUS_STACK_OVERFLOW`); dynamic function tables (`RtlAddFunctionTable`); `EHANDLER`
+its instructions; dynamic function tables (`RtlAddFunctionTable`); `EHANDLER`
 handlers other than C's being tested (C++'s `__gxx_personality_seh0` should
 work through `RtlUnwindEx` but has not been run: there is no C++ compiler
 here); `EXCEPTION_COLLIDED_UNWIND`; `RtlUnwindEx`'s history table and the
@@ -1102,3 +1101,21 @@ RSP, RBP, RSI, RDI, R12..R15, RIP, MXCSR, FP control word, XMM6..XMM15) so a
 program that reads it finds what it expects; `longjmp` does not unwind:
 termination handlers (`__finally`) of the frames it leaves are not run, where
 Windows' does run them; the frame argument of `_setjmp` is stored and ignored.
+
+## Faults at an address outside every image, and stack overflow (TQ63)
+
+INFERRED: a call through a null or wild pointer is an access violation with
+`ExceptionInformation[0]` 8 (execute) and the target as the address, raised
+with the calling function as the first frame (the caller is found at the top
+of the stack, as Windows finds it for a frame with no code); a fault is a
+stack overflow (`STATUS_STACK_OVERFLOW`, 0xC00000FD) when its address is
+within 64 KiB below the stack's lowest usable address or just above it, or
+the stack pointer is already below it; the handler for it, and the filters
+it calls, run on the thread's 64 KiB alternate signal stack, not the guest's,
+and the program continues on the guest stack at the frame that handled it.
+The guard page is not re-armed (there is none to re-arm: a second overflow is
+caught the same way).
+
+Open / not implemented: a stack overflow whose handler needs more than the
+alternate stack (a deep filter); overflow detection when the frame that
+faults is more than 64 KiB below the limit.

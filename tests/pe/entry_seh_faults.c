@@ -69,6 +69,31 @@ __attribute__((noinline)) static int breakpoint(void) {
     return where;
 }
 
+__attribute__((noinline)) static int call_null(void) {
+    volatile int where = 0;
+    TRY(5, catch_it);
+    ((void (*)(void))0)();
+    g_after = 5;
+    where = 1;
+    END_TRY(5);
+    return where;
+}
+
+/* Each frame takes 4 KB of the stack, so it runs into the guard page. */
+__attribute__((noinline)) static int recurse(int n) {
+    volatile char pad[4096];
+    pad[0] = (char)n;
+    pad[4095] = (char)n;
+    return recurse(n + 1) + pad[0] + pad[4095];
+}
+__attribute__((noinline)) static int overflow(void) {
+    volatile int where = 0;
+    TRY(6, catch_it);
+    where = recurse(0);
+    END_TRY(6);
+    return where;
+}
+
 unsigned entry(void) {
     CHECK(write_null() == 0);
     CHECK(g_after == 0);
@@ -85,5 +110,15 @@ unsigned entry(void) {
 
     CHECK(breakpoint() == 1);
     CHECK(g_code == 0x80000003);
+
+    g_after = 0;
+    CHECK(call_null() == 0);                       /* the caller's frame handles it */
+    CHECK(g_after == 0);
+    CHECK(g_code == 0xC0000005);
+    CHECK(g_info0 == 8 && g_info1 == 0);           /* an execute, of address 0 */
+
+    CHECK(overflow() == 0);                        /* the stack ran out; it is handled */
+    CHECK(g_code == 0xC00000FD);                   /* STATUS_STACK_OVERFLOW */
+    CHECK(write_null() == 0);                      /* and the program carries on normally */
     return 0;
 }
