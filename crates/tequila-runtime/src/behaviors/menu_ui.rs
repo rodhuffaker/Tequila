@@ -353,6 +353,20 @@ pub(super) fn track<H: Host>(
     }];
     true
 }
+
+/// Initializes tracked-popup state without invoking guest callbacks. Callers
+/// may dispatch notifications after this function returns and all locks have
+/// been released.
+pub(super) fn begin_tracking<H: Host>(
+    s: &ProcessState<'_, H>,
+    hwnd: u64,
+    menu: u64,
+    flags: u32,
+    x: i32,
+    y: i32,
+) -> bool {
+    track(s, hwnd, menu, flags, x, y)
+}
 pub(super) fn destroy_attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) {
     let menu = attached(s, hwnd);
     if menu != 0 {
