@@ -529,7 +529,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 let x = call.u64(2) as i32;
                 let y = call.u64(3) as i32;
-                if !super::menu_ui::track(&s, hwnd, call.u64(0), call.u64(1) as u32, x, y) {
+                if !super::menu_ui::begin_tracking(&s, hwnd, call.u64(0), call.u64(1) as u32, x, y) {
                     return fail(&s, call, 0, BAD_MENU);
                 }
                 let flags = call.u64(1) as u32;
