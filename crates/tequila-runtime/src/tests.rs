@@ -1784,6 +1784,29 @@ fn attached_menu_draws_and_mouse_selection_sends_a_command() {
 }
 
 #[test]
+fn tracked_popup_fixture_exercises_selection_and_cancellation() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent, Key, PointerButton};
+    let _guard = serial(); let host = LinuxHostMemory::new();
+    let image = map(include_bytes!("../../../tests/pe/entry_menu_track.exe"), &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(&host, crate::ProcessOptions { display: Some(display.clone()), ..Default::default() });
+    let user = { let display = display.clone(); std::thread::spawn(move || {
+        let id = loop { if let Some((id, s)) = display.surfaces().into_iter().next() { if s.visible { break id; } } std::thread::sleep(std::time::Duration::from_millis(2)); };
+        let click = |pressed| DisplayEvent::PointerButton { button: PointerButton::Left, pressed };
+        display.inject(id, DisplayEvent::PointerMoved { x: 10, y: 50 }); display.inject(id, click(true)); display.inject(id, click(false));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        display.inject(id, DisplayEvent::Key { key: Key::Enter, scancode: 28, pressed: true, text: None });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        display.inject(id, DisplayEvent::Key { key: Key::Escape, scancode: 1, pressed: true, text: None });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        display.inject(id, DisplayEvent::PointerMoved { x: 250, y: 150 }); display.inject(id, click(true)); display.inject(id, click(false));
+    })};
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run tracked popup"); user.join().expect("headless user");
+    assert_eq!(outcome.exit_code, 0, "tracked popup failed at {}", outcome.exit_code);
+}
+
+#[test]
 fn cascading_menus_support_mouse_keyboard_and_mnemonics() {
     use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent,Key,PointerButton};
