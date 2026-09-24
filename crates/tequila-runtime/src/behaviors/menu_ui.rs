@@ -343,6 +343,9 @@ pub(super) fn track<H: Host>(
     ui.point = (x, y);
     ui.popup_origin = (x, y);
     ui.popup = true;
+    // The button-up that opened a popup is still queued when TrackPopupMenu
+    // enters its nested pump; do not treat it as an outside-click cancel.
+    ui.consume_release = true;
     ui.levels = vec![Level {
         menu,
         selected: first(&s.menus.lock().expect("menus mutex"), menu),
