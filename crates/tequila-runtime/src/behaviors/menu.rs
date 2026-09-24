@@ -106,6 +106,35 @@ fn materialize(menus: &mut Menus, items: Vec<TemplateItem>) -> u64 {
     handle
 }
 
+/// Loads a class-default RT_MENU resource. Class registration stores the
+/// resource name pointer, so resolve it only when a window is created and
+/// materialize a private menu tree for that window.
+pub(super) fn class_menu<H: Host>(
+    state: &ProcessState<'_, H>,
+    instance: u64,
+    name_ptr: u64,
+    wide: bool,
+) -> Result<u64, u32> {
+    let Some(name) = resource::id(state, wide, name_ptr) else {
+        return Err(998);
+    };
+    let modules = state.modules.lock().expect("modules mutex");
+    let module = if instance == 0 {
+        modules.first()
+    } else {
+        modules.iter().find(|m| m.base == instance)
+    }
+    .ok_or(126u32)?;
+    let data = resource::find(module, &tequila_pe::ResourceId::Id(4), &name, 0)?;
+    let bytes = read_bytes(state, module.base + u64::from(data.data_rva), data.size as usize)
+        .ok_or(998u32)?;
+    let items = parse(&bytes)?;
+    Ok(materialize(
+        &mut state.menus.lock().expect("menus mutex"),
+        items,
+    ))
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,

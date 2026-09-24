@@ -770,6 +770,20 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             None => return fail(state, call, 0, ERROR_NOACCESS),
         }
     };
+    let (class_menu_name, class_menu_wide) = {
+        let ws = state.windows.lock().expect("windows mutex");
+        ws.class(&class.key())
+            .map(|c| (c.menu_name, c.unicode))
+            .unwrap_or((0, wide))
+    };
+    let menu = if parent == 0 && menu == 0 && class_menu_name != 0 {
+        match super::menu::class_menu(state, instance, class_menu_name, class_menu_wide) {
+            Ok(menu) => menu,
+            Err(code) => return fail(state, call, 0, code),
+        }
+    } else {
+        menu
+    };
     if style & tequila_window::metrics::WS_CHILD == 0
         && menu != 0
         && state.menus.lock().expect("menus mutex").get(menu).is_none()

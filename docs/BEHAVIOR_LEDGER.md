@@ -332,9 +332,10 @@ resources, independent loads, and destruction through the Win64 ABI.
 Model tests exercise cycles and ownership; parser tests exercise truncation.
 No Windows oracle observation has been recorded.
 
-Initial menu-data scope (extended below): class-default menus, complete
+Initial menu-data scope (extended below): complete
 menu navigation, TrackPopupMenu, MENUITEMINFO adapters,
-ModifyMenu, and LoadMenuIndirect remain unimplemented. MENUEX, bitmaps,
+ModifyMenu, and LoadMenuIndirect remain partially implemented. Class-default
+menus load RT_MENU resources when a top-level window is created. MENUEX, bitmaps,
 owner-drawn items and layout flags return ERROR_NOT_SUPPORTED. The parser
 limits resources to 1 MiB and nesting to 65 levels. Submenus have a single
 owner and cycles are rejected; these defensive policies are Tequila-specific.
@@ -371,8 +372,7 @@ replacement, detachment, geometry and destruction.
 Remaining limits: the software menu font/layout is provisional, with no
 wrapping, scrolling, or popups outside the host surface. Keyboard and cascade
 support is described below. The notification support added below does not yet provide a complete modal
-menu loop. Class-default menu resources, TrackPopupMenu and MENUEX
-remain unimplemented. A menu shared across windows is not modeled with
+menu loop. TrackPopupMenu and MENUEX remain partially implemented. A menu shared across windows is not modeled with
 reference counting; applications should attach a separate loaded menu per
 window.
 
