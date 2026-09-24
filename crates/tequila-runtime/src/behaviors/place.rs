@@ -234,7 +234,15 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64>
 fn next_host_event<H: Host>(state: &State<'_, H>) -> Option<(SurfaceId, DisplayEvent)> {
     let mut queue = state.host_events.lock().expect("host events mutex");
     let (_, front) = queue.front()?;
-    if input::is_input(front) && state.windows.lock().expect("windows mutex").input_pending() {
+    let popup_active = !state
+        .tracked_menus
+        .lock()
+        .expect("tracked menus mutex")
+        .is_empty();
+    if input::is_input(front)
+        && state.windows.lock().expect("windows mutex").input_pending()
+        && !popup_active
+    {
         return None;
     }
     queue.pop_front()
