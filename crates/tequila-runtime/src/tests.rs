@@ -43,6 +43,7 @@ const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe")
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
+const ENTRY_MSGBOX: &[u8] = include_bytes!("../../../tests/pe/entry_msgbox.exe");
 const ENTRY_COMBOS: &[u8] = include_bytes!("../../../tests/pe/entry_combos.exe");
 const ENTRY_LISTS: &[u8] = include_bytes!("../../../tests/pe/entry_lists.exe");
 const ENTRY_GUI_FORM: &[u8] = include_bytes!("../../../tests/pe/entry_gui_form.exe");
@@ -1934,6 +1935,22 @@ fn a_guest_using_combo_boxes_passes_its_own_checks() {
     // The simple one has its list always showing under its edit control,
     // with the chosen item highlighted.
     assert_eq!((at(4, 170), at(100, 189)), (FRAME, HIGHLIGHT));
+}
+
+/// `MessageBox` (TQ50): modal boxes examined and pressed from a timer the
+/// box's own message loop dispatches.
+#[test]
+fn a_guest_using_message_boxes_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_MSGBOX, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "the first failed guest check is at line {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
 }
 
 #[test]

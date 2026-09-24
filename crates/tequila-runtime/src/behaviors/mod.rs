@@ -26,6 +26,7 @@ mod input;
 mod memory;
 mod menu;
 mod menu_ui;
+mod msgbox;
 mod paint;
 mod place;
 mod process;
@@ -83,6 +84,7 @@ pub use menu::{
     MENU_LOAD, MENU_QUERY, MENU_TRACK,
 };
 pub use menu_ui::{MENU_ATTACH, MENU_DRAW};
+pub use msgbox::MESSAGE_BOX;
 pub use paint::{
     DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
     GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
@@ -223,6 +225,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     menu::register(&mut registry, &state);
     menu_ui::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
+    msgbox::register(&mut registry, &state);
     controls::register(&mut registry, &state);
     scrollbar::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);

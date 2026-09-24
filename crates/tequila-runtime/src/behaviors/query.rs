@@ -64,7 +64,23 @@ const GCLP_HICONSM: i32 = -34;
 const SYSTEM_CURSORS: std::ops::RangeInclusive<u64> = 32512..=32651;
 const SYSTEM_ICONS: std::ops::RangeInclusive<u64> = 32512..=32518;
 pub(super) const FIRST_CURSOR: u64 = 0x0200_0000;
-const FIRST_ICON: u64 = 0x0210_0000;
+pub(super) const FIRST_ICON: u64 = 0x0210_0000;
+
+/// Which system icon (0 for `IDI_APPLICATION`, 1 `IDI_ERROR`, 2
+/// `IDI_QUESTION`, 3 `IDI_WARNING`, 4 `IDI_INFORMATION`, 5 `IDI_WINLOGO`, 6
+/// `IDI_SHIELD`) an icon handle is, if it is one.
+pub(super) fn system_icon_index(handle: u64) -> Option<u32> {
+    let offset = handle.checked_sub(FIRST_ICON)?;
+    (offset % 4 == 0 && offset / 4 < 7).then_some((offset / 4) as u32)
+}
+
+/// The handle `LoadIcon(NULL, MAKEINTRESOURCE(id))` gives for a system icon
+/// id (`IDI_*`, 32512 and up), if it is one.
+pub(super) fn system_icon_handle(id: u64) -> Option<u64> {
+    SYSTEM_ICONS
+        .contains(&id)
+        .then(|| FIRST_ICON + (id - SYSTEM_ICONS.start()) * 4)
+}
 
 type State<'h, H> = ProcessState<'h, H>;
 

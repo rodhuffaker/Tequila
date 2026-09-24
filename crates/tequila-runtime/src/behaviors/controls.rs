@@ -117,6 +117,8 @@ pub(super) const BS_LEFTTEXT: u32 = 0x20;
 pub(super) const BS_ALIGN: u32 = 0x300;
 
 pub(super) const SS_TYPEMASK: u32 = 0x1F;
+pub(super) const STM_SETICON: u32 = 0x0170;
+pub(super) const STM_GETICON: u32 = 0x0171;
 pub(super) const SS_NOPREFIX: u32 = 0x80;
 pub(super) const SS_NOTIFY: u32 = 0x100;
 
@@ -191,6 +193,8 @@ pub(super) struct ControlState {
     pub(super) held: super::scrollbar::Part,
     /// A list box's items.
     pub(super) list: super::listbox::List,
+    /// A static icon control's icon (`STM_SETICON`).
+    pub(super) icon: u64,
     /// A combo box's parts and whether it is dropped down.
     pub(super) combo: super::combobox::Combo,
 }
@@ -212,6 +216,7 @@ impl Default for ControlState {
             drag: None,
             held: Default::default(),
             list: Default::default(),
+            icon: 0,
             combo: Default::default(),
         }
     }
@@ -348,7 +353,7 @@ pub(super) fn strip_prefix(text: &str, keep: bool) -> String {
 
 /// Breaks `text` into lines of at most `columns` characters: at newlines,
 /// then at spaces where it can, in the middle of a word where it cannot.
-fn wrap(text: &str, columns: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, columns: usize) -> Vec<String> {
     let columns = columns.max(1);
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
@@ -428,19 +433,26 @@ fn static_proc<H: Host>(
 ) -> Result<u64, GuestExit> {
     match message {
         WM_PAINT => {
-            let (style, text) = (
+            let (style, text, icon) = (
                 info(state, hwnd).map_or(0, |i| i.style),
                 window_text(state, hwnd).unwrap_or_default(),
+                with(state, hwnd, |c| c.icon),
             );
-            paint::paint_native(state, hwnd, |c| paint_static(c, style, &text));
+            paint::paint_native(state, hwnd, |c| paint_static(c, style, &text, icon));
             Ok(0)
         }
+        STM_SETICON => {
+            let previous = with(state, hwnd, |c| std::mem::replace(&mut c.icon, wparam));
+            paint::invalidate(state, hwnd);
+            Ok(previous)
+        }
+        STM_GETICON => Ok(with(state, hwnd, |c| c.icon)),
         WM_GETDLGCODE => Ok(DLGC_STATIC),
         _ => other(state, hwnd, message, wparam, lparam),
     }
 }
 
-fn paint_static<H: Host>(c: &Canvas<'_, '_, H>, style: u32, text: &str) {
+fn paint_static<H: Host>(c: &Canvas<'_, '_, H>, style: u32, text: &str, icon: u64) {
     let all = Rect::new(0, 0, c.width, c.height);
     let kind = style & SS_TYPEMASK;
     let shade = match kind {
@@ -452,6 +464,11 @@ fn paint_static<H: Host>(c: &Canvas<'_, '_, H>, style: u32, text: &str) {
     match kind {
         4..=6 => c.fill(&all, color(shade)),
         7..=9 => c.frame(&all, color(shade)),
+        3 => {
+            if let Some(index) = super::query::system_icon_index(icon) {
+                paint_icon(c, index, 0, 0);
+            }
+        }
         // SS_LEFT, SS_CENTER, SS_RIGHT, SS_SIMPLE, SS_LEFTNOWORDWRAP
         0..=2 | 0xB | 0xC => {
             let shown = strip_prefix(text, style & SS_NOPREFIX != 0);
@@ -475,6 +492,61 @@ fn paint_static<H: Host>(c: &Canvas<'_, '_, H>, style: u32, text: &str) {
             }
         }
         _ => {}
+    }
+}
+
+/// Draws system icon `index` (see `system_icon_index`) 32 pixels square at
+/// (`x`, `y`): Tequila's own shapes, not Windows' pictures.
+pub(super) fn paint_icon<H: Host>(c: &Canvas<'_, '_, H>, index: u32, x: i32, y: i32) {
+    let rgb = |r: u32, g: u32, b: u32| r | (g << 8) | (b << 16);
+    let disc = |color: u32| {
+        for row in 0..32 {
+            for col in 0..32 {
+                let (dx, dy) = (2 * col - 31, 2 * row - 31);
+                if dx * dx + dy * dy <= 31 * 31 {
+                    c.fill(&Rect::new(x + col, y + row, x + col + 1, y + row + 1), color);
+                }
+            }
+        }
+    };
+    // A glyph, made heavier by drawing it twice a pixel apart.
+    let glyph = |ch: &str, color: u32| {
+        for dx in 0..2 {
+            c.text(x + 12 + dx, y + 12, ch, color, None);
+        }
+    };
+    let white = rgb(255, 255, 255);
+    match index {
+        1 => {
+            disc(rgb(200, 30, 30));
+            for i in 0..12 {
+                for (a, b) in [(i, i), (i, 11 - i)] {
+                    c.fill(&Rect::new(x + 10 + a, y + 10 + b, x + 12 + a, y + 12 + b), white);
+                }
+            }
+        }
+        2 => {
+            disc(rgb(30, 90, 200));
+            glyph("?", white);
+        }
+        3 => {
+            // A triangle, widening downward.
+            for row in 0..28 {
+                let half = row / 2 + 1;
+                c.fill(&Rect::new(x + 16 - half, y + 3 + row, x + 16 + half, y + 4 + row), rgb(245, 200, 30));
+            }
+            glyph("!", rgb(0, 0, 0));
+        }
+        4 => {
+            disc(rgb(30, 90, 200));
+            glyph("i", white);
+        }
+        _ => {
+            // Any other: a small window.
+            c.fill(&Rect::new(x + 2, y + 4, x + 30, y + 28), rgb(240, 240, 240));
+            c.fill(&Rect::new(x + 2, y + 4, x + 30, y + 10), rgb(0, 120, 215));
+            c.frame(&Rect::new(x + 2, y + 4, x + 30, y + 28), rgb(100, 100, 100));
+        }
     }
 }
 

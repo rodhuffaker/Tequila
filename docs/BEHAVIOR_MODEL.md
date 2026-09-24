@@ -690,3 +690,39 @@ list may take when it drops (`CB_GETDROPPEDCONTROLRECT`).
 pixel checks in the runtime test. The form exhibit has a billing drop-down,
 which its test drops by clicking through the display and then chooses from
 by clicking on the pop-up's own surface.
+
+## Message boxes (implemented, TQ50)
+
+`MessageBoxA`, `MessageBoxW`, `MessageBoxExA` and `MessageBoxExW`
+(`msgbox.rs`) make a dialog the way a program would: a dialog template is
+built on the fly (an icon, a text, and the buttons the type asks for, as
+`STATIC` and `BUTTON` controls) and run by the dialog code, modally, with the
+owner disabled meanwhile. So a message box is an ordinary top-level `#32770`
+window with real controls in it, which a program can find (`FindWindow`),
+inspect (`GetDlgItem`, `GetWindowText`) and press (`BM_CLICK`), and which a
+timer in the program's own message loop can act on while it is up.
+
+Its dialog procedure is Tequila's own: a sentinel address that `dialog::proc`
+recognizes, like the native window procedures of the controls. It gives the
+default button the focus when the box opens (so Enter, which
+`IsDialogMessage` turns into a press of the focused push button, presses it)
+and ends the dialog with the id of the button pressed. The close box and
+Escape mean `IDCANCEL`: a box with a Cancel button ends with it, one that has
+only OK ends with `IDOK`, and the others (yes/no, abort/retry/ignore) ignore
+them, as Windows' do.
+
+A button's ids are `IDOK` 1, `IDCANCEL` 2, `IDABORT` 3, `IDRETRY` 4,
+`IDIGNORE` 5, `IDYES` 6, `IDNO` 7, `IDTRYAGAIN` 10 and `IDCONTINUE` 11;
+`MB_DEFBUTTON1` to `4` choose which is the default. The text is a
+`STATIC` with `SS_NOPREFIX`, so `&` is shown as it is, and the icon a
+`STATIC` with `SS_ICON` whose picture the new `STM_SETICON` sets: the system
+icons are drawn as Tequila's own shapes. A template's `ICON` statements
+naming a system icon work the same way now.
+
+The layout is pure arithmetic (`layout`, unit-tested): the text wraps at 44
+columns, the box is as wide as its icon and text or its buttons need,
+centered on the screen, buttons 76 by 24 pixels.
+
+`tests/pe/entry_msgbox.c` shows every button set and default, the icons, a
+box without a caption, the close box and Escape, Enter, wrapping, Unicode
+and an invalid owner from a MinGW-built guest.

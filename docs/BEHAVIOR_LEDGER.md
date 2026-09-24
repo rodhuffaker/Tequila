@@ -727,3 +727,40 @@ edge of the screen (it is placed under the box wherever that is), the
 mouse wheel changing the choice of a closed combo box, `WM_CTLCOLOR*`, and
 `ComboLBox` as a class a program can find by name (the pop-up is a list
 box; `FindWindow("ListBox", NULL)` finds it).
+
+## Message boxes (TQ50)
+
+Behavior: `MESSAGE.BOX` (`MessageBoxA`, `MessageBoxW`, `MessageBoxExA`,
+`MessageBoxExW`); `STM_SETICON` and `STM_GETICON` on a static control.
+
+DOCUMENTED, and checked by `entry_msgbox`: the button sets of every `MB_*`
+type and their ids; `MB_DEFBUTTON1` to `4`; the default button having the
+focus and being what Enter presses; that the owner is disabled while the box
+is up and enabled after; that a box without a caption is titled "Error"; the
+close box and Escape answering `IDCANCEL` for a box with a Cancel button and
+`IDOK` for one with only OK, and doing nothing for the others; that an owner
+that is not a window fails with `ERROR_INVALID_WINDOW_HANDLE` and 0; that
+`MessageBoxEx`'s language is accepted and ignored; and that a box made with
+the wide function has a Unicode dialog.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- The box's look and size: a 44-column wrap, buttons 76 by 24, an icon 32
+  pixels square drawn as a shape of Tequila's own, margins of 12. Windows
+  sizes them from the message font and the screen.
+- The icon control's identifier is 20 and the text's is `0xFFFF`. That is
+  recalled from window inspectors, not the documentation.
+- A box with no owner is modal to nothing else (Windows disables only the
+  owner, and with `MB_TASKMODAL` the thread's windows; that flag is not
+  implemented).
+- The close box of an abort/retry/ignore, yes/no, or cancel/try/continue
+  box does nothing (documented for boxes without a Cancel button; here the
+  cancel/try/continue box has Cancel, so it closes with `IDCANCEL`).
+- The sound (`MessageBeep`) is not played.
+
+Open / not implemented: `MB_HELP`, `MB_RIGHT`, `MB_RTLREADING`,
+`MB_SYSTEMMODAL`, `MB_TASKMODAL`, `MB_TOPMOST`, `MB_SERVICE_NOTIFICATION`,
+`MB_DEFAULT_DESKTOP_ONLY` and `MB_USERICON` (accepted and ignored);
+`MessageBoxIndirect` and `MessageBoxTimeout`; `WM_HELP`; the box being resized
+by the user or moved off the center; and the message box class being found by
+a name other than `#32770`.

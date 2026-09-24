@@ -1,2 +1,2 @@
-USER32.dll iat=0x00003038
-  MessageBoxA hint=613
+USER32.dll iat=0x00002038
+  FlashWindow hint=274

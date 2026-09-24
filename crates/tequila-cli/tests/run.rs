@@ -140,7 +140,7 @@ fn an_unimplemented_import_stops_the_guest_and_names_it() {
     let output = run_path(&fixture("entry_unimplemented.exe"), &[]);
     assert_eq!(exit_code(&output), 126);
     assert!(
-        stderr(&output).contains("user32.dll!MessageBoxA"),
+        stderr(&output).contains("user32.dll!FlashWindow"),
         "{}",
         stderr(&output)
     );

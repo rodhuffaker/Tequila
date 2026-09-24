@@ -334,6 +334,41 @@ pub(super) struct DialogInfo {
     disabled_owner: u64,
 }
 
+/// `EndDialog`: the dialog stops, hidden at once, and a modal one's
+/// `DialogBox` will return `result`. `false` if `hwnd` is not a dialog.
+pub(super) fn end<H: Host>(state: &State<'_, H>, hwnd: u64, result: i64) -> bool {
+    let known = {
+        let mut dialogs = state.dialogs.lock().expect("dialogs mutex");
+        match dialogs.get_mut(&hwnd) {
+            Some(d) => {
+                d.ended = true;
+                d.result = result;
+                true
+            }
+            None => false,
+        }
+    };
+    if known {
+        show(state, hwnd, false);
+        // Wakes the modal loop if it is waiting.
+        state.dispatcher.locked(|| {});
+    }
+    known
+}
+
+/// Creates a dialog from a template, runs it until it ends, and returns
+/// what it was ended with.
+pub(super) fn run_template_modal<H: Host>(
+    state: &State<'_, H>,
+    template: &Template,
+    origin: &Origin,
+) -> Result<i64, CreateError> {
+    let hwnd = create(state, template, origin)?;
+    let result = run_modal(state, hwnd);
+    finish_modal(state, hwnd).map_err(CreateError::Exit)?;
+    result.map_err(CreateError::Exit)
+}
+
 pub(super) fn forget<H: Host>(state: &State<'_, H>, hwnd: u64) {
     state.dialogs.lock().expect("dialogs mutex").remove(&hwnd);
 }
@@ -471,8 +506,11 @@ pub(super) fn proc<H: Host>(
     if dlgproc == 0 {
         return default_dialog_proc(state, hwnd, message, wparam, lparam, wide);
     }
-    let returned = call_guest(dlgproc, &[hwnd, u64::from(message), wparam, lparam])
-        .map_err(GuestExit)?;
+    let returned = if dlgproc == super::msgbox::DLGPROC {
+        super::msgbox::dlgproc(state, hwnd, message, wparam, lparam)?
+    } else {
+        call_guest(dlgproc, &[hwnd, u64::from(message), wparam, lparam]).map_err(GuestExit)?
+    };
     if returned == 0 {
         return default_dialog_proc(state, hwnd, message, wparam, lparam, wide);
     }
@@ -697,19 +735,19 @@ pub(super) fn is_dialog_message<H: Host>(
 // ---- creating a dialog ----------------------------------------------------------------------
 
 /// Everything a dialog is created with besides its template.
-struct Origin {
-    instance: u64,
-    owner: u64,
-    param: u64,
-    dlgproc: u64,
+pub(super) struct Origin {
+    pub(super) instance: u64,
+    pub(super) owner: u64,
+    pub(super) param: u64,
+    pub(super) dlgproc: u64,
     /// The encoding the dialog's messages use: the `W` functions', or not.
-    wide: bool,
-    modal: bool,
+    pub(super) wide: bool,
+    pub(super) modal: bool,
 }
 
 /// Creates the dialog a template describes, with its controls; sends it
 /// `WM_INITDIALOG`, and shows it if the template says `WS_VISIBLE`.
-fn create<H: Host>(
+pub(super) fn create<H: Host>(
     state: &State<'_, H>,
     template: &Template,
     origin: &Origin,
@@ -915,8 +953,7 @@ fn create_control<H: Host>(
     wide: bool,
 ) -> Result<(), CreateError> {
     let class_scratch = Scratch::text(state, class, wide).map_err(CreateError::Code)?;
-    // A title that is an ordinal (a picture's resource, say) is not
-    // supported yet: the control is made without text.
+    // A title that is an ordinal is a picture, not text (see below).
     let title = match &item.title {
         NameOrId::Name(t) => t.clone(),
         _ => String::new(),
@@ -927,7 +964,7 @@ fn create_control<H: Host>(
     } else {
         Some(Scratch::new(state, &item.data).map_err(CreateError::Code)?)
     };
-    create_window_with(
+    let control = create_window_with(
         state,
         NewWindow {
             ex_style: item.ex_style,
@@ -949,8 +986,17 @@ fn create_control<H: Host>(
             wide,
             unicode: None,
         },
-    )
-    .map(|_| ())
+    )?;
+    // A title that is an ordinal names a system icon (`ICON` in a template,
+    // or the picture of a message box); the program's own icon resources
+    // are not supported yet.
+    if let NameOrId::Id(id) = &item.title {
+        if let Some(icon) = super::query::system_icon_handle(u64::from(*id)) {
+            send_here(state, control, super::controls::STM_SETICON, icon, 0)
+                .map_err(CreateError::Exit)?;
+        }
+    }
+    Ok(())
 }
 
 // ---- running a modal dialog -----------------------------------------------------------------------
@@ -959,7 +1005,7 @@ fn create_control<H: Host>(
 /// destruction or `WM_QUIT`, each message goes to `IsDialogMessage`, then
 /// the usual translate and dispatch. A `WM_QUIT` is left for the program's
 /// own loop to see again. Returns what `EndDialog` said.
-fn run_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<i64, u64> {
+pub(super) fn run_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<i64, u64> {
     loop {
         let done = {
             let dialogs = state.dialogs.lock().expect("dialogs mutex");
@@ -1013,7 +1059,7 @@ fn run_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<i64, u64> {
 
 /// Ends a modal dialog: its owner takes input again and becomes active,
 /// then the dialog goes away.
-fn finish_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<(), u64> {
+pub(super) fn finish_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<(), u64> {
     let owner = state
         .dialogs
         .lock()
@@ -1174,24 +1220,9 @@ pub(super) fn register<'h, H: Host + Sync>(
         "EndDialog",
         2,
         move |call| {
-            let (hwnd, result) = (call.u64(0), call.u64(1) as i64);
-            let known = {
-                let mut dialogs = s.dialogs.lock().expect("dialogs mutex");
-                match dialogs.get_mut(&hwnd) {
-                    Some(d) => {
-                        d.ended = true;
-                        d.result = result;
-                        true
-                    }
-                    None => false,
-                }
-            };
-            if !known {
+            if !end(&s, call.u64(0), call.u64(1) as i64) {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             }
-            show(&s, hwnd, false);
-            // Wakes the modal loop if it is waiting.
-            s.dispatcher.locked(|| {});
             call.set_return_u64(1);
         },
     );
