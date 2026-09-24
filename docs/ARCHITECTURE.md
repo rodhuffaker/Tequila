@@ -77,6 +77,29 @@ Tequila Host API
  Linux  DivergentOS
 ```
 
+## Where things stand
+
+Real Windows programs run on the Linux desktop: a MinGW-built drawing
+program (`lab/corpus/tqdraw`) and two programs nobody wrote for Tequila,
+Wine's Minesweeper and clock (see `lab/corpus/README.md`). What carries them:
+
+- `tequila-window`: the USER model (windows, classes, queues, messages,
+  focus, menus) with no host in it; `tequila-gdi`: every pixel drawn by
+  Tequila itself (BGRA bitmaps, raster operations, DIB decoding);
+  `tequila-display-headless` (permanent, deterministic) and
+  `tequila-display-linux` (winit and softbuffer, scaled for the desktop).
+- `tequila-runtime` behaviors: kernel32, user32 (dialogs, controls, menus,
+  message boxes, scroll bars), gdi32 (memory DCs, `BitBlt`), advapi32's
+  registry, and a native C runtime (`ucrtbase`/`msvcrt`); a TEB and PEB per
+  thread, reached through `gs`.
+
+Known gaps, so the next session does not rediscover them: `GetProcAddress`
+always fails; regions clip to their bounding box only; there is one built-in
+font; no SEH (`ExceptionList` is the end of chain) and no TLS through the TEB;
+no PEB `ProcessParameters` or `Ldr`; floating point is missing from `printf`;
+delay-load imports are bound when the image loads. `docs/BEHAVIOR_LEDGER.md`
+says, behavior by behavior, what is documented, inferred or open.
+
 ## Repository Layout
 
 ```text
