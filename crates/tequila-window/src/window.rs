@@ -61,6 +61,10 @@ pub struct Window {
     pub update: Rect,
     /// Whether `BeginPaint` must erase the background first.
     pub erase: bool,
+    /// Mouse hit-testing passes through it to the windows beneath
+    /// (`HTTRANSPARENT`): what a group box or an ordinary static control
+    /// answers `WM_NCHITTEST` with. The controls set it.
+    pub hit_transparent: bool,
     /// `DestroyWindow` has begun on it: its `WM_DESTROY` has been or is
     /// being sent, and destroying it again does nothing.
     pub destroying: bool,

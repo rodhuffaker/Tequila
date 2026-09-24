@@ -43,6 +43,7 @@ const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe")
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
+const ENTRY_GUI_FORM: &[u8] = include_bytes!("../../../tests/pe/entry_gui_form.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1758,6 +1759,93 @@ fn a_guest_using_the_standard_controls_passes_its_own_checks() {
     assert_eq!((at(98, 74), at(10, 74), at(10, 68)), (BLACK, WHITE, SHADOW));
     // An edit control with WS_BORDER has a frame outside its client area.
     assert_eq!((at(120, 100), at(150, 105)), (FRAME, WHITE));
+}
+
+/// TQ47's exhibit: a registration form filled in through the display the
+/// way a person would (typing a name, Tab, the space bar, a click on a radio
+/// button, Enter for the default button), then the window the program shows
+/// with what it read back from the controls, and its close.
+#[test]
+fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent, Key, PointerButton};
+
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_GUI_FORM, &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let user = {
+        let display = display.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let wait_for = |title: &str| loop {
+                assert!(std::time::Instant::now() < deadline, "never showed {title}");
+                let found = display
+                    .surfaces()
+                    .into_iter()
+                    .find(|(_, s)| s.title.starts_with(title) && s.presents > 0);
+                if let Some(found) = found {
+                    break found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let (form, shown) = wait_for("Registration");
+            let key = |key, scancode, pressed, text| DisplayEvent::Key {
+                key,
+                scancode,
+                pressed,
+                text,
+            };
+            let button = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            // The name box has the focus; "Bob".
+            for event in [
+                key(Key::Shift, 0x2A, true, None),
+                key(Key::Letter('B'), 0x30, true, Some('B')),
+                key(Key::Letter('B'), 0x30, false, None),
+                key(Key::Shift, 0x2A, false, None),
+                key(Key::Letter('O'), 0x18, true, Some('o')),
+                key(Key::Letter('O'), 0x18, false, None),
+                key(Key::Letter('B'), 0x30, true, Some('b')),
+                key(Key::Letter('B'), 0x30, false, None),
+                // Tab to the check box; the space bar checks it.
+                key(Key::Tab, 0x0F, true, None),
+                key(Key::Tab, 0x0F, false, None),
+                key(Key::Space, 0x39, true, Some(' ')),
+                key(Key::Space, 0x39, false, None),
+                // A click on "Large".
+                DisplayEvent::PointerMoved { x: 130, y: 94 },
+                button(true),
+                button(false),
+                // Enter presses the default button, OK.
+                key(Key::Enter, 0x1C, true, None),
+                key(Key::Enter, 0x1C, false, None),
+            ] {
+                display.inject(form, event);
+            }
+            let (result, done) = wait_for("Registered");
+            display.inject(result, DisplayEvent::CloseRequested);
+            (shown, done)
+        })
+    };
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    let (form, result) = user.join().expect("user thread");
+    assert_eq!(outcome.exit_code, 0, "closing the result window exits 0");
+    // What the program read back from the controls: the name typed with the
+    // keyboard, the box checked with the space bar, the radio button
+    // clicked with the mouse.
+    assert_eq!(result.title, "Registered: Bob, subscribed, Large");
+    // 120 by 84 dialog units of client area, at 2 pixels to the unit.
+    assert_eq!((form.width, form.height), (240, 168));
 }
 
 #[test]

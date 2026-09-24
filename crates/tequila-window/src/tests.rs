@@ -750,3 +750,38 @@ fn system_classes_keep_their_fixed_atom() {
     let atom = ws.register_class(class("Mine")).unwrap();
     assert!(atom >= 0xC000);
 }
+
+#[test]
+fn hit_testing_passes_through_a_transparent_window_to_the_one_beneath() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let top = ws
+        .create_window(
+            WindowSpec {
+                style: metrics::WS_POPUP | metrics::WS_VISIBLE,
+                placement: Placement { x: 0, y: 0, width: 100, height: 100 },
+                ..spec(ClassKey::Name("C"), 0)
+            },
+            1,
+        )
+        .unwrap();
+    let child = |ws: &mut WindowSystem, x, y, w, h| {
+        ws.create_window(
+            WindowSpec {
+                style: metrics::WS_CHILD | metrics::WS_VISIBLE,
+                placement: Placement { x, y, width: w, height: h },
+                ..spec(ClassKey::Name("C"), top)
+            },
+            1,
+        )
+        .unwrap()
+    };
+    // Created first, so on top of the one made after it.
+    let cover = child(&mut ws, 0, 0, 100, 100);
+    let under = child(&mut ws, 10, 10, 20, 20);
+    let (ox, oy) = ws.client_origin(top).unwrap();
+    assert_eq!(ws.window_at(top, ox + 15, oy + 15), cover);
+    ws.window_mut(cover).unwrap().hit_transparent = true;
+    assert_eq!(ws.window_at(top, ox + 15, oy + 15), under);
+    assert_eq!(ws.window_at(top, ox + 60, oy + 60), top, "nothing beneath there");
+}

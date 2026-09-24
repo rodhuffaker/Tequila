@@ -51,6 +51,7 @@ pub(super) fn is_native(proc: u64) -> bool {
     proc & !0xFF == NATIVE_PROCS
 }
 
+const WM_NCCREATE: u32 = 0x0081;
 const WM_SETTEXT: u32 = 0x000C;
 const WM_ENABLE: u32 = 0x000A;
 const WM_PAINT: u32 = 0x000F;
@@ -110,6 +111,7 @@ const BS_ALIGN: u32 = 0x300;
 
 const SS_TYPEMASK: u32 = 0x1F;
 const SS_NOPREFIX: u32 = 0x80;
+const SS_NOTIFY: u32 = 0x100;
 
 const ES_CENTER: u32 = 0x0001;
 const ES_RIGHT: u32 = 0x0002;
@@ -341,6 +343,19 @@ fn text_width(text: &str) -> i32 {
     text.chars().count() as i32 * GLYPH_WIDTH
 }
 
+/// Sets whether the mouse passes through `hwnd` (`HTTRANSPARENT`): a group
+/// box always does, and so does a static control unless it has `SS_NOTIFY`.
+fn sync_transparency<H: Host>(state: &State<'_, H>, hwnd: u64) {
+    let mut ws = state.windows.lock().expect("windows mutex");
+    if let Some(w) = ws.window_mut(hwnd) {
+        w.hit_transparent = match w.class_atom {
+            BUTTON_ATOM => button_type(w.style) == BS_GROUPBOX,
+            STATIC_ATOM => w.style & SS_NOTIFY == 0,
+            _ => false,
+        };
+    }
+}
+
 /// What every control does with the messages it does not care about.
 fn other<H: Host>(
     state: &State<'_, H>,
@@ -353,6 +368,9 @@ fn other<H: Host>(
     let result = default_proc(state, hwnd, message, wparam, lparam, wide)?;
     if matches!(message, WM_SETTEXT | WM_ENABLE) {
         paint::invalidate(state, hwnd);
+    }
+    if message == WM_NCCREATE {
+        sync_transparency(state, hwnd);
     }
     Ok(result)
 }
@@ -539,6 +557,7 @@ fn button_proc<H: Host>(
             if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
                 w.style = (w.style & !0xFFFF) | (wparam as u32 & 0xFFFF);
             }
+            sync_transparency(state, hwnd);
             if lparam & 0xFFFF != 0 {
                 paint::invalidate(state, hwnd);
             }

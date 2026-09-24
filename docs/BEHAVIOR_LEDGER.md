@@ -607,3 +607,10 @@ it" rule, `WM_CTLCOLOR*`, and mnemonic activation (`&` is hidden, not
 underlined, and Alt+letter does nothing); `SS_ICON`, `SS_BITMAP`,
 `SS_ETCHED*`, `SS_NOTIFY` and `STM_*`; and `WM_NCPAINT`: the only border
 drawn is an edit control's own.
+
+Mouse hit-testing passes through group boxes and static controls without
+`SS_NOTIFY` (TQ47): DOCUMENTED for both (they answer `WM_NCHITTEST` with
+`HTTRANSPARENT`). Tequila decides this itself when the control is made
+rather than by sending `WM_NCHITTEST`, so a program's own window classes
+cannot be transparent, and a program that subclasses a control to answer
+`WM_NCHITTEST` differently is not obeyed.

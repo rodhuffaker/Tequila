@@ -587,3 +587,20 @@ edit control, selects all its text.
 `tests/pe/entry_controls.c` checks all of this from a MinGW-built guest and
 leaves its window showing; `tests/pe/entry_controls.rc` is a dialog of
 real controls, and the runtime test checks pixels of what was left.
+
+### Mouse pass-through and the form exhibit (TQ47)
+
+Hit-testing skips a window that is `hit_transparent` (`HTTRANSPARENT`) and
+looks at the ones beneath it. The controls set it: a group box always, a
+static control unless it has `SS_NOTIFY` (`BM_SETSTYLE` re-evaluates it).
+Without this, a group box, created before the controls it surrounds and so
+above them in Z-order, would swallow their clicks. Tequila does not send
+`WM_NCHITTEST`, so a program's own window cannot answer `HTTRANSPARENT`.
+
+`tests/pe/entry_gui_form.c` is the exhibit: a registration form (a dialog of
+real controls run with `DialogBoxParam`), then a window showing what was
+entered. Its test fills the form in through the headless display as a
+person would, with the keyboard and mouse events that reach the controls
+through the ordinary input path, and checks what the program read back.
+`tequila run --display linux tests/pe/entry_gui_form.exe` shows it on the
+desktop.

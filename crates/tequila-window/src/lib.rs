@@ -251,6 +251,7 @@ impl WindowSystem {
             rect,
             update: Rect::default(),
             erase: false,
+            hit_transparent: false,
             destroying: false,
         };
         self.windows.insert(hwnd, window);
@@ -363,6 +364,7 @@ impl WindowSystem {
         'down: loop {
             for child in self.children(here) {
                 if self.is_visible(child)
+                    && !self.window(child).is_some_and(|w| w.hit_transparent)
                     && self.window_rect(child).is_some_and(|r| r.contains(&point))
                 {
                     here = child;
