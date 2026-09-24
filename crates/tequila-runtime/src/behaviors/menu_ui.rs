@@ -715,6 +715,21 @@ pub(super) fn host_event<H: Host>(
             super::window::send_notice(s, hwnd, 0x111, u64::from(command & 0xffff), 0)?;
         }
     }
+    // TrackPopupMenu borrows the supplied menu for the duration of the
+    // interaction. Once the path closes, stop routing host input through it;
+    // attached menu bars remain rooted by the window itself.
+    let tracked_done = s
+        .menu_ui
+        .lock()
+        .expect("menu ui mutex")
+        .get(&hwnd)
+        .is_none_or(|ui| ui.levels.is_empty());
+    if tracked_done {
+        s.tracked_menus
+            .lock()
+            .expect("tracked menus mutex")
+            .remove(&hwnd);
+    }
     Ok(consumed)
 }
 
