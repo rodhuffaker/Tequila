@@ -93,8 +93,8 @@ Wine's Minesweeper and clock (see `lab/corpus/README.md`). What carries them:
   registry, and a native C runtime (`ucrtbase`/`msvcrt`); a TEB and PEB per
   thread, reached through `gs`.
 
-Known gaps, so the next session does not rediscover them: `GetProcAddress`
-always fails; regions clip to their bounding box only; there is one built-in
+Known gaps, so the next session does not rediscover them: `LoadLibrary` cannot
+load an application DLL nothing imports; regions clip to their bounding box only; there is one built-in
 font; no SEH (`ExceptionList` is the end of chain) and no TLS through the TEB;
 no PEB `ProcessParameters` or `Ldr`; floating point is missing from `printf`;
 delay-load imports are bound when the image loads. `docs/BEHAVIOR_LEDGER.md`

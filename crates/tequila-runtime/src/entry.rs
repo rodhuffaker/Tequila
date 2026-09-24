@@ -106,12 +106,14 @@ pub fn run_image<'a, H: HostMemory>(
         base: image.base() as u64,
         size: image.size(),
         resources: image.resources().cloned(),
+        exports: image.exports().to_vec(),
     }];
     infos.extend(set.modules.iter().map(|m| crate::registry::ModuleInfo {
         name: m.name.clone(),
         base: m.image.base() as u64,
         size: m.image.size(),
         resources: m.image.resources().cloned(),
+        exports: m.image.exports().to_vec(),
     }));
 
     let mut views = vec![View { name: "exe", image }];
@@ -126,6 +128,9 @@ pub fn run_image<'a, H: HostMemory>(
         .collect();
     let imports = BoundImports::bind(&views, &app_index, host, registry, recorder)?;
     drop(views);
+    if let Some(hooks) = registry.process_hooks() {
+        (hooks.symbols)(imports.symbol_addresses());
+    }
     let stack = GuestStack::create(host, image.traits().stack_reserve)?;
 
     registry.loaded_modules(infos);

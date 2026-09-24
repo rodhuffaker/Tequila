@@ -89,25 +89,6 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
-    // FARPROC GetProcAddress(HMODULE, LPCSTR): no module exports anything a
-    // program can look up yet, so it fails as it does for a name a module
-    // does not have (ERROR_PROC_NOT_FOUND). Programs that look up optional
-    // functions handle that; ones that do not stop at the NULL.
-    {
-        let s = state.clone();
-        registry.register(
-            COMMAND_LINE_GET,
-            Evidence::Inferred,
-            &["kernel32.dll", "kernelbase.dll"],
-            "GetProcAddress",
-            2,
-            move |call| {
-                s.set_last_error(127);
-                call.set_return_u64(0);
-            },
-        );
-    }
-
     // void InitCommonControls(void); BOOL InitCommonControlsEx(const INITCOMMONCONTROLSEX *)
     // The common controls are not classes Tequila has, so registering them
     // does nothing (and succeeds).

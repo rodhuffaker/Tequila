@@ -97,6 +97,7 @@ pub(crate) struct BoundImports<'a, H: HostMemory> {
     #[allow(clippy::vec_box)]
     _entries: Vec<Box<ImportEntry<'a>>>,
     shared: Arc<Shared>,
+    symbols: HashMap<(String, String), u64>,
 }
 
 impl<'a, H: HostMemory> BoundImports<'a, H> {
@@ -213,6 +214,33 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
             }
         }
 
+        // A stub for every other symbol some behavior implements too, so
+        // `GetProcAddress` can hand out an address for any of them.
+        let mut wanted: Vec<(String, String)> = registry
+            .symbols()
+            .filter(|key| !symbol_index.contains_key(*key))
+            .cloned()
+            .collect();
+        wanted.sort();
+        for key in wanted {
+            let binding = registry.lookup(&key.0, &key.1).expect("listed by the registry");
+            let entry = resolved_entry(
+                Resolution {
+                    behavior: binding.behavior,
+                    evidence: binding.evidence,
+                    symbol: format!("{}!{}", key.0, key.1),
+                },
+                binding.arity,
+                binding.adapter.clone(),
+                recorder,
+                shared.clone(),
+                registry.telemetry_source(),
+                registry.process_hooks(),
+            );
+            symbol_index.insert(key, entries.len());
+            entries.push(Box::new(entry));
+        }
+
         // One executable region for every stub.
         let stubs = if entries.is_empty() {
             None
@@ -268,11 +296,25 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
             );
         }
 
+        let symbols = match &stubs {
+            Some(region) => symbol_index
+                .iter()
+                .filter(|(key, _)| !unresolved_symbols.contains(*key))
+                .map(|(key, &i)| (key.clone(), (region.base() + i * STUB_SIZE) as u64))
+                .collect(),
+            None => HashMap::new(),
+        };
         Ok(Self {
             _stubs: stubs,
             _entries: entries,
             shared,
+            symbols,
         })
+    }
+
+    /// Where each implemented system symbol's stub is.
+    pub(crate) fn symbol_addresses(&self) -> HashMap<(String, String), u64> {
+        self.symbols.clone()
     }
 
     /// Import events made by the calling thread are recorded as children

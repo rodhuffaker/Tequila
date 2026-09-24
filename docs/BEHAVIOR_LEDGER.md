@@ -996,3 +996,28 @@ Open / not implemented: real regions (`CombineRgn`, `PtInRegion`,
 `SelectClipRgn`), window shapes, font selection (`ChooseFontW`, `CreateFont`
 metrics, `GetTextMetrics` for other fonts), `ShellAboutW`, locale-specific
 formats, `EnumDateFormats`.
+
+## LoadLibrary and GetProcAddress (TQ59)
+
+DOCUMENTED: `LoadLibrary` returns the module's handle, and the same one for
+every spelling of its name (a path, any case, the extension optional);
+`GetModuleHandle` finds a module already loaded; a module that is not there
+fails with `ERROR_MOD_NOT_FOUND` (126); `GetProcAddress` returns a callable
+address, or NULL with `ERROR_PROC_NOT_FOUND` (127); a name argument below
+64 KiB is an ordinal.
+
+INFERRED: Windows' system DLLs have made-up handles (`0x7FF0_0000_0000` plus
+64 KiB per DLL that some behavior implements, in name order); a function
+looked up in one is the stub an import of it would have used, so it is
+exactly as implemented as an import is; a function nothing implements is not
+found (a real Windows has more, so a program that finds it there gets NULL
+here and must cope); system ordinals are not understood; `FreeLibrary` only
+checks the handle (everything stays loaded); an application DLL's export is
+found by name or ordinal, and a forwarded one is not followed;
+`LoadLibraryEx`'s flags are ignored; a DLL that is not already one of the
+program's imports and is not a system DLL cannot be loaded at run time (the
+loader maps only what an image imports).
+
+Open / not implemented: loading an application DLL by `LoadLibrary` that
+nothing imports; `GetModuleFileName`; `GetModuleHandleEx`; `DllMain` for a
+library loaded this way; forwarders in `GetProcAddress`.

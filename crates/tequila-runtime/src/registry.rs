@@ -60,6 +60,9 @@ pub(crate) struct ProcessHooks<'a> {
     /// thread: give it its thread environment block. The arguments are the
     /// main image's base, its stack's top and its stack's limit.
     pub(crate) main_thread_block: Box<dyn Fn(u64, u64, u64) + Send + Sync + 'a>,
+    /// Where each implemented system symbol's stub is, by (DLL, function),
+    /// for `GetProcAddress`. Valid until the run's stubs are dropped.
+    pub(crate) symbols: Box<dyn Fn(std::collections::HashMap<(String, String), u64>) + Send + Sync + 'a>,
 }
 
 /// One module of the running process, as behaviors that look things up in
@@ -72,6 +75,8 @@ pub(crate) struct ModuleInfo {
     pub(crate) base: u64,
     pub(crate) size: usize,
     pub(crate) resources: Option<tequila_pe::ResourceDirectory>,
+    /// What it exports, for `GetProcAddress`.
+    pub(crate) exports: Vec<tequila_pe::ExportedFunction>,
 }
 
 /// A structured record a behavior's supporting layers produced while it
@@ -223,6 +228,11 @@ impl<'a> Registry<'a> {
     /// Whether `function` imported from `dll` has a behavior.
     pub fn contains(&self, dll: &str, function: &str) -> bool {
         self.lookup(dll, function).is_some()
+    }
+
+    /// Every (normalized DLL, function) pair some behavior implements.
+    pub(crate) fn symbols(&self) -> impl Iterator<Item = &(String, String)> {
+        self.bindings.keys()
     }
 
     pub(crate) fn lookup(&self, dll: &str, function: &str) -> Option<&Binding<'a>> {

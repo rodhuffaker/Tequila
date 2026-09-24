@@ -21,7 +21,7 @@ for src in "$root"/tests/pe/entry_*.c; do
     name="$(basename "$src" .c)"
     extra=()
     case "$name" in
-        entry_teb | entry_imports | entry_import_calls | entry_exit | entry_memory | entry_handles | entry_files | entry_threads | entry_thread_exit | entry_thread_sleeper | entry_thread_spinner | entry_cat | entry_environment) extra=(-lkernel32) ;;
+        entry_teb | entry_procaddr | entry_imports | entry_import_calls | entry_exit | entry_memory | entry_handles | entry_files | entry_threads | entry_thread_exit | entry_thread_sleeper | entry_thread_spinner | entry_cat | entry_environment) extra=(-lkernel32) ;;
         entry_resources | entry_menus | entry_accelerators | entry_accelerator_exit | entry_dialog | entry_controls | entry_gui_form | entry_lists | entry_combos | entry_dialog_keys)
             mkdir -p "$root/target"
             "${cc%gcc}windres" "${src%.c}.rc" -o "$root/target/$name.o"

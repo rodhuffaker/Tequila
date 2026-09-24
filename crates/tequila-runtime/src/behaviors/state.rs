@@ -140,6 +140,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// The process's modules, the executable first: what `GetModuleHandle`
     /// and resource lookups search.
     pub(crate) modules: Mutex<Vec<crate::registry::ModuleInfo>>,
+    /// The stub address of each implemented system symbol, by (DLL, function).
+    pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
     /// `SetCursor`'s cursor: the arrow to begin with.
     pub(crate) cursor: Mutex<u64>,
 }
@@ -235,6 +237,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             host_events,
             cursor: Mutex::new(super::query::FIRST_CURSOR),
             modules: Mutex::new(Vec::new()),
+            symbols: Mutex::new(std::collections::HashMap::new()),
             accelerators: Mutex::new(super::accelerator::Tables::default()),
             menus: Mutex::new(tequila_window::Menus::default()),
             menu_ui: Mutex::new(std::collections::HashMap::new()),

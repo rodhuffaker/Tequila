@@ -20,6 +20,10 @@ const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 const USER_LANGUAGE: u16 = 0x0409;
 const PRIMARY_ENGLISH: u32 = 0x09;
 
+pub(super) fn read_text_pub<H: Host>(s: &ProcessState<'_, H>, wide: bool, ptr: u64) -> Option<String> {
+    read_text(s, wide, ptr)
+}
+
 pub(super) fn id<H: Host>(s: &ProcessState<'_, H>, wide: bool, ptr: u64) -> Option<ResourceId> {
     if ptr <= 0xffff {
         return Some(ResourceId::Id(ptr as u32));
@@ -229,13 +233,16 @@ pub(super) fn register<'h, H: Host + Sync>(
                     Some(name)
                 };
                 let modules = s.modules.lock().expect("modules mutex");
-                let found = match name {
+                let found = match &name {
                     None => modules.first(),
-                    Some(n) => modules.iter().find(|m| m.name == n),
+                    Some(n) => modules.iter().find(|m| &m.name == n),
                 };
                 match found {
                     Some(m) => call.set_return_u64(m.base),
-                    None => fail(&s, call, 0, 126),
+                    None => match name.as_deref().and_then(|n| super::library::system_handle(&s, n)) {
+                        Some(handle) => call.set_return_u64(handle),
+                        None => fail(&s, call, 0, 126),
+                    },
                 }
             },
         );
@@ -401,6 +408,7 @@ mod tests {
             base: 0x10000,
             size: 4096,
             resources: Some(resources),
+            exports: Vec::new(),
         };
         assert_eq!(
             find(&module, &ResourceId::Id(10), &ResourceId::Id(101), 0),
@@ -432,6 +440,7 @@ mod tests {
             base: 0x10000,
             size: 4096,
             resources: Some(tree(4, ResourceNode::Directory(tree(1, ResourceNode::Directory(names(langs)))))),
+            exports: Vec::new(),
         };
         let chosen = |m: &ModuleInfo, language| {
             find(m, &ResourceId::Id(4), &ResourceId::Id(1), language).map(|d| d.data_rva)

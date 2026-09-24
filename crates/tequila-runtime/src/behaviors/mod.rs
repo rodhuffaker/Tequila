@@ -15,6 +15,7 @@ mod combobox;
 mod controls;
 mod crt;
 mod dialog;
+mod library;
 mod listbox;
 mod environment;
 mod error;
@@ -85,6 +86,7 @@ pub use heap::{
 pub use input::{
     INPUT_ACTIVATE, INPUT_CAPTURE, INPUT_CURSOR, INPUT_ENABLE, INPUT_FOCUS, INPUT_KEY_STATE,
 };
+pub use library::{LIBRARY_FREE, LIBRARY_LOAD, LIBRARY_SYMBOL};
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
 pub use menu::{
     MENU_CREATE, MENU_DESTROY, MENU_INFO, MENU_ITEM_INSERT, MENU_ITEM_REMOVE, MENU_ITEM_STATE,
@@ -234,6 +236,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     menu::register(&mut registry, &state);
     menu_ui::register(&mut registry, &state);
     strings::register(&mut registry, &state);
+    library::register(&mut registry, &state);
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
@@ -248,7 +251,8 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     registry.set_telemetry_source(move || s.drain_telemetry());
     // How the runner tells this process's behaviors that a run is starting,
     // and when and how it ends.
-    let (begin, end, exiting, loaded, abort, block) = (
+    let (begin, end, exiting, loaded, abort, block, symbols) = (
+        state.clone(),
         state.clone(),
         state.clone(),
         state.clone(),
@@ -261,6 +265,9 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         end: Box::new(move |code, grace| end.end_process(code, grace)),
         exiting: Box::new(move || exiting.exiting()),
         abort: Box::new(move |code| abort.begin_process_exit(code)),
+        symbols: Box::new(move |table| {
+            *symbols.symbols.lock().expect("symbols mutex") = table;
+        }),
         main_thread_block: Box::new(move |image, top, limit| {
             block.install_thread_block(image, top, limit, guest_thread::MAIN_THREAD_ID);
         }),

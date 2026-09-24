@@ -884,3 +884,15 @@ fn a_guest_reading_its_thread_environment_block_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_teb.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// LoadLibrary and GetProcAddress (TQ59)
+// ---------------------------------------------------------------------
+
+/// System DLLs have handles, and a function looked up in one is callable and
+/// is the address an import of it has; what nothing implements is not found.
+#[test]
+fn a_guest_looking_up_functions_by_name_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_procaddr.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}
