@@ -1,0 +1,400 @@
+//! Menu data and classic MENU resources; presentation is not implemented yet.
+use super::{
+    resource,
+    state::ProcessState,
+    window::{fail, read_text, write_truncated},
+};
+use crate::{evidence::Evidence, registry::Registry};
+use std::sync::Arc;
+use tequila_host::Host;
+use tequila_window::{MenuItem, Menus};
+pub const MENU_CREATE: &str = "MENU.CREATE";
+pub const MENU_DESTROY: &str = "MENU.DESTROY";
+pub const MENU_QUERY: &str = "MENU.QUERY";
+pub const MENU_ITEM_INSERT: &str = "MENU.ITEM.INSERT";
+pub const MENU_ITEM_REMOVE: &str = "MENU.ITEM.REMOVE";
+pub const MENU_ITEM_STATE: &str = "MENU.ITEM.STATE";
+pub const MENU_LOAD: &str = "MENU.LOAD";
+const DLLS: &[&str] = &["user32.dll"];
+const BAD_MENU: u32 = 1401;
+const NOT_FOUND: u32 = 1456;
+const POSITION: u32 = 0x400;
+const POPUP: u32 = 0x10;
+const SEPARATOR: u32 = 0x800;
+
+// Parse before allocating handles, so a malformed tree leaves no partial menus.
+struct TemplateItem {
+    item: MenuItem,
+    children: Option<Vec<TemplateItem>>,
+}
+fn word(bytes: &[u8], at: &mut usize) -> Result<u16, u32> {
+    let value = bytes.get(*at..*at + 2).ok_or(1812u32)?;
+    *at += 2;
+    Ok(u16::from_le_bytes([value[0], value[1]]))
+}
+fn parse_items(bytes: &[u8], at: &mut usize, depth: usize) -> Result<Vec<TemplateItem>, u32> {
+    if depth > 64 {
+        return Err(1812);
+    }
+    let mut items = Vec::new();
+    loop {
+        let flags = u32::from(word(bytes, at)?);
+        if flags & !(0x80 | POPUP | SEPARATOR | 8 | 3) != 0 {
+            return Err(50);
+        }
+        let command = if flags & POPUP == 0 {
+            u32::from(word(bytes, at)?)
+        } else {
+            0
+        };
+        let mut text = Vec::new();
+        loop {
+            let ch = word(bytes, at)?;
+            if ch == 0 {
+                break;
+            }
+            text.push(ch);
+        }
+        let children = if flags & POPUP != 0 {
+            Some(parse_items(bytes, at, depth + 1)?)
+        } else {
+            None
+        };
+        items.push(TemplateItem {
+            item: MenuItem {
+                command,
+                text: String::from_utf16_lossy(&text),
+                separator: flags & SEPARATOR != 0
+                    || (command == 0 && text.is_empty() && children.is_none()),
+                checked: flags & 8 != 0,
+                disabled: flags & 3,
+                submenu: None,
+            },
+            children,
+        });
+        if flags & 0x80 != 0 {
+            return Ok(items);
+        }
+    }
+}
+fn parse(bytes: &[u8]) -> Result<Vec<TemplateItem>, u32> {
+    let mut at = 0;
+    if word(bytes, &mut at)? != 0 {
+        return Err(50);
+    } // MENUEX has a different layout
+    let offset = word(bytes, &mut at)?;
+    at += usize::from(offset);
+    parse_items(bytes, &mut at, 0)
+}
+fn materialize(menus: &mut Menus, items: Vec<TemplateItem>) -> u64 {
+    let handle = menus.create();
+    for (index, mut entry) in items.into_iter().enumerate() {
+        entry.item.submenu = entry.children.map(|children| materialize(menus, children));
+        assert!(menus.insert(handle, index, entry.item));
+    }
+    handle
+}
+
+pub(super) fn register<'h, H: Host + Sync>(
+    registry: &mut Registry<'h>,
+    state: &Arc<ProcessState<'h, H>>,
+) {
+    for function in ["CreateMenu", "CreatePopupMenu"] {
+        let s = state.clone();
+        registry.register(
+            MENU_CREATE,
+            Evidence::Documented,
+            DLLS,
+            function,
+            0,
+            move |call| {
+                call.set_return_u64(s.menus.lock().expect("menus mutex").create());
+            },
+        );
+    }
+    for function in ["DestroyMenu", "IsMenu", "GetMenuItemCount"] {
+        let s = state.clone();
+        registry.register(
+            if function == "DestroyMenu" {
+                MENU_DESTROY
+            } else {
+                MENU_QUERY
+            },
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| {
+                let mut menus = s.menus.lock().expect("menus mutex");
+                let h = call.u64(0);
+                if function == "IsMenu" {
+                    return call.set_return_u64(u64::from(menus.get(h).is_some()));
+                }
+                if menus.get(h).is_none() {
+                    return fail(
+                        &s,
+                        call,
+                        if function == "GetMenuItemCount" {
+                            u32::MAX as u64
+                        } else {
+                            0
+                        },
+                        BAD_MENU,
+                    );
+                }
+                call.set_return_u64(if function == "DestroyMenu" {
+                    u64::from(menus.destroy(h))
+                } else {
+                    menus.get(h).unwrap().len() as u64
+                });
+            },
+        );
+    }
+    for (function, wide, insert) in [
+        ("AppendMenuA", false, false),
+        ("AppendMenuW", true, false),
+        ("InsertMenuA", false, true),
+        ("InsertMenuW", true, true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            MENU_ITEM_INSERT,
+            Evidence::Documented,
+            DLLS,
+            function,
+            if insert { 5 } else { 4 },
+            move |call| {
+                let offset = usize::from(insert);
+                let flags = call.u64(1 + offset) as u32;
+                // Bitmap/owner-draw and layout flags need a presentation model.
+                if flags & !(POSITION | POPUP | SEPARATOR | 8 | 3) != 0 {
+                    return fail(&s, call, 0, 50);
+                }
+                let id = call.u64(2 + offset);
+                let ptr = call.u64(3 + offset);
+                let text = if flags & SEPARATOR != 0 || ptr == 0 {
+                    String::new()
+                } else {
+                    let Some(text) = read_text(&s, wide, ptr) else {
+                        return fail(&s, call, 0, 998);
+                    };
+                    text
+                };
+                let mut menus = s.menus.lock().expect("menus mutex");
+                let h = call.u64(0);
+                let Some(items) = menus.get(h) else {
+                    return fail(&s, call, 0, BAD_MENU);
+                };
+                let target = if !insert || call.u64(1) as u32 == u32::MAX {
+                    Some((h, items.len()))
+                } else {
+                    menus.locate(h, call.u64(1) as u32, flags & POSITION != 0)
+                };
+                let Some((h, index)) = target else {
+                    return fail(&s, call, 0, NOT_FOUND);
+                };
+                let item = MenuItem {
+                    command: if flags & SEPARATOR != 0 { 0 } else { id as u32 },
+                    text,
+                    submenu: (flags & POPUP != 0 && flags & SEPARATOR == 0).then_some(id),
+                    separator: flags & SEPARATOR != 0,
+                    checked: flags & 8 != 0,
+                    disabled: flags & 3,
+                };
+                if menus.insert(h, index, item) {
+                    call.set_return_u64(1);
+                } else {
+                    fail(&s, call, 0, 87);
+                }
+            },
+        );
+    }
+    for function in ["GetSubMenu", "GetMenuItemID"] {
+        let s = state.clone();
+        registry.register(
+            MENU_QUERY,
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| {
+                let menus = s.menus.lock().expect("menus mutex");
+                let item = menus
+                    .get(call.u64(0))
+                    .and_then(|items| items.get(call.u64(1) as u32 as usize));
+                call.set_return_u64(if function == "GetSubMenu" {
+                    item.and_then(|i| i.submenu).unwrap_or(0)
+                } else {
+                    item.filter(|i| i.submenu.is_none())
+                        .map_or(u32::MAX, |i| i.command) as u64
+                });
+            },
+        );
+    }
+    for function in [
+        "RemoveMenu",
+        "DeleteMenu",
+        "CheckMenuItem",
+        "EnableMenuItem",
+        "GetMenuState",
+    ] {
+        let s = state.clone();
+        registry.register(
+            match function {
+                "GetMenuState" => MENU_QUERY,
+                "RemoveMenu" | "DeleteMenu" => MENU_ITEM_REMOVE,
+                _ => MENU_ITEM_STATE,
+            },
+            Evidence::Documented,
+            DLLS,
+            function,
+            3,
+            move |call| {
+                let mut menus = s.menus.lock().expect("menus mutex");
+                let flags = call.u64(2) as u32;
+                let deleting = function == "RemoveMenu" || function == "DeleteMenu";
+                let Some((h, index)) =
+                    menus.locate(call.u64(0), call.u64(1) as u32, flags & POSITION != 0)
+                else {
+                    return fail(
+                        &s,
+                        call,
+                        if deleting { 0 } else { u32::MAX as u64 },
+                        if menus.get(call.u64(0)).is_none() {
+                            BAD_MENU
+                        } else {
+                            NOT_FOUND
+                        },
+                    );
+                };
+                if deleting {
+                    menus.remove(h, index, function == "DeleteMenu");
+                    return call.set_return_u64(1);
+                }
+                let item = menus.get(h).unwrap()[index].clone();
+                let result = match function {
+                    "CheckMenuItem" => {
+                        menus.item_mut(h, index).unwrap().checked = flags & 8 != 0;
+                        if item.checked {
+                            8
+                        } else {
+                            0
+                        }
+                    }
+                    "EnableMenuItem" => {
+                        menus.item_mut(h, index).unwrap().disabled = flags & 3;
+                        item.disabled
+                    }
+                    _ => {
+                        item.disabled
+                            | if item.checked { 8 } else { 0 }
+                            | if item.separator { SEPARATOR } else { 0 }
+                            | item.submenu.map_or(0, |sub| {
+                                POPUP | ((menus.get(sub).map_or(0, |v| v.len()) as u32 & 255) << 8)
+                            })
+                    }
+                };
+                call.set_return_u64(result.into());
+            },
+        );
+    }
+    for (function, wide) in [("GetMenuStringA", false), ("GetMenuStringW", true)] {
+        let s = state.clone();
+        registry.register(
+            MENU_QUERY,
+            Evidence::Documented,
+            DLLS,
+            function,
+            5,
+            move |call| {
+                let menus = s.menus.lock().expect("menus mutex");
+                let Some((h, i)) = menus.locate(
+                    call.u64(0),
+                    call.u64(1) as u32,
+                    call.u64(4) as u32 & POSITION != 0,
+                ) else {
+                    return fail(&s, call, 0, NOT_FOUND);
+                };
+                let text = &menus.get(h).unwrap()[i].text;
+                let capacity = call.u64(3) as i32;
+                if call.u64(2) == 0 || capacity == 0 {
+                    return call.set_return_u64(super::window::text_units(text, wide));
+                }
+                if capacity < 0 {
+                    return fail(&s, call, 0, 87);
+                }
+                match write_truncated(&s, wide, text, call.u64(2), capacity as u64) {
+                    Some(n) => call.set_return_u64(n),
+                    None => fail(&s, call, 0, 998),
+                }
+            },
+        );
+    }
+    for (function, wide) in [("LoadMenuA", false), ("LoadMenuW", true)] {
+        let s = state.clone();
+        registry.register(
+            MENU_LOAD,
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| {
+                let Some(name) = resource::id(&s, wide, call.u64(1)) else {
+                    return fail(&s, call, 0, 87);
+                };
+                let modules = s.modules.lock().expect("modules mutex");
+                let module = if call.u64(0) == 0 {
+                    modules.first()
+                } else {
+                    modules.iter().find(|m| m.base == call.u64(0))
+                };
+                let Some(module) = module else {
+                    return fail(&s, call, 0, 126);
+                };
+                let data = match resource::find(module, &tequila_pe::ResourceId::Id(4), &name, 0) {
+                    Ok(data) => data,
+                    Err(e) => return fail(&s, call, 0, e),
+                };
+                if data.size > 1024 * 1024 {
+                    return fail(&s, call, 0, 8);
+                }
+                let mut bytes = vec![0; data.size as usize];
+                if s.host
+                    .read(
+                        (module.base + u64::from(data.data_rva)) as usize,
+                        &mut bytes,
+                    )
+                    .is_err()
+                {
+                    return fail(&s, call, 0, 998);
+                }
+                let items = match parse(&bytes) {
+                    Ok(items) => items,
+                    Err(e) => return fail(&s, call, 0, e),
+                };
+                call.set_return_u64(materialize(
+                    &mut s.menus.lock().expect("menus mutex"),
+                    items,
+                ));
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_templates_fail_without_allocating_menus() {
+        for bytes in [
+            &[][..],
+            &[0, 0, 0],
+            &[0, 0, 0, 0, 128, 0, 1, 0, 65, 0],
+            &[0, 0, 255, 255],
+            &[0, 0, 0, 0, 144, 0, 0, 0],
+        ] {
+            assert!(parse(bytes).is_err());
+        }
+        assert!(matches!(parse(&[1, 0, 4, 0]), Err(50)));
+    }
+}

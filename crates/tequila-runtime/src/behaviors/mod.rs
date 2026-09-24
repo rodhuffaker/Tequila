@@ -19,11 +19,13 @@ mod handle;
 mod heap;
 mod input;
 mod memory;
+mod menu;
 mod paint;
 mod place;
 mod process;
 mod query;
 mod registry;
+mod resource;
 mod state;
 mod sync;
 mod thread;
@@ -57,6 +59,10 @@ pub use heap::{
 };
 pub use input::{INPUT_ACTIVATE, INPUT_CAPTURE, INPUT_CURSOR, INPUT_FOCUS, INPUT_KEY_STATE};
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
+pub use menu::{
+    MENU_CREATE, MENU_DESTROY, MENU_ITEM_INSERT, MENU_ITEM_REMOVE, MENU_ITEM_STATE, MENU_LOAD,
+    MENU_QUERY,
+};
 pub use paint::{
     DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
     GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
@@ -73,6 +79,7 @@ pub use registry::{
     REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
 };
+pub use resource::{MODULE_GET, RESOURCE_FIND, RESOURCE_LOAD, RESOURCE_STRING_LOAD};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
@@ -192,17 +199,23 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     place::register(&mut registry, &state);
     input::register(&mut registry, &state);
     query::register(&mut registry, &state);
+    resource::register(&mut registry, &state);
+    menu::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();
     registry.set_telemetry_source(move || s.drain_telemetry());
     // How the runner tells this process's behaviors that a run is starting,
     // and when and how it ends.
-    let (begin, end, exiting) = (state.clone(), state.clone(), state.clone());
+    let (begin, end, exiting, loaded) =
+        (state.clone(), state.clone(), state.clone(), state.clone());
     registry.set_process_hooks(ProcessHooks {
         begin: Box::new(move |recorder| begin.begin_run(recorder)),
         end: Box::new(move |code, grace| end.end_process(code, grace)),
         exiting: Box::new(move || exiting.exiting()),
+        modules: Box::new(move |modules| {
+            *loaded.modules.lock().expect("modules mutex") = modules;
+        }),
     });
     registry
 }

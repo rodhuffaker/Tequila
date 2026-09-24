@@ -2,7 +2,8 @@ use tequila_host::{HostMemory, Protection};
 use tequila_memory::MappedRegion;
 use tequila_observe::{EventBuilder, FlightRecorder};
 use tequila_pe::{
-    DataDirectoryIndex, ExportedFunction, ImportedModule, Machine, PeImage, SectionHeader,
+    DataDirectoryIndex, ExportedFunction, ImportedModule, Machine, PeImage, ResourceDirectory,
+    SectionHeader,
 };
 
 use crate::error::LoaderError;
@@ -40,6 +41,7 @@ pub struct MappedImage<'h, H: HostMemory> {
     traits: ImageTraits,
     imports: Vec<ImportedModule>,
     exports: Vec<ExportedFunction>,
+    resources: Option<ResourceDirectory>,
 }
 
 /// What an export resolves to.
@@ -123,6 +125,12 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
     /// directory.
     pub fn imports(&self) -> &[ImportedModule] {
         &self.imports
+    }
+
+    /// The image's resource tree (menus, dialogs, icons, strings, …),
+    /// if it has one that parses. Data entries name RVAs in this image.
+    pub fn resources(&self) -> Option<&ResourceDirectory> {
+        self.resources.as_ref()
     }
 
     /// The functions this image exports. Empty for an image with no
@@ -353,6 +361,9 @@ pub fn map_image<'h, H: HostMemory>(
     // Windows would refuse to load it, so it is refused here too.
     let imports = image.imports()?;
     let exports = image.exports()?;
+    // A damaged resource tree does not prevent unrelated code from running.
+    // Resource lookup reports missing data for a tree that cannot be parsed.
+    let resources = image.resources().ok().flatten();
 
     if let Some(recorder) = recorder {
         let top_id = recorder.next_event_id();
@@ -411,5 +422,6 @@ pub fn map_image<'h, H: HostMemory>(
         },
         imports,
         exports,
+        resources,
     })
 }

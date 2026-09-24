@@ -260,3 +260,84 @@ covers loader and runtime decisions that are not import behaviors.
   report). On X11 and Wayland the window manager, not the program, usually
   decides.
 
+
+## Module and embedded-resource lookup
+
+`MODULE.GET` implements `GetModuleHandleA/W` for the executable (NULL) and
+statically loaded application DLLs (case-insensitive name, optional `.dll`).
+`RESOURCE.FIND` implements `FindResourceA/W` and `FindResourceExA/W`;
+`RESOURCE.LOAD` implements `LoadResource`, `SizeofResource`, `LockResource`
+and the obsolete `FreeResource` (FALSE, with no effect on mapped data).
+Resource handles identify metadata; loaded resource data remains in its module.
+Lookups accept integer IDs, `#decimal` IDs, and case-insensitive names.
+The runtime checks resource RVA plus size against the module's mapped extent.
+
+Evidence: DOCUMENTED API contracts from
+[FindResourceW](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-findresourcew)
+and its linked resource APIs; no Windows oracle observation yet. The guest
+fixture `entry_resources` checks resource bytes, names, language selection,
+size, module handles, and failure paths through the actual import boundary.
+
+Limitations: language zero chooses a neutral entry or the first entry;
+nonzero languages require an exact match. This deterministic policy does not
+implement Windows thread/user/system locale fallback or MUI satellite files.
+Malformed trees are treated as absent. Executable-name and full-path module
+lookup are unavailable because the runner supplies neither name nor path;
+system behavior adapters are not mapped DLLs and have no module handles.
+Resource-specific decoding (menus, dialogs, images), dynamic
+library loading, and resource enumeration remain unimplemented.
+
+
+### String-table resources
+
+`RESOURCE.STRING.LOAD` implements `LoadStringA/W` from mapped RT_STRING
+blocks. It checks each counted UTF-16 string against the resource extent,
+truncates copies with a terminator, and preserves UTF-16 code units and embedded
+NULs. `LoadStringW` with capacity zero writes the mapped string pointer and
+returns its length; that pointer lives as long as its module.
+
+Evidence: DOCUMENTED contracts for
+[LoadStringW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadstringw)
+and [LoadStringA](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-loadstringa).
+The guest resource fixture covers block boundaries, empty slots, truncation,
+ANSI and Unicode copies, embedded NULs, pointer return, and invalid destinations.
+A host-side test verifies that truncated or oversized counts cannot read beyond
+the resource extent even when adjacent memory is readable.
+
+Limitations: ANSI conversion uses the existing provisional Latin-1 policy,
+replacing characters outside that range with `?`, rather than a Windows active
+code page. Language selection follows the resource lookup policy above.
+Negative capacities and the unsupported ANSI zero-capacity case return zero
+with ERROR_INVALID_PARAMETER; these defensive choices are not Windows-observed.
+
+## Menu data and classic resources
+
+`MENU.CREATE`, `MENU.DESTROY`, `MENU.QUERY`, `MENU.ITEM.INSERT`,
+`MENU.ITEM.REMOVE`, `MENU.ITEM.STATE`, and `MENU.LOAD` provide process-local
+menu trees. Supported entry points: CreateMenu/CreatePopupMenu, DestroyMenu,
+IsMenu, AppendMenuA/W, InsertMenuA/W, RemoveMenu/DeleteMenu, GetSubMenu,
+GetMenuItemID/Count, GetMenuStringA/W, CheckMenuItem, EnableMenuItem,
+GetMenuState, and LoadMenuA/W. Command lookups include submenus; position
+lookups address the specified menu. Remove detaches a submenu for reuse;
+delete and destroy release its descendants. Resource loading constructs a
+fresh tree on every call and validates the entire template before allocation.
+
+Evidence: DOCUMENTED contracts from Microsoft
+[menu APIs](https://learn.microsoft.com/en-us/windows/win32/api/_menurc/),
+[RemoveMenu](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-removemenu),
+[DeleteMenu](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-deletemenu),
+and [MENUITEMTEMPLATE](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-menuitemtemplate).
+The `entry_menus` guest fixture verifies queries, mutation, nested MENU
+resources, independent loads, and destruction through the Win64 ABI.
+Model tests exercise cycles and ownership; parser tests exercise truncation.
+No Windows oracle observation has been recorded.
+
+Scope: menu data only. Window attachment, class-default menus, rendering,
+menu navigation, command dispatch, TrackPopupMenu, MENUITEMINFO adapters,
+ModifyMenu, and LoadMenuIndirect remain unimplemented. MENUEX, bitmaps,
+owner-drawn items and layout flags return ERROR_NOT_SUPPORTED. The parser
+limits resources to 1 MiB and nesting to 65 levels. Submenus have a single
+owner and cycles are rejected; these defensive policies are Tequila-specific.
+Duplicate command IDs across different submenus have unspecified lookup order.
+Text uses the runtime's existing provisional ANSI conversion; resource
+language selection retains the deterministic fallback documented above.

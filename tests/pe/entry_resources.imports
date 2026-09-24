@@ -1,0 +1,15 @@
+KERNEL32.dll iat=0x000030b8
+  FindResourceA hint=417
+  FindResourceExA hint=418
+  FindResourceExW hint=419
+  FindResourceW hint=420
+  FreeResource hint=445
+  GetLastError hint=628
+  GetModuleHandleA hint=649
+  GetModuleHandleW hint=652
+  LoadResource hint=992
+  LockResource hint=1014
+  SizeofResource hint=1406
+USER32.dll iat=0x00003118
+  LoadStringA hint=590
+  LoadStringW hint=591

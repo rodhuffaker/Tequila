@@ -1712,3 +1712,23 @@ fn a_guest_asking_about_windows_and_classes_passes_its_own_checks() {
         outcome.exit_code.wrapping_sub(1)
     );
 }
+
+#[test]
+fn mapped_resources_are_found_and_loaded() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(include_bytes!("../../../tests/pe/entry_resources.exe"), &host);
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run resources");
+    assert_eq!(outcome.exit_code, 0, "resource fixture failed at line {}", outcome.exit_code);
+}
+
+#[test]
+fn menu_resources_and_item_lifecycle() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(include_bytes!("../../../tests/pe/entry_menus.exe"), &host);
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run menus");
+    assert_eq!(outcome.exit_code, 0, "menu fixture failed at line {}", outcome.exit_code);
+}

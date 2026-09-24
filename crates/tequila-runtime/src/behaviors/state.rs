@@ -113,6 +113,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// back in); when taken together with the dispatcher's lock, the
     /// dispatcher's is taken first.
     pub(crate) windows: Mutex<WindowSystem>,
+    pub(crate) menus: Mutex<tequila_window::Menus>,
     /// Where top-level windows' pixels are shown.
     pub(crate) display: Arc<dyn DisplayHost>,
     /// Each top-level window's surface and the bitmap it is drawn into, by
@@ -123,6 +124,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// What the display host has reported and no guest thread has acted on
     /// yet (see behaviors/place.rs).
     pub(crate) host_events: HostEvents,
+    /// The process's modules, the executable first: what `GetModuleHandle`
+    /// and resource lookups search.
+    pub(crate) modules: Mutex<Vec<crate::registry::ModuleInfo>>,
     /// `SetCursor`'s cursor: the arrow to begin with.
     pub(crate) cursor: Mutex<u64>,
 }
@@ -214,6 +218,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             }),
             host_events,
             cursor: Mutex::new(super::query::FIRST_CURSOR),
+            modules: Mutex::new(Vec::new()),
+            menus: Mutex::new(tequila_window::Menus::default()),
             display,
             surfaces: Mutex::new(HashMap::new()),
             gdi: Mutex::new(GdiObjects::default()),

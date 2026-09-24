@@ -50,6 +50,21 @@ pub(crate) struct ProcessHooks<'a> {
     /// `Some(code)` once the process has begun to exit (`ExitProcess`, or
     /// the main thread finishing): guest calls must stop, not run.
     pub(crate) exiting: Box<dyn Fn() -> Option<u32> + Send + Sync + 'a>,
+    /// These are the process's modules (the executable first), loaded and
+    /// about to run.
+    pub(crate) modules: Box<dyn Fn(Vec<ModuleInfo>) + Send + Sync + 'a>,
+}
+
+/// One module of the running process, as behaviors that look things up in
+/// modules (`GetModuleHandle`, resources) see it.
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleInfo {
+    /// Lower-case, with its extension; empty for the executable, whose
+    /// file name the runtime is not told.
+    pub(crate) name: String,
+    pub(crate) base: u64,
+    pub(crate) size: usize,
+    pub(crate) resources: Option<tequila_pe::ResourceDirectory>,
 }
 
 /// A structured record a behavior's supporting layers produced while it
@@ -105,6 +120,12 @@ impl<'a> Registry<'a> {
     pub(crate) fn begin_run(&self, recorder: Option<&FlightRecorder>) {
         if let Some(hooks) = &self.hooks {
             (hooks.begin)(recorder.cloned());
+        }
+    }
+
+    pub(crate) fn loaded_modules(&self, modules: Vec<ModuleInfo>) {
+        if let Some(hooks) = &self.hooks {
+            (hooks.modules)(modules);
         }
     }
 

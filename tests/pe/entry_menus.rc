@@ -1,0 +1,13 @@
+201 MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&Open", 101
+        MENUITEM SEPARATOR
+        POPUP "Recent"
+        BEGIN
+            MENUITEM "First", 103, CHECKED
+        END
+        MENUITEM "E&xit", 102, GRAYED
+    END
+END

@@ -53,7 +53,7 @@ fn parse_directory(data: &[u8], section_base: u32, rel_offset: u32, depth: u32) 
         return Err(PeError::Malformed("resource directory tree exceeds maximum depth"));
     }
 
-    let abs = (section_base + rel_offset) as usize;
+    let abs = section_base as usize + rel_offset as usize;
     let characteristics = read_u32(data, abs, "resource directory Characteristics")?;
     let time_date_stamp = read_u32(data, abs + 4, "resource directory TimeDateStamp")?;
     let major_version = read_u16(data, abs + 8, "resource directory MajorVersion")?;
@@ -64,13 +64,13 @@ fn parse_directory(data: &[u8], section_base: u32, rel_offset: u32, depth: u32) 
 
     let mut entries = Vec::with_capacity(total_entries as usize);
     for i in 0..total_entries {
-        let entry_offset = abs as u32 + DIRECTORY_HEADER_SIZE + i * DIRECTORY_ENTRY_SIZE;
+        let entry_offset = abs + DIRECTORY_HEADER_SIZE as usize + i as usize * DIRECTORY_ENTRY_SIZE as usize;
         let name_field = read_u32(data, entry_offset as usize, "resource entry Name/Id")?;
         let offset_field = read_u32(data, entry_offset as usize + 4, "resource entry OffsetToData")?;
 
         let id = if name_field & NAME_FLAG != 0 {
             let string_rel = name_field & 0x7fff_ffff;
-            let string_abs = (section_base + string_rel) as usize;
+            let string_abs = section_base as usize + string_rel as usize;
             let len = read_u16(data, string_abs, "resource name length")? as usize;
             ResourceId::Name(read_utf16_fixed(data, string_abs + 2, len, "resource name")?)
         } else {
@@ -81,7 +81,7 @@ fn parse_directory(data: &[u8], section_base: u32, rel_offset: u32, depth: u32) 
             let subdir_rel = offset_field & 0x7fff_ffff;
             ResourceNode::Directory(parse_directory(data, section_base, subdir_rel, depth + 1)?)
         } else {
-            let data_abs = (section_base + offset_field) as usize;
+            let data_abs = section_base as usize + offset_field as usize;
             ResourceNode::Data(ResourceDataEntry {
                 data_rva: read_u32(data, data_abs, "resource data OffsetToData")?,
                 size: read_u32(data, data_abs + 4, "resource data Size")?,

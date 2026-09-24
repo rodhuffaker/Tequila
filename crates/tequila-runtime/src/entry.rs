@@ -98,8 +98,21 @@ pub fn run_image<'a, H: HostMemory>(
     recorder: Option<&'a FlightRecorder>,
 ) -> Result<EntryOutcome, RuntimeError> {
     check_runnable(image)?;
+    registry.loaded_modules(Vec::new());
     registry.begin_run(recorder);
     let set = ModuleSet::load(image, host, modules, recorder)?;
+    let mut infos = vec![crate::registry::ModuleInfo {
+        name: String::new(),
+        base: image.base() as u64,
+        size: image.size(),
+        resources: image.resources().cloned(),
+    }];
+    infos.extend(set.modules.iter().map(|m| crate::registry::ModuleInfo {
+        name: m.name.clone(),
+        base: m.image.base() as u64,
+        size: m.image.size(),
+        resources: m.image.resources().cloned(),
+    }));
 
     let mut views = vec![View { name: "exe", image }];
     views.extend(set.modules.iter().map(|m| View {
@@ -115,6 +128,8 @@ pub fn run_image<'a, H: HostMemory>(
     drop(views);
     let stack = GuestStack::create(host, image.traits().stack_reserve)?;
 
+    registry.loaded_modules(infos);
+
     // What guest threads might still be running when this returns is
     // decided below; until then nothing here may be dropped early, and if
     // any thread cannot be stopped none of it is dropped at all.
@@ -128,6 +143,7 @@ pub fn run_image<'a, H: HostMemory>(
     // threads (a no-op if the run already did).
     let abandoned = registry.end_process(outcome.as_ref().map_or(0, |o| o.exit_code));
     if abandoned == 0 {
+        registry.loaded_modules(Vec::new());
         let (mut set, mut imports, mut stack) = (set, imports, stack);
         // Safety: no guest thread is running, so nothing uses these, and
         // each is dropped once.

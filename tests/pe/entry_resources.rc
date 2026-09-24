@@ -1,0 +1,15 @@
+LANGUAGE 9, 1
+101 RCDATA { 0x1234, 0x5678 }
+NAMED RCDATA { 0xabcd }
+LANGUAGE 12, 1
+101 RCDATA { 0x4321 }
+
+LANGUAGE 9, 1
+STRINGTABLE
+BEGIN
+  16 "Hello"
+  18 L"caf\x00e9"
+  31 "Last"
+  32 "Next"
+  33 "A\0B"
+END

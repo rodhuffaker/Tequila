@@ -62,3 +62,17 @@ entry and detach.
 | `libpure.dll` | imports nothing; usable with only the built-in behaviors |
 | `app_chain` / `app_mid` | executables through `libmid` (`app_mid` imports only `libmid`, so `libbase` is discovered after it but must initialize first) |
 | `app_fwd` / `app_ordinal` / `app_cycle` / `app_bad` / `app_pure` | forwarders, an import by ordinal, the cycle, a failed load, and a DLL used with only built-in behaviors |
+
+`entry_resources.c` + `entry_resources.rc` exercise module lookup and embedded
+resource discovery/loading, including named resources, numeric and textual IDs,
+languages, byte contents, sizes, and invalid lookups. The fixture builder uses
+MinGW `windres` to compile the resource tree before linking the executable.
+
+The resource fixture also covers `LoadStringA/W`: copies, truncation, Unicode
+pointer return, empty slots, block boundaries, embedded NULs, accented text,
+and invalid output pointers.
+
+`entry_menus.c` + `entry_menus.rc` exercise menu data through user32:
+creation, insertion, strings, checked/disabled states, command and position
+lookup, submenu detachment versus deletion, and independent loads of a nested
+classic MENU resource. Menus are not rendered by this fixture.
