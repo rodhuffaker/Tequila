@@ -972,3 +972,15 @@ fn a_guest_using_setjmp_and_longjmp_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_setjmp.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// Regions and clipping (TQ64)
+// ---------------------------------------------------------------------
+
+/// Region constructors, CombineRgn and the tests on a region, clip regions
+/// that keep drawing inside them, and SaveDC/RestoreDC.
+#[test]
+fn a_guest_using_regions_and_clipping_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_regions.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

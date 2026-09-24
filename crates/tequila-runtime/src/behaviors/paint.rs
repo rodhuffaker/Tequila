@@ -129,7 +129,7 @@ const CLR_INVALID: u64 = 0xFFFF_FFFF;
 
 /// A pen: how lines and outlines are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Pen {
+pub(super) struct Pen {
     style: u32,
     width: i32,
     color: u32,
@@ -137,7 +137,7 @@ struct Pen {
 
 /// A GDI object a DC can select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Object {
+pub(super) enum Object {
     /// A brush's `COLORREF`, or `None` for one that paints nothing.
     Brush(Option<u32>),
     Pen(Pen),
@@ -146,9 +146,9 @@ enum Object {
     /// A bitmap (`CreateCompatibleBitmap`); its pixels are in
     /// `GdiObjects::bitmaps`, since an object is a small copyable value.
     Bitmap,
-    /// A region, kept as its bounding rectangle (an elliptic one is its
-    /// box: nothing here clips to a region's shape).
-    Region(Rect),
+    /// A region (`CreateRectRgn` and the others); its pixels are in
+    /// `GdiObjects::regions`.
+    Region,
 }
 
 /// `GetSysColorBrush`'s brushes, one per system color, at fixed handles.
@@ -166,48 +166,58 @@ pub(crate) struct TopSurface {
 
 /// A device context: where drawing through it lands, and where it may.
 #[derive(Debug, Clone, Copy)]
-struct Dc {
+pub(super) struct Dc {
     /// The window it draws on.
-    hwnd: u64,
+    pub(super) hwnd: u64,
     /// The top-level window whose surface it draws into.
-    top: u64,
+    pub(super) top: u64,
     /// Added to the window's client coordinates to get the surface's.
-    origin: (i32, i32),
+    pub(super) origin: (i32, i32),
     /// In the surface's coordinates: the window's client area, narrowed to
     /// the update region for a paint DC.
-    clip: Rect,
+    pub(super) clip: Rect,
     /// The selected pen, brush and font, as handles.
-    pen: u64,
-    brush: u64,
-    font: u64,
+    pub(super) pen: u64,
+    pub(super) brush: u64,
+    pub(super) font: u64,
     /// `SetTextColor`, `SetBkColor`, `SetBkMode`.
-    text_color: u32,
-    bk_color: u32,
-    bk_mode: u32,
+    pub(super) text_color: u32,
+    pub(super) bk_color: u32,
+    pub(super) bk_mode: u32,
     /// `MoveToEx`'s current position, in the window's client coordinates.
-    position: (i32, i32),
+    pub(super) position: (i32, i32),
     /// A memory DC (`CreateCompatibleDC`): it draws into the bitmap selected
     /// into it, not on a window.
-    memory: bool,
+    pub(super) memory: bool,
     /// The bitmap selected into a memory DC, 0 for the default one (which
     /// holds nothing, so drawing on it goes nowhere).
-    bitmap: u64,
+    pub(super) bitmap: u64,
     /// `SetViewportOrgEx`'s and `SetWindowOrgEx`'s origins: drawing is
     /// shifted by the first minus the second (already added to `origin`).
-    viewport: (i32, i32),
-    window_org: (i32, i32),
+    pub(super) viewport: (i32, i32),
+    pub(super) window_org: (i32, i32),
+    /// The DC's own handle, and whether it has a clip region (in
+    /// `GdiObjects::clip_regions`, in the surface's coordinates).
+    pub(super) id: u64,
+    pub(super) has_region: bool,
 }
 
 /// The process's GDI objects: device contexts, and the brushes and pens it
 /// created.
 #[derive(Default)]
 pub(crate) struct GdiObjects {
-    dcs: HashMap<u64, Dc>,
-    next_dc: u64,
-    objects: HashMap<u64, Object>,
-    next_object: u64,
+    pub(super) dcs: HashMap<u64, Dc>,
+    pub(super) next_dc: u64,
+    pub(super) objects: HashMap<u64, Object>,
+    pub(super) next_object: u64,
     /// The pixels of every bitmap object.
-    bitmaps: HashMap<u64, Bitmap>,
+    pub(super) bitmaps: HashMap<u64, Bitmap>,
+    /// The shape of every region object.
+    pub(super) regions: HashMap<u64, tequila_gdi::Region>,
+    /// A DC's clip region, in the surface's coordinates, by DC.
+    pub(super) clip_regions: HashMap<u64, tequila_gdi::Region>,
+    /// `SaveDC`'s stack, by DC: the DC's state and its clip region.
+    pub(super) saved: HashMap<u64, Vec<(Dc, Option<tequila_gdi::Region>)>>,
 }
 
 type State<'h, H> = ProcessState<'h, H>;
@@ -217,7 +227,7 @@ fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, result: u64, code:
     call.set_return_u64(result);
 }
 
-fn read_rect<H: Host>(state: &State<'_, H>, ptr: u64) -> Option<Rect> {
+pub(super) fn read_rect<H: Host>(state: &State<'_, H>, ptr: u64) -> Option<Rect> {
     let mut b = [0u8; 16];
     if ptr == 0 || state.host.read(ptr as usize, &mut b).is_err() {
         return None;
@@ -234,7 +244,7 @@ fn rect_bytes(r: &Rect) -> [u8; 16] {
     b
 }
 
-fn write_rect<H: Host>(state: &State<'_, H>, ptr: u64, r: &Rect) -> bool {
+pub(super) fn write_rect<H: Host>(state: &State<'_, H>, ptr: u64, r: &Rect) -> bool {
     ptr != 0 && state.host.write(ptr as usize, &rect_bytes(r)).is_ok()
 }
 
@@ -478,12 +488,14 @@ fn open_dc<H: Host>(
             bitmap: 0,
             viewport: (0, 0),
             window_org: (0, 0),
+            id: 0,
+            has_region: false,
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
     gdi.next_dc += 1;
-    gdi.dcs.insert(handle, dc);
+    gdi.dcs.insert(handle, Dc { id: handle, ..dc });
     Some(handle)
 }
 
@@ -506,21 +518,28 @@ fn open_memory_dc<H: Host>(state: &State<'_, H>) -> u64 {
         bitmap: 0,
         viewport: (0, 0),
         window_org: (0, 0),
+        id: 0,
+        has_region: false,
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
     gdi.next_dc += 1;
-    gdi.dcs.insert(handle, dc);
+    gdi.dcs.insert(handle, Dc { id: handle, ..dc });
     handle
 }
 
-fn dc_of<H: Host>(state: &State<'_, H>, hdc: u64) -> Option<Dc> {
+pub(super) fn dc_of<H: Host>(state: &State<'_, H>, hdc: u64) -> Option<Dc> {
     state.gdi.lock().expect("gdi mutex").dcs.get(&hdc).copied()
 }
 
 /// Releases a DC and presents what it drew. `false` if it was not one.
 fn close_dc<H: Host>(state: &State<'_, H>, hdc: u64) -> bool {
-    let dc = state.gdi.lock().expect("gdi mutex").dcs.remove(&hdc);
+    let dc = {
+        let mut gdi = state.gdi.lock().expect("gdi mutex");
+        gdi.clip_regions.remove(&hdc);
+        gdi.saved.remove(&hdc);
+        gdi.dcs.remove(&hdc)
+    };
     match dc {
         Some(dc) => {
             present(state, dc.top);
@@ -535,7 +554,7 @@ fn close_dc<H: Host>(state: &State<'_, H>, hdc: u64) -> bool {
 /// The object a GDI handle names, or `None` if it names none. Values below
 /// 32 are `COLOR_*` + 1 brushes (documented for `hbrBackground`, and
 /// accepted by `FillRect`).
-fn object_of<H: Host>(state: &State<'_, H>, handle: u64) -> Option<Object> {
+pub(super) fn object_of<H: Host>(state: &State<'_, H>, handle: u64) -> Option<Object> {
     if handle == 0 {
         return None;
     }
@@ -565,7 +584,7 @@ fn object_of<H: Host>(state: &State<'_, H>, handle: u64) -> Option<Object> {
 /// The color a brush paints with: `Some(None)` for a brush that paints
 /// nothing (`NULL_BRUSH`, or no brush), `None` for a value that is not a
 /// brush at all.
-fn brush_color<H: Host>(state: &State<'_, H>, brush: u64) -> Option<Option<u32>> {
+pub(super) fn brush_color<H: Host>(state: &State<'_, H>, brush: u64) -> Option<Option<u32>> {
     if brush == 0 {
         return Some(None);
     }
@@ -576,7 +595,7 @@ fn brush_color<H: Host>(state: &State<'_, H>, brush: u64) -> Option<Option<u32>>
 }
 
 /// A new GDI object's handle.
-fn insert_object<H: Host>(state: &State<'_, H>, object: Object) -> u64 {
+pub(super) fn insert_object<H: Host>(state: &State<'_, H>, object: Object) -> u64 {
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_OBJECT + gdi.next_object * HANDLE_STEP;
     gdi.next_object += 1;
@@ -586,22 +605,36 @@ fn insert_object<H: Host>(state: &State<'_, H>, object: Object) -> u64 {
 
 /// Draws on what the DC draws on: its window's surface bitmap, if it still
 /// has one, or for a memory DC the bitmap selected into it.
-fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut Bitmap)) {
+pub(super) fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut Bitmap)) {
+    // With a clip region, what `f` draws outside it is put back afterwards.
+    let region = if dc.has_region {
+        state.gdi.lock().expect("gdi mutex").clip_regions.get(&dc.id).cloned()
+    } else {
+        None
+    };
+    let run = |bitmap: &mut Bitmap| match &region {
+        None => f(bitmap),
+        Some(region) => {
+            let before = bitmap.clone();
+            f(bitmap);
+            bitmap.keep_inside(&before, region);
+        }
+    };
     if dc.memory {
         let mut gdi = state.gdi.lock().expect("gdi mutex");
         if let Some(bitmap) = gdi.bitmaps.get_mut(&dc.bitmap) {
-            f(bitmap);
+            run(bitmap);
         }
         return;
     }
     let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
     if let Some(s) = surfaces.get_mut(&dc.top) {
-        f(&mut s.bitmap);
+        run(&mut s.bitmap);
     }
 }
 
 /// A copy of what the DC draws on, for reading from (a `BitBlt`'s source).
-fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap> {
+pub(super) fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap> {
     if dc.memory {
         return state.gdi.lock().expect("gdi mutex").bitmaps.get(&dc.bitmap).cloned();
     }
@@ -616,7 +649,7 @@ fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap> {
 /// The DC's pen, as a color and width to draw with; `None` for a pen that
 /// draws nothing. A pen deleted while selected draws as the default black
 /// pen.
-fn pen_of<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<(u32, i32)> {
+pub(super) fn pen_of<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<(u32, i32)> {
     match object_of(state, dc.pen) {
         Some(Object::Pen(p)) if p.style == PS_NULL => None,
         Some(Object::Pen(p)) => Some((pixel_of(p.color), p.width.max(1))),
@@ -625,7 +658,7 @@ fn pen_of<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<(u32, i32)> {
 }
 
 /// Changes a DC's state; `None` if it is not a DC.
-fn update_dc<H: Host, R>(
+pub(super) fn update_dc<H: Host, R>(
     state: &State<'_, H>,
     hdc: u64,
     f: impl FnOnce(&mut Dc) -> R,
@@ -669,7 +702,7 @@ fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, wide: bool)
 
 /// Fills `rect` (the DC's window's client coordinates) with `colorref`,
 /// within the DC's clip.
-fn fill<H: Host>(state: &State<'_, H>, dc: &Dc, rect: &Rect, colorref: u32) {
+pub(super) fn fill<H: Host>(state: &State<'_, H>, dc: &Dc, rect: &Rect, colorref: u32) {
     let target = rect.offset(dc.origin.0, dc.origin.1);
     draw(state, dc, |bitmap| bitmap.fill(&target, &dc.clip, pixel_of(colorref)));
 }
@@ -1172,6 +1205,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return call.set_return_u64(0);
             }
             gdi.bitmaps.remove(&handle);
+            gdi.regions.remove(&handle);
             let removed = gdi.objects.remove(&handle).is_some();
             drop(gdi);
             let stock = (FIRST_STOCK..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&handle);
@@ -1467,7 +1501,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                         return Some(if before == 0 { DEFAULT_BITMAP } else { before });
                     }
                     Object::Bitmap => return None, // a window's DC has no bitmap to swap
-                    Object::Region(_) => return None, // a region is not selected, it is clipped to
+                    Object::Region => return None, // a region is not selected, it is clipped to
                 };
                 Some(std::mem::replace(slot, handle))
             })
@@ -1773,44 +1807,6 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(insert_object(&s, Object::Font));
         });
     }
-
-    // HRGN CreateRectRgn(l, t, r, b), CreateEllipticRgn(l, t, r, b); int
-    // OffsetRgn(HRGN, dx, dy). A region is its bounding box; OffsetRgn
-    // returns SIMPLEREGION (2), or NULLREGION (1) for an empty one.
-    for function in ["CreateRectRgn", "CreateEllipticRgn"] {
-        let s = state.clone();
-        registry.register(GDI_BRUSH_CREATE, Evidence::Inferred, GDI32, function, 4, move |call| {
-            let v = |i| call.u64(i) as i32;
-            call.set_return_u64(insert_object(&s, Object::Region(Rect::new(v(0), v(1), v(2), v(3)))));
-        });
-    }
-    let s = state.clone();
-    registry.register(GDI_OBJECT_SELECT, Evidence::Documented, GDI32, "OffsetRgn", 3, move |call| {
-        let (handle, dx, dy) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32);
-        let mut gdi = s.gdi.lock().expect("gdi mutex");
-        match gdi.objects.get_mut(&handle) {
-            Some(Object::Region(r)) => {
-                *r = Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
-                call.set_return_u64(if r.is_empty() { 1 } else { 2 });
-            }
-            _ => {
-                drop(gdi);
-                fail(&s, call, 0, ERROR_INVALID_HANDLE)
-            }
-        }
-    });
-    // int SetWindowRgn(HWND, HRGN, BOOL redraw): the window's shape. A window
-    // here is always its rectangle, so the region is accepted (and, as
-    // Windows does, owned by the system afterwards) and has no effect.
-    let s = state.clone();
-    registry.register(GDI_OBJECT_SELECT, Evidence::Inferred, USER32, "SetWindowRgn", 3, move |call| {
-        let known = s.windows.lock().expect("windows mutex").window(call.u64(0)).is_some();
-        if known {
-            call.set_return_u64(1);
-        } else {
-            fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
-        }
-    });
 
     // BOOL SetViewportOrgEx(HDC, x, y, POINT *previous); BOOL
     // OffsetWindowOrgEx(HDC, dx, dy, POINT *previous): move where logical

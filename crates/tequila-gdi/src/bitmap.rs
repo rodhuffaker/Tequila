@@ -27,6 +27,17 @@ impl Bitmap {
         Self { width, height, pixels }
     }
 
+    /// Copies the pixels of `rect` (clipped to the bitmap) from `other`,
+    /// which is the same size.
+    pub fn copy_from(&mut self, other: &Bitmap, rect: &Rect) {
+        let r = rect.intersect(&self.bounds());
+        for y in r.top..r.bottom {
+            let row = y as usize * self.width as usize;
+            self.pixels[row + r.left as usize..row + r.right as usize]
+                .copy_from_slice(&other.pixels[row + r.left as usize..row + r.right as usize]);
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

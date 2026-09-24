@@ -239,3 +239,115 @@ fn a_packed_dib_is_decoded_in_each_depth_and_orientation() {
     assert!(Bitmap::from_dib(&header(24, 2, 0)).is_none(), "no pixels at all");
     assert!(Bitmap::from_dib(&[0u8; 8]).is_none());
 }
+
+mod region {
+    use crate::{Bitmap, CombineMode, Rect, Region};
+
+    fn pixels(r: &Region, w: i32, h: i32) -> String {
+        (0..h)
+            .map(|y| (0..w).map(|x| if r.contains(x, y) { '#' } else { '.' }).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_rectangle_is_one_band_and_an_empty_one_is_nothing() {
+        let r = Region::from_rect(&Rect::new(2, 1, 6, 4));
+        assert_eq!(r.bounds(), Rect::new(2, 1, 6, 4));
+        assert!(r.contains(2, 1) && r.contains(5, 3));
+        assert!(!r.contains(6, 1) && !r.contains(2, 4), "right and bottom are outside");
+        assert!(Region::from_rect(&Rect::new(3, 3, 3, 9)).is_empty());
+        assert_eq!(Region::empty().bounds(), Rect::default());
+    }
+
+    #[test]
+    fn combining_gives_the_set_operations_and_a_canonical_form() {
+        let a = Region::from_rect(&Rect::new(0, 0, 6, 4));
+        let b = Region::from_rect(&Rect::new(3, 2, 9, 6));
+        assert_eq!(
+            pixels(&a.combine(&b, CombineMode::And), 9, 6),
+            ".........\n.........\n...###...\n...###...\n.........\n........."
+        );
+        let or = a.combine(&b, CombineMode::Or);
+        assert_eq!(or.bounds(), Rect::new(0, 0, 9, 6));
+        assert!(or.contains(0, 0) && or.contains(8, 5) && !or.contains(8, 0) && !or.contains(0, 5));
+        // A minus B and A xor B.
+        let diff = a.combine(&b, CombineMode::Diff);
+        assert!(diff.contains(0, 3) && diff.contains(2, 3) && !diff.contains(3, 3) && diff.contains(5, 1));
+        let xor = a.combine(&b, CombineMode::Xor);
+        assert!(xor.contains(0, 0) && xor.contains(8, 5) && !xor.contains(4, 3));
+        // Structure is canonical: two ways to the same pixels are equal.
+        let left = Region::from_rect(&Rect::new(0, 0, 3, 3));
+        let right = Region::from_rect(&Rect::new(3, 0, 6, 3));
+        assert_eq!(left.combine(&right, CombineMode::Or), Region::from_rect(&Rect::new(0, 0, 6, 3)));
+        let top = Region::from_rect(&Rect::new(0, 0, 4, 2));
+        let bottom = Region::from_rect(&Rect::new(0, 2, 4, 5));
+        assert_eq!(top.combine(&bottom, CombineMode::Or), Region::from_rect(&Rect::new(0, 0, 4, 5)));
+    }
+
+    #[test]
+    fn an_ellipse_is_symmetric_and_agrees_with_the_one_that_is_drawn() {
+        let rect = Rect::new(1, 2, 12, 9);
+        let e = Region::ellipse(&rect);
+        assert_eq!(e.bounds(), Rect::new(1, 2, 12, 9).intersect(&e.bounds()));
+        // The same pixels as `Bitmap::ellipse` fills.
+        let mut bmp = Bitmap::new(14, 11, 0);
+        bmp.ellipse(&rect, &Rect::sized(14, 11), Some(0xFF), None);
+        for y in 0..11 {
+            for x in 0..14 {
+                assert_eq!(e.contains(x, y), bmp.pixel(x, y) == Some(0xFF), "at {x},{y}");
+            }
+        }
+        // Mirror symmetry left to right.
+        for y in 2..9 {
+            for x in 1..12 {
+                assert_eq!(e.contains(x, y), e.contains(12 + 1 - 1 - x, y), "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_rectangle_loses_its_corners_and_keeps_its_middle() {
+        let r = Region::rounded(&Rect::new(0, 0, 10, 8), 6, 6);
+        assert!(!r.contains(0, 0) && !r.contains(9, 0) && !r.contains(0, 7) && !r.contains(9, 7));
+        assert!(r.contains(5, 0) && r.contains(0, 4) && r.contains(9, 4) && r.contains(5, 7));
+        // No rounding at all is the rectangle.
+        assert_eq!(Region::rounded(&Rect::new(0, 0, 5, 5), 0, 0), Region::from_rect(&Rect::new(0, 0, 5, 5)));
+    }
+
+    #[test]
+    fn a_polygon_is_filled_by_the_alternate_or_winding_rule() {
+        // A right triangle.
+        let t = Region::polygon(&[(0, 0), (8, 0), (0, 8)], false);
+        assert!(t.contains(1, 1) && t.contains(6, 0) && !t.contains(7, 7) && !t.contains(6, 5));
+        // A five-pointed star drawn as one path: its middle is filled by the
+        // winding rule and left empty by the alternate one.
+        let star = [(5, 0), (8, 9), (0, 3), (10, 3), (2, 9)];
+        assert!(Region::polygon(&star, true).contains(5, 4));
+        assert!(!Region::polygon(&star, false).contains(5, 4));
+        assert!(Region::polygon(&[(0, 0), (5, 5)], false).is_empty(), "two points enclose nothing");
+    }
+
+    #[test]
+    fn offsetting_moves_the_shape_and_rects_lists_its_pieces() {
+        let mut r = Region::from_rect(&Rect::new(0, 0, 3, 2)).combine(&Region::from_rect(&Rect::new(5, 0, 8, 2)), CombineMode::Or);
+        r.offset(10, 20);
+        assert_eq!(r.rects(), vec![Rect::new(10, 20, 13, 22), Rect::new(15, 20, 18, 22)]);
+        assert!(r.intersects(&Rect::new(12, 21, 16, 30)) && !r.intersects(&Rect::new(13, 20, 15, 22)));
+    }
+
+    #[test]
+    fn drawing_outside_a_region_is_undone() {
+        let mut bmp = Bitmap::new(8, 4, 0xFF00_0000);
+        let original = bmp.clone();
+        bmp.fill(&Rect::sized(8, 4), &Rect::sized(8, 4), 0xFFFF_FFFF);
+        let region = Region::from_rect(&Rect::new(2, 1, 5, 3));
+        bmp.keep_inside(&original, &region);
+        for y in 0..4 {
+            for x in 0..8 {
+                let want = if region.contains(x, y) { 0xFFFF_FFFF } else { 0xFF00_0000 };
+                assert_eq!(bmp.pixel(x, y), Some(want), "at {x},{y}");
+            }
+        }
+    }
+}

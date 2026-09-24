@@ -987,7 +987,7 @@ INFERRED: the user's language is US English (0x0409), then neutral, then any
 English, then the first listed; the default formats are en-US (`M/d/yyyy`,
 `dddd, MMMM d, yyyy`, `h:mm:ss tt`) whatever the locale asked for; the local
 time zone is the Linux host's (through `localtime_r`); a region is its bounding
-box and clips nothing; `SetWindowRgn` is accepted and does nothing; every font
+box and clips nothing (superseded by TQ64: regions are real); `SetWindowRgn` is accepted and does nothing; every font
 is the one built-in font; `SetViewportOrgEx` and `OffsetWindowOrgEx` shift
 drawing by their difference and are not applied to queries such as
 `GetWindowOrgEx` (not implemented).
@@ -1119,3 +1119,34 @@ caught the same way).
 Open / not implemented: a stack overflow whose handler needs more than the
 alternate stack (a deep filter); overflow detection when the frame that
 faults is more than 64 KiB below the limit.
+
+## Regions and clipping (TQ64)
+
+DOCUMENTED: a region is a set of pixels; `CreateRectRgn`, `CreateRectRgnIndirect`,
+`CreateEllipticRgn(Indirect)`, `CreateRoundRectRgn` and `CreatePolygonRgn`
+(`ALTERNATE` is 1, `WINDING` 2) make them, corners given the wrong way round
+are swapped; `CombineRgn` with `RGN_AND` (1), `RGN_OR` (2), `RGN_XOR` (3),
+`RGN_DIFF` (4) and `RGN_COPY` (5) returns the result's type (`NULLREGION` 1,
+`SIMPLEREGION` 2, `COMPLEXREGION` 3, or `ERROR` 0); `OffsetRgn`, `SetRectRgn`,
+`PtInRegion`, `RectInRegion`, `GetRgnBox` and `EqualRgn`; a DC's clip region
+(`SelectClipRgn`, `ExtSelectClipRgn`, `IntersectClipRect`, `ExcludeClipRect`,
+`OffsetClipRgn`, `GetClipRgn`, `GetClipBox`, `PtVisible`, `RectVisible`) keeps
+drawing inside it; `SaveDC` returns 1, 2, ... and `RestoreDC` takes a number or
+-1; `FillRgn`, `PaintRgn`, `FrameRgn` and `InvertRgn` draw a region.
+
+INFERRED: a pixel is in an ellipse, a rounded rectangle or a polygon when its
+center is (the rule `Ellipse` draws by, so a filled ellipse and the same
+region agree); an ellipse is `COMPLEXREGION` (many spans), as on Windows;
+drawing outside a clip region is undone after the fact (the bitmap is copied
+first), so a program that clips a great deal is slow, not wrong; `FrameRgn`
+draws the region minus itself shifted in by the frame's width and height on
+each side; `SaveDC` keeps the DC's selections, colors, origins, clip and
+clip region, and `RestoreDC` does not change which window or surface the DC
+is for; `SetWindowRgn` remembers the region for `GetWindowRgn` and shows
+nothing (a window is always its rectangle; the display host has no window
+shapes); `EqualRgn` is by pixels.
+
+Open / not implemented: `GetRegionData`, `ExtCreateRegion`, `CreatePolyPolygonRgn`,
+`FrameRgn` with a brush pattern, non-rectangular windows, clip regions on
+printer DCs, `SelectClipPath`, and mapping modes other than `MM_TEXT` (the
+region functions take device units).

@@ -33,6 +33,7 @@ mod paint;
 mod place;
 mod process;
 mod query;
+mod region;
 mod registry;
 mod resource;
 mod scrollbar;
@@ -107,6 +108,7 @@ pub use query::{
     CURSOR_SET, RESOURCE_SYSTEM_LOAD, SOUND_BEEP, WINDOW_CLASS_GET, WINDOW_CLASS_SET,
     WINDOW_CONTROL, WINDOW_ENUM, WINDOW_FIND, WINDOW_TREE,
 };
+pub use region::{CLIP_SET, DC_STATE_SAVE, REGION_COMBINE, REGION_CREATE, REGION_DRAW, REGION_QUERY};
 pub use registry::{
     REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
@@ -240,6 +242,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     strings::register(&mut registry, &state);
     library::register(&mut registry, &state);
     seh::register(&mut registry, &state);
+    region::register(&mut registry, &state);
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);

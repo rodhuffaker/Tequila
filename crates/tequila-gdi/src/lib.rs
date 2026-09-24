@@ -15,10 +15,12 @@ mod bitmap;
 mod dib;
 mod draw;
 mod rect;
+mod region;
 
 pub use bitmap::Bitmap;
 pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use rect::Rect;
+pub use region::{CombineMode, Region};
 
 /// A Windows `COLORREF` (`0x00BBGGRR`) as a BGRA8 pixel (`0xAARRGGBB`),
 /// opaque.

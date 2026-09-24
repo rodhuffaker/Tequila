@@ -142,6 +142,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) modules: Mutex<Vec<crate::registry::ModuleInfo>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
     pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
+    /// The shape each window was given with `SetWindowRgn`.
+    pub(crate) window_regions: Mutex<std::collections::HashMap<u64, tequila_gdi::Region>>,
     /// Exception handling: the unhandled-exception filter and vectored handlers.
     pub(crate) seh: Mutex<Seh>,
     /// The modules' TLS templates.
@@ -254,6 +256,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             symbols: Mutex::new(std::collections::HashMap::new()),
             tls_modules: Mutex::new(Vec::new()),
             seh: Mutex::new(Seh::default()),
+            window_regions: Mutex::new(std::collections::HashMap::new()),
             accelerators: Mutex::new(super::accelerator::Tables::default()),
             menus: Mutex::new(tequila_window::Menus::default()),
             menu_ui: Mutex::new(std::collections::HashMap::new()),
