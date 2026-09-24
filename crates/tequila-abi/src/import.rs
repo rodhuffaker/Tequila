@@ -203,6 +203,9 @@ impl ImportCall<'_> {
                 words[i] = u64::from_le_bytes(chunk.try_into().expect("8 bytes"));
             }
             self.raw.resume = words.as_ptr() as u64;
+            // The target's stack pointer is Rsp in the CONTEXT.
+            let rsp = u64::from_le_bytes(context[0x98..0xA0].try_into().expect("8 bytes"));
+            crate::call::abandon_calls_below(rsp);
         });
     }
 

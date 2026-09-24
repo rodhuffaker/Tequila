@@ -142,10 +142,22 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) modules: Mutex<Vec<crate::registry::ModuleInfo>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
     pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
+    /// Exception handling: the unhandled-exception filter and vectored handlers.
+    pub(crate) seh: Mutex<Seh>,
     /// The modules' TLS templates.
     pub(crate) tls_modules: Mutex<Vec<crate::tls::TlsModule>>,
     /// `SetCursor`'s cursor: the arrow to begin with.
     pub(crate) cursor: Mutex<u64>,
+}
+
+/// Process-wide exception handling settings.
+#[derive(Default)]
+pub(crate) struct Seh {
+    /// `SetUnhandledExceptionFilter`'s filter, 0 for none.
+    pub(crate) filter: u64,
+    /// Vectored handlers as (cookie, handler), first to be called first.
+    pub(crate) vectored: Vec<(u64, u64)>,
+    pub(crate) next_cookie: u64,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
@@ -241,6 +253,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             modules: Mutex::new(Vec::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),
             tls_modules: Mutex::new(Vec::new()),
+            seh: Mutex::new(Seh::default()),
             accelerators: Mutex::new(super::accelerator::Tables::default()),
             menus: Mutex::new(tequila_window::Menus::default()),
             menu_ui: Mutex::new(std::collections::HashMap::new()),
@@ -408,6 +421,13 @@ impl<'h, H: Host> ProcessState<'h, H> {
         }
         recorder.record(event.build());
         Some(id)
+    }
+
+    /// A little-endian `u32` at a guest address.
+    pub(crate) fn host_u32(&self, address: u64) -> Option<u32> {
+        let mut b = [0u8; 4];
+        self.host.read(address as usize, &mut b).ok()?;
+        Some(u32::from_le_bytes(b))
     }
 
     // ---- the thread environment block ---------------------------------------

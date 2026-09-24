@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
-use tequila_abi::{GuestRegisters, CONTEXT_SIZE};
+use std::cell::RefCell;
+
+use tequila_abi::{Arg, GuestRegisters, ImportCall, CONTEXT_SIZE};
 use tequila_host::Host;
 use tequila_unwind::{Context, Memory, RuntimeFunction};
 
@@ -23,6 +25,10 @@ pub const CONTEXT_CAPTURE: &str = "CONTEXT.CAPTURE";
 pub const CONTEXT_RESTORE: &str = "CONTEXT.RESTORE";
 pub const UNWIND_FUNCTION_FIND: &str = "UNWIND.FUNCTION.FIND";
 pub const UNWIND_STEP: &str = "UNWIND.STEP";
+pub const EXCEPTION_RAISE: &str = "EXCEPTION.RAISE";
+pub const EXCEPTION_UNWIND: &str = "EXCEPTION.UNWIND";
+pub const EXCEPTION_HANDLER_SET: &str = "EXCEPTION.HANDLER.SET";
+pub const EXCEPTION_HANDLER_C: &str = "EXCEPTION.HANDLER.C";
 
 const DLLS: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
 
@@ -142,6 +148,389 @@ pub(super) fn function_at<H: Host>(s: &ProcessState<'_, H>, pc: u64) -> Option<F
     })
 }
 
+
+// ---- exception dispatch -----------------------------------------------------
+
+const STATUS_UNWIND: u32 = 0xC000_0027;
+const EXCEPTION_NONCONTINUABLE: u32 = 0x1;
+const EXCEPTION_UNWINDING: u32 = 0x2;
+const EXCEPTION_EXIT_UNWIND: u32 = 0x4;
+const EXCEPTION_TARGET_UNWIND: u32 = 0x20;
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+/// The most frames an exception looks at: a loop's, or a corrupt stack's,
+/// limit.
+const MAX_FRAMES: usize = 4096;
+/// `EXCEPTION_MAXIMUM_PARAMETERS`.
+const MAX_PARAMETERS: usize = 15;
+
+/// An `EXCEPTION_RECORD`, in guest memory (a local of a handler, so on the
+/// guest's own stack): the code, flags, chain, address, parameters.
+#[repr(C, align(16))]
+struct GuestRecord([u8; 160]);
+#[repr(C, align(16))]
+struct GuestContext([u8; CONTEXT_SIZE]);
+/// A `DISPATCHER_CONTEXT` (80 bytes) and an `EXCEPTION_POINTERS` (16).
+#[repr(C, align(16))]
+struct GuestScratch([u8; 96]);
+
+impl GuestRecord {
+    fn new(code: u32, flags: u32, address: u64, parameters: &[u64]) -> Self {
+        let mut r = Self([0; 160]);
+        r.0[0..4].copy_from_slice(&code.to_le_bytes());
+        r.0[4..8].copy_from_slice(&flags.to_le_bytes());
+        r.0[16..24].copy_from_slice(&address.to_le_bytes());
+        let n = parameters.len().min(MAX_PARAMETERS);
+        r.0[24..28].copy_from_slice(&(n as u32).to_le_bytes());
+        for (i, p) in parameters.iter().take(n).enumerate() {
+            r.0[32 + i * 8..40 + i * 8].copy_from_slice(&p.to_le_bytes());
+        }
+        r
+    }
+    fn address_of(&self) -> u64 {
+        self as *const Self as u64
+    }
+    fn code(&self) -> u32 {
+        u32::from_le_bytes(self.0[0..4].try_into().expect("4 bytes"))
+    }
+    fn flags(&self) -> u32 {
+        u32::from_le_bytes(self.0[4..8].try_into().expect("4 bytes"))
+    }
+    fn set_flags(&mut self, flags: u32) {
+        self.0[4..8].copy_from_slice(&flags.to_le_bytes());
+    }
+}
+
+thread_local! {
+    /// The exceptions being dispatched on this thread, innermost last: the
+    /// context each was raised in (so `RtlUnwindEx` can start there, the
+    /// frames between it and the raise being the host's) and the address of
+    /// the dispatcher's own frame (so an entry is dropped when an unwind
+    /// abandons it).
+    static DISPATCHING: RefCell<Vec<(Vec<u8>, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn dispatching_context() -> Option<Vec<u8>> {
+    DISPATCHING.with(|d| d.borrow().last().map(|(c, _)| c.clone()))
+}
+
+/// Forgets the dispatches whose frames the guest is about to abandon by
+/// continuing at `stack_pointer`.
+fn abandon_dispatches_below(stack_pointer: u64) {
+    DISPATCHING.with(|d| d.borrow_mut().retain(|(_, frame)| *frame >= stack_pointer));
+}
+
+/// What became of an exception.
+enum Dispatched {
+    /// A handler chose to continue where it was raised.
+    Continue,
+    /// Nothing handled it.
+    Unhandled,
+    /// The guest ended the process from a handler, with this code.
+    Exit(u64),
+}
+
+/// One step of a stack walk from `context`.
+enum Step {
+    /// No code with unwind information: the host's, or garbage.
+    End,
+    /// Code with no unwind information but in an image: a leaf, whose caller
+    /// is at the top of the stack.
+    Leaf(Context),
+    Frame { found: Found, next: Context, unwound: tequila_unwind::Unwound },
+}
+
+fn step<H: Host>(s: &ProcessState<'_, H>, context: &Context, kind: u32) -> Step {
+    let pc = context.rip;
+    let Some(found) = function_at(s, pc) else {
+        if module_of(s, pc).is_none() {
+            return Step::End;
+        }
+        let memory = GuestMemory(s.host);
+        let rsp = context.gpr[tequila_unwind::RSP];
+        let (Some(rip), true) = (memory.read_u64(rsp), true) else {
+            return Step::End;
+        };
+        let mut next = context.clone();
+        next.rip = rip;
+        next.gpr[tequila_unwind::RSP] = rsp + 8;
+        return Step::Leaf(next);
+    };
+    let mut next = context.clone();
+    match tequila_unwind::virtual_unwind(&GuestMemory(s.host), found.base, &found.function, pc, &mut next, kind != 0) {
+        Ok(unwound) => Step::Frame { found, next, unwound },
+        Err(_) => Step::End,
+    }
+}
+
+/// Calls a language-specific handler (an `EXCEPTION_ROUTINE`) on the guest
+/// stack: `(record, establisher frame, context, dispatcher context)`.
+fn run_handler(handler: u64, record: u64, frame: u64, context: u64, dispatcher: u64) -> Result<u32, u64> {
+    // Safety: `handler` is code the image's own unwind information names,
+    // a Win64 routine taking these four arguments; the pointers are to
+    // memory that lives through the call.
+    match unsafe {
+        tequila_abi::call(
+            handler as usize,
+            &[Arg::Int(record), Arg::Int(frame), Arg::Int(context), Arg::Int(dispatcher)],
+        )
+    } {
+        Ok(returned) if returned.exited() => Err(u64::from(returned.as_u32())),
+        Ok(returned) => Ok(returned.as_u32()),
+        Err(_) => Ok(1), // the call could not be made: ContinueSearch
+    }
+}
+
+/// Fills a `DISPATCHER_CONTEXT`.
+#[allow(clippy::too_many_arguments)]
+fn dispatcher_context(
+    scratch: &mut GuestScratch,
+    pc: u64,
+    found: &Found,
+    frame: u64,
+    target_ip: u64,
+    context: u64,
+    handler: u64,
+    handler_data: u64,
+) {
+    let fields = [pc, found.base, found.entry_address, frame, target_ip, context, handler, handler_data, 0];
+    for (i, v) in fields.iter().enumerate() {
+        scratch.0[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    scratch.0[72..80].copy_from_slice(&[0; 8]); // ScopeIndex, padding
+}
+
+/// `RtlDispatchException`: gives each frame's exception handler the chance
+/// to handle the exception raised in `context`, innermost first. A handler
+/// that returns `ExceptionContinueExecution` ends the search; one that
+/// unwinds (through `RtlUnwindEx`) never returns here.
+fn dispatch<H: Host>(s: &ProcessState<'_, H>, record: &mut GuestRecord, context_bytes: &[u8]) -> Dispatched {
+    let mut original = GuestContext([0; CONTEXT_SIZE]);
+    original.0.copy_from_slice(context_bytes);
+    let frame_marker = &original as *const GuestContext as u64;
+    DISPATCHING.with(|d| d.borrow_mut().push((context_bytes.to_vec(), frame_marker)));
+
+    // Vectored handlers see it first (`AddVectoredExceptionHandler`).
+    let vectored: Vec<u64> = s.seh.lock().expect("seh mutex").vectored.iter().map(|(_, h)| *h).collect();
+    let mut pointers = GuestScratch([0; 96]);
+    pointers.0[0..8].copy_from_slice(&record.address_of().to_le_bytes());
+    pointers.0[8..16].copy_from_slice(&(original.0.as_ptr() as u64).to_le_bytes());
+    for handler in vectored {
+        // Safety: as in `run_handler`; a vectored handler takes the
+        // `EXCEPTION_POINTERS` and returns a `LONG`.
+        let returned = unsafe { tequila_abi::call(handler as usize, &[Arg::Int(pointers.0.as_ptr() as u64)]) };
+        match returned {
+            Ok(r) if r.exited() => return pop(Dispatched::Exit(u64::from(r.as_u32()))),
+            Ok(r) if r.as_u32() as i32 == EXCEPTION_CONTINUE_EXECUTION => return pop(Dispatched::Continue),
+            _ => {}
+        }
+    }
+
+    let mut walk = context_from_bytes(context_bytes);
+    for _ in 0..MAX_FRAMES {
+        let pc = walk.rip;
+        match step(s, &walk, 1) {
+            Step::End => break,
+            Step::Leaf(next) => walk = next,
+            Step::Frame { found, next, unwound } => {
+                if let Some(h) = unwound.handler.filter(|h| h.kind.exception) {
+                    // The handler sees the frame's own state as a CONTEXT.
+                    let mut frame_context = GuestContext([0; CONTEXT_SIZE]);
+                    frame_context.0.copy_from_slice(context_bytes);
+                    context_into_bytes(&walk, &mut frame_context.0);
+                    let mut scratch = GuestScratch([0; 96]);
+                    dispatcher_context(
+                        &mut scratch, pc, &found, unwound.establisher_frame, 0,
+                        frame_context.0.as_ptr() as u64, found.base + u64::from(h.rva),
+                        found.base + u64::from(h.data),
+                    );
+                    match run_handler(
+                        found.base + u64::from(h.rva),
+                        record.address_of(),
+                        unwound.establisher_frame,
+                        frame_context.0.as_ptr() as u64,
+                        scratch.0.as_ptr() as u64,
+                    ) {
+                        Err(code) => return pop(Dispatched::Exit(code)),
+                        Ok(0) => {
+                            // ExceptionContinueExecution.
+                            if record.flags() & EXCEPTION_NONCONTINUABLE != 0 {
+                                return pop(Dispatched::Unhandled);
+                            }
+                            return pop(Dispatched::Continue);
+                        }
+                        Ok(_) => {} // ContinueSearch, and the nested cases treated as it
+                    }
+                }
+                walk = next;
+            }
+        }
+    }
+    pop(Dispatched::Unhandled)
+}
+
+fn pop(outcome: Dispatched) -> Dispatched {
+    DISPATCHING.with(|d| {
+        d.borrow_mut().pop();
+    });
+    outcome
+}
+
+/// What to do with an exception nothing handled: the process's unhandled
+/// exception filter (`SetUnhandledExceptionFilter`), and failing that the
+/// process ends with the exception's code, as Windows' does.
+fn unhandled<H: Host>(
+    s: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    record: &GuestRecord,
+    context: &[u8],
+) {
+    let filter = s.seh.lock().expect("seh mutex").filter;
+    if filter != 0 {
+        let mut copy = GuestContext([0; CONTEXT_SIZE]);
+        copy.0.copy_from_slice(context);
+        let mut pointers = GuestScratch([0; 96]);
+        pointers.0[0..8].copy_from_slice(&record.address_of().to_le_bytes());
+        pointers.0[8..16].copy_from_slice(&(copy.0.as_ptr() as u64).to_le_bytes());
+        // Safety: as in `dispatch`.
+        match unsafe { tequila_abi::call(filter as usize, &[Arg::Int(pointers.0.as_ptr() as u64)]) } {
+            Ok(r) if r.exited() => return call.request_exit(u64::from(r.as_u32())),
+            Ok(r) if r.as_u32() as i32 == EXCEPTION_CONTINUE_EXECUTION => {
+                let mut bytes = [0u8; CONTEXT_SIZE];
+                bytes.copy_from_slice(&copy.0);
+                return resume(call, &bytes);
+            }
+            Ok(r) if r.as_u32() as i32 == EXCEPTION_EXECUTE_HANDLER => {
+                s.begin_process_exit(record.code());
+                return call.request_exit(u64::from(record.code()));
+            }
+            _ => {}
+        }
+    }
+    eprintln!(
+        "tequila: unhandled exception {:#010x} at {:#x}",
+        record.code(),
+        u64::from_le_bytes(record.0[16..24].try_into().expect("8 bytes"))
+    );
+    s.begin_process_exit(record.code());
+    call.request_exit(u64::from(record.code()));
+}
+
+/// Continues the guest from `bytes`, forgetting the dispatches it abandons.
+fn resume(call: &mut ImportCall, bytes: &[u8; CONTEXT_SIZE]) {
+    let rsp = u64::from_le_bytes(bytes[0x98..0xA0].try_into().expect("8 bytes"));
+    abandon_dispatches_below(rsp);
+    call.request_resume(bytes);
+}
+
+/// Raises `record` in the context `context` and acts on the outcome: a
+/// handler that continues returns the guest to `context`, an unhandled
+/// exception ends the process.
+fn raise<H: Host>(s: &ProcessState<'_, H>, call: &mut ImportCall, mut record: GuestRecord, context: Vec<u8>) {
+    match dispatch(s, &mut record, &context) {
+        Dispatched::Continue => {
+            let mut bytes = [0u8; CONTEXT_SIZE];
+            bytes.copy_from_slice(&context);
+            resume(call, &bytes);
+        }
+        Dispatched::Unhandled => unhandled(s, call, &record, &context),
+        Dispatched::Exit(code) => call.request_exit(code),
+    }
+}
+
+/// `RtlUnwindEx`: unwinds from where the current exception was raised (or,
+/// with none in progress, from the caller) up to `target_frame`, calling the
+/// frames' termination handlers on the way, then continues at `target_ip`
+/// with `return_value` in `RAX`. A `target_frame` of 0 unwinds everything
+/// (an exit unwind) and, having no frame to stop at, ends the process's
+/// walk at the host.
+fn unwind_ex<H: Host>(
+    s: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    target_frame: u64,
+    target_ip: u64,
+    record_ptr: u64,
+    return_value: u64,
+) {
+    let start = dispatching_context()
+        .unwrap_or_else(|| captured_context(&call.guest_registers(), call.return_address()));
+    let mut own = GuestRecord::new(STATUS_UNWIND, 0, 0, &[]);
+    let record_address;
+    let mut given;
+    if record_ptr != 0 {
+        // The caller's own record: only its flags change.
+        given = read_bytes(s, record_ptr, 160).unwrap_or_else(|| vec![0; 160]);
+        record_address = record_ptr;
+    } else {
+        given = own.0.to_vec();
+        record_address = own.address_of();
+    }
+    let mut flags = u32::from_le_bytes(given[4..8].try_into().expect("4 bytes")) | EXCEPTION_UNWINDING;
+    if target_frame == 0 {
+        flags |= EXCEPTION_EXIT_UNWIND;
+    }
+    let set_flags = |flags: u32, given: &mut Vec<u8>, own: &mut GuestRecord| {
+        given[4..8].copy_from_slice(&flags.to_le_bytes());
+        if record_ptr != 0 {
+            let _ = s.host.write(record_ptr as usize, given);
+        } else {
+            own.set_flags(flags);
+        }
+    };
+    set_flags(flags, &mut given, &mut own);
+
+    let mut walk = context_from_bytes(&start);
+    for _ in 0..MAX_FRAMES {
+        let pc = walk.rip;
+        match step(s, &walk, 2) {
+            Step::End => break,
+            Step::Leaf(next) => walk = next,
+            Step::Frame { found, next, unwound } => {
+                let is_target = target_frame != 0 && unwound.establisher_frame == target_frame;
+                if let Some(h) = unwound.handler.filter(|h| h.kind.unwind || h.kind.exception) {
+                    if is_target {
+                        flags |= EXCEPTION_TARGET_UNWIND;
+                        set_flags(flags, &mut given, &mut own);
+                    }
+                    let mut frame_context = GuestContext([0; CONTEXT_SIZE]);
+                    frame_context.0.copy_from_slice(&start);
+                    context_into_bytes(&walk, &mut frame_context.0);
+                    let mut scratch = GuestScratch([0; 96]);
+                    dispatcher_context(
+                        &mut scratch, pc, &found, unwound.establisher_frame, target_ip,
+                        frame_context.0.as_ptr() as u64, found.base + u64::from(h.rva),
+                        found.base + u64::from(h.data),
+                    );
+                    if let Err(code) = run_handler(
+                        found.base + u64::from(h.rva),
+                        record_address,
+                        unwound.establisher_frame,
+                        frame_context.0.as_ptr() as u64,
+                        scratch.0.as_ptr() as u64,
+                    ) {
+                        return call.request_exit(code);
+                    }
+                }
+                if is_target {
+                    // Continue in the target frame, at the target address.
+                    let mut resumed = walk.clone();
+                    resumed.rip = target_ip;
+                    resumed.gpr[0] = return_value;
+                    let mut bytes = [0u8; CONTEXT_SIZE];
+                    bytes.copy_from_slice(&start);
+                    context_into_bytes(&resumed, &mut bytes);
+                    bytes[at::EFLAGS..at::EFLAGS + 4].copy_from_slice(&0x246u32.to_le_bytes());
+                    return resume(call, &bytes);
+                }
+                walk = next;
+            }
+        }
+    }
+    // The target frame is not on the stack.
+    s.set_last_error(ERROR_INVALID_PARAMETER);
+    call.set_return_u64(0);
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -239,6 +628,169 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(0);
         }
     });
+
+    // void RaiseException(DWORD code, DWORD flags, DWORD count, const ULONG_PTR *arguments)
+    let s = state.clone();
+    registry.register(EXCEPTION_RAISE, Evidence::Documented, &["kernel32.dll", "kernelbase.dll"], "RaiseException", 4, move |call| {
+        let (code, flags, count, args) = (call.u64(0) as u32, call.u64(1) as u32, call.u64(2) as usize, call.u64(3));
+        let count = count.min(MAX_PARAMETERS);
+        let mut parameters = Vec::new();
+        if args != 0 && count > 0 {
+            match read_bytes(&s, args, count * 8) {
+                Some(b) => parameters.extend(b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes")))),
+                None => return fail(&s, call, 0, ERROR_NOACCESS),
+            }
+        }
+        // Only the noncontinuable flag is the caller's to set.
+        let record = GuestRecord::new(code, flags & EXCEPTION_NONCONTINUABLE, call.return_address(), &parameters);
+        let context = captured_context(&call.guest_registers(), call.return_address());
+        raise(&s, call, record, context);
+    });
+
+    // void RtlRaiseException(EXCEPTION_RECORD *)
+    let s = state.clone();
+    registry.register(EXCEPTION_RAISE, Evidence::Documented, DLLS, "RtlRaiseException", 1, move |call| {
+        let Some(bytes) = read_bytes(&s, call.u64(0), 160) else {
+            return fail(&s, call, 0, ERROR_NOACCESS);
+        };
+        let mut record = GuestRecord([0; 160]);
+        record.0.copy_from_slice(&bytes);
+        let context = captured_context(&call.guest_registers(), call.return_address());
+        raise(&s, call, record, context);
+    });
+
+    // void RtlUnwindEx(PVOID TargetFrame, PVOID TargetIp, EXCEPTION_RECORD *,
+    // PVOID ReturnValue, CONTEXT *, UNWIND_HISTORY_TABLE *)
+    let s = state.clone();
+    registry.register(EXCEPTION_UNWIND, Evidence::Documented, DLLS, "RtlUnwindEx", 6, move |call| {
+        unwind_ex(&s, call, call.u64(0), call.u64(1), call.u64(2), call.u64(3));
+    });
+    // void RtlUnwind(PVOID TargetFrame, PVOID TargetIp, EXCEPTION_RECORD *, PVOID ReturnValue)
+    let s = state.clone();
+    registry.register(EXCEPTION_UNWIND, Evidence::Documented, DLLS, "RtlUnwind", 4, move |call| {
+        unwind_ex(&s, call, call.u64(0), call.u64(1), call.u64(2), call.u64(3));
+    });
+
+    // LPTOP_LEVEL_EXCEPTION_FILTER SetUnhandledExceptionFilter(filter): the previous one
+    let s = state.clone();
+    registry.register(EXCEPTION_HANDLER_SET, Evidence::Documented, &["kernel32.dll", "kernelbase.dll"], "SetUnhandledExceptionFilter", 1, move |call| {
+        let previous = std::mem::replace(&mut s.seh.lock().expect("seh mutex").filter, call.u64(0));
+        call.set_return_u64(previous);
+    });
+    // PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER):
+    // a cookie for RemoveVectoredExceptionHandler; ULONG RemoveVectoredExceptionHandler(cookie)
+    for (dlls, name) in [(DLLS, "RtlAddVectoredExceptionHandler"), (DLLS, "AddVectoredExceptionHandler")] {
+    let s = state.clone();
+    registry.register(EXCEPTION_HANDLER_SET, Evidence::Documented, dlls, name, 2, move |call| {
+        let mut seh = s.seh.lock().expect("seh mutex");
+        seh.next_cookie += 1;
+        let cookie = seh.next_cookie;
+        if call.u64(0) != 0 {
+            seh.vectored.insert(0, (cookie, call.u64(1)));
+        } else {
+            seh.vectored.push((cookie, call.u64(1)));
+        }
+        call.set_return_u64(cookie);
+    });
+    }
+    for name in ["RtlRemoveVectoredExceptionHandler", "RemoveVectoredExceptionHandler"] {
+    let s = state.clone();
+    registry.register(EXCEPTION_HANDLER_SET, Evidence::Documented, DLLS, name, 1, move |call| {
+        let mut seh = s.seh.lock().expect("seh mutex");
+        let before = seh.vectored.len();
+        seh.vectored.retain(|(c, _)| *c != call.u64(0));
+        call.set_return_u64(u64::from(seh.vectored.len() != before));
+    });
+    }
+
+    // EXCEPTION_DISPOSITION __C_specific_handler(EXCEPTION_RECORD *, PVOID
+    // EstablisherFrame, CONTEXT *, DISPATCHER_CONTEXT *): the language handler
+    // of C's `__try`/`__except`/`__finally`. The scope table (after the
+    // function's unwind information) lists, as RVAs, each `__try`'s range, its
+    // filter (1 is "always") and where its `__except` block continues; a
+    // `__finally` has no continuation and a termination handler in the
+    // filter's place.
+    let s = state.clone();
+    registry.register(
+        EXCEPTION_HANDLER_C,
+        Evidence::Documented,
+        &["ntdll.dll", "kernel32.dll", "msvcrt.dll", "ucrtbase.dll", "vcruntime140.dll", "kernelbase.dll"],
+        "__C_specific_handler",
+        4,
+        move |call| {
+            const CONTINUE_EXECUTION: u64 = 0;
+            const CONTINUE_SEARCH: u64 = 1;
+            let (record, frame, context) = (call.u64(0), call.u64(1), call.u64(2));
+            let (Some(rec), Some(dc)) = (read_bytes(&s, record, 160), read_bytes(&s, call.u64(3), 80)) else {
+                return call.set_return_u64(CONTINUE_SEARCH);
+            };
+            let quad = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().expect("8 bytes"));
+            let (control_pc, base, table) = (quad(&dc, 0), quad(&dc, 8), quad(&dc, 56));
+            let code = u32::from_le_bytes(rec[0..4].try_into().expect("4 bytes"));
+            let flags = u32::from_le_bytes(rec[4..8].try_into().expect("4 bytes"));
+            let rva = control_pc.wrapping_sub(base) as u32;
+            let Some(count) = s.host_u32(table) else {
+                return call.set_return_u64(CONTINUE_SEARCH);
+            };
+            let mut scopes = Vec::new();
+            for i in 0..count.min(4096) as u64 {
+                let Some(e) = read_bytes(&s, table + 4 + i * 16, 16) else { break };
+                let f = |o: usize| u32::from_le_bytes(e[o..o + 4].try_into().expect("4 bytes"));
+                scopes.push((f(0), f(4), f(8), f(12)));
+            }
+            let unwinding = flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND) != 0;
+            for (begin, end, handler, jump) in scopes {
+                if rva < begin || rva >= end {
+                    continue;
+                }
+                if !unwinding {
+                    if jump == 0 {
+                        continue; // a __finally: nothing to filter
+                    }
+                    let verdict = if handler == 1 {
+                        EXCEPTION_EXECUTE_HANDLER
+                    } else {
+                        let mut pointers = GuestScratch([0; 96]);
+                        pointers.0[0..8].copy_from_slice(&record.to_le_bytes());
+                        pointers.0[8..16].copy_from_slice(&context.to_le_bytes());
+                        // Safety: a filter is `LONG (EXCEPTION_POINTERS *, PVOID frame)`.
+                        match unsafe {
+                            tequila_abi::call(
+                                (base + u64::from(handler)) as usize,
+                                &[Arg::Int(pointers.0.as_ptr() as u64), Arg::Int(frame)],
+                            )
+                        } {
+                            Ok(r) if r.exited() => return call.request_exit(u64::from(r.as_u32())),
+                            Ok(r) => r.as_u32() as i32,
+                            Err(_) => 0,
+                        }
+                    };
+                    if verdict == EXCEPTION_CONTINUE_EXECUTION {
+                        return call.set_return_u64(CONTINUE_EXECUTION);
+                    }
+                    if verdict == EXCEPTION_EXECUTE_HANDLER {
+                        // Unwind to this frame and continue in the __except
+                        // block. This does not return.
+                        return unwind_ex(&s, call, frame, base + u64::from(jump), record, u64::from(code));
+                    }
+                } else if jump == 0 && handler != 0 {
+                    // A __finally block: run it (abnormal termination).
+                    // Safety: a termination handler is `void (BOOLEAN, PVOID frame)`.
+                    if let Ok(r) = unsafe {
+                        tequila_abi::call(
+                            (base + u64::from(handler)) as usize,
+                            &[Arg::Int(1), Arg::Int(frame)],
+                        )
+                    } {
+                        if r.exited() {
+                            return call.request_exit(u64::from(r.as_u32()));
+                        }
+                    }
+                }
+            }
+            call.set_return_u64(CONTINUE_SEARCH);
+        },
+    );
 }
 
 #[cfg(test)]

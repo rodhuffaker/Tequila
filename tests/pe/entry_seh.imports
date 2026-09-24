@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x00005050
+  AddVectoredExceptionHandler hint=20
+  RaiseException hint=1151
+  RemoveVectoredExceptionHandler hint=1205
+  __C_specific_handler hint=1581

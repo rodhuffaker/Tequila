@@ -922,3 +922,24 @@ fn a_guest_unwinding_its_own_stack_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_unwind.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// Structured exception handling (TQ61)
+// ---------------------------------------------------------------------
+
+/// RaiseException, C's language handler with hand-written scope tables,
+/// filters that handle, decline and continue, an exception passing through
+/// a frame that declines, and a vectored handler.
+#[test]
+fn a_guest_raising_and_handling_exceptions_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_seh.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}
+
+/// An exception nothing handles ends the process with the exception's code.
+#[test]
+fn an_unhandled_exception_ends_the_process_with_its_code() {
+    let output = run_path(&fixture("entry_seh_crash.exe"), &[]);
+    assert_eq!(exit_code(&output), 0x42, "{}", stderr(&output));
+    assert!(stderr(&output).contains("unhandled exception 0xe0000042"), "{}", stderr(&output));
+}

@@ -17,6 +17,8 @@ pub(crate) struct RawReturn {
     pub(crate) xmm0: u64,
     pub(crate) frame: u64,
     pub(crate) exited: u64,
+    /// The call this one is nested in, if any (not touched by the assembly).
+    pub(crate) outer: *mut RawReturn,
 }
 
 thread_local! {
@@ -100,8 +102,10 @@ unsafe fn invoke(stack_top: usize, target: usize, args: &[Arg]) -> Result<Return
         xmm0: 0,
         frame: 0,
         exited: 0,
+        outer: std::ptr::null_mut(),
     };
     let outer = ACTIVE.replace(&mut out);
+    out.outer = outer;
     // Safety: `slots` holds `count` initialized values; `out` is a valid
     // destination that outlives the call; the caller vouches for `target`
     // and any stack.
@@ -110,4 +114,23 @@ unsafe fn invoke(stack_top: usize, target: usize, args: &[Arg]) -> Result<Return
     }
     ACTIVE.set(outer);
     Ok(ReturnValue::new(out.rax, out.xmm0, out.exited != 0))
+}
+
+/// The guest is about to continue at `stack_pointer` by a route that
+/// abandons the frames below it (an exception's unwind, `longjmp`): every
+/// [`call`] whose trampoline frame lies below that address, on this
+/// thread's stack, is over, so it is dropped from the chain of calls in
+/// progress. Without it the next guest exit would unwind to a frame that is
+/// no longer there.
+pub(crate) fn abandon_calls_below(stack_pointer: u64) {
+    let mut active = ACTIVE.get();
+    // Safety: each `RawReturn` in the chain belongs to a `call` still on
+    // this thread's stack (a call that is abandoned is removed here, before
+    // it can be read again).
+    unsafe {
+        while !active.is_null() && (*active).frame != 0 && ((*active).frame) < stack_pointer {
+            active = (*active).outer;
+        }
+    }
+    ACTIVE.set(active);
 }

@@ -12,6 +12,8 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_procaddr` | `LoadLibrary`, `GetModuleHandle`, `GetProcAddress`, `FreeLibrary` on system DLLs: callable, the import's own address, errors 126 and 127 |
 | `entry_tls` | the PE TLS directory: a copy of the template per thread through `gs:[0x58]`, the zero-filled tail, TLS callbacks for the process and each thread |
 | `entry_unwind` | walking the stack back with `RtlLookupFunctionEntry`/`RtlVirtualUnwind` on the compiler's own unwind tables, and `RtlRestoreContext` jumping back to a capture |
+| `entry_seh` | `RaiseException` and C's `__C_specific_handler` with hand-written scope tables: filters that handle, decline and continue, propagation through a declining frame, a vectored handler |
+| `entry_seh_crash` | an unhandled exception ends the process with its code |
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |
