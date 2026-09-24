@@ -2033,8 +2033,39 @@ fn a_dialog_menu_is_chosen_from_with_the_mouse() {
                 key(tequila_host::Key::Letter('L'), 0x26, true, Some('l')),
                 key(tequila_host::Key::Letter('L'), 0x26, false, None),
                 key(tequila_host::Key::Alt, 0x38, false, None),
+                // Alt+F: the Fast check box's mnemonic and the menu's &File. The
+                // dialog's loop sees the key first, so the control wins and the
+                // menu does not open.
+                key(tequila_host::Key::Alt, 0x38, true, None),
+                key(tequila_host::Key::Letter('F'), 0x21, true, Some('f')),
+                key(tequila_host::Key::Letter('F'), 0x21, false, None),
+                key(tequila_host::Key::Alt, 0x38, false, None),
             ] {
                 display.inject(id, event);
+            }
+            // Alt+H is only the menu's (&Help): it opens the Help menu, whose first
+            // item is selected (blue). Then Escape twice closes it and leaves menu mode.
+            for event in [
+                key(tequila_host::Key::Alt, 0x38, true, None),
+                key(tequila_host::Key::Letter('H'), 0x23, true, Some('h')),
+                key(tequila_host::Key::Letter('H'), 0x23, false, None),
+                key(tequila_host::Key::Alt, 0x38, false, None),
+            ] {
+                display.inject(id, event);
+            }
+            loop {
+                assert!(std::time::Instant::now() < deadline, "the Help menu never opened");
+                let opened = display.surface(id).is_some_and(|s| {
+                    (52..132).any(|x| (19..41).any(|y| s.pixel(x, y) == Some(0xFF00_78D7)))
+                });
+                if opened {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for _ in 0..2 {
+                display.inject(id, key(tequila_host::Key::Escape, 0x01, true, None));
+                display.inject(id, key(tequila_host::Key::Escape, 0x01, false, None));
             }
             // "File" is the first item; its popup's second row, "Exit", is 22 pixels
             // high under the bar.

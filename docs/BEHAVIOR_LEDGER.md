@@ -795,9 +795,15 @@ INFERRED (recalled or reasoned, not checked against Windows):
   offered to the window first and `WM_MENUCHAR` is sent either way. In
   Windows it is `WM_SYSCHAR`'s default handling that sends `WM_MENUCHAR`, so
   a program that handles the key never sees it.
-- Where a mnemonic is both a dialog control's and a menu item's, the menu
-  wins, because the bar is looked at before the message loop sees the key.
-  In Windows the dialog's `IsDialogMessage` would see it first.
+- Where a mnemonic is both a dialog control's and a menu item's, the control
+  wins (TQ54), as in Windows, where the dialog's `IsDialogMessage` sees
+  `WM_SYSCHAR` before the default handling that would open the menu. Tequila
+  does this at the host level rather than in `WM_SYSCHAR`'s default handling:
+  when a window is a dialog and one of its controls has the letter as its
+  mnemonic, the menu code leaves the key alone and it goes on to the
+  dialog's message loop. So it holds only for a dialog whose loop calls
+  `IsDialogMessage` (`DialogBox` does); a modeless dialog whose loop does not
+  gets neither the control's nor the menu's mnemonic for that letter.
 
 Open / not implemented: keyboard navigation between the controls of a
 nested dialog (`WS_EX_CONTROLPARENT`); a mnemonic that is a plain letter
@@ -891,3 +897,18 @@ window manager (it is a second top-level window, which a compositor may place
 or focus in ways the headless display does not), Alt-key mnemonics and menus
 (the window manager may take some Alt combinations), and multi-monitor
 setups.
+
+### Mnemonic priority (TQ54)
+
+Alt and a letter goes to the dialog's controls before the menu bar when a
+control has that mnemonic, and to the menu otherwise, as described in the
+entry under "Menus on dialogs, and the dialog keyboard" above. Checked by
+`entry_dialog_keys`: `&Fast` (a control) and the menu's `&File` share a
+letter, and Alt+F, injected through the display, presses the control and does
+not open the menu, while Alt+H, which only the menu has, still opens Help; the
+File menu still works afterwards.
+
+INFERRED: that Windows opens no menu at all for such a key when the loop's
+`IsDialogMessage` handles it (the key's `WM_SYSCHAR` never reaches the default
+handling); and that a mnemonic on a label or group box, which only moves the
+focus, also takes the key from the menu, as here.

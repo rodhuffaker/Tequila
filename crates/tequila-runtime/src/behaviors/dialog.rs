@@ -789,6 +789,26 @@ pub(super) fn mnemonic_of(text: &str) -> Option<char> {
     None
 }
 
+/// Whether a control of `dialog` (a dialog, not any window) has `c` as its
+/// mnemonic: what the menu bar asks before it takes Alt and a letter, since in
+/// Windows the dialog's own loop sees the key first (`IsDialogMessage`) and a
+/// control's mnemonic beats a menu item's.
+pub(super) fn wants_mnemonic<H: Host>(state: &State<'_, H>, dialog: u64, c: char) -> bool {
+    if !state.dialogs.lock().expect("dialogs mutex").contains_key(&dialog) {
+        return false;
+    }
+    let wanted = c.to_lowercase().next();
+    let ws = state.windows.lock().expect("windows mutex");
+    ws.children(dialog).into_iter().any(|h| {
+        ws.window(h).is_some_and(|w| {
+            w.style & metrics::WS_VISIBLE != 0
+                && w.style & metrics::WS_DISABLED == 0
+                && matches!(w.class_atom, super::controls::BUTTON_ATOM | super::controls::STATIC_ATOM)
+                && mnemonic_of(&w.text) == wanted
+        })
+    })
+}
+
 /// `IsDialogMessage`'s handling of Alt and a letter: the first control after
 /// the one with the focus (wrapping) whose text has that mnemonic. A button
 /// is pressed, and takes the focus; a label or group box passes the focus to

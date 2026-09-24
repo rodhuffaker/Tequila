@@ -182,8 +182,10 @@ unsigned entry(void) {
     CHECK(key(dlg, one, VK_UP) && GetFocus() == three && IsDlgButtonChecked(dlg, 603) == 1);
     CHECK(key(dlg, three, VK_LEFT) && GetFocus() == two);
     /* The group ends where the next group starts: the check box is its own. */
-    CHECK(key(dlg, loud, VK_DOWN) && GetFocus() == go); /* buttons after it are in its group */
-    CHECK(IsDlgButtonChecked(dlg, 604) == 0); /* moving to a check box's group-mates checks nothing */
+    HWND fast = GetDlgItem(dlg, 605);
+    CHECK(key(dlg, loud, VK_DOWN) && GetFocus() == fast); /* the controls after it are in its group */
+    CHECK(key(dlg, fast, VK_DOWN) && GetFocus() == go);
+    CHECK(IsDlgButtonChecked(dlg, 604) == 0 && IsDlgButtonChecked(dlg, 605) == 0); /* moving to a check box's group-mates checks nothing */
     /* A control that asks for the arrows keeps them. */
     SetFocus(name);
     CHECK(!key(dlg, name, VK_DOWN) && GetFocus() == name);
@@ -203,7 +205,10 @@ unsigned entry(void) {
     CHECK(alt(dlg, GetFocus(), 'n') && GetFocus() == name); /* &Name: a label passes the focus to what follows it */
     CHECK(alt(dlg, GetFocus(), 'g') && last_command() == 1); /* &Go: pressed */
     CHECK(!alt(dlg, GetFocus(), 'q')); /* no control has it: left for the menu */
-    CHECK(!alt(dlg, GetFocus(), 'f')); /* the menu's own &File is not a control's */
+    CHECK(!alt(dlg, GetFocus(), 'h')); /* the menu's &Help: no control has it either */
+    /* &Fast is a control's mnemonic and also the letter of the menu's &File: the dialog's loop
+       sees the key first, so the control wins. */
+    CHECK(alt(dlg, GetFocus(), 'f') && IsDlgButtonChecked(dlg, 605) == 1 && GetFocus() == GetDlgItem(dlg, 605));
 
     /* ---- a modal dialog with a menu, ended by its Exit item ---- */
     CHECK(DestroyWindow(dlg) && !IsWindow(dlg));
@@ -216,8 +221,10 @@ unsigned entry(void) {
     CHECK(result == 202 && last_command() == 202);
     if (hosted()) {
         /* What the harness did before choosing Exit: Alt+G (the Go button), a click on
-           "One", the Down arrow (which chooses "Two"), and Alt+L (the Loud check box). */
-        CHECK(command_count == 5 && commands[0] == 1 && commands[1] == 601 && commands[2] == 602 && commands[3] == 604);
+           "One", the Down arrow (which chooses "Two"), Alt+L (the Loud check box), and Alt+F,
+           which is the Fast check box's mnemonic and the menu's &File: the control wins. (Alt+H,
+           which only the menu has, opened Help, and said nothing to the dialog.) */
+        CHECK(command_count == 6 && commands[0] == 1 && commands[1] == 601 && commands[2] == 602 && commands[3] == 604 && commands[4] == 605);
     }
     ExitProcess(first_failed);
     return 0xFFFF;

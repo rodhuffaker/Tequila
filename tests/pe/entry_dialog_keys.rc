@@ -20,6 +20,7 @@ END
     AUTORADIOBUTTON "&Two", 602, 40, 22, 32, 10 \
     AUTORADIOBUTTON "Thre&e", 603, 75, 22, 40, 10 \
     AUTOCHECKBOX "&Loud", 604, 5, 36, 40, 10, WS_GROUP \
+    AUTOCHECKBOX "&Fast", 605, 48, 36, 40, 10 \
     DEFPUSHBUTTON "&Go", 1, 5, 52, 40, 12 \
     PUSHBUTTON "Cancel", 2, 65, 52, 40, 12
 

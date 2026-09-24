@@ -754,8 +754,11 @@ dialog procedure, modal or not. Nothing about that needed to change.
   stops at in its group, so choosing one (a click, an arrow, `BM_SETCHECK`)
   gives it `WS_TABSTOP` and takes it from the others.
 
-Alt with a letter no item of a menu bar has as its mnemonic no longer
-belongs to the menu: it is not swallowed, the bar is not opened, and the key
+Alt with a letter belongs to the dialog's controls before the menu when a
+control of the dialog has it as its mnemonic (`dialog::wants_mnemonic`,
+asked by the menu code before it takes the key), as in Windows, where the
+dialog's `IsDialogMessage` sees it first. And Alt with a letter no item of a
+menu bar has as its mnemonic no longer belongs to the menu: it is not swallowed, the bar is not opened, and the key
 goes on as an ordinary `WM_SYSKEYDOWN` and `WM_SYSCHAR`, so a dialog's
 mnemonics work in a dialog that has a menu. The window is still sent
 `WM_MENUCHAR`, as before.

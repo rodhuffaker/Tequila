@@ -691,23 +691,34 @@ pub(super) fn host_event<H: Host>(
         }
         DisplayEvent::Key { key, pressed, .. } => {
             let alt = s.windows.lock().expect("windows mutex").input.is_down(0x12);
-            let (handled, selected) = ui.key(
-                &s.menus.lock().expect("menus mutex"),
-                root,
-                *key,
-                *pressed,
-                alt,
-            );
-            if handled {
-                s.windows
-                    .lock()
-                    .expect("windows mutex")
-                    .input
-                    .set_key(super::input::vk_of(*key), *pressed);
+            // Alt and a letter that a control of this dialog has as its
+            // mnemonic is the dialog's, not the menu's: it goes on as an
+            // ordinary key, to the dialog's loop (`dialog::wants_mnemonic`).
+            let dialogs = matches!(*key, Key::Letter(c) if alt
+                && ui.levels.is_empty()
+                && super::dialog::wants_mnemonic(s, hwnd, c));
+            if dialogs {
+                ui.alt_pending = false; // the Alt key is not going to open the menu on its own
+                false
+            } else {
+                let (handled, selected) = ui.key(
+                    &s.menus.lock().expect("menus mutex"),
+                    root,
+                    *key,
+                    *pressed,
+                    alt,
+                );
+                if handled {
+                    s.windows
+                        .lock()
+                        .expect("windows mutex")
+                        .input
+                        .set_key(super::input::vk_of(*key), *pressed);
+                }
+                command = selected;
+                redraw = handled;
+                handled
             }
-            command = selected;
-            redraw = handled;
-            handled
         }
         DisplayEvent::Wheel { delta } if !ui.levels.is_empty() => {
             let menus = s.menus.lock().expect("menus mutex");
