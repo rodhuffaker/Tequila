@@ -871,3 +871,16 @@ fn a_guest_using_timers_reports_no_failed_checks() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// The thread environment block (TQ57)
+// ---------------------------------------------------------------------
+
+/// Guest code reads its TEB and PEB through `gs`: the stack bounds, the
+/// process and thread ids, the image base and process heap in the PEB, and a
+/// second thread's block of its own.
+#[test]
+fn a_guest_reading_its_thread_environment_block_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_teb.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

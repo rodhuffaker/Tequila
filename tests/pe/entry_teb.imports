@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003060
+  CreateThread hint=250
+  GetCurrentProcessId hint=551
+  GetCurrentThreadId hint=555
+  GetModuleHandleA hint=649
+  GetProcessHeap hint=714
+  WaitForSingleObject hint=1500

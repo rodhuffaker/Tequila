@@ -8,6 +8,7 @@ with `tools/build-pe-fixtures.sh`.
 
 | fixture | what it checks |
 | --- | --- |
+| `entry_teb` | the TEB and PEB read through `gs`: stack bounds, ids, image base, process heap, a second thread's own block |
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |
