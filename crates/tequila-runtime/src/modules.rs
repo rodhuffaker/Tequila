@@ -188,8 +188,6 @@ fn check_loadable<H: HostMemory>(
         Some("is not an x86-64 image")
     } else if !traits.is_dll {
         Some("is an executable, not a DLL")
-    } else if traits.has_tls {
-        Some("has a TLS directory, which is not supported yet")
     } else if image.entry_point_rva() != 0 && !crate::entry::entry_is_executable(image) {
         Some("has an entry point outside any executable section")
     } else {

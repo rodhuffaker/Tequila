@@ -42,6 +42,22 @@ pub struct MappedImage<'h, H: HostMemory> {
     imports: Vec<ImportedModule>,
     exports: Vec<ExportedFunction>,
     resources: Option<ResourceDirectory>,
+    tls: Option<TlsInfo>,
+}
+
+/// An image's thread-local storage template (its TLS directory), with every
+/// address made absolute for where the image really is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlsInfo {
+    /// The initial contents each thread's copy starts from.
+    pub raw_start: u64,
+    pub raw_end: u64,
+    /// Zero bytes after them in each copy.
+    pub zero_fill: u32,
+    /// Where the loader stores this module's TLS index (a `DWORD`).
+    pub index_address: u64,
+    /// A null-terminated array of `PIMAGE_TLS_CALLBACK`s, or 0.
+    pub callbacks_address: u64,
 }
 
 /// What an export resolves to.
@@ -129,6 +145,11 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
 
     /// The image's resource tree (menus, dialogs, icons, strings, …),
     /// if it has one that parses. Data entries name RVAs in this image.
+    /// The image's TLS template, if it has a TLS directory.
+    pub fn tls(&self) -> Option<TlsInfo> {
+        self.tls
+    }
+
     pub fn resources(&self) -> Option<&ResourceDirectory> {
         self.resources.as_ref()
     }
@@ -364,6 +385,20 @@ pub fn map_image<'h, H: HostMemory>(
     // A damaged resource tree does not prevent unrelated code from running.
     // Resource lookup reports missing data for a tree that cannot be parsed.
     let resources = image.resources().ok().flatten();
+    // The TLS directory's addresses are virtual addresses, so they moved
+    // with the image (the linker lists them among the relocations, which
+    // have been applied to the mapped memory but not to this parse of the
+    // file).
+    let tls = image.tls_directory()?.map(|t| {
+        let moved = |a: u64| if a == 0 { 0 } else { a.wrapping_add(delta as u64) };
+        TlsInfo {
+            raw_start: moved(t.start_address_of_raw_data),
+            raw_end: moved(t.end_address_of_raw_data),
+            zero_fill: t.size_of_zero_fill,
+            index_address: moved(t.address_of_index),
+            callbacks_address: moved(t.address_of_callbacks),
+        }
+    });
 
     if let Some(recorder) = recorder {
         let top_id = recorder.next_event_id();
@@ -423,5 +458,6 @@ pub fn map_image<'h, H: HostMemory>(
         imports,
         exports,
         resources,
+        tls,
     })
 }

@@ -28,6 +28,7 @@ mod imports;
 mod modules;
 mod registry;
 mod stack;
+mod tls;
 
 pub use behaviors::{
     builtin_registry, builtin_registry_with, builtin_registry_with_command_line,

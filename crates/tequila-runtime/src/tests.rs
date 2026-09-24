@@ -281,7 +281,7 @@ fn wrong_machine_is_refused() {
 }
 
 #[test]
-fn tls_directory_is_refused() {
+fn a_tls_directory_that_names_memory_outside_the_image_is_refused() {
     let _guard = serial();
     // Data directory 9 (TLS): optional header starts 24 bytes after the
     // PE signature, and the directories 112 bytes into it.
@@ -289,7 +289,7 @@ fn tls_directory_is_refused() {
     let mut entry = 0x1000u32.to_le_bytes().to_vec();
     entry.extend_from_slice(&0x28u32.to_le_bytes());
     let with_tls = patched(ENTRY_CONST, tls_dir, &entry);
-    assert!(matches!(refusal(&with_tls), RuntimeError::UnsupportedTls));
+    assert!(matches!(refusal(&with_tls), RuntimeError::MalformedTls));
 }
 
 #[test]

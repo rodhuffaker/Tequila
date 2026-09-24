@@ -393,13 +393,31 @@ fn run_guest_thread<H: Host + Sync>(
 
     // A thread created suspended waits here; one that finds the process
     // already ending never starts.
+    let tls = state.tls_modules.lock().expect("tls mutex").clone();
     let code = if thread.wait_until_running() && state.exiting().is_none() {
-        // Safety: `start` is a Win64 thread routine the guest supplied, as
-        // `CreateThread` documents; the stack is this thread's own, with a
-        // guard page below it.
-        match unsafe { call_on_stack(stack.top(), start as usize, &[Arg::Int(parameter)]) } {
-            Ok(returned) => returned.as_u32(),
-            Err(_) => 0,
+        // Safety: the modules are mapped and bound; the stack is this
+        // thread's own.
+        let ended = unsafe {
+            crate::tls::call_callbacks(stack.top(), &tls, crate::tls::DLL_THREAD_ATTACH)
+        }
+        .unwrap_or(true);
+        if ended {
+            0
+        } else {
+            // Safety: `start` is a Win64 thread routine the guest supplied,
+            // as `CreateThread` documents; the stack is this thread's own,
+            // with a guard page below it.
+            let code = match unsafe {
+                call_on_stack(stack.top(), start as usize, &[Arg::Int(parameter)])
+            } {
+                Ok(returned) => returned.as_u32(),
+                Err(_) => 0,
+            };
+            // Safety: as above.
+            let _ = unsafe {
+                crate::tls::call_callbacks(stack.top(), &tls, crate::tls::DLL_THREAD_DETACH)
+            };
+            code
         }
     } else {
         0

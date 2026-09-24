@@ -142,6 +142,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) modules: Mutex<Vec<crate::registry::ModuleInfo>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
     pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
+    /// The modules' TLS templates.
+    pub(crate) tls_modules: Mutex<Vec<crate::tls::TlsModule>>,
     /// `SetCursor`'s cursor: the arrow to begin with.
     pub(crate) cursor: Mutex<u64>,
 }
@@ -238,6 +240,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             cursor: Mutex::new(super::query::FIRST_CURSOR),
             modules: Mutex::new(Vec::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),
+            tls_modules: Mutex::new(Vec::new()),
             accelerators: Mutex::new(super::accelerator::Tables::default()),
             menus: Mutex::new(tequila_window::Menus::default()),
             menu_ui: Mutex::new(std::collections::HashMap::new()),
@@ -455,6 +458,22 @@ impl<'h, H: Host> ProcessState<'h, H> {
         block[0x40..0x48].copy_from_slice(&u64::from(guest_thread::PROCESS_ID).to_le_bytes());
         block[0x48..0x50].copy_from_slice(&u64::from(thread_id).to_le_bytes());
         block[0x60..0x68].copy_from_slice(&(peb as u64).to_le_bytes());
+        // ThreadLocalStoragePointer (+0x58): an array with a pointer to this
+        // thread's copy of each module's TLS, at the module's index.
+        let modules = self.tls_modules.lock().expect("tls mutex").clone();
+        if !modules.is_empty() {
+            let array = self.heaps.alloc(heap, modules.len() * 8, true).ok()?;
+            for module in &modules {
+                let copy = self.heaps.alloc(heap, module.block_size().max(1), true).ok()?;
+                let mut initial = vec![0u8; module.raw_size];
+                self.host.read(module.raw_start as usize, &mut initial).ok()?;
+                self.host.write(copy, &initial).ok()?;
+                self.host
+                    .write(array + module.index as usize * 8, &(copy as u64).to_le_bytes())
+                    .ok()?;
+            }
+            block[0x58..0x60].copy_from_slice(&(array as u64).to_le_bytes());
+        }
         self.host.write(teb, &block).ok()?;
         guest_thread::set_gs_base(teb).then_some(teb)
     }
@@ -462,6 +481,18 @@ impl<'h, H: Host> ProcessState<'h, H> {
     /// Frees a block [`Self::install_thread_block`] made.
     pub(crate) fn free_thread_block(&self, teb: usize) {
         if let Ok(heap) = self.heaps.process_heap() {
+            let mut word = [0u8; 8];
+            if self.host.read(teb + 0x58, &mut word).is_ok() {
+                let array = u64::from_le_bytes(word) as usize;
+                if array != 0 {
+                    for module in self.tls_modules.lock().expect("tls mutex").iter() {
+                        if self.host.read(array + module.index as usize * 8, &mut word).is_ok() {
+                            let _ = self.heaps.free(heap, u64::from_le_bytes(word) as usize);
+                        }
+                    }
+                    let _ = self.heaps.free(heap, array);
+                }
+            }
             let _ = self.heaps.free(heap, teb);
         }
     }

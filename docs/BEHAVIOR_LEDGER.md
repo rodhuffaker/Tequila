@@ -1021,3 +1021,29 @@ loader maps only what an image imports).
 Open / not implemented: loading an application DLL by `LoadLibrary` that
 nothing imports; `GetModuleFileName`; `GetModuleHandleEx`; `DllMain` for a
 library loaded this way; forwarders in `GetProcAddress`.
+
+## Thread-local storage from the PE TLS directory (TQ60)
+
+DOCUMENTED: each module's TLS directory is a template (`StartAddressOfRawData`
+to `EndAddressOfRawData`, then `SizeOfZeroFill` zero bytes); the loader stores
+a per-module index where `AddressOfIndex` says; every thread has a copy of each
+template, found through the TEB's `ThreadLocalStoragePointer` (`gs:[0x58]`), an
+array indexed by that index; the callbacks (a null-terminated array at
+`AddressOfCallBacks`) are called with `DLL_PROCESS_ATTACH` before the module's
+`DllMain` or the entry point, `DLL_THREAD_ATTACH` on a new thread,
+`DLL_THREAD_DETACH` as it ends, and `DLL_PROCESS_DETACH` at exit.
+
+INFERRED: indices are assigned in load order, the executable first, one per
+module that has TLS; a thread's callbacks run on that thread, its `THREAD_ATTACH`
+before the start routine and its `THREAD_DETACH` after it returns; the main
+thread gets no `THREAD_ATTACH` or `THREAD_DETACH`; `PROCESS_DETACH` for every
+module runs once, after the main thread returns and before the DLLs'
+`DllMain` detach; a directory naming memory outside its image, or asking for
+over 16 MiB per thread, refuses the image (`MalformedTls`); copies are freed
+when the thread ends.
+
+Open / not implemented: a DLL's `DLL_THREAD_ATTACH` (its `DllMain` is not
+called for new threads, only its TLS callbacks); TLS of a library loaded by
+`LoadLibrary` at run time (there are none); `TlsAlloc` slots living in the
+TEB's `TlsSlots`; the alignment `Characteristics` asks for; the
+`.CRT$XLx` callback arrays (only the directory's pointer is used).

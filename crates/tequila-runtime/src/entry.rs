@@ -128,8 +128,13 @@ pub fn run_image<'a, H: HostMemory>(
         .collect();
     let imports = BoundImports::bind(&views, &app_index, host, registry, recorder)?;
     drop(views);
+    let tls_images: Vec<&MappedImage<'_, H>> = std::iter::once(image)
+        .chain(set.modules.iter().map(|m| &m.image))
+        .collect();
+    let tls_modules = crate::tls::collect(&tls_images, host)?;
     if let Some(hooks) = registry.process_hooks() {
         (hooks.symbols)(imports.symbol_addresses());
+        (hooks.tls)(tls_modules.clone());
     }
     let stack = GuestStack::create(host, image.traits().stack_reserve)?;
 
@@ -142,7 +147,7 @@ pub fn run_image<'a, H: HostMemory>(
     let imports = ManuallyDrop::new(imports);
     let stack = ManuallyDrop::new(stack);
 
-    let outcome = run_process(image, &set, &imports, &stack, registry, recorder);
+    let outcome = run_process(image, &set, &imports, &stack, registry, recorder, &tls_modules);
 
     // The process is over on every path, including errors: stop its
     // threads (a no-op if the run already did).
@@ -174,7 +179,17 @@ fn run_process<'a, H: HostMemory>(
     stack: &GuestStack<'_, H>,
     registry: &'a Registry<'a>,
     recorder: Option<&'a FlightRecorder>,
+    tls: &[crate::tls::TlsModule],
 ) -> Result<EntryOutcome, RuntimeError> {
+    // The TLS callbacks of one module, or all, with `reason`; `true` if one
+    // ended the process.
+    let callbacks = |only: Option<u64>, reason: u64| -> Result<bool, RuntimeError> {
+        let chosen: Vec<crate::tls::TlsModule> =
+            tls.iter().filter(|m| only.is_none_or(|b| m.base == b)).cloned().collect();
+        // Safety: the modules are mapped and bound, and `stack` is a private
+        // stack with a guard page below.
+        unsafe { crate::tls::call_callbacks(stack.top(), &chosen, reason) }
+    };
     let stack_event = record(
         recorder,
         "STACK.CREATE",
@@ -204,6 +219,10 @@ fn run_process<'a, H: HostMemory>(
         if module.image.entry_point_rva() == 0 {
             continue; // no DllMain
         }
+        if callbacks(Some(module.image.base() as u64), crate::tls::DLL_PROCESS_ATTACH)? {
+            ended = Some(registry_exit_code(registry, 0));
+            break;
+        }
         // `lpvReserved` for attach is non-NULL for a DLL loaded through an
         // import table (documented), which every module here is. Windows
         // passes a pointer to context; nothing here has one to give, so
@@ -229,7 +248,14 @@ fn run_process<'a, H: HostMemory>(
 
     let mut result = ended.map(|code| (code, true));
     if result.is_none() && failed.is_none() {
-        result = Some(call_entry(image, stack, stack_event, recorder, imports)?);
+        if callbacks(Some(image.base() as u64), crate::tls::DLL_PROCESS_ATTACH)? {
+            result = Some((registry_exit_code(registry, 0), true));
+        } else {
+            result = Some(call_entry(image, stack, stack_event, recorder, imports)?);
+        }
+    }
+    if !tls.is_empty() {
+        let _ = callbacks(None, crate::tls::DLL_PROCESS_DETACH)?;
     }
 
     // The main thread is done, so the process is ending: every other thread
@@ -427,9 +453,6 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
     }
     if traits.is_dll {
         return Err(RuntimeError::NotAnExecutable);
-    }
-    if traits.has_tls {
-        return Err(RuntimeError::UnsupportedTls);
     }
     if !entry_is_executable(image) {
         return Err(RuntimeError::EntryPointNotExecutable {

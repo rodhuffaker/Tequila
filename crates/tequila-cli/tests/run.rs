@@ -896,3 +896,16 @@ fn a_guest_looking_up_functions_by_name_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_procaddr.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// Thread-local storage (TQ60)
+// ---------------------------------------------------------------------
+
+/// An image with a TLS directory: every thread gets its own copy of the
+/// template (through `gs:[0x58]`), the zero-filled tail is zero, and the TLS
+/// callbacks are called for the process and for each thread.
+#[test]
+fn a_guest_with_thread_local_storage_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_tls.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

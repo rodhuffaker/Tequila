@@ -23,7 +23,9 @@ pub enum RuntimeError {
         function: String,
     },
     /// The image has a TLS directory, and there is no TLS setup yet.
-    UnsupportedTls,
+    /// An image's TLS directory names memory outside the image, or asks
+    /// for an absurd amount.
+    MalformedTls,
     /// The entry point does not lie inside an executable section.
     EntryPointNotExecutable {
         rva: u32,
@@ -66,8 +68,8 @@ impl fmt::Display for RuntimeError {
             RuntimeError::UnresolvedImportCalled { dll, function } => {
                 write!(f, "guest called {dll}!{function}, which is not implemented")
             }
-            RuntimeError::UnsupportedTls => {
-                write!(f, "image has a TLS directory, which is not supported yet")
+            RuntimeError::MalformedTls => {
+                write!(f, "image has a TLS directory that names memory outside the image")
             }
             RuntimeError::EntryPointNotExecutable { rva } => {
                 write!(

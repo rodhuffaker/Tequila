@@ -62,6 +62,9 @@ pub(crate) struct ProcessHooks<'a> {
     pub(crate) main_thread_block: Box<dyn Fn(u64, u64, u64) + Send + Sync + 'a>,
     /// Where each implemented system symbol's stub is, by (DLL, function),
     /// for `GetProcAddress`. Valid until the run's stubs are dropped.
+    /// The process's TLS templates, indices assigned, before any thread
+    /// (the main one included) gets its block.
+    pub(crate) tls: Box<dyn Fn(Vec<crate::tls::TlsModule>) + Send + Sync + 'a>,
     pub(crate) symbols: Box<dyn Fn(std::collections::HashMap<(String, String), u64>) + Send + Sync + 'a>,
 }
 

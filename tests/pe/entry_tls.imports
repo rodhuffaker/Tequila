@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00005040
+  CreateThread hint=250
+  WaitForSingleObject hint=1500

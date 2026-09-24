@@ -251,7 +251,8 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     registry.set_telemetry_source(move || s.drain_telemetry());
     // How the runner tells this process's behaviors that a run is starting,
     // and when and how it ends.
-    let (begin, end, exiting, loaded, abort, block, symbols) = (
+    let (begin, end, exiting, loaded, abort, block, symbols, tls) = (
+        state.clone(),
         state.clone(),
         state.clone(),
         state.clone(),
@@ -265,6 +266,9 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         end: Box::new(move |code, grace| end.end_process(code, grace)),
         exiting: Box::new(move || exiting.exiting()),
         abort: Box::new(move |code| abort.begin_process_exit(code)),
+        tls: Box::new(move |modules| {
+            *tls.tls_modules.lock().expect("tls mutex") = modules;
+        }),
         symbols: Box::new(move |table| {
             *symbols.symbols.lock().expect("symbols mutex") = table;
         }),
