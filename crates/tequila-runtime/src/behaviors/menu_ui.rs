@@ -337,7 +337,7 @@ pub(super) fn track<H: Host>(
     s.tracked_results
         .lock()
         .expect("tracked results mutex")
-        .insert(hwnd, None);
+        .remove(&hwnd);
     let mut states = s.menu_ui.lock().expect("menu ui mutex");
     let ui = states.entry(hwnd).or_default();
     ui.point = (x, y);
