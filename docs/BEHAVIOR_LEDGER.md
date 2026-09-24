@@ -1150,3 +1150,49 @@ Open / not implemented: `GetRegionData`, `ExtCreateRegion`, `CreatePolyPolygonRg
 `FrameRgn` with a brush pattern, non-rectangular windows, clip regions on
 printer DCs, `SelectClipPath`, and mapping modes other than `MM_TEXT` (the
 region functions take device units).
+
+## Fonts, text and device capabilities (TQ65)
+
+DOCUMENTED: `CreateFont`/`CreateFontIndirect` describe a font by height
+(negative: character height; positive: cell height; 0: default), width,
+weight, italic, underline, strike-out, charset and face; `GetTextMetrics`
+(`TEXTMETRICA` 56 bytes, `TEXTMETRICW` 60) reports its height, ascent, descent,
+leading, average and maximum character width, weight and the style flags;
+`GetTextExtentPoint32` is the size of a string; `TextOut` and `ExtTextOut` draw
+at a point placed by `SetTextAlign` (`TA_RIGHT`, `TA_CENTER`, `TA_BOTTOM`,
+`TA_BASELINE`, `TA_UPDATECP`), `ETO_OPAQUE` fills the rectangle first and
+`ETO_CLIPPED` clips to it; `DrawText` breaks lines at newlines and, with
+`DT_WORDBREAK`, at spaces; `DT_SINGLELINE` makes breaks spaces and enables
+`DT_VCENTER` and `DT_BOTTOM`; `DT_CALCRECT` measures without drawing; `&x`
+underlines `x` and `&&` is `&` unless `DT_NOPREFIX`; `DT_EXPANDTABS`;
+`DT_END_ELLIPSIS`; `GetObject` returns a `LOGFONT`, `BITMAP`, `LOGBRUSH` or
+`LOGPEN`, or the size needed for a NULL buffer; `MulDiv` rounds to nearest, and
+returns -1 for a zero divisor or a result that does not fit.
+
+INFERRED: Tequila has one typeface (an 8 by 8 bitmap face); a created font is
+that face stretched (nearest neighbor) to a cell of the font's advance by its
+height; a negative height of `h` gives a cell of `1.2 * |h|` rounded (13
+gives 16), an ascent of four fifths of the cell, an internal leading of the
+difference; a width of 0 is half the cell; the face is monospaced, so every
+character advances the same; bold widens the advance a little and draws each
+pixel twice, italic slants by a quarter of the row's distance from the
+baseline, underline is at the ascent plus 1 and strike-out at the middle;
+the stock fonts (`GetStockObject`, and a DC's default) are the face as it is,
+8 by 8, so all earlier drawing is unchanged; `GetTextFace` returns the face
+asked for ("System" for the stock fonts) though no other face exists;
+`GetTextMetrics` says fixed pitch, `FF_MODERN` and 96 by 96 aspect; the
+character range is 0x20..0xFF (A) or 0x20..0xFFFF (W), default `?`, break
+space; the display is 96 dpi, 32 bits and 1 plane, the size of the screen,
+with the raster capabilities `BITBLT | BITMAP64 | DI_BITMAP | DIBTODEV |
+STRETCHBLT` (the last two are not all implemented); `SetMapMode` accepts any
+mode and the DC stays `MM_TEXT`; `DrawTextEx` ignores its parameters (margins,
+tab length).
+
+Open / not implemented: other typefaces and real glyph shapes; kerning and
+proportional widths; `ExtTextOut`'s `dx` spacing and `ETO_GLYPH_INDEX`;
+`GetTextExtentExPoint`, `GetCharABCWidths`, `GetKerningPairs`;
+`EnumFontFamilies`, `EnumFonts`, `ChooseFont`; `SetTextCharacterExtra`,
+`SetTextJustification`; `DT_PATH_ELLIPSIS` and `DT_WORD_ELLIPSIS` behave as
+`DT_END_ELLIPSIS`; `DT_EDITCONTROL`, `DT_RTLREADING`; rotated text
+(escapement); other mapping modes; `AddFontResource`; `CreateFont`'s
+precision and quality arguments (ignored).

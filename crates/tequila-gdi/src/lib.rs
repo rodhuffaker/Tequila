@@ -14,10 +14,12 @@
 mod bitmap;
 mod dib;
 mod draw;
+mod font;
 mod rect;
 mod region;
 
 pub use bitmap::Bitmap;
+pub use font::{layout, Font, Line, LayoutFlags, Metrics};
 pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use rect::Rect;
 pub use region::{CombineMode, Region};

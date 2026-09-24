@@ -1,0 +1,617 @@
+//! Fonts and text (TQ65): `CreateFont`, `GetTextMetrics`, `TextOut`,
+//! `ExtTextOut`, `DrawText`, text alignment, extents, `GetObject`,
+//! `GetDeviceCaps` and `MulDiv`.
+//!
+//! The typeface is Tequila's own, stretched to the size a font asks for
+//! (`tequila_gdi::Font`); every number a program lays itself out by comes
+//! from the same font that is drawn.
+
+use std::sync::Arc;
+
+use tequila_gdi::{layout, pixel_of, Font, LayoutFlags, Rect};
+use tequila_host::Host;
+
+use super::paint::{dc_of, draw, insert_object, read_counted, read_rect, update_dc, write_rect, Dc, Object, OPAQUE};
+use super::state::ProcessState;
+use super::win32::*;
+use super::window::{encode, read_bytes};
+use crate::evidence::Evidence;
+use crate::registry::Registry;
+
+pub const FONT_CREATE: &str = "FONT.CREATE";
+pub const TEXT_DRAW: &str = "TEXT.DRAW";
+pub const TEXT_MEASURE: &str = "TEXT.MEASURE";
+pub const DEVICE_CAPS_GET: &str = "DEVICE.CAPS.GET";
+pub const OBJECT_GET: &str = "OBJECT.GET";
+pub const MATH_MULDIV: &str = "MATH.MULDIV";
+
+const GDI32: &[&str] = &["gdi32.dll"];
+const USER32: &[&str] = &["user32.dll"];
+const KERNEL32: &[&str] = &["kernel32.dll", "kernelbase.dll"];
+
+// SetTextAlign
+const TA_UPDATECP: u32 = 1;
+const TA_RIGHT: u32 = 2;
+const TA_CENTER: u32 = 6;
+const TA_BOTTOM: u32 = 8;
+const TA_BASELINE: u32 = 24;
+// ExtTextOut
+const ETO_OPAQUE: u32 = 2;
+const ETO_CLIPPED: u32 = 4;
+// DrawText
+const DT_CENTER: u32 = 0x1;
+const DT_RIGHT: u32 = 0x2;
+const DT_VCENTER: u32 = 0x4;
+const DT_BOTTOM: u32 = 0x8;
+const DT_WORDBREAK: u32 = 0x10;
+const DT_SINGLELINE: u32 = 0x20;
+const DT_EXPANDTABS: u32 = 0x40;
+const DT_NOCLIP: u32 = 0x100;
+const DT_CALCRECT: u32 = 0x400;
+const DT_NOPREFIX: u32 = 0x800;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const DT_PATH_ELLIPSIS: u32 = 0x4000;
+const DT_WORD_ELLIPSIS: u32 = 0x40000;
+
+type State<'h, H> = ProcessState<'h, H>;
+
+fn fail<H: Host>(s: &State<'_, H>, call: &mut tequila_abi::ImportCall, result: u64, code: u32) {
+    s.set_last_error(code);
+    call.set_return_u64(result);
+}
+
+/// The font a DC has selected: what `CreateFont` made, or the stock face.
+fn font_of<H: Host>(s: &State<'_, H>, dc: &Dc) -> Font {
+    s.gdi
+        .lock()
+        .expect("gdi mutex")
+        .fonts
+        .get(&dc.font)
+        .cloned()
+        .unwrap_or_else(Font::stock)
+}
+
+fn new_font<H: Host>(s: &State<'_, H>, font: Font) -> u64 {
+    let handle = insert_object(s, Object::Font);
+    s.gdi.lock().expect("gdi mutex").fonts.insert(handle, font);
+    handle
+}
+
+fn i32_at(b: &[u8], o: usize) -> i32 {
+    i32::from_le_bytes(b[o..o + 4].try_into().expect("4 bytes"))
+}
+
+/// A face name from a `LOGFONT`'s fixed field, ANSI or wide.
+fn face_at(b: &[u8], wide: bool) -> String {
+    if wide {
+        let units: Vec<u16> = b
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        b.iter().take_while(|&&c| c != 0).map(|&c| char::from(c)).collect()
+    }
+}
+
+/// `TEXTMETRICA` (56 bytes) or `TEXTMETRICW` (60 bytes).
+fn text_metrics_bytes(font: &Font, wide: bool) -> Vec<u8> {
+    let m = font.metrics();
+    let mut b = vec![0u8; if wide { 60 } else { 56 }];
+    let longs = [
+        m.height, m.ascent, m.descent, m.internal_leading, m.external_leading,
+        m.ave_char_width, m.max_char_width, m.weight, 0, 96, 96,
+    ];
+    for (i, v) in longs.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let flags = [m.italic as u8, m.underlined as u8, m.struck_out as u8, 0x30 /* fixed pitch, FF_MODERN */, font.charset];
+    if wide {
+        for (i, v) in [0x20u16, 0xFFFF, 0x3F, 0x20].iter().enumerate() {
+            b[44 + i * 2..46 + i * 2].copy_from_slice(&v.to_le_bytes());
+        }
+        b[52..57].copy_from_slice(&flags);
+    } else {
+        b[44..48].copy_from_slice(&[0x20, 0xFF, 0x3F, 0x20]);
+        b[48..53].copy_from_slice(&flags);
+    }
+    b
+}
+
+/// The text of `count` characters (`-1`: to the terminator) at `ptr`.
+fn text_arg<H: Host>(s: &State<'_, H>, ptr: u64, count: i32, wide: bool) -> Option<String> {
+    read_counted(s, ptr, count, wide)
+}
+
+/// Draws one line of text at the DC's text alignment, returning its width.
+/// `origin` is where `TextOut` was told, in the DC's logical coordinates.
+fn draw_line<H: Host>(
+    s: &State<'_, H>,
+    dc: &Dc,
+    font: &Font,
+    x: i32,
+    y: i32,
+    text: &str,
+    clip: Rect,
+    opaque_rect: Option<Rect>,
+) -> i32 {
+    let width = font.text_width(text);
+    let align = dc.text_align;
+    let left = match align & TA_CENTER {
+        TA_CENTER => x - width / 2,
+        TA_RIGHT => x - width,
+        _ => x,
+    };
+    let top = match align & TA_BASELINE {
+        TA_BASELINE => y - font.ascent(),
+        TA_BOTTOM => y - font.height,
+        _ => y,
+    };
+    let (fg, bg) = (pixel_of(dc.text_color), (dc.bk_mode == OPAQUE).then(|| pixel_of(dc.bk_color)));
+    let (sx, sy) = (left + dc.origin.0, top + dc.origin.1);
+    let opaque = opaque_rect.map(|r| r.offset(dc.origin.0, dc.origin.1));
+    draw(s, dc, |bitmap| {
+        if let Some(r) = opaque {
+            bitmap.fill(&r, &clip, pixel_of(dc.bk_color));
+        }
+        bitmap.text_in(font, sx, sy, text, &clip, fg, bg);
+    });
+    width
+}
+
+pub(super) fn register<'h, H: Host + Sync>(
+    registry: &mut Registry<'h>,
+    state: &Arc<ProcessState<'h, H>>,
+) {
+    // HFONT CreateFontA/W(height, width, escapement, orientation, weight,
+    // italic, underline, strikeout, charset, out precision, clip precision,
+    // quality, pitch and family, face)
+    for (function, wide) in [("CreateFontA", false), ("CreateFontW", true)] {
+        let s = state.clone();
+        registry.register(FONT_CREATE, Evidence::Documented, GDI32, function, 14, move |call| {
+            let face = if call.u64(13) == 0 {
+                String::new()
+            } else {
+                match text_arg(&s, call.u64(13), -1, wide) {
+                    Some(f) => f,
+                    None => return fail(&s, call, 0, ERROR_NOACCESS),
+                }
+            };
+            let font = Font::create(
+                call.u64(0) as i32,
+                call.u64(1) as i32,
+                call.u64(4) as i32,
+                call.u64(5) as u8 != 0,
+                call.u64(6) as u8 != 0,
+                call.u64(7) as u8 != 0,
+                call.u64(8) as u8,
+                &face,
+            );
+            call.set_return_u64(new_font(&s, font));
+        });
+    }
+
+    // HFONT CreateFontIndirectA/W(const LOGFONT *)
+    for (function, wide) in [("CreateFontIndirectA", false), ("CreateFontIndirectW", true)] {
+        let s = state.clone();
+        registry.register(FONT_CREATE, Evidence::Documented, GDI32, function, 1, move |call| {
+            let Some(b) = read_bytes(&s, call.u64(0), if wide { 92 } else { 60 }) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            let font = Font::create(
+                i32_at(&b, 0),
+                i32_at(&b, 4),
+                i32_at(&b, 16),
+                b[20] != 0,
+                b[21] != 0,
+                b[22] != 0,
+                b[23],
+                &face_at(&b[28..], wide),
+            );
+            call.set_return_u64(new_font(&s, font));
+        });
+    }
+
+    // BOOL GetTextMetricsA/W(HDC, TEXTMETRIC *)
+    for (function, wide) in [("GetTextMetricsA", false), ("GetTextMetricsW", true)] {
+        let s = state.clone();
+        registry.register(TEXT_MEASURE, Evidence::Documented, GDI32, function, 2, move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let bytes = text_metrics_bytes(&font_of(&s, &dc), wide);
+            if s.host.write(call.u64(1) as usize, &bytes).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // int GetTextFaceA/W(HDC, int count, LPSTR): the characters copied, with
+    // the terminator, or (count 0, no buffer) the length needed.
+    for (function, wide) in [("GetTextFaceA", false), ("GetTextFaceW", true)] {
+        let s = state.clone();
+        registry.register(TEXT_MEASURE, Evidence::Documented, GDI32, function, 3, move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let face = font_of(&s, &dc).face;
+            let unit = if wide { 2 } else { 1 };
+            let mut bytes = encode(&face, wide);
+            bytes.extend(vec![0u8; unit]);
+            let units = bytes.len() / unit;
+            let room = call.u64(1) as i32;
+            if call.u64(2) == 0 {
+                return call.set_return_u64(units as u64);
+            }
+            let take = units.min(room.max(0) as usize);
+            if take == 0 {
+                return call.set_return_u64(0);
+            }
+            let mut out = bytes[..take * unit].to_vec();
+            if take < units {
+                let end = out.len();
+                out[end - unit..].fill(0);
+            }
+            if s.host.write(call.u64(2) as usize, &out).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(take as u64);
+        });
+    }
+
+    // BOOL GetTextExtentPoint32A/W(HDC, LPCSTR, int c, LPSIZE), and the
+    // older GetTextExtentPointA/W
+    for (function, wide) in [
+        ("GetTextExtentPoint32A", false),
+        ("GetTextExtentPoint32W", true),
+        ("GetTextExtentPointA", false),
+        ("GetTextExtentPointW", true),
+    ] {
+        let s = state.clone();
+        registry.register(TEXT_MEASURE, Evidence::Documented, GDI32, function, 4, move |call| {
+            let (hdc, ptr, count, out) = (call.u64(0), call.u64(1), call.u64(2) as i32, call.u64(3));
+            let Some(dc) = dc_of(&s, hdc) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let Some(text) = text_arg(&s, ptr, count.max(0), wide) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            let font = font_of(&s, &dc);
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&font.text_width(&text).to_le_bytes());
+            b[4..].copy_from_slice(&font.height.to_le_bytes());
+            if out == 0 || s.host.write(out as usize, &b).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // BOOL GetCharWidth32A/W(HDC, UINT first, UINT last, LPINT widths), and
+    // GetCharWidthA/W: the advance of each character (they are all alike).
+    for (function, wide) in [("GetCharWidth32A", false), ("GetCharWidth32W", true), ("GetCharWidthA", false), ("GetCharWidthW", true)] {
+        let s = state.clone();
+        registry.register(TEXT_MEASURE, Evidence::Documented, GDI32, function, 4, move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let (first, last) = (call.u64(1) as u32, call.u64(2) as u32);
+            if last < first || last - first > 0xFFFF {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let advance = font_of(&s, &dc).advance;
+            let bytes: Vec<u8> = (first..=last).flat_map(|_| advance.to_le_bytes()).collect();
+            let _ = wide;
+            if s.host.write(call.u64(3) as usize, &bytes).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // UINT SetTextAlign(HDC, UINT): the previous flags; UINT GetTextAlign(HDC)
+    let s = state.clone();
+    registry.register(TEXT_DRAW, Evidence::Documented, GDI32, "SetTextAlign", 2, move |call| {
+        match update_dc(&s, call.u64(0), |dc| std::mem::replace(&mut dc.text_align, call.u64(1) as u32)) {
+            Some(previous) => call.set_return_u64(u64::from(previous)),
+            None => fail(&s, call, u64::from(u32::MAX), ERROR_INVALID_HANDLE),
+        }
+    });
+    let s = state.clone();
+    registry.register(TEXT_DRAW, Evidence::Documented, GDI32, "GetTextAlign", 1, move |call| {
+        match dc_of(&s, call.u64(0)) {
+            Some(dc) => call.set_return_u64(u64::from(dc.text_align)),
+            None => fail(&s, call, u64::from(u32::MAX), ERROR_INVALID_HANDLE),
+        }
+    });
+
+    // BOOL TextOutA/W(HDC, x, y, LPCSTR, int c): the text at (x, y), placed
+    // by the text alignment (TA_UPDATECP: at, and moves, the current position).
+    for (function, wide) in [("TextOutA", false), ("TextOutW", true)] {
+        let s = state.clone();
+        registry.register(TEXT_DRAW, Evidence::Documented, GDI32, function, 5, move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let Some(text) = text_arg(&s, call.u64(3), (call.u64(4) as i32).max(0), wide) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            let font = font_of(&s, &dc);
+            let (x, y) = if dc.text_align & TA_UPDATECP != 0 {
+                dc.position
+            } else {
+                (call.u64(1) as i32, call.u64(2) as i32)
+            };
+            let width = draw_line(&s, &dc, &font, x, y, &text, dc.clip, None);
+            if dc.text_align & TA_UPDATECP != 0 {
+                update_dc(&s, call.u64(0), |d| d.position = (x + width, y));
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // BOOL ExtTextOutA/W(HDC, x, y, UINT options, const RECT *, LPCSTR, UINT c,
+    // const INT *dx): ETO_OPAQUE fills the rectangle with the background
+    // color first, ETO_CLIPPED clips to it. Character spacing (dx) is not used.
+    for (function, wide) in [("ExtTextOutA", false), ("ExtTextOutW", true)] {
+        let s = state.clone();
+        registry.register(TEXT_DRAW, Evidence::Documented, GDI32, function, 8, move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let options = call.u64(3) as u32;
+            let rect = if call.u64(4) != 0 { read_rect(&s, call.u64(4)) } else { None };
+            let text = if call.u64(5) == 0 || call.u64(6) as u32 == 0 {
+                String::new()
+            } else {
+                match text_arg(&s, call.u64(5), call.u64(6) as i32, wide) {
+                    Some(t) => t,
+                    None => return fail(&s, call, 0, ERROR_NOACCESS),
+                }
+            };
+            let font = font_of(&s, &dc);
+            let opaque = (options & ETO_OPAQUE != 0).then_some(rect).flatten();
+            let clip = match (options & ETO_CLIPPED != 0, rect) {
+                (true, Some(r)) => dc.clip.intersect(&r.offset(dc.origin.0, dc.origin.1)),
+                _ => dc.clip,
+            };
+            let (x, y) = if dc.text_align & TA_UPDATECP != 0 { dc.position } else { (call.u64(1) as i32, call.u64(2) as i32) };
+            let width = draw_line(&s, &dc, &font, x, y, &text, clip, opaque);
+            if dc.text_align & TA_UPDATECP != 0 {
+                update_dc(&s, call.u64(0), |d| d.position = (x + width, y));
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // int DrawTextA/W(HDC, LPCSTR, int c, RECT *, UINT format);
+    // int DrawTextExA/W(..., DRAWTEXTPARAMS *): the height of the text. With
+    // DT_CALCRECT nothing is drawn and the rectangle becomes the text's.
+    for (function, wide, ex) in [("DrawTextA", false, false), ("DrawTextW", true, false), ("DrawTextExA", false, true), ("DrawTextExW", true, true)] {
+        let s = state.clone();
+        registry.register(TEXT_DRAW, Evidence::Documented, USER32, function, if ex { 6 } else { 5 }, move |call| {
+            let (hdc, ptr, count, rect_ptr, format) =
+                (call.u64(0), call.u64(1), call.u64(2) as i32, call.u64(3), call.u64(4) as u32);
+            let (Some(dc), Some(rect)) = (dc_of(&s, hdc), read_rect(&s, rect_ptr)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let Some(text) = text_arg(&s, ptr, count, wide) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            let font = font_of(&s, &dc);
+            let width = rect.right - rect.left;
+            let flags = LayoutFlags {
+                single_line: format & DT_SINGLELINE != 0,
+                word_break: format & DT_WORDBREAK != 0 && format & DT_SINGLELINE == 0,
+                expand_tabs: format & DT_EXPANDTABS != 0,
+                no_prefix: format & DT_NOPREFIX != 0,
+                end_ellipsis: format & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS | DT_WORD_ELLIPSIS) != 0,
+            };
+            let lines = layout(&font, &text, width, flags);
+            let total = lines.len() as i32 * font.height;
+            if format & DT_CALCRECT != 0 {
+                let widest = lines.iter().map(|l| l.width).max().unwrap_or(0);
+                let calc = Rect::new(
+                    rect.left,
+                    rect.top,
+                    if flags.word_break { rect.right } else { rect.left + widest },
+                    rect.top + total,
+                );
+                if !write_rect(&s, rect_ptr, &calc) {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+                return call.set_return_u64(total as u64);
+            }
+            let clip = if format & DT_NOCLIP != 0 {
+                dc.clip
+            } else {
+                dc.clip.intersect(&rect.offset(dc.origin.0, dc.origin.1))
+            };
+            let mut y = if flags.single_line || lines.len() == 1 {
+                match format & (DT_VCENTER | DT_BOTTOM) {
+                    DT_VCENTER => rect.top + (rect.bottom - rect.top - total) / 2,
+                    DT_BOTTOM => rect.bottom - total,
+                    _ => rect.top,
+                }
+            } else {
+                rect.top
+            };
+            let (fg, bg) = (pixel_of(dc.text_color), (dc.bk_mode == OPAQUE).then(|| pixel_of(dc.bk_color)));
+            for line in &lines {
+                let x = match format & (DT_CENTER | DT_RIGHT) {
+                    DT_CENTER => rect.left + (width - line.width) / 2,
+                    DT_RIGHT => rect.right - line.width,
+                    _ => rect.left,
+                };
+                let (sx, sy) = (x + dc.origin.0, y + dc.origin.1);
+                draw(&s, &dc, |bitmap| {
+                    bitmap.text_in(&font, sx, sy, &line.text, &clip, fg, bg);
+                    // The mnemonic is underlined.
+                    if let Some(m) = line.mnemonic {
+                        let at = sy + font.ascent() + 1;
+                        let left = sx + font.advance * m as i32;
+                        bitmap.fill(&Rect::new(left, at, left + font.advance, at + 1), &clip, fg);
+                    }
+                });
+                y += font.height;
+            }
+            call.set_return_u64(total as u64);
+        });
+    }
+
+    // int GetDeviceCaps(HDC, int index): a 96-dpi, 32-bit display of the
+    // screen's size.
+    let s = state.clone();
+    registry.register(DEVICE_CAPS_GET, Evidence::Inferred, GDI32, "GetDeviceCaps", 2, move |call| {
+        if dc_of(&s, call.u64(0)).is_none() {
+            return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+        }
+        let (w, h) = s.display.screen_size();
+        let mm = |px: u32| (i64::from(px) * 254 / 960) as i64; // at 96 dpi
+        let v: i64 = match call.u64(1) as i32 {
+            0 => 0x400,               // DRIVERVERSION
+            2 => 1,                   // TECHNOLOGY: DT_RASDISPLAY
+            4 => mm(w),               // HORZSIZE
+            6 => mm(h),               // VERTSIZE
+            8 => i64::from(w),        // HORZRES
+            10 => i64::from(h),       // VERTRES
+            12 => 32,                 // BITSPIXEL
+            14 => 1,                  // PLANES
+            16 | 18 | 24 => -1,       // NUMBRUSHES, NUMPENS, NUMCOLORS
+            22 => 0,                  // NUMFONTS
+            26 => 0,                  // PDEVICESIZE
+            28..=34 => 0xFF,          // CURVECAPS, LINECAPS, POLYGONALCAPS
+            36 => 1,                  // CLIPCAPS
+            38 => 0xA89,              // RASTERCAPS: BITBLT | BITMAP64 | DI_BITMAP | DIBTODEV | STRETCHBLT
+            40 | 42 => 36,            // ASPECTX, ASPECTY
+            44 => 51,                 // ASPECTXY
+            88 | 90 => 96,            // LOGPIXELSX, LOGPIXELSY
+            104 | 106 => 0,           // SIZEPALETTE, NUMRESERVED
+            108 => 24,                // COLORRES
+            _ => 0,
+        };
+        call.set_return_u64(v as u64);
+    });
+
+    // int MulDiv(int, int, int): a * b / c, rounded to nearest, or -1 for a
+    // zero divisor or a result that does not fit.
+    registry.register(MATH_MULDIV, Evidence::Documented, KERNEL32, "MulDiv", 3, move |call| {
+        let (a, b, c) = (i64::from(call.u64(0) as i32), i64::from(call.u64(1) as i32), i64::from(call.u64(2) as i32));
+        let minus_one = -1i32 as i64 as u64;
+        if c == 0 {
+            return call.set_return_u64(minus_one);
+        }
+        // Rounded to nearest, halves away from zero.
+        let product = a * b;
+        let sign = if (product < 0) != (c < 0) { -1 } else { 1 };
+        let result = sign * ((product.abs() + c.abs() / 2) / c.abs());
+        call.set_return_u64(if i32::try_from(result).is_ok() { result as i32 as i64 as u64 } else { minus_one });
+    });
+
+    // int GetObjectA/W(HGDIOBJ, int cb, LPVOID): the LOGFONT, BITMAP, LOGBRUSH or
+    // LOGPEN of the object, or, with no buffer, the size it needs.
+    for (function, wide) in [("GetObjectA", false), ("GetObjectW", true)] {
+        let s = state.clone();
+        registry.register(OBJECT_GET, Evidence::Documented, GDI32, function, 3, move |call| {
+            let (handle, cb, buffer) = (call.u64(0), call.u64(1) as i32, call.u64(2));
+            let (fonts, bitmap, object) = {
+                let gdi = s.gdi.lock().expect("gdi mutex");
+                (gdi.fonts.get(&handle).cloned(), gdi.bitmaps.get(&handle).map(|b| (b.width(), b.height())), gdi.objects.get(&handle).copied())
+            };
+            let bytes: Vec<u8> = if let Some(f) = fonts {
+                let mut b = vec![0u8; if wide { 92 } else { 60 }];
+                b[0..4].copy_from_slice(&f.requested_height.to_le_bytes());
+                b[4..8].copy_from_slice(&if f.native { 0 } else { f.advance }.to_le_bytes());
+                b[16..20].copy_from_slice(&f.weight.to_le_bytes());
+                b[20..24].copy_from_slice(&[f.italic as u8, f.underline as u8, f.strike_out as u8, f.charset]);
+                let face = encode(&f.face, wide);
+                let room = if wide { 62 } else { 31 };
+                let n = face.len().min(room);
+                b[28..28 + n].copy_from_slice(&face[..n]);
+                b
+            } else if let Some((w, h)) = bitmap {
+                let mut b = vec![0u8; 32];
+                b[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+                b[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+                b[12..16].copy_from_slice(&((w * 4) as i32).to_le_bytes()); // bmWidthBytes
+                b[16..18].copy_from_slice(&1u16.to_le_bytes()); // bmPlanes
+                b[18..20].copy_from_slice(&32u16.to_le_bytes()); // bmBitsPixel
+                b
+            } else {
+                match object {
+                    Some(Object::Brush(color)) => {
+                        let mut b = vec![0u8; 16];
+                        b[0..4].copy_from_slice(&(if color.is_some() { 0u32 } else { 1u32 }).to_le_bytes()); // BS_SOLID / BS_NULL
+                        b[4..8].copy_from_slice(&color.unwrap_or(0).to_le_bytes());
+                        b
+                    }
+                    Some(Object::Pen(p)) => {
+                        let mut b = vec![0u8; 16];
+                        b[0..4].copy_from_slice(&p.style.to_le_bytes());
+                        b[4..8].copy_from_slice(&p.width.to_le_bytes());
+                        b[12..16].copy_from_slice(&p.color.to_le_bytes());
+                        b
+                    }
+                    _ => return fail(&s, call, 0, ERROR_INVALID_HANDLE),
+                }
+            };
+            if buffer == 0 {
+                return call.set_return_u64(bytes.len() as u64);
+            }
+            let n = bytes.len().min(cb.max(0) as usize);
+            if s.host.write(buffer as usize, &bytes[..n]).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(n as u64);
+        });
+    }
+
+    // int SetMapMode(HDC, int): only MM_TEXT (1), pixels with y down, exists;
+    // the previous mode is always MM_TEXT. int GetMapMode(HDC).
+    let s = state.clone();
+    registry.register(DEVICE_CAPS_GET, Evidence::Inferred, GDI32, "SetMapMode", 2, move |call| {
+        if dc_of(&s, call.u64(0)).is_none() {
+            return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+        }
+        call.set_return_u64(1);
+    });
+    let s = state.clone();
+    registry.register(DEVICE_CAPS_GET, Evidence::Inferred, GDI32, "GetMapMode", 1, move |call| {
+        if dc_of(&s, call.u64(0)).is_none() {
+            return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+        }
+        call.set_return_u64(1);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_are_laid_out_as_the_a_and_w_structures_are() {
+        let f = Font::create(-13, 0, 700, true, false, false, 1, "Tahoma");
+        let a = text_metrics_bytes(&f, false);
+        assert_eq!(a.len(), 56);
+        assert_eq!(i32_at(&a, 0), 16, "tmHeight");
+        assert_eq!(i32_at(&a, 28), 700, "tmWeight");
+        assert_eq!(&a[44..48], &[0x20, 0xFF, 0x3F, 0x20]);
+        assert_eq!(&a[48..53], &[1, 0, 0, 0x30, 1], "italic, underline, strike-out, pitch, charset");
+        let w = text_metrics_bytes(&f, true);
+        assert_eq!(w.len(), 60);
+        assert_eq!(&w[44..46], &0x20u16.to_le_bytes());
+        assert_eq!(&w[46..48], &0xFFFFu16.to_le_bytes());
+        assert_eq!(&w[52..57], &[1, 0, 0, 0x30, 1]);
+    }
+
+    #[test]
+    fn face_names_are_read_from_their_fixed_fields() {
+        let mut field = vec![0u8; 32];
+        field[..6].copy_from_slice(b"Arial\0");
+        assert_eq!(face_at(&field, false), "Arial");
+        let wide: Vec<u8> = "Segoe UI".encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        assert_eq!(face_at(&wide, true), "Segoe UI");
+    }
+}

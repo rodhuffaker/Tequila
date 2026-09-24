@@ -123,16 +123,16 @@ fn stock_object(index: u32) -> Option<Object> {
 const PS_SOLID: u32 = 0;
 const PS_NULL: u32 = 5;
 const TRANSPARENT: u32 = 1;
-const OPAQUE: u32 = 2;
+pub(super) const OPAQUE: u32 = 2;
 /// `CLR_INVALID`: what a color function returns on failure.
 const CLR_INVALID: u64 = 0xFFFF_FFFF;
 
 /// A pen: how lines and outlines are drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Pen {
-    style: u32,
-    width: i32,
-    color: u32,
+    pub(super) style: u32,
+    pub(super) width: i32,
+    pub(super) color: u32,
 }
 
 /// A GDI object a DC can select.
@@ -200,6 +200,8 @@ pub(super) struct Dc {
     /// `GdiObjects::clip_regions`, in the surface's coordinates).
     pub(super) id: u64,
     pub(super) has_region: bool,
+    /// `SetTextAlign`'s flags.
+    pub(super) text_align: u32,
 }
 
 /// The process's GDI objects: device contexts, and the brushes and pens it
@@ -212,6 +214,9 @@ pub(crate) struct GdiObjects {
     pub(super) next_object: u64,
     /// The pixels of every bitmap object.
     pub(super) bitmaps: HashMap<u64, Bitmap>,
+    /// The description of every font object created (the stock fonts are the
+    /// built-in face).
+    pub(super) fonts: HashMap<u64, tequila_gdi::Font>,
     /// The shape of every region object.
     pub(super) regions: HashMap<u64, tequila_gdi::Region>,
     /// A DC's clip region, in the surface's coordinates, by DC.
@@ -490,6 +495,7 @@ fn open_dc<H: Host>(
             window_org: (0, 0),
             id: 0,
             has_region: false,
+            text_align: 0,
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
@@ -520,6 +526,7 @@ fn open_memory_dc<H: Host>(state: &State<'_, H>) -> u64 {
         window_org: (0, 0),
         id: 0,
         has_region: false,
+        text_align: 0,
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
@@ -674,7 +681,7 @@ pub(super) fn update_dc<H: Host, R>(
 
 /// Reads a string argument of `count` characters (`-1`: up to its
 /// terminator), ANSI or wide.
-fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, wide: bool) -> Option<String> {
+pub(super) fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, wide: bool) -> Option<String> {
     const MAX: usize = 32_767;
     if count < 0 {
         let read = if wide {
@@ -1206,6 +1213,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             gdi.bitmaps.remove(&handle);
             gdi.regions.remove(&handle);
+            gdi.fonts.remove(&handle);
             let removed = gdi.objects.remove(&handle).is_some();
             drop(gdi);
             let stock = (FIRST_STOCK..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&handle);
@@ -1796,18 +1804,6 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
-    // HFONT CreateFontIndirectA/W(const LOGFONT *): every font is the one
-    // font Tequila has (its size, weight and face are not honored).
-    for function in ["CreateFontIndirectA", "CreateFontIndirectW"] {
-        let s = state.clone();
-        registry.register(GDI_BRUSH_CREATE, Evidence::Inferred, GDI32, function, 1, move |call| {
-            if super::window::read_bytes(&s, call.u64(0), 28).is_none() {
-                return fail(&s, call, 0, ERROR_NOACCESS);
-            }
-            call.set_return_u64(insert_object(&s, Object::Font));
-        });
-    }
-
     // BOOL SetViewportOrgEx(HDC, x, y, POINT *previous); BOOL
     // OffsetWindowOrgEx(HDC, dx, dy, POINT *previous): move where logical
     // (0, 0) is drawn. `previous` gets the old origin, if it is not NULL.
@@ -1990,80 +1986,6 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                 });
                 call.set_return_u64(result);
-            },
-        );
-    }
-
-    // BOOL TextOutA/W(HDC, int x, int y, LPCSTR, int c): the text's top-left
-    // corner at (x, y), in the text color, on the background color unless
-    // the background mode is TRANSPARENT.
-    for (function, wide) in [("TextOutA", false), ("TextOutW", true)] {
-        let s = state.clone();
-        registry.register(
-            GDI_TEXT,
-            Evidence::Documented,
-            GDI32,
-            function,
-            5,
-            move |call| {
-                let (hdc, x, y, ptr, count) = (
-                    call.u64(0),
-                    call.u64(1) as i32,
-                    call.u64(2) as i32,
-                    call.u64(3),
-                    call.u64(4) as i32,
-                );
-                let Some(dc) = dc_of(&s, hdc) else {
-                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
-                };
-                let Some(text) = read_counted(&s, ptr, count.max(0), wide) else {
-                    return fail(&s, call, 0, ERROR_NOACCESS);
-                };
-                let fg = pixel_of(dc.text_color);
-                let bg = (dc.bk_mode == OPAQUE).then(|| pixel_of(dc.bk_color));
-                let (sx, sy) = (x + dc.origin.0, y + dc.origin.1);
-                draw(&s, &dc, |bm| bm.text(sx, sy, &text, &dc.clip, fg, bg));
-                call.set_return_u64(1);
-            },
-        );
-    }
-
-    // BOOL GetTextExtentPoint32A/W(HDC, LPCSTR, int c, LPSIZE)
-    for (function, wide) in [
-        ("GetTextExtentPoint32A", false),
-        ("GetTextExtentPoint32W", true),
-        ("GetTextExtentPointA", false),
-        ("GetTextExtentPointW", true),
-    ] {
-        let s = state.clone();
-        registry.register(
-            GDI_TEXT,
-            Evidence::Documented,
-            GDI32,
-            function,
-            4,
-            move |call| {
-                let (hdc, ptr, count, out) =
-                    (call.u64(0), call.u64(1), call.u64(2) as i32, call.u64(3));
-                if dc_of(&s, hdc).is_none() {
-                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
-                }
-                let Some(text) = read_counted(&s, ptr, count.max(0), wide) else {
-                    return fail(&s, call, 0, ERROR_NOACCESS);
-                };
-                let units = if wide {
-                    text.encode_utf16().count()
-                } else {
-                    text.chars().count()
-                };
-                let (w, h) = tequila_gdi::text_extent(units);
-                let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&w.to_le_bytes());
-                b[4..].copy_from_slice(&h.to_le_bytes());
-                if out == 0 || s.host.write(out as usize, &b).is_err() {
-                    return fail(&s, call, 0, ERROR_NOACCESS);
-                }
-                call.set_return_u64(1);
             },
         );
     }

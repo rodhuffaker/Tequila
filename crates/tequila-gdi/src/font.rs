@@ -1,0 +1,323 @@
+//! Fonts and text layout.
+//!
+//! Tequila has one typeface, an 8 by 8 bitmap face. A [`Font`] is that face
+//! made to the size a program asked for: each glyph is stretched (nearest
+//! neighbor, so the same on every host) to a cell of the font's advance by
+//! its height, made heavier for bold, slanted for italic and lined for
+//! underline and strike-out. The shapes are not Windows', but the numbers a
+//! program lays itself out by (`TEXTMETRIC`, text extents) are consistent
+//! with what is drawn, which is what layout needs.
+
+use crate::draw::glyph;
+use crate::{Bitmap, Rect, GLYPH_HEIGHT, GLYPH_WIDTH};
+
+/// `FW_BOLD`: a weight at or above this is drawn bold.
+const BOLD_WEIGHT: i32 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Font {
+    /// The height of a character cell in pixels, ascent plus descent.
+    pub height: i32,
+    /// How far each character advances (the face is monospaced).
+    pub advance: i32,
+    /// `lfHeight` as it was asked for: negative for a character height,
+    /// positive for a cell height.
+    pub requested_height: i32,
+    pub weight: i32,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike_out: bool,
+    pub charset: u8,
+    /// The face name asked for (nothing here has other faces, but a program
+    /// may ask what it got).
+    pub face: String,
+    /// The 8 by 8 face as it is, with no stretching: what the stock fonts are.
+    pub native: bool,
+}
+
+/// What `GetTextMetrics` says about a font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metrics {
+    pub height: i32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub internal_leading: i32,
+    pub external_leading: i32,
+    pub ave_char_width: i32,
+    pub max_char_width: i32,
+    pub weight: i32,
+    pub italic: bool,
+    pub underlined: bool,
+    pub struck_out: bool,
+}
+
+impl Font {
+    /// The stock fonts: the face as it is, 8 by 8.
+    pub fn stock() -> Self {
+        Self {
+            height: GLYPH_HEIGHT,
+            advance: GLYPH_WIDTH,
+            requested_height: GLYPH_HEIGHT,
+            weight: 400,
+            italic: false,
+            underline: false,
+            strike_out: false,
+            charset: 0,
+            face: "System".to_string(),
+            native: true,
+        }
+    }
+
+    /// The font `CreateFont` describes. A negative `height` is a character
+    /// height and the cell is a fifth again as high (room for the descent
+    /// and leading a real face has); a positive one is the cell; 0 is a
+    /// default of 16. A `width` of 0 is half the height.
+    pub fn create(
+        height: i32,
+        width: i32,
+        weight: i32,
+        italic: bool,
+        underline: bool,
+        strike_out: bool,
+        charset: u8,
+        face: &str,
+    ) -> Self {
+        let cell = match height {
+            0 => 16,
+            h if h < 0 => (-h * 6 + 2) / 5,
+            h => h,
+        }
+        .clamp(4, 512);
+        let bold = weight >= BOLD_WEIGHT;
+        let base = if width > 0 { width } else { (cell / 2).max(3) };
+        Self {
+            height: cell,
+            // Bold is a little wider, as heavier faces are.
+            advance: (base + i32::from(bold) * (cell / 16).max(1)).clamp(2, 512),
+            requested_height: height,
+            weight: if weight == 0 { 400 } else { weight },
+            italic,
+            underline,
+            strike_out,
+            charset,
+            face: if face.is_empty() { "System".to_string() } else { face.to_string() },
+            native: false,
+        }
+    }
+
+    pub fn is_bold(&self) -> bool {
+        self.weight >= BOLD_WEIGHT
+    }
+
+    pub fn ascent(&self) -> i32 {
+        if self.native { GLYPH_HEIGHT - 1 } else { (self.height * 4 + 2) / 5 }
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        Metrics {
+            height: self.height,
+            ascent: self.ascent(),
+            descent: self.height - self.ascent(),
+            internal_leading: if self.requested_height < 0 { self.height + self.requested_height } else { 0 },
+            external_leading: 0,
+            ave_char_width: self.advance,
+            max_char_width: self.advance,
+            weight: self.weight,
+            italic: self.italic,
+            underlined: self.underline,
+            struck_out: self.strike_out,
+        }
+    }
+
+    /// How wide `text` is drawn on one line.
+    pub fn text_width(&self, text: &str) -> i32 {
+        self.advance * text.chars().count() as i32
+    }
+}
+
+impl Bitmap {
+    /// Draws `text` in `font` with its top-left corner at (`x`, `y`), as
+    /// [`Bitmap::text`] does for the stock font: glyph pixels in `fg`, the
+    /// cell behind them in `bg` if there is one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_in(&mut self, font: &Font, x: i32, y: i32, text: &str, clip: &Rect, fg: u32, bg: Option<u32>) {
+        if font.native {
+            self.text(x, y, text, clip, fg, bg);
+            self.decorate(font, x, y, text.chars().count() as i32, clip, fg);
+            return;
+        }
+        let (w, h) = (font.advance, font.height);
+        let bold = font.is_bold();
+        // The glyph is stretched to `gw` columns, the rest being the bold's
+        // extra and the italic's slant.
+        let gw = if bold { w - (h / 16).max(1) } else { w }.max(1);
+        for (i, c) in text.chars().enumerate() {
+            let left = x + w * i as i32;
+            if let Some(bg) = bg {
+                self.fill(&Rect::new(left, y, left + w, y + h), clip, bg);
+            }
+            let rows = glyph(c);
+            for py in 0..h {
+                let row = rows[(py * GLYPH_HEIGHT / h) as usize];
+                let slant = if font.italic { (h - 1 - py) / 4 } else { 0 };
+                for px in 0..gw {
+                    let col = px * GLYPH_WIDTH / gw;
+                    if row & (1 << col) != 0 {
+                        self.set_pixel(left + px + slant, y + py, clip, fg);
+                        if bold {
+                            self.set_pixel(left + px + slant + 1, y + py, clip, fg);
+                        }
+                    }
+                }
+            }
+        }
+        self.decorate(font, x, y, text.chars().count() as i32, clip, fg);
+    }
+
+    /// The underline and strike-out lines under `count` characters.
+    fn decorate(&mut self, font: &Font, x: i32, y: i32, count: i32, clip: &Rect, fg: u32) {
+        let width = font.advance * count;
+        let thick = (font.height / 16).max(1);
+        if font.underline {
+            let at = y + font.ascent() + 1;
+            self.fill(&Rect::new(x, at, x + width, at + thick), clip, fg);
+        }
+        if font.strike_out {
+            let at = y + font.height / 2;
+            self.fill(&Rect::new(x, at, x + width, at + thick), clip, fg);
+        }
+    }
+}
+
+// ---- laying text out (DrawText) ----------------------------------------------------
+
+/// `DrawText`'s formatting flags that change how lines are made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LayoutFlags {
+    pub single_line: bool,
+    pub word_break: bool,
+    pub expand_tabs: bool,
+    pub no_prefix: bool,
+    /// `DT_END_ELLIPSIS`: a line that is too wide ends in "...".
+    pub end_ellipsis: bool,
+}
+
+/// One line of laid-out text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub text: String,
+    pub width: i32,
+    /// The index of the character to underline (a `&` prefix), if any.
+    pub mnemonic: Option<usize>,
+}
+
+/// Breaks `text` into lines: at newlines, unless `single_line` (which makes
+/// them plain spaces); at spaces so no line is wider than `max_width` when
+/// `word_break`; with `&` marking a mnemonic unless `no_prefix`; tabs
+/// expanded to 8 columns if asked. A word wider than the width is broken
+/// between characters.
+pub fn layout(font: &Font, text: &str, max_width: i32, flags: LayoutFlags) -> Vec<Line> {
+    // Prefixes first: "&&" is one "&", "&x" underlines x.
+    let mut chars: Vec<char> = Vec::new();
+    let mut marks: Vec<usize> = Vec::new(); // indices into `chars` to underline
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '&' && !flags.no_prefix {
+            match it.peek().copied() {
+                Some('&') => {
+                    chars.push('&');
+                    it.next();
+                }
+                Some(next) if next != '\n' && next != '\r' => {
+                    marks.push(chars.len());
+                }
+                _ => {}
+            }
+            continue;
+        }
+        chars.push(c);
+    }
+    // Tabs to spaces, keeping the marks pointing at the same characters.
+    let mut expanded: Vec<(char, Option<usize>)> = Vec::new();
+    let mut column = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        let marked = marks.contains(&i).then_some(i);
+        match c {
+            '\t' if flags.expand_tabs => {
+                let n = 8 - column % 8;
+                for _ in 0..n {
+                    expanded.push((' ', None));
+                }
+                column += n;
+            }
+            '\n' if !flags.single_line => {
+                expanded.push(('\n', None));
+                column = 0;
+            }
+            '\r' => {}
+            '\n' => {
+                expanded.push((' ', None));
+                column += 1;
+            }
+            c => {
+                expanded.push((c, marked));
+                column += 1;
+            }
+        }
+    }
+    // Lines at newlines, then wrapped.
+    let mut lines: Vec<Vec<(char, Option<usize>)>> = vec![Vec::new()];
+    for item in expanded {
+        if item.0 == '\n' {
+            lines.push(Vec::new());
+        } else {
+            lines.last_mut().expect("a line").push(item);
+        }
+    }
+    let per_line = |line: &[(char, Option<usize>)]| -> Line {
+        Line {
+            text: line.iter().map(|(c, _)| *c).collect(),
+            width: font.advance * line.len() as i32,
+            mnemonic: line.iter().position(|(_, m)| m.is_some()),
+        }
+    };
+    let mut out = Vec::new();
+    for line in lines {
+        if !flags.word_break || max_width <= 0 {
+            out.push(line);
+            continue;
+        }
+        let fit = (max_width / font.advance).max(1) as usize;
+        let mut rest = line.as_slice();
+        loop {
+            if rest.len() <= fit {
+                out.push(rest.to_vec());
+                break;
+            }
+            // Break after the last space that fits, else between characters.
+            let cut = rest[..=fit].iter().rposition(|(c, _)| *c == ' ');
+            match cut {
+                Some(i) if i > 0 => {
+                    out.push(rest[..i].to_vec());
+                    rest = &rest[i + 1..];
+                }
+                _ => {
+                    out.push(rest[..fit].to_vec());
+                    rest = &rest[fit..];
+                }
+            }
+        }
+    }
+    let mut lines: Vec<Line> = out.iter().map(|l| per_line(l)).collect();
+    if flags.end_ellipsis && max_width > 0 {
+        for line in &mut lines {
+            if line.width > max_width {
+                let keep = ((max_width / font.advance) as usize).saturating_sub(3);
+                line.text = line.text.chars().take(keep).collect::<String>() + "...";
+                line.width = font.advance * line.text.chars().count() as i32;
+                line.mnemonic = line.mnemonic.filter(|m| *m < keep);
+            }
+        }
+    }
+    lines
+}

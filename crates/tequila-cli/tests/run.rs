@@ -984,3 +984,15 @@ fn a_guest_using_regions_and_clipping_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_regions.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// Fonts and text (TQ65)
+// ---------------------------------------------------------------------
+
+/// CreateFont and what the metrics, extents and GetObject say of it, TextOut
+/// with alignment, DrawText's layout, GetDeviceCaps and MulDiv.
+#[test]
+fn a_guest_using_fonts_and_text_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_text.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

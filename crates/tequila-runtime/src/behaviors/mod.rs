@@ -41,6 +41,7 @@ mod seh;
 mod state;
 mod strings;
 mod sync;
+mod text;
 mod thread;
 mod time;
 mod win32;
@@ -121,6 +122,7 @@ pub use sync::{
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
 };
 pub use time::{TIME_FORMAT, TIME_GET};
+pub use text::{DEVICE_CAPS_GET, FONT_CREATE, MATH_MULDIV, OBJECT_GET, TEXT_DRAW, TEXT_MEASURE};
 pub use thread::{
     THREAD_CREATE, THREAD_EXIT, THREAD_EXIT_CODE, THREAD_RESUME, THREAD_SLEEP, THREAD_YIELD,
     TIME_TICKS, TLS_ALLOC, TLS_FREE, TLS_GET, TLS_SET,
@@ -243,6 +245,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     library::register(&mut registry, &state);
     seh::register(&mut registry, &state);
     region::register(&mut registry, &state);
+    text::register(&mut registry, &state);
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);

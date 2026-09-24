@@ -351,3 +351,87 @@ mod region {
         }
     }
 }
+
+mod fonts {
+    use crate::{layout, Bitmap, Font, LayoutFlags, Rect};
+
+    #[test]
+    fn a_font_is_made_to_the_size_asked_for() {
+        // A character height of 13 (10 points at 96 dpi) is a cell of 16.
+        let f = Font::create(-13, 0, 400, false, false, false, 0, "Tahoma");
+        assert_eq!((f.height, f.advance), (16, 8));
+        let m = f.metrics();
+        assert_eq!((m.height, m.ascent, m.descent, m.internal_leading), (16, 13, 3, 3));
+        assert_eq!(m.ave_char_width, 8);
+        // A positive height is the cell, a width overrides the default, bold is a little wider.
+        assert_eq!(Font::create(20, 0, 400, false, false, false, 0, "").height, 20);
+        assert_eq!(Font::create(-13, 6, 400, false, false, false, 0, "").advance, 6);
+        assert!(Font::create(-13, 0, 700, false, false, false, 0, "").advance > 8);
+        assert_eq!(Font::create(0, 0, 400, false, false, false, 0, "").height, 16, "the default");
+        assert_eq!(f.text_width("hello"), 40);
+        // The stock font is the face as it is.
+        let s = Font::stock();
+        assert_eq!((s.height, s.advance, s.metrics().ascent), (8, 8, 7));
+    }
+
+    #[test]
+    fn text_in_a_font_fills_its_cells_and_marks_its_decorations() {
+        let clip = Rect::sized(64, 32);
+        // A stretched font's glyph is inside its cell, and the cell's
+        // background is drawn behind it.
+        let f = Font::create(16, 0, 400, false, false, false, 0, "");
+        let mut bmp = Bitmap::new(64, 32, 0xFF00_0000);
+        bmp.text_in(&f, 4, 2, "H", &clip, 0xFFFF_FFFF, Some(0xFF11_2233));
+        assert_eq!(bmp.pixel(6, 2), Some(0xFF11_2233), "between the H's bars is background");
+        assert_eq!(bmp.pixel(3, 2), Some(0xFF00_0000), "outside the cell is untouched");
+        let lit = (2..18).flat_map(|y| (4..12).map(move |x| (x, y))).filter(|&(x, y)| bmp.pixel(x, y) == Some(0xFFFF_FFFF)).count();
+        assert!(lit > 10, "the glyph is drawn: {lit} pixels");
+        // Doubling the height doubles the ink, and is deterministic.
+        let mut again = Bitmap::new(64, 32, 0xFF00_0000);
+        again.text_in(&f, 4, 2, "H", &clip, 0xFFFF_FFFF, Some(0xFF11_2233));
+        assert_eq!(bmp.hash(), again.hash());
+        // Underline and strike-out add a line under and through the text.
+        let u = Font::create(16, 0, 400, false, true, true, 0, "");
+        let mut lined = Bitmap::new(64, 32, 0xFF00_0000);
+        lined.text_in(&u, 0, 0, " ", &clip, 0xFFFF_FFFF, None);
+        assert_eq!(lined.pixel(0, u.ascent() + 1), Some(0xFFFF_FFFF), "underline");
+        assert_eq!(lined.pixel(0, 8), Some(0xFFFF_FFFF), "strike-out");
+        // Bold puts down more ink than regular.
+        let count = |font: &Font| {
+            let mut b = Bitmap::new(64, 32, 0);
+            b.text_in(font, 0, 0, "Hi", &clip, 0xFFFF_FFFF, None);
+            (0..32).flat_map(|y| (0..64).map(move |x| (x, y))).filter(|&(x, y)| b.pixel(x, y) == Some(0xFFFF_FFFF)).count()
+        };
+        assert!(count(&Font::create(16, 0, 700, false, false, false, 0, "")) > count(&f));
+    }
+
+    fn texts(lines: &[crate::Line]) -> Vec<String> {
+        lines.iter().map(|l| l.text.clone()).collect()
+    }
+
+    #[test]
+    fn text_is_broken_into_lines_the_way_drawtext_does() {
+        let f = Font::stock(); // 8 pixels a character
+        let plain = LayoutFlags::default();
+        assert_eq!(texts(&layout(&f, "one\ntwo", 0, plain)), ["one", "two"]);
+        assert_eq!(texts(&layout(&f, "one\r\ntwo", 0, plain)), ["one", "two"], "a carriage return is nothing");
+        let single = LayoutFlags { single_line: true, ..plain };
+        assert_eq!(texts(&layout(&f, "one\ntwo", 0, single)), ["one two"], "one line, the break a space");
+        // Word wrapping at 80 pixels: ten characters.
+        let wrap = LayoutFlags { word_break: true, ..plain };
+        assert_eq!(texts(&layout(&f, "the quick brown fox", 80, wrap)), ["the quick", "brown fox"]);
+        assert_eq!(texts(&layout(&f, "abcdefghijklmnop", 80, wrap)), ["abcdefghij", "klmnop"], "a long word is broken");
+        assert_eq!(layout(&f, "ab", 80, wrap)[0].width, 16);
+        // Prefixes: &x underlines x, && is an ampersand, none of it with no_prefix.
+        let lines = layout(&f, "&File && more", 0, plain);
+        assert_eq!(lines[0].text, "File & more");
+        assert_eq!(lines[0].mnemonic, Some(0));
+        let raw = layout(&f, "&File", 0, LayoutFlags { no_prefix: true, ..plain });
+        assert_eq!((raw[0].text.as_str(), raw[0].mnemonic), ("&File", None));
+        // Tabs, and an ellipsis for what does not fit.
+        let tabs = LayoutFlags { expand_tabs: true, ..plain };
+        assert_eq!(layout(&f, "a\tb", 0, tabs)[0].text, "a       b");
+        let ell = LayoutFlags { end_ellipsis: true, ..plain };
+        assert_eq!(layout(&f, "abcdefghijklmnop", 80, ell)[0].text, "abcdefg...");
+    }
+}
