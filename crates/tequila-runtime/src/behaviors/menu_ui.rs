@@ -289,7 +289,13 @@ fn attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) -> u64 {
             .unwrap_or(0)
     }
 }
-pub(super) fn track<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, menu: u64) -> bool {
+pub(super) fn track<H: Host>(
+    s: &ProcessState<'_, H>,
+    hwnd: u64,
+    menu: u64,
+    x: i32,
+    y: i32,
+) -> bool {
     if s.menus.lock().expect("menus mutex").get(menu).is_none() {
         return false;
     }
@@ -299,6 +305,7 @@ pub(super) fn track<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, menu: u64) -> b
         .insert(hwnd, menu);
     let mut states = s.menu_ui.lock().expect("menu ui mutex");
     let ui = states.entry(hwnd).or_default();
+    ui.point = (x, y);
     ui.levels = vec![Level {
         menu,
         selected: first(&s.menus.lock().expect("menus mutex"), menu),

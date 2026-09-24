@@ -429,11 +429,13 @@ LoadMenuIndirectA/W using the validated classic MENU template parser.
 ModifyMenuA/W is available through the existing item-state behavior.
 
 These additions are documented API contracts but remain unverified against a
-Windows oracle. MENUITEMINFO bitmap, owner-draw, item-data, and type fields
-are not materialized. TrackPopupMenu does not yet create a separate native
-popup surface or run a blocking modal call; it enters Tequila's existing
-per-window interaction state. Popup scrollbar chrome, exact placement flags,
-and full modal-loop return semantics remain open.
+Windows oracle. MENUITEMINFO now stores and returns type, item data, checkmark
+bitmaps, item bitmap, state, ID, submenu, and text fields; the bitmap and
+owner-draw fields are data only and are not rendered. TrackPopupMenu records
+the requested coordinates and enters Tequila's existing per-window interaction
+state, but does not yet create a separate native popup surface or block until
+selection. Popup scrollbar chrome, exact placement flags, and full modal-loop
+return semantics remain open.
 
 
 ### Menu notifications and accelerator tables

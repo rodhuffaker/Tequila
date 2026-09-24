@@ -27,6 +27,9 @@ const MIIM_STATE: u32 = 0x1;
 const MIIM_ID: u32 = 0x2;
 const MIIM_SUBMENU: u32 = 0x4;
 const MIIM_STRING: u32 = 0x40;
+const MIIM_CHECKMARKS: u32 = 0x8;
+const MIIM_DATA: u32 = 0x20;
+const MIIM_FTYPE: u32 = 0x100;
 
 // Parse before allocating handles, so a malformed tree leaves no partial menus.
 struct TemplateItem {
@@ -75,6 +78,7 @@ fn parse_items(bytes: &[u8], at: &mut usize, depth: usize) -> Result<Vec<Templat
                 checked: flags & 8 != 0,
                 disabled: flags & 3,
                 submenu: None,
+                ..Default::default()
             },
             children,
         });
@@ -206,6 +210,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     separator: flags & SEPARATOR != 0,
                     checked: flags & 8 != 0,
                     disabled: flags & 3,
+                    ..Default::default()
                 };
                 if menus.insert(h, index, item) {
                     call.set_return_u64(1);
@@ -350,6 +355,17 @@ pub(super) fn register<'h, H: Host + Sync>(
                         let h = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
                         item.submenu = (h != 0).then_some(h);
                     }
+                    if mask & MIIM_FTYPE != 0 {
+                        item.item_type = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    }
+                    if mask & MIIM_CHECKMARKS != 0 {
+                        item.checked_bitmap = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+                        item.unchecked_bitmap =
+                            u64::from_le_bytes(bytes[40..48].try_into().unwrap());
+                    }
+                    if mask & MIIM_DATA != 0 {
+                        item.item_data = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+                    }
                     if mask & MIIM_STRING != 0 {
                         let p = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
                         let Some(text) = read_text(&s, wide, p) else {
@@ -364,6 +380,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                 );
                 bytes[16..20].copy_from_slice(&item.command.to_le_bytes());
                 bytes[24..32].copy_from_slice(&item.submenu.unwrap_or(0).to_le_bytes());
+                bytes[8..12].copy_from_slice(&item.item_type.to_le_bytes());
+                bytes[32..40].copy_from_slice(&item.checked_bitmap.to_le_bytes());
+                bytes[40..48].copy_from_slice(&item.unchecked_bitmap.to_le_bytes());
+                bytes[48..56].copy_from_slice(&item.item_data.to_le_bytes());
+                bytes[72..80].copy_from_slice(&item.item_bitmap.to_le_bytes());
                 let p = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
                 let n = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
                 if mask & MIIM_STRING != 0 && p != 0 {
@@ -471,7 +492,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                 } else {
                     call.u64(4)
                 };
-                if !super::menu_ui::track(&s, hwnd, call.u64(0)) {
+                let x = call.u64(2) as i32;
+                let y = call.u64(3) as i32;
+                if !super::menu_ui::track(&s, hwnd, call.u64(0), x, y) {
                     return fail(&s, call, 0, BAD_MENU);
                 }
                 call.set_return_u64(1);

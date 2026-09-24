@@ -9,6 +9,12 @@ pub struct MenuItem {
     pub separator: bool,
     pub checked: bool,
     pub disabled: u32,
+    /// MENUITEMINFO's presentation and application-owned fields.
+    pub item_type: u32,
+    pub item_data: u64,
+    pub checked_bitmap: u64,
+    pub unchecked_bitmap: u64,
+    pub item_bitmap: u64,
 }
 
 #[derive(Default)]
