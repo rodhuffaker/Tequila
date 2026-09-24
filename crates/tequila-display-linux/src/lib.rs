@@ -20,12 +20,15 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 use tequila_host::{
-    DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, SurfaceId, SurfaceSpec,
+    DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, Key, PointerButton, SurfaceId,
+    SurfaceSpec,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -37,6 +40,7 @@ enum Command {
     Move(u64, i32, i32),
     Title(u64, String),
     Visible(u64, bool),
+    Focus(u64),
     /// A frame to show: its size and BGRA8 pixels.
     Present(u64, u32, u32, Vec<u8>),
     Shutdown,
@@ -123,6 +127,10 @@ impl DisplayHost for LinuxDisplay {
         self.send(Command::Move(id.0, x, y))
     }
 
+    fn focus_surface(&self, id: SurfaceId) -> Result<(), DisplayError> {
+        self.send(Command::Focus(id.0))
+    }
+
     fn set_event_handler(&self, handler: EventHandler) {
         *self.handler.lock().expect("handler mutex") = Some(handler);
     }
@@ -131,7 +139,12 @@ impl DisplayHost for LinuxDisplay {
         if frame.pixels.len() != frame.width as usize * frame.height as usize * 4 {
             return Err(DisplayError::BadFrame);
         }
-        self.send(Command::Present(id.0, frame.width, frame.height, frame.pixels.to_vec()))
+        self.send(Command::Present(
+            id.0,
+            frame.width,
+            frame.height,
+            frame.pixels.to_vec(),
+        ))
     }
 }
 
@@ -140,7 +153,10 @@ type Ready = mpsc::Sender<Result<(EventLoopProxy<Command>, (u32, u32)), DisplayE
 /// The event-loop thread: builds the loop, reports back, and runs until
 /// told to shut down.
 fn run_loop(ready: Ready, handler: Arc<Mutex<Option<EventHandler>>>) {
-    let event_loop = match EventLoop::<Command>::with_user_event().with_any_thread(true).build() {
+    let event_loop = match EventLoop::<Command>::with_user_event()
+        .with_any_thread(true)
+        .build()
+    {
         Ok(l) => l,
         Err(e) => {
             let _ = ready.send(Err(DisplayError::Host(e.to_string())));
@@ -198,7 +214,14 @@ impl App {
             return;
         };
         self.ids.insert(window.id(), id);
-        self.windows.insert(id, Surface { window, buffer, frame: None });
+        self.windows.insert(
+            id,
+            Surface {
+                window,
+                buffer,
+                frame: None,
+            },
+        );
     }
 
     /// Shows the surface's last frame, clipped or padded with black to the
@@ -219,11 +242,19 @@ impl App {
         };
         buffer.fill(0);
         if let Some((fw, fh, pixels)) = &s.frame {
-            let (cw, ch) = ((*fw).min(size.width) as usize, (*fh).min(size.height) as usize);
+            let (cw, ch) = (
+                (*fw).min(size.width) as usize,
+                (*fh).min(size.height) as usize,
+            );
             for y in 0..ch {
                 for x in 0..cw {
                     let at = (y * *fw as usize + x) * 4;
-                    let p = u32::from_le_bytes([pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]);
+                    let p = u32::from_le_bytes([
+                        pixels[at],
+                        pixels[at + 1],
+                        pixels[at + 2],
+                        pixels[at + 3],
+                    ]);
                     // BGRA8 as 0xAARRGGBB; softbuffer wants 0x00RRGGBB.
                     buffer[y * size.width as usize + x] = p & 0x00FF_FFFF;
                 }
@@ -255,7 +286,9 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Resize(id, w, h) => {
                 if let Some(s) = self.windows.get(&id) {
-                    let _ = s.window.request_inner_size(PhysicalSize::new(w.max(1), h.max(1)));
+                    let _ = s
+                        .window
+                        .request_inner_size(PhysicalSize::new(w.max(1), h.max(1)));
                 }
             }
             Command::Move(id, x, y) => {
@@ -273,6 +306,11 @@ impl ApplicationHandler<Command> for App {
                     s.window.set_visible(visible);
                 }
             }
+            Command::Focus(id) => {
+                if let Some(s) = self.windows.get(&id) {
+                    s.window.focus_window();
+                }
+            }
             Command::Present(id, w, h, pixels) => {
                 if let Some(s) = self.windows.get_mut(&id) {
                     s.frame = Some((w, h, pixels));
@@ -283,7 +321,12 @@ impl ApplicationHandler<Command> for App {
         }
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        window: WindowId,
+        event: WindowEvent,
+    ) {
         let Some(&id) = self.ids.get(&window) else {
             return;
         };
@@ -291,9 +334,54 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::RedrawRequested => self.redraw(id),
             WindowEvent::CloseRequested => self.report(id, DisplayEvent::CloseRequested),
             WindowEvent::Resized(size) => {
-                self.report(id, DisplayEvent::Resized { width: size.width, height: size.height });
+                self.report(
+                    id,
+                    DisplayEvent::Resized {
+                        width: size.width,
+                        height: size.height,
+                    },
+                );
                 if let Some(s) = self.windows.get(&id) {
                     s.window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => self.report(id, DisplayEvent::Focus { focused }),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let key = key_of(event.physical_key);
+                self.report(
+                    id,
+                    DisplayEvent::Key {
+                        key,
+                        scancode: scancode_of(event.physical_key, key),
+                        pressed: event.state == ElementState::Pressed,
+                        text: event.text.as_ref().and_then(|t| t.chars().next()),
+                    },
+                );
+            }
+            WindowEvent::CursorMoved { position, .. } => self.report(
+                id,
+                DisplayEvent::PointerMoved {
+                    x: position.x.floor() as i32,
+                    y: position.y.floor() as i32,
+                },
+            ),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    MouseButton::Left => PointerButton::Left,
+                    MouseButton::Right => PointerButton::Right,
+                    MouseButton::Middle => PointerButton::Middle,
+                    _ => return,
+                };
+                let pressed = state == ElementState::Pressed;
+                self.report(id, DisplayEvent::PointerButton { button, pressed });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let delta = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (y * 120.0) as i32,
+                    MouseScrollDelta::PixelDelta(p) => p.y as i32, // no notches: pixels as-is
+                };
+                if delta != 0 {
+                    self.report(id, DisplayEvent::Wheel { delta });
                 }
             }
             WindowEvent::Moved(outer) => {
@@ -306,5 +394,118 @@ impl ApplicationHandler<Command> for App {
             }
             _ => {}
         }
+    }
+}
+
+/// winit's key, as the host API names it.
+fn key_of(key: PhysicalKey) -> Key {
+    let PhysicalKey::Code(code) = key else {
+        return Key::Other;
+    };
+    use KeyCode::*;
+    let letters = [
+        (KeyA, 'A'),
+        (KeyB, 'B'),
+        (KeyC, 'C'),
+        (KeyD, 'D'),
+        (KeyE, 'E'),
+        (KeyF, 'F'),
+        (KeyG, 'G'),
+        (KeyH, 'H'),
+        (KeyI, 'I'),
+        (KeyJ, 'J'),
+        (KeyK, 'K'),
+        (KeyL, 'L'),
+        (KeyM, 'M'),
+        (KeyN, 'N'),
+        (KeyO, 'O'),
+        (KeyP, 'P'),
+        (KeyQ, 'Q'),
+        (KeyR, 'R'),
+        (KeyS, 'S'),
+        (KeyT, 'T'),
+        (KeyU, 'U'),
+        (KeyV, 'V'),
+        (KeyW, 'W'),
+        (KeyX, 'X'),
+        (KeyY, 'Y'),
+        (KeyZ, 'Z'),
+    ];
+    if let Some((_, c)) = letters.iter().find(|(k, _)| *k == code) {
+        return Key::Letter(*c);
+    }
+    let digits = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    if let Some(d) = digits.iter().position(|k| *k == code) {
+        return Key::Digit(d as u8);
+    }
+    let numpad = [
+        Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
+    ];
+    if let Some(d) = numpad.iter().position(|k| *k == code) {
+        return Key::Numpad(d as u8);
+    }
+    let functions = [
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+        F21, F22, F23, F24,
+    ];
+    if let Some(f) = functions.iter().position(|k| *k == code) {
+        return Key::Function(f as u8 + 1);
+    }
+    match code {
+        Enter | NumpadEnter => Key::Enter,
+        Escape => Key::Escape,
+        Backspace => Key::Backspace,
+        Tab => Key::Tab,
+        Space => Key::Space,
+        ArrowLeft => Key::Left,
+        ArrowUp => Key::Up,
+        ArrowRight => Key::Right,
+        ArrowDown => Key::Down,
+        Insert => Key::Insert,
+        Delete => Key::Delete,
+        Home => Key::Home,
+        End => Key::End,
+        PageUp => Key::PageUp,
+        PageDown => Key::PageDown,
+        CapsLock => Key::CapsLock,
+        ShiftLeft | ShiftRight => Key::Shift,
+        ControlLeft | ControlRight => Key::Control,
+        AltLeft | AltRight => Key::Alt,
+        Semicolon => Key::Semicolon,
+        Equal => Key::Equal,
+        Comma => Key::Comma,
+        Minus => Key::Minus,
+        Period => Key::Period,
+        Slash => Key::Slash,
+        Backquote => Key::Backquote,
+        BracketLeft => Key::BracketLeft,
+        Backslash => Key::Backslash,
+        BracketRight => Key::BracketRight,
+        Quote => Key::Quote,
+        _ => Key::Other,
+    }
+}
+
+/// The PC (set 1) scan code: Linux's key numbers are the same for the main
+/// keyboard, and the navigation keys are the `E0`-prefixed ones.
+fn scancode_of(physical: PhysicalKey, key: Key) -> u32 {
+    let extended = |code: u32| code | 0x100;
+    match key {
+        Key::Up => extended(0x48),
+        Key::Down => extended(0x50),
+        Key::Left => extended(0x4B),
+        Key::Right => extended(0x4D),
+        Key::Insert => extended(0x52),
+        Key::Delete => extended(0x53),
+        Key::Home => extended(0x47),
+        Key::End => extended(0x4F),
+        Key::PageUp => extended(0x49),
+        Key::PageDown => extended(0x51),
+        _ => match physical.to_scancode() {
+            Some(code) if code < 0x59 => code,
+            _ => 0,
+        },
     }
 }

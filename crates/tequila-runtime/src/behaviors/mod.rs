@@ -17,6 +17,7 @@ mod file;
 mod guest;
 mod handle;
 mod heap;
+mod input;
 mod memory;
 mod paint;
 mod place;
@@ -53,14 +54,15 @@ pub use handle::{
 pub use heap::{
     HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
 };
+pub use input::{INPUT_ACTIVATE, INPUT_CAPTURE, INPUT_CURSOR, INPUT_FOCUS, INPUT_KEY_STATE};
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
-pub use place::WINDOW_PLACE;
 pub use paint::{
     DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
     GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
     PAINT_END, PAINT_INVALIDATE, PAINT_UPDATE, PAINT_VALIDATE, SYSTEM_COLOR_GET,
     SYSTEM_METRICS_GET, WINDOW_RECT_ADJUST, WINDOW_RECT_GET,
 };
+pub use place::WINDOW_PLACE;
 pub use process::{ExitCode, COMMAND_LINE_GET, PROCESS_EXIT};
 pub use registry::{
     REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
@@ -182,6 +184,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     window::register(&mut registry, &state);
     paint::register(&mut registry, &state);
     place::register(&mut registry, &state);
+    input::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

@@ -2,7 +2,9 @@
  * An ordinary Win32 GUI program, the first meant to be looked at: a
  * resizable window titled "Hello from Tequila" showing a banner, a line of
  * text, a few shapes and its own client size, repainted whenever it is
- * resized. Closing the window ends the program with exit code 0. Nothing
+ * resized. What is typed appears on a line of its own (Backspace works),
+ * and each left click leaves a small red mark where it landed (TQ22f).
+ * Closing the window ends the program with exit code 0. Nothing
  * in it knows about Tequila; it is the kind of program Campaign 2 exists
  * to run (TQ22e: the first Windows GUI executable on a Linux desktop).
  */
@@ -76,9 +78,12 @@ __declspec(dllimport) BOOL __stdcall LineTo(HDC hdc, int x, int y);
 __declspec(dllimport) DWORD __stdcall SetTextColor(HDC hdc, DWORD color);
 __declspec(dllimport) int __stdcall SetBkMode(HDC hdc, int mode);
 __declspec(dllimport) BOOL __stdcall TextOutW(HDC hdc, int x, int y, const WCHAR *s, int n);
+__declspec(dllimport) BOOL __stdcall InvalidateRect(HWND hwnd, const RECT *r, BOOL erase);
 
 #define WM_DESTROY 0x0002
 #define WM_PAINT 0x000F
+#define WM_CHAR 0x0102
+#define WM_LBUTTONDOWN 0x0201
 #define WS_OVERLAPPEDWINDOW 0x00CF0000
 #define CW_USEDEFAULT ((int)0x80000000)
 #define CS_VREDRAW 1
@@ -112,6 +117,12 @@ static int describe(WCHAR *buf, int w, int h) {
     return n;
 }
 
+/* What has been typed, and where the clicks were. */
+static WCHAR typed[64] = {'T', 'y', 'p', 'e', 'd', ':', ' '};
+static int typed_len = 7;
+static struct { int x, y; } clicks[32];
+static int click_count;
+
 static void paint(HWND hwnd, HDC hdc) {
     RECT client;
     GetClientRect(hwnd, &client);
@@ -144,6 +155,15 @@ static void paint(HWND hwnd, HDC hdc) {
     SelectObject(hdc, old_pen);
     DeleteObject(pen);
     DeleteObject(yellow);
+    SetTextColor(hdc, RGB(0, 0, 128));
+    TextOutW(hdc, 160, 200, typed, typed_len);
+    HGDIOBJ red = CreateSolidBrush(RGB(220, 0, 0));
+    for (int i = 0; i < click_count; i++) {
+        RECT mark = {clicks[i].x - 3, clicks[i].y - 3, clicks[i].x + 3, clicks[i].y + 3};
+        FillRect(hdc, &mark, red);
+    }
+    DeleteObject(red);
+
     HGDIOBJ green = CreateSolidBrush(RGB(16, 124, 16));
     RECT corner = {client.right - 40, client.bottom - 40, client.right - 16, client.bottom - 16};
     FillRect(hdc, &corner, green);
@@ -159,6 +179,19 @@ static LRESULT __stdcall proc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_CHAR:
+        if (w == 8 && typed_len > 7) typed_len--; /* Backspace */
+        else if (w >= 32 && typed_len < 64) typed[typed_len++] = (WCHAR)w;
+        InvalidateRect(hwnd, 0, 1);
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (click_count < 32) {
+            clicks[click_count].x = (int)(short)(l & 0xFFFF);
+            clicks[click_count].y = (int)(short)((l >> 16) & 0xFFFF);
+            click_count++;
+        }
+        InvalidateRect(hwnd, 0, 1);
+        return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;

@@ -29,6 +29,8 @@ pub struct Surface {
     pub height: u32,
     pub title: String,
     pub visible: bool,
+    /// Whether it has the keyboard focus.
+    pub focused: bool,
     /// The last frame presented: its size and BGRA8 pixels. `None` until
     /// the first.
     pub frame: Option<(u32, u32, Vec<u8>)>,
@@ -96,7 +98,8 @@ impl HeadlessDisplay {
                     s.x = x;
                     s.y = y;
                 }
-                DisplayEvent::CloseRequested => {}
+                DisplayEvent::Focus { focused } => s.focused = focused,
+                _ => {}
             })
             .is_ok();
         let handler = self.handler.lock().expect("headless mutex").clone();
@@ -154,6 +157,7 @@ impl DisplayHost for HeadlessDisplay {
                 height: spec.height,
                 title: spec.title.clone(),
                 visible: spec.visible,
+                focused: false,
                 frame: None,
                 presents: 0,
             },
@@ -189,6 +193,30 @@ impl DisplayHost for HeadlessDisplay {
             s.x = x;
             s.y = y;
         })
+    }
+
+    /// Granted at once, as a window manager with nothing else to do would:
+    /// whichever surface had the focus loses it, and both are reported.
+    fn focus_surface(&self, id: SurfaceId) -> Result<(), DisplayError> {
+        let previous = {
+            let state = self.state.lock().expect("headless mutex");
+            if !state.surfaces.contains_key(&id.0) {
+                return Err(DisplayError::NoSuchSurface);
+            }
+            state
+                .surfaces
+                .iter()
+                .find(|(_, s)| s.focused)
+                .map(|(other, _)| SurfaceId(*other))
+        };
+        if previous == Some(id) {
+            return Ok(());
+        }
+        if let Some(previous) = previous {
+            self.inject(previous, DisplayEvent::Focus { focused: false });
+        }
+        self.inject(id, DisplayEvent::Focus { focused: true });
+        Ok(())
     }
 
     fn set_event_handler(&self, handler: EventHandler) {

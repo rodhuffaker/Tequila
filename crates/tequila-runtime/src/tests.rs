@@ -38,6 +38,7 @@ const ENTRY_PAINT: &[u8] = include_bytes!("../../../tests/pe/entry_paint.exe");
 const ENTRY_DRAW: &[u8] = include_bytes!("../../../tests/pe/entry_draw.exe");
 const ENTRY_WINDOW_PLACE: &[u8] = include_bytes!("../../../tests/pe/entry_window_place.exe");
 const ENTRY_GUI_HELLO: &[u8] = include_bytes!("../../../tests/pe/entry_gui_hello.exe");
+const ENTRY_INPUT: &[u8] = include_bytes!("../../../tests/pe/entry_input.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1597,4 +1598,83 @@ fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
     assert_eq!(shown.pixel(2, 2), Some(0xFF00_78D7), "the banner");
     assert_eq!(shown.pixel(2, 100), Some(0xFFFF_FFFF), "the background");
     assert_eq!(shown.pixel(440, 200), Some(0xFF10_7C10), "the corner box");
+}
+
+// ---------------------------------------------------------------------
+// Keyboard, mouse, focus and activation (TQ22f)
+// ---------------------------------------------------------------------
+
+/// `entry_input` checks activation and focus itself, then this test types,
+/// moves, clicks, drags, scrolls and presses Alt+F4 through the headless
+/// display, all at once after the window first paints. Input is routed as
+/// the program takes it, so the program's own SetCapture decides where the
+/// drag goes.
+#[test]
+fn typing_clicking_dragging_and_alt_f4_reach_the_program() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent, Key, PointerButton};
+
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_INPUT, &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let user = {
+        let display = display.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let id = loop {
+                assert!(std::time::Instant::now() < deadline, "never painted");
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.presents > 0 {
+                        break id;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let key = |key, scancode, pressed, text| DisplayEvent::Key {
+                key,
+                scancode,
+                pressed,
+                text,
+            };
+            let button = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            for event in [
+                key(Key::Shift, 0x2A, true, None),
+                key(Key::Letter('H'), 0x23, true, Some('H')),
+                key(Key::Letter('H'), 0x23, false, None),
+                key(Key::Shift, 0x2A, false, None),
+                key(Key::Letter('I'), 0x17, true, Some('i')),
+                key(Key::Letter('I'), 0x17, false, None),
+                DisplayEvent::PointerMoved { x: 20, y: 30 },
+                DisplayEvent::PointerMoved { x: 110, y: 50 },
+                button(true),
+                DisplayEvent::PointerMoved { x: 5, y: 5 },
+                button(false),
+                DisplayEvent::Wheel { delta: 120 },
+                key(Key::Alt, 0x38, true, None),
+                key(Key::Function(4), 0x3E, true, None),
+            ] {
+                display.inject(id, event);
+            }
+        })
+    };
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    user.join().expect("user thread");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+    assert!(display.surfaces().is_empty(), "Alt+F4 destroyed the window");
 }

@@ -29,6 +29,7 @@ fn message(hwnd: u64, number: u32) -> Message {
         wparam: 0,
         lparam: 0,
         time: 0,
+        pt: (0, 0),
     }
 }
 
@@ -523,4 +524,80 @@ fn resizing_repaints_all_with_redraw_styles_and_only_the_new_area_without() {
     );
     assert!(ws.window(redraw).unwrap().erase);
     assert_eq!(ws.place_window(0x9999, Rect::default()), None);
+}
+
+#[test]
+fn input_messages_come_after_posted_ones_and_the_quit() {
+    let mut ws = WindowSystem::new();
+    ws.post_input(1, message(0x10, 0x100));
+    ws.post(1, message(0x10, 0x400));
+    assert!(ws.input_pending());
+    assert_eq!(
+        ws.next(1, &Filter::ALL, true),
+        Some(Next::Message(message(0x10, 0x400)))
+    );
+    ws.post_quit(1, 0);
+    assert_eq!(ws.next(1, &Filter::ALL, true), Some(Next::Quit(0)));
+    assert_eq!(
+        ws.next(1, &Filter::ALL, true),
+        Some(Next::Message(message(0x10, 0x100)))
+    );
+    assert!(!ws.input_pending());
+}
+
+#[test]
+fn keys_remember_down_and_toggle_state() {
+    let mut input = InputState::default();
+    assert!(!input.set_key(0x41, true));
+    assert!(input.set_key(0x41, true), "auto-repeat: already down");
+    assert_eq!(input.key_state(0x41), 0x8000);
+    input.set_key(0x41, false);
+    assert_eq!(input.key_state(0x41), 0);
+    input.set_key(0x14, true); // Caps Lock
+    input.set_key(0x14, false);
+    assert_eq!(input.key_state(0x14), 1, "toggled on, not down");
+}
+
+#[test]
+fn hit_testing_finds_the_deepest_visible_topmost_window() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let popup = metrics::WS_POPUP | metrics::WS_VISIBLE;
+    let child = metrics::WS_CHILD | metrics::WS_VISIBLE;
+    let top = ws
+        .create_window(placed(ClassKey::Name("C"), popup, 0, 100, 100, 100, 100), 1)
+        .unwrap();
+    let a = ws
+        .create_window(placed(ClassKey::Name("C"), child, top, 10, 10, 50, 50), 1)
+        .unwrap();
+    let b = ws
+        .create_window(placed(ClassKey::Name("C"), child, top, 40, 40, 50, 50), 1)
+        .unwrap();
+    let hidden = ws
+        .create_window(
+            placed(ClassKey::Name("C"), metrics::WS_CHILD, top, 0, 0, 5, 5),
+            1,
+        )
+        .unwrap();
+    assert_eq!(ws.window_at(top, 115, 115), a);
+    assert_eq!(
+        ws.window_at(top, 145, 145),
+        b,
+        "b was created later: on top"
+    );
+    assert_eq!(ws.window_at(top, 195, 105), top);
+    assert_ne!(ws.window_at(top, 101, 101), hidden);
+    ws.input.focus = a;
+    ws.remove_window(a);
+    assert_eq!(ws.input.focus, 0, "a destroyed window loses the focus");
+}
+
+#[test]
+fn key_text_is_found_once_for_its_own_message() {
+    let mut ws = WindowSystem::new();
+    let m = message(0x10, 0x100);
+    ws.remember_key_text(&m, 'h');
+    assert_eq!(ws.take_key_text(&message(0x10, 0x101)), None);
+    assert_eq!(ws.take_key_text(&m), Some('h'));
+    assert_eq!(ws.take_key_text(&m), None);
 }

@@ -432,3 +432,27 @@ is the exhibit, an ordinary Win32 program (class, overlapped window,
 message loop, `WM_PAINT`) that closes when its window does. It is the
 first Windows GUI executable to appear on a Linux desktop under Tequila.
 
+### Keyboard, mouse and focus (TQ22f)
+
+The display host reports input in its own, Windows-neutral terms: a
+`Key` named for a US PC keyboard plus its PC scan code and the text it
+typed, pointer positions relative to the surface, buttons, wheel notches,
+and focus. `behaviors/input.rs` turns these into Windows messages:
+`VK_*` codes, Windows' `lParam` bit layouts, mouse messages addressed by
+capture or hit test in the target window's own client coordinates, and
+`WM_ACTIVATE`/`WM_SETFOCUS`/`WM_KILLFOCUS`. Characters come from the host,
+which knows the user's keyboard layout. `TranslateMessage` attaches the
+character the host reported for that very key-down message
+(`WindowSystem::remember_key_text`) rather than consulting a Windows
+keyboard layout Tequila does not have.
+
+Input messages have their own place in a thread's queue: after posted
+messages and quit, before paint. The `WM_CHAR` that `TranslateMessage`
+posts therefore comes before the `WM_KEYUP` already waiting, as on
+Windows. Host input is routed one event at a time as the program retrieves
+it, so a `SetCapture` made while handling a button press governs the very
+next move. `tests/pe/entry_input.c` checks all of this against injected
+input on the headless display. The exhibit, `entry_gui_hello`, shows typed
+text and click marks, and was checked on a real X11 desktop with real
+(XTEST) keystrokes and clicks.
+

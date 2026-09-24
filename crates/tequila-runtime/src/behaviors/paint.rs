@@ -289,14 +289,23 @@ pub(super) fn set_surface_visible<H: Host>(state: &State<'_, H>, hwnd: u64, visi
 /// The top-level window a host surface belongs to.
 pub(super) fn window_of_surface<H: Host>(state: &State<'_, H>, id: SurfaceId) -> Option<u64> {
     let surfaces = state.surfaces.lock().expect("surfaces mutex");
-    surfaces.iter().find(|(_, s)| s.id == id).map(|(hwnd, _)| *hwnd)
+    surfaces
+        .iter()
+        .find(|(_, s)| s.id == id)
+        .map(|(hwnd, _)| *hwnd)
 }
 
 /// A top-level window's client area is now `width` × `height`: its bitmap
 /// keeps what still fits (the rest starts unpainted, until the repaint
 /// the resize asked for), and the host surface follows unless the host
 /// made the change itself.
-pub(super) fn resize_surface<H: Host>(state: &State<'_, H>, hwnd: u64, width: u32, height: u32, from_host: bool) {
+pub(super) fn resize_surface<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    from_host: bool,
+) {
     let id = {
         let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
         let Some(s) = surfaces.get_mut(&hwnd) else {
@@ -310,8 +319,29 @@ pub(super) fn resize_surface<H: Host>(state: &State<'_, H>, hwnd: u64, width: u3
     }
 }
 
+/// Asks the display to give `hwnd`'s top-level window the focus.
+pub(super) fn focus_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
+    let top = state.windows.lock().expect("windows mutex").top_level(hwnd);
+    let id = top.and_then(|t| {
+        state
+            .surfaces
+            .lock()
+            .expect("surfaces mutex")
+            .get(&t)
+            .map(|s| s.id)
+    });
+    if let Some(id) = id {
+        let _ = state.display.focus_surface(id);
+    }
+}
+
 pub(super) fn move_surface<H: Host>(state: &State<'_, H>, hwnd: u64, x: i32, y: i32) {
-    let id = state.surfaces.lock().expect("surfaces mutex").get(&hwnd).map(|s| s.id);
+    let id = state
+        .surfaces
+        .lock()
+        .expect("surfaces mutex")
+        .get(&hwnd)
+        .map(|s| s.id);
     if let Some(id) = id {
         let _ = state.display.move_surface(id, x, y);
     }

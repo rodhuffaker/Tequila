@@ -142,7 +142,12 @@ impl<'h, H: Host> ProcessState<'h, H> {
         let host_events: HostEvents = Arc::default();
         let (queue, wake) = (host_events.clone(), dispatcher.clone());
         display.set_event_handler(Arc::new(move |surface, event| {
-            wake.locked(|| queue.lock().expect("host events mutex").push_back((surface, event)));
+            wake.locked(|| {
+                queue
+                    .lock()
+                    .expect("host events mutex")
+                    .push_back((surface, event))
+            });
         }));
         let process = objects.create(Arc::new(Process::new(PROCESS_ID, dispatcher.clone())));
         let main_thread = objects.create(Arc::new(Thread::new(MAIN_THREAD_ID, dispatcher.clone())));

@@ -56,6 +56,82 @@ pub enum DisplayEvent {
     Resized { width: u32, height: u32 },
     /// Its top-left corner is now here, in screen coordinates.
     Moved { x: i32, y: i32 },
+    /// It gained or lost the keyboard focus (became, or stopped being, the
+    /// window the user is working in).
+    Focus { focused: bool },
+    /// A key went down or up while it had the focus. `scancode` is the PC
+    /// keyboard's (set 1) scan code, with `0x100` added for the keys whose
+    /// code is `E0`-prefixed ("extended"), or 0 if unknown. `text` is what
+    /// the key types under the user's keyboard layout, if anything.
+    Key {
+        key: Key,
+        scancode: u32,
+        pressed: bool,
+        text: Option<char>,
+    },
+    /// The pointer is now at (`x`, `y`), relative to the surface's top-left
+    /// corner (possibly outside it, while a button is held).
+    PointerMoved { x: i32, y: i32 },
+    /// A pointer button went down or up, where the pointer last was.
+    PointerButton {
+        button: PointerButton,
+        pressed: bool,
+    },
+    /// The wheel turned: 120 per notch, positive away from the user.
+    Wheel { delta: i32 },
+}
+
+/// A key, named for what it is on a US PC keyboard, not for any operating
+/// system's key codes. Keys this list does not name are `Other`, known only
+/// by their scan code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// `A` to `Z`.
+    Letter(char),
+    /// `0` to `9` on the main keyboard.
+    Digit(u8),
+    /// `0` to `9` on the numeric keypad.
+    Numpad(u8),
+    /// F1 to F24.
+    Function(u8),
+    Enter,
+    Escape,
+    Backspace,
+    Tab,
+    Space,
+    Left,
+    Up,
+    Right,
+    Down,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    CapsLock,
+    Shift,
+    Control,
+    Alt,
+    Semicolon,
+    Equal,
+    Comma,
+    Minus,
+    Period,
+    Slash,
+    Backquote,
+    BracketLeft,
+    Backslash,
+    BracketRight,
+    Quote,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
 }
 
 /// Where a display host delivers [`DisplayEvent`]s. It may be called from
@@ -108,6 +184,10 @@ pub trait DisplayHost: Send + Sync {
     /// host may place it elsewhere; if it does, it reports where with
     /// [`DisplayEvent::Moved`].
     fn move_surface(&self, id: SurfaceId, x: i32, y: i32) -> Result<(), DisplayError>;
+
+    /// Asks for the surface to get the keyboard focus. The host decides;
+    /// if it grants it, it reports [`DisplayEvent::Focus`].
+    fn focus_surface(&self, id: SurfaceId) -> Result<(), DisplayError>;
 
     /// Where to deliver [`DisplayEvent`]s from now on, replacing any
     /// handler set before. A host may also report changes the program

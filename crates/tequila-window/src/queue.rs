@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 
 /// A posted message. `time` is when it was posted, in the same
-/// milliseconds `GetTickCount` counts.
+/// milliseconds `GetTickCount` counts, and `pt` where the cursor was then,
+/// in screen coordinates (`MSG.pt`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Message {
     pub hwnd: u64,
@@ -9,6 +10,7 @@ pub struct Message {
     pub wparam: u64,
     pub lparam: u64,
     pub time: u32,
+    pub pt: (i32, i32),
 }
 
 /// Which windows' messages `GetMessage`/`PeekMessage` look at.
@@ -47,6 +49,7 @@ impl Filter {
             wparam: 0,
             lparam: 0,
             time: 0,
+            pt: (0, 0),
         })
     }
 
@@ -110,6 +113,9 @@ struct Receiving {
 #[derive(Debug, Default)]
 pub(crate) struct Queue {
     posted: VecDeque<Message>,
+    /// Keyboard and mouse messages: after posted messages and a pending
+    /// quit, before painting, the order Windows retrieves them in.
+    input: VecDeque<Message>,
     quit: Option<i32>,
     sent: VecDeque<Sent>,
     receiving: Vec<Receiving>,
@@ -127,6 +133,15 @@ impl Queue {
         self.fresh = true;
     }
 
+    pub(crate) fn post_input(&mut self, message: Message) {
+        self.input.push_back(message);
+        self.fresh = true;
+    }
+
+    pub(crate) fn has_pending_input(&self) -> bool {
+        !self.input.is_empty()
+    }
+
     /// A second request before the first is retrieved replaces its code.
     pub(crate) fn post_quit(&mut self, code: i32) {
         self.quit = Some(code);
@@ -142,15 +157,23 @@ impl Queue {
             }
             return Some(Next::Message(message));
         }
-        let code = self.quit?;
-        if remove {
-            self.quit = None;
+        if let Some(code) = self.quit {
+            if remove {
+                self.quit = None;
+            }
+            return Some(Next::Quit(code));
         }
-        Some(Next::Quit(code))
+        let i = self.input.iter().position(|m| filter.accepts(m))?;
+        let message = self.input[i];
+        if remove {
+            self.input.remove(i);
+        }
+        Some(Next::Message(message))
     }
 
     pub(crate) fn discard_window(&mut self, hwnd: u64) {
         self.posted.retain(|m| m.hwnd != hwnd);
+        self.input.retain(|m| m.hwnd != hwnd);
     }
 
     /// A waiting sent message is new input until it runs, whenever the
@@ -211,7 +234,10 @@ impl Queue {
         if only_new {
             self.fresh || !self.sent.is_empty()
         } else {
-            !self.sent.is_empty() || !self.posted.is_empty() || self.quit.is_some()
+            !self.sent.is_empty()
+                || !self.posted.is_empty()
+                || !self.input.is_empty()
+                || self.quit.is_some()
         }
     }
 

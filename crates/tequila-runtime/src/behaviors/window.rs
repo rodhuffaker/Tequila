@@ -31,6 +31,7 @@ use tequila_window::{
 };
 
 use super::guest::{read_ansi, read_wide};
+use super::input;
 use super::paint;
 use super::place;
 use super::state::ProcessState;
@@ -599,6 +600,16 @@ fn default_proc<H: Host>(
         WM_CLOSE => destroy(state, hwnd).map(|_| 0),
         // The window menu's (or the host's) close: WM_CLOSE, which the
         // program may refuse. Other system commands do nothing yet.
+        // Activated: the window takes the keyboard focus (documented).
+        input::WM_ACTIVATE if wparam & 0xFFFF != 0 => {
+            input::set_focus(state, hwnd).map_err(GuestExit)?;
+            Ok(0)
+        }
+        // Alt+F4: the window menu's Close.
+        input::WM_SYSKEYDOWN if wparam == input::VK_F4 => {
+            send_here(state, hwnd, place::WM_SYSCOMMAND, place::SC_CLOSE, 0).map_err(GuestExit)?;
+            Ok(0)
+        }
         place::WM_SYSCOMMAND if wparam & 0xFFF0 == place::SC_CLOSE => {
             send_here(state, hwnd, WM_CLOSE, 0, 0).map_err(GuestExit)?;
             Ok(0)
@@ -864,7 +875,9 @@ fn write_msg<H: Host>(state: &State<'_, H>, ptr: u64, m: &Message) -> bool {
     bytes.extend(m.wparam.to_le_bytes());
     bytes.extend(m.lparam.to_le_bytes());
     bytes.extend(m.time.to_le_bytes());
-    bytes.extend([0u8; 12]); // pt.x, pt.y, lPrivate
+    bytes.extend(m.pt.0.to_le_bytes());
+    bytes.extend(m.pt.1.to_le_bytes());
+    bytes.extend([0u8; 4]); // lPrivate
     ptr != 0 && state.host.write(ptr as usize, &bytes).is_ok()
 }
 
@@ -875,6 +888,7 @@ fn quit_message<H: Host>(state: &State<'_, H>, code: i32) -> Message {
         wparam: code as i64 as u64,
         lparam: 0,
         time: state.tick_count() as u32,
+        pt: state.windows.lock().expect("windows mutex").input.cursor,
     }
 }
 
@@ -902,6 +916,7 @@ fn paint_message<H: Host>(state: &State<'_, H>, hwnd: u64) -> Message {
         wparam: 0,
         lparam: 0,
         time: state.tick_count() as u32,
+        pt: state.windows.lock().expect("windows mutex").input.cursor,
     }
 }
 
@@ -919,6 +934,7 @@ fn post<H: Host>(
         wparam,
         lparam,
         time: state.tick_count() as u32,
+        pt: state.windows.lock().expect("windows mutex").input.cursor,
     };
     // Under the dispatcher lock, so a thread blocked in GetMessage wakes.
     state
@@ -1086,7 +1102,12 @@ struct QueueInput<'a> {
 
 impl Waitable for QueueInput<'_> {
     fn poll(&self, _waiter: u32) -> Poll {
-        if !self.host_events.lock().expect("host events mutex").is_empty() {
+        if !self
+            .host_events
+            .lock()
+            .expect("host events mutex")
+            .is_empty()
+        {
             return Poll::Signaled;
         }
         let ws = self.windows.lock().expect("windows mutex");
@@ -1386,10 +1407,25 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let (hwnd, command) = (call.u64(0), call.u64(1) as u32);
-            match show(&s, hwnd, command != SW_HIDE) {
-                Some(was_visible) => call.set_return_u64(u64::from(was_visible)),
-                None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),
+            let Some(was_visible) = show(&s, hwnd, command != SW_HIDE) else {
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            };
+            // SW_SHOWNORMAL, SW_SHOWMAXIMIZED, SW_SHOW, SW_RESTORE and
+            // SW_SHOWDEFAULT also activate a top-level window (documented);
+            // the NA/NOACTIVATE forms do not.
+            let top_level = s
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window(hwnd)
+                .is_some_and(|w| w.parent == 0);
+            if top_level && matches!(command, 1 | 3 | 5 | 9 | 10) {
+                if let Err(code) = input::activate(&s, hwnd) {
+                    return call.request_exit(code);
+                }
+                paint::focus_surface(&s, hwnd);
             }
+            call.set_return_u64(u64::from(was_visible));
         },
     );
 
@@ -1846,16 +1882,30 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
-    // BOOL TranslateMessage(const MSG *): there is no keyboard, so no
-    // message is a key message to translate; documented to return zero
-    // for anything else.
+    // BOOL TranslateMessage(const MSG *): WM_CHAR/WM_SYSCHAR for a key
+    // that typed something (see behaviors/input.rs). Nonzero for any
+    // keyboard message, translated or not (documented).
+    let s = state.clone();
     registry.register(
         MESSAGE_TRANSLATE,
         Evidence::Documented,
         DLLS,
         "TranslateMessage",
         1,
-        |call| call.set_return_u64(0),
+        move |call| {
+            let Some(msg) = read_bytes(&s, call.u64(0), MSG_SIZE) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            let m = Message {
+                hwnd: u64_at(&msg, 0),
+                message: u32_at(&msg, 8),
+                wparam: u64_at(&msg, 16),
+                lparam: u64_at(&msg, 24),
+                time: u32_at(&msg, 32),
+                pt: (u32_at(&msg, 36) as i32, u32_at(&msg, 40) as i32),
+            };
+            call.set_return_u64(u64::from(input::translate(&s, &m)));
+        },
     );
 
     // LRESULT DispatchMessageA/W(const MSG *): calls the message's window

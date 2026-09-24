@@ -20,7 +20,8 @@ mod files;
 mod protection;
 
 pub use display::{
-    DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, SurfaceId, SurfaceSpec,
+    DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, Key, PointerButton, SurfaceId,
+    SurfaceSpec,
 };
 pub use error::HostError;
 pub use files::{

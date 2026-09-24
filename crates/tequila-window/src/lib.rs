@@ -22,11 +22,13 @@
 //! thread's queue.
 
 mod class;
+mod input;
 pub mod metrics;
 mod queue;
 mod window;
 
 pub use class::{Class, ClassKey};
+pub use input::InputState;
 pub use metrics::CW_USEDEFAULT;
 pub use queue::{Filter, Message, Next, Sent, WindowFilter, PAINT_MESSAGE};
 pub use window::{Placement, Window, WindowSpec};
@@ -95,6 +97,12 @@ pub struct WindowSystem {
     /// cascade.
     cascade: u32,
     next_sent: u64,
+    /// Focus, activation, capture, the cursor and the keyboard.
+    pub input: InputState,
+    /// What each keyboard message types, for `TranslateMessage` to find:
+    /// (window, message, `wParam`, `lParam`, time, the character). Oldest first, and
+    /// only the most recent few are kept.
+    key_text: std::collections::VecDeque<(u64, u32, u64, u64, u32, char)>,
     /// Answers to sent messages, by id: `None` while the sender waits,
     /// `Some(result)` once answered, gone once the sender has it (or gave
     /// up).
@@ -253,6 +261,7 @@ impl WindowSystem {
     /// destroyed window's queued messages are never delivered).
     pub fn remove_window(&mut self, hwnd: u64) -> Option<Window> {
         let window = self.windows.remove(&hwnd)?;
+        self.input.forget(hwnd);
         self.order.retain(|&h| h != hwnd);
         for queue in self.queues.values_mut() {
             queue.discard_window(hwnd);
@@ -277,6 +286,62 @@ impl WindowSystem {
     /// Appends `message` to `thread`'s queue, creating it if need be.
     pub fn post(&mut self, thread: u32, message: Message) {
         self.queues.entry(thread).or_default().post(message);
+    }
+
+    /// Appends a keyboard or mouse message to `thread`'s input messages.
+    pub fn post_input(&mut self, thread: u32, message: Message) {
+        self.queues.entry(thread).or_default().post_input(message);
+    }
+
+    /// Whether any thread has keyboard or mouse messages it has not
+    /// retrieved yet.
+    pub fn input_pending(&self) -> bool {
+        self.queues.values().any(|q| q.has_pending_input())
+    }
+
+    /// Remembers what a keyboard message types, for `TranslateMessage`.
+    pub fn remember_key_text(&mut self, m: &Message, c: char) {
+        const KEEP: usize = 64;
+        if self.key_text.len() == KEEP {
+            self.key_text.pop_front();
+        }
+        self.key_text
+            .push_back((m.hwnd, m.message, m.wparam, m.lparam, m.time, c));
+    }
+
+    /// What the keyboard message `m` typed, if it is one that typed
+    /// something; forgotten once asked for.
+    pub fn take_key_text(&mut self, m: &Message) -> Option<char> {
+        let i = self.key_text.iter().position(|&(h, n, w, l, t, _)| {
+            (h, n, w, l, t) == (m.hwnd, m.message, m.wparam, m.lparam, m.time)
+        })?;
+        self.key_text.remove(i).map(|(.., c)| c)
+    }
+
+    /// The window the mouse is over at screen point (`x`, `y`) inside
+    /// top-level window `top`: the deepest visible window there, the most
+    /// recently created of overlapping siblings, since it is drawn last.
+    /// `top` itself if no child is there.
+    pub fn window_at(&self, top: u64, x: i32, y: i32) -> u64 {
+        let mut here = top;
+        'down: loop {
+            for &child in self.order.iter().rev() {
+                let Some(w) = self.windows.get(&child) else {
+                    continue;
+                };
+                if w.parent != here || !self.is_visible(child) {
+                    continue;
+                }
+                if self
+                    .window_rect(child)
+                    .is_some_and(|r| r.contains(&Rect::new(x, y, x + 1, y + 1)))
+                {
+                    here = child;
+                    continue 'down;
+                }
+            }
+            return here;
+        }
     }
 
     /// Asks `thread` to quit with `code` once its queue has nothing else
