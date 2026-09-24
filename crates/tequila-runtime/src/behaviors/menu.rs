@@ -532,7 +532,26 @@ pub(super) fn register<'h, H: Host + Sync>(
                 if !super::menu_ui::track(&s, hwnd, call.u64(0), call.u64(1) as u32, x, y) {
                     return fail(&s, call, 0, BAD_MENU);
                 }
-                call.set_return_u64(1);
+                let flags = call.u64(1) as u32;
+                loop {
+                    if let Some(result) = s
+                        .tracked_results
+                        .lock()
+                        .expect("tracked results mutex")
+                        .remove(&hwnd)
+                    {
+                        call.set_return_u64(if flags & 0x0100 != 0 {
+                            result.unwrap_or(0).into()
+                        } else {
+                            u64::from(result.is_some())
+                        });
+                        break;
+                    }
+                    if let Err(code) = super::place::pump_host_events(&s) {
+                        return fail(&s, call, 0, code as u32);
+                    }
+                    std::thread::yield_now();
+                }
             },
         );
     }

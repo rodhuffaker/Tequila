@@ -117,6 +117,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) menus: Mutex<tequila_window::Menus>,
     pub(crate) menu_ui: Mutex<std::collections::HashMap<u64, super::menu_ui::Interaction>>,
     pub(crate) tracked_menus: Mutex<std::collections::HashMap<u64, u64>>,
+    pub(crate) tracked_results: Mutex<std::collections::HashMap<u64, Option<u32>>>,
     /// Where top-level windows' pixels are shown.
     pub(crate) display: Arc<dyn DisplayHost>,
     /// Each top-level window's surface and the bitmap it is drawn into, by
@@ -226,6 +227,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             menus: Mutex::new(tequila_window::Menus::default()),
             menu_ui: Mutex::new(std::collections::HashMap::new()),
             tracked_menus: Mutex::new(std::collections::HashMap::new()),
+            tracked_results: Mutex::new(std::collections::HashMap::new()),
             display,
             surfaces: Mutex::new(HashMap::new()),
             gdi: Mutex::new(GdiObjects::default()),

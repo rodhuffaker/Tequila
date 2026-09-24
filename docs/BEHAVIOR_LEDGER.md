@@ -437,10 +437,11 @@ state. TrackPopupMenu converts its screen coordinates to the owner client
 surface and renders the tracked root as a popup without reserving the menu bar.
 The left/center/right and top/center/bottom alignment flags adjust that
 origin using the computed popup extent;
-closing the interaction releases its routing state. It still does not block the
-calling guest thread, return TPM_RETURNCMD directly, or implement every
-alignment flag. Popup scrollbar chrome and full modal-loop return semantics
-remain open.
+closing the interaction releases its routing state. TrackPopupMenu pumps host
+events while the guest call is active, returns zero on cancellation, and
+returns the selected command for TPM_RETURNCMD; without that flag it returns a
+Boolean success result while dispatching WM_COMMAND. Popup scrollbar chrome
+and exact Windows modal-loop edge cases remain open.
 
 
 ### Menu notifications and accelerator tables

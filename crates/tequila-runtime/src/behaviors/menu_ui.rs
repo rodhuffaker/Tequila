@@ -333,6 +333,10 @@ pub(super) fn track<H: Host>(
         .lock()
         .expect("tracked menus mutex")
         .insert(hwnd, menu);
+    s.tracked_results
+        .lock()
+        .expect("tracked results mutex")
+        .insert(hwnd, None);
     let mut states = s.menu_ui.lock().expect("menu ui mutex");
     let ui = states.entry(hwnd).or_default();
     ui.point = (x, y);
@@ -354,6 +358,11 @@ pub(super) fn destroy_attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) {
         .lock()
         .expect("tracked menus mutex")
         .remove(&hwnd);
+    s.tracked_results
+        .lock()
+        .expect("tracked results mutex")
+        .entry(hwnd)
+        .or_insert(None);
 }
 fn label(text: &str) -> String {
     let mut chars = text.chars().peekable();
@@ -739,7 +748,8 @@ pub(super) fn host_event<H: Host>(
     if redraw {
         paint::present(s, hwnd);
     }
-    if let Some(command) = command {
+    let selected_command = command;
+    if let Some(command) = selected_command {
         let allowed = {
             let menus = s.menus.lock().expect("menus mutex");
             menus
@@ -761,6 +771,17 @@ pub(super) fn host_event<H: Host>(
         .get(&hwnd)
         .is_none_or(|ui| ui.levels.is_empty());
     if tracked_done {
+        let tracked = s
+            .tracked_menus
+            .lock()
+            .expect("tracked menus mutex")
+            .contains_key(&hwnd);
+        if tracked {
+            s.tracked_results
+                .lock()
+                .expect("tracked results mutex")
+                .insert(hwnd, selected_command);
+        }
         s.tracked_menus
             .lock()
             .expect("tracked menus mutex")
