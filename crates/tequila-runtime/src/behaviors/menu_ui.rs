@@ -294,6 +294,7 @@ pub(super) fn track<H: Host>(
     s: &ProcessState<'_, H>,
     hwnd: u64,
     menu: u64,
+    flags: u32,
     x: i32,
     y: i32,
 ) -> bool {
@@ -306,13 +307,35 @@ pub(super) fn track<H: Host>(
         .expect("windows mutex")
         .client_origin(hwnd)
         .unwrap_or_default();
+    let (width, height) = {
+        let menus = s.menus.lock().expect("menus mutex");
+        let width = menus
+            .get(menu)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|i| label(&i.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 44)
+                    .max()
+                    .unwrap_or(80)
+                    .max(80)
+            })
+            .unwrap_or(80);
+        let rows = menus.get(menu).map_or(0, |items| items.len()).min(MAX_VISIBLE_ROWS) as i32;
+        (width, rows * ROW)
+    };
+    let mut x = x - origin.0;
+    let mut y = y - origin.1;
+    if flags & 0x0008 != 0 { x -= width; } // TPM_RIGHTALIGN
+    else if flags & 0x0004 != 0 { x -= width / 2; } // TPM_CENTERALIGN
+    if flags & 0x0020 != 0 { y -= height; } // TPM_BOTTOMALIGN
+    else if flags & 0x0010 != 0 { y -= height / 2; } // TPM_VCENTERALIGN
     s.tracked_menus
         .lock()
         .expect("tracked menus mutex")
         .insert(hwnd, menu);
     let mut states = s.menu_ui.lock().expect("menu ui mutex");
     let ui = states.entry(hwnd).or_default();
-    ui.point = (x - origin.0, y - origin.1);
+    ui.point = (x, y);
     ui.popup = true;
     ui.levels = vec![Level {
         menu,

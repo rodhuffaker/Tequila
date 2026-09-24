@@ -434,7 +434,9 @@ bitmaps, item bitmap, state, ID, submenu, and text fields; the bitmap and
 owner-draw fields are data only and are not rendered. TrackPopupMenu records
 the requested coordinates and enters Tequila's existing per-window interaction
 state. TrackPopupMenu converts its screen coordinates to the owner client
-surface and renders the tracked root as a popup without reserving the menu bar;
+surface and renders the tracked root as a popup without reserving the menu bar.
+The left/center/right and top/center/bottom alignment flags adjust that
+origin using the computed popup extent;
 closing the interaction releases its routing state. It still does not block the
 calling guest thread, return TPM_RETURNCMD directly, or implement every
 alignment flag. Popup scrollbar chrome and full modal-loop return semantics
