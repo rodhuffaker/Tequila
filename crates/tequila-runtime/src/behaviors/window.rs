@@ -73,6 +73,7 @@ const WM_SETTEXT: u32 = 0x000C;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_CLOSE: u32 = 0x0010;
+const EM_REPLACESEL: u32 = 0x00C2;
 const WM_QUIT: u32 = 0x0012;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
@@ -306,8 +307,8 @@ pub(super) fn call_proc<H: Host>(
     wparam: u64,
     lparam: u64,
 ) -> Result<u64, GuestExit> {
-    if proc == super::dialog::DIALOG_PROC {
-        return super::dialog::proc(state, hwnd, message, wparam, lparam);
+    if super::controls::is_native(proc) {
+        return super::controls::call(state, proc, hwnd, message, wparam, lparam);
     }
     call_guest(proc, &[hwnd, u64::from(message), wparam, lparam]).map_err(GuestExit)
 }
@@ -360,7 +361,7 @@ fn deliver<H: Host>(
         return call_proc(state, proc, hwnd, message, wparam, lparam);
     }
     match message {
-        WM_SETTEXT if lparam != 0 => {
+        WM_SETTEXT | EM_REPLACESEL if lparam != 0 => {
             let text = read_text(state, wide, lparam).unwrap_or_default();
             let Ok(converted) = Scratch::text(state, &text, unicode) else {
                 return Ok(0);
@@ -626,7 +627,7 @@ pub(super) fn default_proc<H: Host>(
                 .filter(|&p| p >= ATOM_LIMIT)
                 .and_then(|p| read_text(state, wide, p));
             if let Some(name) = name {
-                set_text(state, hwnd, name);
+                set_window_text(state, hwnd, name);
             }
             Ok(1)
         }
@@ -636,7 +637,7 @@ pub(super) fn default_proc<H: Host>(
             } else {
                 read_text(state, wide, lparam).unwrap_or_default()
             };
-            Ok(u64::from(set_text(state, hwnd, text)))
+            Ok(u64::from(set_window_text(state, hwnd, text)))
         }
         WM_GETTEXT => {
             let text = window_text(state, hwnd).unwrap_or_default();
@@ -672,7 +673,8 @@ pub(super) fn default_proc<H: Host>(
 
 /// Sets a window's text; a top-level window's surface shows it as its
 /// title.
-fn set_text<H: Host>(state: &State<'_, H>, hwnd: u64, text: String) -> bool {
+/// Sets a window's text (`WM_SETTEXT`'s work).
+pub(super) fn set_window_text<H: Host>(state: &State<'_, H>, hwnd: u64, text: String) -> bool {
     let top_level = {
         let mut ws = state.windows.lock().expect("windows mutex");
         let Some(w) = ws.window_mut(hwnd) else {
@@ -687,7 +689,7 @@ fn set_text<H: Host>(state: &State<'_, H>, hwnd: u64, text: String) -> bool {
     true
 }
 
-fn window_text<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<String> {
+pub(super) fn window_text<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<String> {
     let ws = state.windows.lock().expect("windows mutex");
     ws.window(hwnd).map(|w| w.text.clone())
 }
@@ -746,6 +748,7 @@ pub(super) fn destroy<H: Host>(
         }
         super::menu_ui::destroy_attached(state, h);
         super::dialog::forget(state, h);
+        super::controls::forget(state, h);
         state
             .windows
             .lock()
@@ -930,7 +933,10 @@ pub(super) fn create_window_with<H: Host>(
     let (proc, unicode) = {
         let mut ws = state.windows.lock().expect("windows mutex");
         let w = ws.window_mut(hwnd).expect("just created");
-        if let Some(unicode) = unicode_override {
+        // The system's own classes take the encoding of the function that
+        // made the window, as Windows' do.
+        let native = super::controls::is_native(w.wndproc);
+        if let Some(unicode) = unicode_override.or(native.then_some(wide)) {
             w.unicode = unicode;
         }
         (w.wndproc, w.unicode)

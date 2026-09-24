@@ -42,20 +42,20 @@ pub(super) const WM_ACTIVATE: u32 = 0x0006;
 pub(super) const WM_SETFOCUS: u32 = 0x0007;
 pub(super) const WM_KILLFOCUS: u32 = 0x0008;
 pub(super) const WM_KEYDOWN: u32 = 0x0100;
-const WM_KEYUP: u32 = 0x0101;
-const WM_CHAR: u32 = 0x0102;
+pub(super) const WM_KEYUP: u32 = 0x0101;
+pub(super) const WM_CHAR: u32 = 0x0102;
 pub(super) const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCHAR: u32 = 0x0106;
-const WM_MOUSEMOVE: u32 = 0x0200;
-const WM_LBUTTONDOWN: u32 = 0x0201;
-const WM_LBUTTONUP: u32 = 0x0202;
+pub(super) const WM_MOUSEMOVE: u32 = 0x0200;
+pub(super) const WM_LBUTTONDOWN: u32 = 0x0201;
+pub(super) const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_MOUSEWHEEL: u32 = 0x020A;
-const WM_CAPTURECHANGED: u32 = 0x0215;
+pub(super) const WM_CAPTURECHANGED: u32 = 0x0215;
 
 const WA_INACTIVE: u64 = 0;
 const WA_ACTIVE: u64 = 1;
@@ -64,14 +64,14 @@ const VK_LBUTTON: u8 = 0x01;
 const VK_RBUTTON: u8 = 0x02;
 const VK_MBUTTON: u8 = 0x04;
 pub(super) const VK_SHIFT: u8 = 0x10;
-const VK_CONTROL: u8 = 0x11;
+pub(super) const VK_CONTROL: u8 = 0x11;
 pub(super) const VK_MENU: u8 = 0x12;
 pub(super) const VK_F4: u64 = 0x73;
 const VK_F10: u8 = 0x79;
 
 const MK_LBUTTON: u64 = 0x0001;
 const MK_RBUTTON: u64 = 0x0002;
-const MK_SHIFT: u64 = 0x0004;
+pub(super) const MK_SHIFT: u64 = 0x0004;
 const MK_CONTROL: u64 = 0x0008;
 const MK_MBUTTON: u64 = 0x0010;
 
@@ -265,6 +265,19 @@ pub(super) fn set_enabled<H: Host>(
         tell(state, hwnd, WM_ENABLE, u64::from(enable), 0)?;
     }
     Ok(was_disabled)
+}
+
+/// `SetCapture`: sends the mouse to `hwnd` (0: back to the window under
+/// it), telling the window that had it. Returns that window.
+pub(super) fn set_capture<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<u64, u64> {
+    let old = std::mem::replace(
+        &mut state.windows.lock().expect("windows mutex").input.capture,
+        hwnd,
+    );
+    if old != 0 && old != hwnd {
+        tell(state, old, WM_CAPTURECHANGED, 0, hwnd)?;
+    }
+    Ok(old)
 }
 
 /// The `MK_*` flags: which buttons and modifier keys are down.

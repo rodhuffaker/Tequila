@@ -217,6 +217,30 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // BOOL IsWindowUnicode(HWND): whether the window expects UTF-16 text in
+    // its messages (its class was registered, or for a system class it was
+    // created, through a wide function).
+    let s = state.clone();
+    registry.register(
+        WINDOW_TREE,
+        Evidence::Documented,
+        DLLS,
+        "IsWindowUnicode",
+        1,
+        move |call| {
+            let unicode = s
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window(call.u64(0))
+                .map(|w| w.unicode);
+            match unicode {
+                Some(u) => call.set_return_u64(u64::from(u)),
+                None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),
+            }
+        },
+    );
+
     // BOOL IsChild(HWND hWndParent, HWND hWnd): whether hWnd is under it.
     let s = state.clone();
     registry.register(

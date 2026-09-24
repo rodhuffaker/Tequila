@@ -42,6 +42,7 @@ const ENTRY_INPUT: &[u8] = include_bytes!("../../../tests/pe/entry_input.exe");
 const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe");
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
+const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1726,6 +1727,37 @@ fn a_guest_using_dialog_boxes_passes_its_own_checks() {
         "the first failed guest check is at line {}",
         outcome.exit_code.wrapping_sub(1)
     );
+}
+
+/// The standard controls (TQ46): the guest's own checks, and what it left
+/// showing, pixel by pixel through the headless display.
+#[test]
+fn a_guest_using_the_standard_controls_passes_its_own_checks() {
+    let _guard = serial();
+    let (_, s) = run_on_headless(ENTRY_CONTROLS);
+    let at = |x, y| s.pixel(x, y).expect("inside the window");
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const FACE: u32 = 0xFFF0_F0F0; // COLOR_BTNFACE
+    const SHADOW: u32 = 0xFFA0_A0A0; // COLOR_BTNSHADOW
+    const DARK: u32 = 0xFF69_6969; // COLOR_3DDKSHADOW
+    const FRAME: u32 = 0xFF64_6464; // COLOR_WINDOWFRAME
+    const BLACK: u32 = 0xFF00_0000;
+
+    assert_eq!(at(230, 145), WHITE, "the window's own background");
+    // A static control fills itself with the button-face color.
+    assert_eq!(at(100, 20), FACE);
+    // A push button: raised, its right and bottom edge dark.
+    assert_eq!((at(4, 30), at(63, 49), at(10, 47)), (WHITE, DARK, FACE));
+    // The default one has a frame around that.
+    assert_eq!((at(70, 30), at(129, 49)), (FRAME, FRAME));
+    // A group box: its frame, drawn beside its caption.
+    assert_eq!(at(200, 32), SHADOW);
+    // A three-state box in its mixed state is filled gray; a checked radio
+    // button has a dot, and an unchecked one has none.
+    assert_eq!(at(76, 60), SHADOW);
+    assert_eq!((at(98, 74), at(10, 74), at(10, 68)), (BLACK, WHITE, SHADOW));
+    // An edit control with WS_BORDER has a frame outside its client area.
+    assert_eq!((at(120, 100), at(150, 105)), (FRAME, WHITE));
 }
 
 #[test]

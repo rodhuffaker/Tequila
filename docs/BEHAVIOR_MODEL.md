@@ -498,9 +498,10 @@ before anything is created (`parse`), so a malformed one leaves no windows
 behind. A template's controls are created as children of the dialog, in
 template order, through the same `create_window_with` that
 `CreateWindowEx` uses; the predefined class atoms (`0x80` `BUTTON` ...
-`0x85` `COMBOBOX`) become their names. The standard controls do not exist
-yet, so a template naming one fails (`ERROR_CANNOT_FIND_WND_CLASS`) unless
-it has `DS_NOFAILCREATE`, and a program can use classes of its own.
+`0x85` `COMBOBOX`) become their names. A template naming a class that does
+not exist (the list box, combo box and scroll bar, still) fails
+(`ERROR_CANNOT_FIND_WND_CLASS`) unless it has `DS_NOFAILCREATE`; a program
+can also use classes of its own.
 
 Geometry: dialog units convert at Tequila's fixed base units of 8 by 16
 (`GetDialogBaseUnits`); the template's rectangle is the *client* area, so
@@ -533,3 +534,56 @@ control that had it when the dialog is activated.
 
 `tests/pe/entry_dialog.c` checks all of this from a MinGW-built guest;
 `dialog.rs` unit-tests the parser.
+
+## Standard controls (implemented, TQ46)
+
+`STATIC`, `BUTTON` and `EDIT` are system classes (atoms `0x8004`, `0x8003`
+and `0x8001`), registered when the process starts and made the way the
+dialog class is: each class's window procedure is a sentinel address that
+`call_proc` answers natively (`controls.rs`), so a control is otherwise an
+ordinary child window. Its text is the window's text, so `GetWindowText`,
+`SetWindowText` and `WM_SETTEXT` work on it and ANSI and Unicode callers
+are converted as for any window (`EM_REPLACESEL` is converted too). A
+system class takes the encoding of the function that made the window,
+`CreateWindowExA` or `W`, and `IsWindowUnicode` says which. What a control
+remembers besides that (a button's check state, an edit control's
+selection) is kept by window handle in `ProcessState::controls` and
+dropped when the window is destroyed.
+
+Controls tell their parent what happened with `WM_COMMAND`, as Windows
+does: the notification code in the high word of `wParam`, the control's id
+in the low word, the control's handle in `lParam`. It goes to the parent as
+a sent message.
+
+`STATIC` draws left, centered and right text (word wrapped, `&` marking a
+mnemonic that is hidden but not underlined, unless `SS_NOPREFIX`) and the
+rectangle and frame styles. `BUTTON` is a push button, default push
+button, check box, three-state box, radio button (automatic ones uncheck
+the others in their `WS_GROUP` run) or group box. The mouse presses a
+button and takes the focus and capture, and releasing it over the button
+clicks; moving off and back on lets go and presses again; the space bar
+clicks too. `BM_CLICK` does the same without the mouse and does nothing to
+a disabled button. `CheckDlgButton`, `IsDlgButtonChecked` and
+`CheckRadioButton` are `BM_SETCHECK` and `BM_GETCHECK` on the control.
+`EDIT` is single-line: typing, backspace, delete, the arrow, home and end
+keys, a selection (shift with the arrows, dragging, `EM_SETSEL`, Ctrl+A),
+a caret drawn while it has the focus, a length limit, `ES_NUMBER`,
+`ES_UPPERCASE`, `ES_LOWERCASE`, `ES_READONLY`, `ES_PASSWORD` (or
+`EM_SETPASSWORDCHAR`), scrolling to keep the caret in view, and
+`EN_UPDATE` then `EN_CHANGE` after every change and `EN_SETFOCUS` and
+`EN_KILLFOCUS`.
+
+Controls draw with `paint_native`: a `Canvas` over the window's client
+area, clipped to what needs painting, that can also reach the window's
+own border (`WS_BORDER`, `WS_EX_CLIENTEDGE`), which an edit control draws
+for itself since Tequila has no non-client painting of its own.
+
+The dialog code uses them: a dialog's default push button is the first
+`BS_DEFPUSHBUTTON` in its template, `DM_SETDEFID` changes which control is
+drawn as the default, Enter presses the focused push button (else the
+default one), and moving the focus to a control that has a selection, an
+edit control, selects all its text.
+
+`tests/pe/entry_controls.c` checks all of this from a MinGW-built guest and
+leaves its window showing; `tests/pe/entry_controls.rc` is a dialog of
+real controls, and the runtime test checks pixels of what was left.

@@ -394,7 +394,12 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
 
 /// A DC for `hwnd`'s client area, clipped to `within` (client coordinates)
 /// if given. `None` for a window that is gone.
-fn open_dc<H: Host>(state: &State<'_, H>, hwnd: u64, within: Option<Rect>) -> Option<u64> {
+fn open_dc<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    within: Option<Rect>,
+    nonclient: bool,
+) -> Option<u64> {
     let dc = {
         let ws = state.windows.lock().expect("windows mutex");
         let top = ws.top_level(hwnd)?;
@@ -403,6 +408,18 @@ fn open_dc<H: Host>(state: &State<'_, H>, hwnd: u64, within: Option<Rect>) -> Op
         let mut clip = ws.client_rect(hwnd)?;
         if let Some(r) = within {
             clip = clip.intersect(&r);
+        }
+        if nonclient {
+            // The border too: the window's own edge, drawn in client
+            // coordinates, so above and to the left of the client area.
+            let w = ws.window(hwnd)?;
+            let inset = metrics::insets(w.style, w.ex_style);
+            clip = Rect::new(
+                clip.left - inset.left,
+                clip.top - inset.top,
+                clip.right + inset.right,
+                clip.bottom + inset.bottom,
+            );
         }
         let mut clip = clip.offset(origin.0, origin.1);
         let mut up = ws.window(hwnd)?.parent;
@@ -617,7 +634,7 @@ fn begin_paint<H: Host>(
     let Some((update, erase)) = taken else {
         return Ok(None);
     };
-    let Some(hdc) = open_dc(state, hwnd, Some(update)) else {
+    let Some(hdc) = open_dc(state, hwnd, Some(update), false) else {
         return Ok(None);
     };
     let erased = if erase {
@@ -634,6 +651,103 @@ fn begin_paint<H: Host>(
         return Ok(None);
     }
     Ok(Some(hdc))
+}
+
+/// What a native window procedure (a standard control's) draws with: the
+/// window's client area, in its own client coordinates, clipped to what
+/// needed painting. Colors are `COLORREF`s.
+pub(super) struct Canvas<'s, 'h, H: Host> {
+    state: &'s State<'h, H>,
+    dc: Dc,
+    /// The window's client size.
+    pub(super) width: i32,
+    pub(super) height: i32,
+}
+
+impl<H: Host> Canvas<'_, '_, H> {
+    pub(super) fn fill(&self, rect: &Rect, colorref: u32) {
+        fill(self.state, &self.dc, rect, colorref);
+    }
+
+    /// A one-pixel outline just inside `rect`.
+    pub(super) fn frame(&self, rect: &Rect, colorref: u32) {
+        let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
+        self.fill(&Rect::new(l, t, r, t + 1), colorref);
+        self.fill(&Rect::new(l, b - 1, r, b), colorref);
+        self.fill(&Rect::new(l, t, l + 1, b), colorref);
+        self.fill(&Rect::new(r - 1, t, r, b), colorref);
+    }
+
+    /// A line, its last point included.
+    pub(super) fn line(&self, x0: i32, y0: i32, x1: i32, y1: i32, colorref: u32) {
+        let (ox, oy) = self.dc.origin;
+        draw(self.state, &self.dc, |bm| {
+            bm.line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, &self.dc.clip, pixel_of(colorref), 1);
+            bm.set_pixel(x1 + ox, y1 + oy, &self.dc.clip, pixel_of(colorref));
+        });
+    }
+
+    /// `text` with its top-left corner at (`x`, `y`); `bg` `None` leaves
+    /// what is behind it.
+    pub(super) fn text(&self, x: i32, y: i32, text: &str, fg: u32, bg: Option<u32>) {
+        let (ox, oy) = self.dc.origin;
+        draw(self.state, &self.dc, |bm| {
+            bm.text(x + ox, y + oy, text, &self.dc.clip, pixel_of(fg), bg.map(pixel_of));
+        });
+    }
+}
+
+/// `WM_PAINT` for a native window procedure: takes the window's update
+/// region, erases with its class background if that was asked for, runs
+/// `paint`, and presents. Returns whether the window exists.
+pub(super) fn paint_native<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    paint: impl FnOnce(&Canvas<'_, '_, H>),
+) -> bool {
+    let taken = {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        let taken = ws.window(hwnd).map(|w| (w.update, w.erase));
+        ws.validate(hwnd, None);
+        taken
+    };
+    let Some((update, erase)) = taken else {
+        return false;
+    };
+    let Some(hdc) = open_dc(state, hwnd, Some(update), true) else {
+        return false;
+    };
+    if erase {
+        erase_background(state, hwnd, hdc);
+    }
+    if let Some(dc) = dc_of(state, hdc) {
+        let client = state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .client_rect(hwnd)
+            .unwrap_or_default();
+        paint(&Canvas {
+            state,
+            dc,
+            width: client.width(),
+            height: client.height(),
+        });
+    }
+    close_dc(state, hdc);
+    true
+}
+
+/// Asks for `hwnd` to be repainted (and its background erased), as
+/// `InvalidateRect(hwnd, NULL, TRUE)` does.
+pub(super) fn invalidate<H: Host>(state: &State<'_, H>, hwnd: u64) {
+    state.dispatcher.locked(|| {
+        state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .invalidate(hwnd, None, true, true);
+    });
 }
 
 /// `BeginPaint` and `EndPaint` around nothing: what `DefWindowProc` does
@@ -877,7 +991,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         USER32,
         "GetDC",
         1,
-        move |call| match open_dc(&s, call.u64(0), None) {
+        move |call| match open_dc(&s, call.u64(0), None, false) {
             Some(hdc) => call.set_return_u64(hdc),
             None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),
         },

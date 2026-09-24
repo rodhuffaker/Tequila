@@ -24,12 +24,13 @@ BEGIN
     CONTROL "One", 201, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 4, 4, 30, 8, WS_EX_CLIENTEDGE
 END
 
-/* A standard control, which does not exist yet: the dialog cannot be made. */
+/* A standard control that does not exist yet (the list box): the dialog
+   cannot be made. */
 302 DIALOG 0, 0, 60, 30
 STYLE WS_POPUP | WS_CAPTION
-CAPTION "Button"
+CAPTION "Listbox"
 BEGIN
-    PUSHBUTTON "X", 5, 5, 5, 30, 10
+    LISTBOX 5, 5, 5, 30, 10
 END
 
 /* The same, told to go on without what it cannot make. */
@@ -37,6 +38,6 @@ END
 STYLE WS_POPUP | DS_NOFAILCREATE
 CAPTION "Lenient"
 BEGIN
-    PUSHBUTTON "X", 5, 5, 5, 30, 10
+    LISTBOX 5, 5, 5, 30, 10
     CONTROL "Y", 6, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 5, 15, 30, 10
 END

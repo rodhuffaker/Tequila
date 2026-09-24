@@ -1,0 +1,16 @@
+#include <windows.h>
+
+/* A dialog made of the standard controls. */
+400 DIALOG 0, 0, 120, 84
+STYLE WS_POPUP | WS_CAPTION | DS_MODALFRAME
+CAPTION "Real"
+BEGIN
+    LTEXT "Name:", 501, 5, 5, 30, 10
+    EDITTEXT 502, 40, 5, 60, 12, ES_AUTOHSCROLL
+    CHECKBOX "Check", 503, 5, 20, 50, 10
+    GROUPBOX "Choice", 504, 5, 32, 100, 30
+    AUTORADIOBUTTON "One", 505, 10, 42, 40, 10, WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "Two", 506, 55, 42, 40, 10
+    DEFPUSHBUTTON "OK", 1, 5, 68, 40, 12
+    PUSHBUTTON "Cancel", 2, 55, 68, 40, 12
+END

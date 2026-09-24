@@ -11,9 +11,10 @@
 //! the usual `SetWindowLongPtr(hDlg, DWLP_USER, ...)` idiom works.
 //!
 //! A template's controls are created from their class names as
-//! `CreateWindowEx` would; the standard controls (`BUTTON`, `EDIT`, ...)
-//! do not exist yet, so a template using one fails to create (unless it has
-//! `DS_NOFAILCREATE`), and a program can use its own control classes.
+//! `CreateWindowEx` would. A template naming a class that does not exist
+//! (the list box, combo box and scroll bar do not yet) fails to create,
+//! unless it has `DS_NOFAILCREATE`; a program can use its own control
+//! classes too.
 
 use std::sync::Arc;
 
@@ -79,6 +80,10 @@ const WS_TABSTOP: u32 = 0x0001_0000;
 const WS_GROUP: u32 = 0x0002_0000;
 
 const DLGC_WANTTAB: u64 = 0x0002;
+const DLGC_HASSETSEL: u64 = 0x0008;
+const DLGC_PUSHBUTTON: u64 = 0x0010 | 0x0020; // default or not
+const EM_SETSEL: u32 = 0x00B1;
+const BM_CLICK: u32 = 0x00F5;
 const DLGC_WANTALLKEYS: u64 = 0x0004;
 
 const VK_TAB: u64 = 0x09;
@@ -476,6 +481,35 @@ pub(super) fn proc<H: Host>(
         .unwrap_or(0))
 }
 
+/// Makes the control with `id` the dialog's default push button: it and
+/// only it is drawn as one (`BS_DEFPUSHBUTTON`), and Enter presses it.
+fn set_default_id<H: Host>(state: &State<'_, H>, dialog: u64, id: u32) {
+    if let Some(d) = state.dialogs.lock().expect("dialogs mutex").get_mut(&dialog) {
+        d.default_id = Some(id);
+    }
+    let children = state.windows.lock().expect("windows mutex").children(dialog);
+    for child in children {
+        let is_new = state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .window(child)
+            .is_some_and(|w| w.id as u32 == id);
+        super::controls::set_default_push(state, child, is_new);
+    }
+}
+
+/// Gives a control the focus as moving through a dialog does: a control
+/// that has a selection (an edit control) selects all of its text.
+fn focus_control<H: Host>(state: &State<'_, H>, control: u64) -> Result<(), u64> {
+    input::set_focus(state, control)?;
+    let code = send_here(state, control, WM_GETDLGCODE, 0, 0)?;
+    if code & DLGC_HASSETSEL != 0 {
+        send_here(state, control, EM_SETSEL, 0, u64::MAX)?;
+    }
+    Ok(())
+}
+
 /// `DefDlgProc`: what a dialog does with a message its procedure did not
 /// handle. `wide` is the encoding of text in `lparam`.
 pub(super) fn default_dialog_proc<H: Host>(
@@ -543,9 +577,7 @@ pub(super) fn default_dialog_proc<H: Host>(
             Ok(id.map_or(0, |id| (DC_HASDEFID << 16) | u64::from(id & 0xFFFF)))
         }
         DM_SETDEFID => {
-            if let Some(d) = state.dialogs.lock().expect("dialogs mutex").get_mut(&hwnd) {
-                d.default_id = Some(wparam as u32);
-            }
+            set_default_id(state, hwnd, wparam as u32);
             Ok(1)
         }
         // Moves the focus: to the window `wparam` names if `lparam` is
@@ -565,7 +597,7 @@ pub(super) fn default_dialog_proc<H: Host>(
                 .window(target)
                 .is_some_and(|w| w.style & metrics::WS_DISABLED == 0);
             if usable {
-                input::set_focus(state, target).map_err(GuestExit)?;
+                focus_control(state, target).map_err(GuestExit)?;
             }
             Ok(0)
         }
@@ -599,6 +631,8 @@ pub(super) fn is_dialog_message<H: Host>(
     if !in_dialog {
         return Ok(false);
     }
+    // What the control with the focus says it wants of the keys.
+    let mut code = 0;
     if m.hwnd != dialog {
         let mut msg = Vec::with_capacity(48);
         msg.extend(m.hwnd.to_le_bytes());
@@ -610,13 +644,13 @@ pub(super) fn is_dialog_message<H: Host>(
         msg.extend(m.pt.1.to_le_bytes());
         msg.extend(0u32.to_le_bytes());
         if let Ok(scratch) = Scratch::new(state, &msg) {
-            let wants = send_here(state, m.hwnd, WM_GETDLGCODE, m.wparam, scratch.addr())?;
+            code = send_here(state, m.hwnd, WM_GETDLGCODE, m.wparam, scratch.addr())?;
             let keeps = if m.wparam == VK_TAB {
                 DLGC_WANTTAB | DLGC_WANTALLKEYS
             } else {
                 DLGC_WANTALLKEYS
             };
-            if wants & keeps != 0 {
+            if code & keeps != 0 {
                 return Ok(false);
             }
         }
@@ -627,8 +661,12 @@ pub(super) fn is_dialog_message<H: Host>(
             let from = if inside(state, dialog, focus) { focus } else { 0 };
             let next = next_tab(state, dialog, from, shift);
             if next != 0 {
-                input::set_focus(state, next)?;
+                focus_control(state, next)?;
             }
+        }
+        // Enter presses the push button that has the focus.
+        VK_RETURN if code & DLGC_PUSHBUTTON != 0 => {
+            send_here(state, m.hwnd, BM_CLICK, 0, 0)?;
         }
         VK_RETURN => {
             let default = send_here(state, dialog, DM_GETDEFID, 0, 0)?;
@@ -824,13 +862,29 @@ fn create<H: Host>(
         }
     }
 
+    // The first default push button is the dialog's default.
+    let default = {
+        let ws = state.windows.lock().expect("windows mutex");
+        ws.children(hwnd).into_iter().find_map(|h| {
+            let w = ws.window(h)?;
+            (w.class_atom == super::controls::BUTTON_ATOM
+                && super::controls::button_type(w.style) == super::controls::BS_DEFPUSHBUTTON)
+                .then_some(w.id as u32)
+        })
+    };
+    if let Some(id) = default {
+        if let Some(d) = state.dialogs.lock().expect("dialogs mutex").get_mut(&hwnd) {
+            d.default_id = Some(id);
+        }
+    }
+
     // WM_INITDIALOG: the first control that can be tabbed to is the
     // default focus, and the program says whether to give it the focus.
     let first = next_tab(state, hwnd, 0, false);
     let wants_focus = send_here(state, hwnd, WM_INITDIALOG, first, param).map_err(CreateError::Exit)?;
     let alive = |state: &State<'_, H>| state.windows.lock().expect("windows mutex").is_window(hwnd);
     if wants_focus != 0 && first != 0 && alive(state) {
-        input::set_focus(state, first).map_err(CreateError::Exit)?;
+        focus_control(state, first).map_err(CreateError::Exit)?;
     }
     if template.style & metrics::WS_VISIBLE != 0 && alive(state) {
         show(state, hwnd, true);

@@ -534,11 +534,76 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - The initial default button is unset (`DM_GETDEFID` is 0) because no
   push button exists to be the default.
 
-Open / not implemented: the standard controls (`BUTTON`, `EDIT`, `STATIC`,
-...) so most real templates cannot be created yet; `CheckDlgButton` and its
-relatives; arrow-key and mnemonic navigation in `IsDialogMessage`;
+Open / not implemented: the list box, combo box and scroll bar, so
+templates using them cannot be created yet (the other standard controls are
+in TQ46, below); arrow-key and mnemonic navigation in `IsDialogMessage`;
 `WS_EX_CONTROLPARENT` and nested dialogs; `DS_CENTERMOUSE`, `DS_SYSMODAL`,
 `DS_CONTEXTHELP`; template titles given as ordinals (a picture's resource)
 make a control with no text; `WM_ENTERIDLE`; `DialogBox` from another
 thread than its owner's; owned windows do not stay above their owner in
 Z-order.
+
+## Standard controls (TQ46)
+
+Behaviors: the `STATIC`, `BUTTON` and `EDIT` classes (no import to name
+them; they are found by class name as any class is) and
+`CONTROL.BUTTON.CHECK` (`CheckDlgButton`, `IsDlgButtonChecked`,
+`CheckRadioButton`); `IsWindowUnicode` joins `WINDOW.TREE`.
+
+DOCUMENTED, and checked by `entry_controls`: the `BM_*`, `EM_*` and
+`BS_*`/`ES_*`/`SS_*` values; `BM_CLICK`, and that a check box toggles, a
+three-state box cycles, an automatic radio button checks itself and
+unchecks the rest of its `WS_GROUP` run, and a group box and a disabled
+button do not click; that a button is pressed by the mouse going down on it
+(taking the focus and capture) and clicked by the mouse going up over it;
+`WM_GETDLGCODE`'s values for each; `BM_GETSTATE`'s `BST_PUSHED` and
+`BST_FOCUS`; `BM_SETSTYLE` changing a button's type; `EN_UPDATE` before
+`EN_CHANGE`, and `EN_CHANGE` after `WM_SETTEXT`; `EM_GETSEL`/`EM_SETSEL`
+(including `-1` to select all), `EM_REPLACESEL`, `EM_SETLIMITTEXT`,
+`EM_SETREADONLY`, the password character, and the modified flag being
+cleared by `WM_SETTEXT`; that a control's parent gets `WM_COMMAND`
+with the id, code and handle; that the system classes take the encoding of
+the function that created the window; and that Enter in a dialog presses
+the focused push button, else the default one, which is the first
+`BS_DEFPUSHBUTTON` until `DM_SETDEFID` says otherwise.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- Everything about how a control *looks*: the classic 3-D system colors and
+  Tequila's 8x8 font, so widths, heights and the shape of a tick or dot are
+  not Windows'. A check box's box is 13 pixels, a radio button's a
+  13-pixel circle, with the label 5 pixels from it. The default push
+  button's extra black frame, the focus rectangle's dotted pattern and its
+  inset are approximations.
+- A static control's background is the button-face color always. Windows
+  asks the parent (`WM_CTLCOLORSTATIC` and its relatives) and only
+  defaults to that; these messages are not sent, so a program cannot
+  color a control.
+- A text edit's default limit is 32,767 characters; a single-line edit
+  control in Windows is documented to hold about 30,000 unless told
+  otherwise.
+- `EM_GETPASSWORDCHAR` of an `ES_PASSWORD` control is `*` (Windows may
+  answer with a bullet under visual styles), and the password character
+  masks only the drawing, not the text.
+- A key that reaches a control as `WM_CHAR` below space (other than
+  backspace and Ctrl+A) does nothing, and Enter does nothing to a
+  single-line edit that is not in a dialog.
+- A mouse click on an edit control puts the caret at the nearest
+  character boundary (a click on the right half of a character is after
+  it), and the selection is drawn only while the control has the focus.
+- `EN_SETFOCUS` and `EN_KILLFOCUS` are always sent; Windows sends a
+  button's `BN_SETFOCUS` and `BN_KILLFOCUS` only with `BS_NOTIFY`, which
+  is not implemented and sends neither.
+- A disabled edit or read-only edit is drawn with the button-face color.
+
+Open / not implemented: multi-line edit controls (`ES_MULTILINE`
+creates one that behaves as single-line), `ES_AUTOHSCROLL`'s absence being
+respected (an edit always scrolls), undo, the clipboard (`WM_CUT`,
+`WM_COPY`, `WM_PASTE`), double-click to select a word, a blinking caret,
+`EM_SETSEL` scrolling into view; `BS_OWNERDRAW` and the other owner-drawn
+kinds, `BS_BITMAP`/`BS_ICON`, `BS_PUSHLIKE`, `BS_NOTIFY`, arrow-key
+navigation between radio buttons and the "tab onto a radio button checks
+it" rule, `WM_CTLCOLOR*`, and mnemonic activation (`&` is hidden, not
+underlined, and Alt+letter does nothing); `SS_ICON`, `SS_BITMAP`,
+`SS_ETCHED*`, `SS_NOTIFY` and `STM_*`; and `WM_NCPAINT`: the only border
+drawn is an edit control's own.
