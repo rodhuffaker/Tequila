@@ -406,11 +406,34 @@ submenu's placement still follows its parent while its own rows scroll.
 This keeps large menus inside the host surface and avoids reading or drawing
 unbounded resource data during input.
 
+Unknown active-menu characters now send WM_MENUCHAR to the owner. Its
+MAKELRESULT action supports MNC_IGNORE, MNC_CLOSE, MNC_SELECT, and
+MNC_EXECUTE; selected or executed indices are checked against the current
+menu after the callback returns. Callback mutation and window exit are
+propagated through the existing synchronous send path.
+
 Limits: mnemonic duplicates choose the first enabled match; Unicode mnemonic
 case folding, accelerator tables, delayed submenu opening, mnemonic underlines,
-and a full Windows modal menu loop are not implemented.
+and a full Windows modal menu loop are not implemented. WM_MENUCHAR's exact
+Windows character conversion and menu notification ordering still need oracle
+comparison.
 The open path is limited to 64 levels. Popups have no scrollbar chrome or
 off-surface popup windows, and scrolling is limited to the active popup.
+
+`MENU.TRACK` now exposes TrackPopupMenu and TrackPopupMenuEx. Tracking opens
+the supplied menu against the owner window's existing host surface and routes
+the same mouse, keyboard, notification, and WM_COMMAND paths as an attached
+menu. `MENU.INFO` implements the modeled fields of GetMenuItemInfoA/W and
+SetMenuItemInfoA/W (state, ID, submenu, and text); `MENU.LOAD` also accepts
+LoadMenuIndirectA/W using the validated classic MENU template parser.
+ModifyMenuA/W is available through the existing item-state behavior.
+
+These additions are documented API contracts but remain unverified against a
+Windows oracle. MENUITEMINFO bitmap, owner-draw, item-data, and type fields
+are not materialized. TrackPopupMenu does not yet create a separate native
+popup surface or run a blocking modal call; it enters Tequila's existing
+per-window interaction state. Popup scrollbar chrome, exact placement flags,
+and full modal-loop return semantics remain open.
 
 
 ### Menu notifications and accelerator tables
@@ -454,4 +477,4 @@ key-up translation. ANSI entries use the runtime's provisional character
 policy, with no active Windows code-page conversion. Menu-mode input is still
 handled before the application message loop, so accelerators competing with
 an active menu's mnemonic processing are not modeled. Popups remain clipped
-without scrolling; WM_MENUCHAR and full modal-loop behavior remain deferred.
+without scrolling; the complete modal-loop behavior remains deferred.

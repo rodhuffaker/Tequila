@@ -2,7 +2,7 @@
 use super::{
     resource,
     state::ProcessState,
-    window::{fail, read_text, write_truncated},
+    window::{fail, read_bytes, read_text, write_truncated},
 };
 use crate::{evidence::Evidence, registry::Registry};
 use std::sync::Arc;
@@ -15,12 +15,18 @@ pub const MENU_ITEM_INSERT: &str = "MENU.ITEM.INSERT";
 pub const MENU_ITEM_REMOVE: &str = "MENU.ITEM.REMOVE";
 pub const MENU_ITEM_STATE: &str = "MENU.ITEM.STATE";
 pub const MENU_LOAD: &str = "MENU.LOAD";
+pub const MENU_INFO: &str = "MENU.INFO";
+pub const MENU_TRACK: &str = "MENU.TRACK";
 const DLLS: &[&str] = &["user32.dll"];
 const BAD_MENU: u32 = 1401;
 const NOT_FOUND: u32 = 1456;
 const POSITION: u32 = 0x400;
 const POPUP: u32 = 0x10;
 const SEPARATOR: u32 = 0x800;
+const MIIM_STATE: u32 = 0x1;
+const MIIM_ID: u32 = 0x2;
+const MIIM_SUBMENU: u32 = 0x4;
+const MIIM_STRING: u32 = 0x40;
 
 // Parse before allocating handles, so a malformed tree leaves no partial menus.
 struct TemplateItem {
@@ -298,6 +304,78 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    // The classic MENUITEMINFO layout used by the Win64 ABI. Only the
+    // fields represented by MenuItem are materialized; bitmap and owner-data
+    // fields remain zero.
+    for (function, wide, set) in [
+        ("GetMenuItemInfoA", false, false),
+        ("GetMenuItemInfoW", true, false),
+        ("SetMenuItemInfoA", false, true),
+        ("SetMenuItemInfoW", true, true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            MENU_INFO,
+            Evidence::Documented,
+            DLLS,
+            function,
+            4,
+            move |call| {
+                let Some(mut bytes) = read_bytes(&s, call.u64(3), 80) else {
+                    return fail(&s, call, 0, 998);
+                };
+                let menu = call.u64(0);
+                let position = call.u64(1) as u32;
+                let by_pos = call.u64(2) != 0;
+                let mut menus = s.menus.lock().expect("menus mutex");
+                let Some((owner, index)) = menus.locate(menu, position, by_pos) else {
+                    return fail(&s, call, 0, NOT_FOUND);
+                };
+                let Some(item) = menus.get(owner).and_then(|items| items.get(index)).cloned()
+                else {
+                    return fail(&s, call, 0, NOT_FOUND);
+                };
+                let mask = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                if set {
+                    let item = menus.item_mut(owner, index).unwrap();
+                    if mask & MIIM_STATE != 0 {
+                        let state = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                        item.disabled = state & 3;
+                        item.checked = state & 8 != 0;
+                    }
+                    if mask & MIIM_ID != 0 {
+                        item.command = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+                    }
+                    if mask & MIIM_SUBMENU != 0 {
+                        let h = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+                        item.submenu = (h != 0).then_some(h);
+                    }
+                    if mask & MIIM_STRING != 0 {
+                        let p = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+                        let Some(text) = read_text(&s, wide, p) else {
+                            return fail(&s, call, 0, 998);
+                        };
+                        item.text = text;
+                    }
+                    return call.set_return_u64(1);
+                }
+                bytes[12..16].copy_from_slice(
+                    &(item.disabled | if item.checked { 8 } else { 0 }).to_le_bytes(),
+                );
+                bytes[16..20].copy_from_slice(&item.command.to_le_bytes());
+                bytes[24..32].copy_from_slice(&item.submenu.unwrap_or(0).to_le_bytes());
+                let p = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+                let n = u32::from_le_bytes(bytes[64..68].try_into().unwrap());
+                if mask & MIIM_STRING != 0 && p != 0 {
+                    let _ = write_truncated(&s, wide, &item.text, p, n as u64);
+                }
+                if s.host.write(call.u64(3) as usize, &bytes).is_err() {
+                    return fail(&s, call, 0, 998);
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
     for (function, wide) in [("GetMenuStringA", false), ("GetMenuStringW", true)] {
         let s = state.clone();
         registry.register(
@@ -368,6 +446,50 @@ pub(super) fn register<'h, H: Host + Sync>(
                 {
                     return fail(&s, call, 0, 998);
                 }
+                let items = match parse(&bytes) {
+                    Ok(items) => items,
+                    Err(e) => return fail(&s, call, 0, e),
+                };
+                call.set_return_u64(materialize(
+                    &mut s.menus.lock().expect("menus mutex"),
+                    items,
+                ));
+            },
+        );
+    }
+    for function in ["TrackPopupMenu", "TrackPopupMenuEx"] {
+        let s = state.clone();
+        registry.register(
+            MENU_TRACK,
+            Evidence::Documented,
+            DLLS,
+            function,
+            if function == "TrackPopupMenu" { 7 } else { 6 },
+            move |call| {
+                let hwnd = if function == "TrackPopupMenu" {
+                    call.u64(5)
+                } else {
+                    call.u64(4)
+                };
+                if !super::menu_ui::track(&s, hwnd, call.u64(0)) {
+                    return fail(&s, call, 0, BAD_MENU);
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
+    for function in ["LoadMenuIndirectA", "LoadMenuIndirectW"] {
+        let s = state.clone();
+        registry.register(
+            MENU_LOAD,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| {
+                let Some(bytes) = read_bytes(&s, call.u64(0), 64 * 1024) else {
+                    return fail(&s, call, 0, 998);
+                };
                 let items = match parse(&bytes) {
                     Ok(items) => items,
                     Err(e) => return fail(&s, call, 0, e),

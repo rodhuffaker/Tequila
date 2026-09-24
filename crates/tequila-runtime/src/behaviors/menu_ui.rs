@@ -18,6 +18,7 @@ pub(super) struct Interaction {
     alt_pending: bool,
     swallowed: std::collections::HashSet<Key>,
     consume_release: bool,
+    menu_char: Option<(u64, u16)>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Level {
@@ -71,7 +72,9 @@ impl Interaction {
             .map(|n| (start + delta * n as isize).rem_euclid(count as isize) as usize)
             .find(|&i| enabled(&items[i]));
         if let Some(selected) = level.selected {
-            if selected < level.scroll { level.scroll = selected; }
+            if selected < level.scroll {
+                level.scroll = selected;
+            }
             if selected >= level.scroll + MAX_VISIBLE_ROWS {
                 level.scroll = selected + 1 - MAX_VISIBLE_ROWS;
             }
@@ -249,6 +252,8 @@ impl Interaction {
                     }) {
                         level.selected = Some(index);
                         command = self.choose(menus, true);
+                    } else {
+                        self.menu_char = Some((level.menu, c as u16));
                     }
                 }
                 _ => {}
@@ -266,12 +271,40 @@ pub(super) fn height<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) -> i32 {
         .map_or(0, |w| w.menu_height())
 }
 fn attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) -> u64 {
-    s.windows
+    let attached = s
+        .windows
         .lock()
         .expect("windows mutex")
         .window(hwnd)
         .filter(|w| w.menu_height() != 0)
-        .map_or(0, |w| w.id)
+        .map_or(0, |w| w.id);
+    if attached != 0 {
+        attached
+    } else {
+        s.tracked_menus
+            .lock()
+            .expect("tracked menus mutex")
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+pub(super) fn track<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, menu: u64) -> bool {
+    if s.menus.lock().expect("menus mutex").get(menu).is_none() {
+        return false;
+    }
+    s.tracked_menus
+        .lock()
+        .expect("tracked menus mutex")
+        .insert(hwnd, menu);
+    let mut states = s.menu_ui.lock().expect("menu ui mutex");
+    let ui = states.entry(hwnd).or_default();
+    ui.levels = vec![Level {
+        menu,
+        selected: first(&s.menus.lock().expect("menus mutex"), menu),
+        scroll: 0,
+    }];
+    true
 }
 pub(super) fn destroy_attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) {
     let menu = attached(s, hwnd);
@@ -279,6 +312,10 @@ pub(super) fn destroy_attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) {
         s.menus.lock().expect("menus mutex").destroy(menu);
     }
     s.menu_ui.lock().expect("menu ui mutex").remove(&hwnd);
+    s.tracked_menus
+        .lock()
+        .expect("tracked menus mutex")
+        .remove(&hwnd);
 }
 fn label(text: &str) -> String {
     let mut chars = text.chars().peekable();
@@ -362,7 +399,13 @@ fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
             .max(0);
             let y = if depth == 1 { BAR } else { anchor.top };
             let scroll = ui.levels[depth].scroll.min(items.len());
-            for (visible, (index, item)) in items.iter().enumerate().skip(scroll).take(MAX_VISIBLE_ROWS).enumerate() {
+            for (visible, (index, item)) in items
+                .iter()
+                .enumerate()
+                .skip(scroll)
+                .take(MAX_VISIBLE_ROWS)
+                .enumerate()
+            {
                 cells.push(Cell {
                     rect: Rect::new(
                         x,
@@ -606,8 +649,50 @@ pub(super) fn host_event<H: Host>(
         _ => false,
     };
     let after = ui.levels.clone();
+    let menu_char = ui.menu_char.take();
     drop(states);
     transitions(s, hwnd, root, &before, &after)?;
+    if let Some((menu, character)) = menu_char {
+        // WM_MENUCHAR returns MAKELRESULT(MNC_*, item-index). The callback is
+        // deliberately outside all runtime locks so it may mutate menus.
+        let result =
+            super::window::send_notice(s, hwnd, 0x120, u64::from(character) | 0x4000_0000, menu)?;
+        let action = result as u16;
+        let index = (result >> 16) as usize;
+        let mut states = s.menu_ui.lock().expect("menu ui mutex");
+        if let Some(ui) = states.get_mut(&hwnd) {
+            let menus = s.menus.lock().expect("menus mutex");
+            if let Some(level) = ui.levels.iter_mut().find(|level| level.menu == menu) {
+                if action == 3 {
+                    // MNC_SELECT
+                    if menus
+                        .get(menu)
+                        .is_some_and(|items| index < items.len() && enabled(&items[index]))
+                    {
+                        level.selected = Some(index);
+                    }
+                } else if action == 2 {
+                    // MNC_EXECUTE
+                    if menus
+                        .get(menu)
+                        .is_some_and(|items| index < items.len() && enabled(&items[index]))
+                    {
+                        level.selected = Some(index);
+                        command = ui.choose(&menus, true);
+                    }
+                } else if action == 1 {
+                    // MNC_CLOSE
+                    ui.levels.clear();
+                }
+            }
+        }
+        let final_levels = states
+            .get(&hwnd)
+            .map_or_else(Vec::new, |ui| ui.levels.clone());
+        drop(states);
+        transitions(s, hwnd, root, &after, &final_levels)?;
+        redraw = true;
+    }
     if redraw {
         paint::present(s, hwnd);
     }
@@ -917,6 +1002,15 @@ mod tests {
     }
 
     #[test]
+    fn unknown_mnemonic_is_deferred_to_wm_menuchar() {
+        let (m, root, _, _) = fixture();
+        let mut ui = Interaction::default();
+        assert_eq!(press(&mut ui, &m, root, Key::Function(10)), None);
+        assert!(ui.key(&m, root, Key::Letter('z'), true, false).0);
+        assert_eq!(ui.menu_char, Some((root, 'z' as u16)));
+    }
+
+    #[test]
     fn long_popup_scrolls_and_keeps_keyboard_selection_visible() {
         let mut menus = Menus::default();
         let root = menus.create();
@@ -925,20 +1019,40 @@ mod tests {
             assert!(menus.insert(
                 popup,
                 command as usize,
-                MenuItem { command: command + 1, text: format!("Item {command}"), ..Default::default() }
+                MenuItem {
+                    command: command + 1,
+                    text: format!("Item {command}"),
+                    ..Default::default()
+                }
             ));
         }
-        assert!(menus.insert(root, 0, MenuItem { submenu: Some(popup), text: "Items".into(), ..Default::default() }));
+        assert!(menus.insert(
+            root,
+            0,
+            MenuItem {
+                submenu: Some(popup),
+                text: "Items".into(),
+                ..Default::default()
+            }
+        ));
         let mut ui = Interaction::default();
         ui.activate(&menus, root);
         ui.open(&menus);
-        for _ in 0..15 { ui.step(&menus, 1); }
+        for _ in 0..15 {
+            ui.step(&menus, 1);
+        }
         let level = ui.levels.last().unwrap();
         assert_eq!(level.selected, Some(15));
         assert_eq!(level.scroll, 8);
         let cells = layout(&menus, root, &ui, 300);
-        let visible: Vec<usize> = cells.iter().filter(|c| c.depth == 1).map(|c| c.index).collect();
+        let visible: Vec<usize> = cells
+            .iter()
+            .filter(|c| c.depth == 1)
+            .map(|c| c.index)
+            .collect();
         assert_eq!(visible, (8..16).collect::<Vec<_>>());
-        assert!(cells.iter().all(|c| c.rect.bottom <= BAR + ROW * MAX_VISIBLE_ROWS as i32));
+        assert!(cells
+            .iter()
+            .all(|c| c.rect.bottom <= BAR + ROW * MAX_VISIBLE_ROWS as i32));
     }
 }
