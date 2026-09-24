@@ -113,7 +113,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// back in); when taken together with the dispatcher's lock, the
     /// dispatcher's is taken first.
     pub(crate) windows: Mutex<WindowSystem>,
+    pub(crate) accelerators: Mutex<super::accelerator::Tables>,
     pub(crate) menus: Mutex<tequila_window::Menus>,
+    pub(crate) menu_ui: Mutex<std::collections::HashMap<u64, super::menu_ui::Interaction>>,
     /// Where top-level windows' pixels are shown.
     pub(crate) display: Arc<dyn DisplayHost>,
     /// Each top-level window's surface and the bitmap it is drawn into, by
@@ -219,7 +221,9 @@ impl<'h, H: Host> ProcessState<'h, H> {
             host_events,
             cursor: Mutex::new(super::query::FIRST_CURSOR),
             modules: Mutex::new(Vec::new()),
+            accelerators: Mutex::new(super::accelerator::Tables::default()),
             menus: Mutex::new(tequila_window::Menus::default()),
+            menu_ui: Mutex::new(std::collections::HashMap::new()),
             display,
             surfaces: Mutex::new(HashMap::new()),
             gdi: Mutex::new(GdiObjects::default()),
@@ -387,6 +391,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
     pub(crate) fn begin_run(&self, recorder: Option<FlightRecorder>) {
         *self.recorder.lock().expect("recorder mutex") = recorder;
         *self.exit.lock().expect("exit mutex") = ExitState::default();
+        *self.accelerators.lock().expect("accelerators mutex") =
+            super::accelerator::Tables::default();
         self.dispatcher.restart();
         guest_thread::reset_for_process();
     }

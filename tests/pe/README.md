@@ -76,3 +76,20 @@ and invalid output pointers.
 creation, insertion, strings, checked/disabled states, command and position
 lookup, submenu detachment versus deletion, and independent loads of a nested
 classic MENU resource. Menus are not rendered by this fixture.
+
+`entry_menu_ui.c` creates a window with a menu, checks attachment and client
+geometry, then runs a bounded message loop. Its runtime test injects headless
+mouse and Escape events, checks rendered menu/popup pixels and restoration,
+verifies disabled-item suppression and client coordinates, and selects a
+command that destroys the window and its attached menus.
+
+`entry_menu_navigation.c` is driven by headless mouse and keyboard events. It
+checks nested popup selection, disabled/separator skipping, arrow and Home/End
+navigation, Left/Escape retreat, Enter dispatch, Alt mnemonics, and suppression
+of menu-consumed key releases. Its timer bounds failures instead of hanging.
+
+`entry_accelerators.c` + `.rc` verify in-memory and resource accelerator tables,
+copying, load counts, synchronous translation, character versus virtual keys,
+and menu callbacks that disable an item or destroy the target window.
+`entry_accelerator_exit.c` reuses the fixture and exits from WM_INITMENUPOPUP
+to verify that the callback exit reaches the runtime.

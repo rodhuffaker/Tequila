@@ -394,6 +394,29 @@ pub(super) fn send_here<H: Host>(
     deliver(state, hwnd, message, wparam, lparam, unicode).map_err(|GuestExit(code)| code)
 }
 
+/// Synchronous non-text notification, routed to the window's owning thread.
+pub(super) fn send_notice<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> Result<u64, u64> {
+    match send(
+        state,
+        hwnd,
+        message,
+        wparam,
+        lparam,
+        true,
+        SendWait::Forever,
+    ) {
+        Ok(value) => Ok(value),
+        Err(SendError::Exit(GuestExit(code))) => Err(code),
+        _ => Ok(0),
+    }
+}
+
 /// How a send to another thread's window waits for its answer.
 #[derive(Clone, Copy)]
 enum SendWait {
@@ -700,6 +723,7 @@ fn destroy<H: Host>(
         if let Some(proc) = wndproc_of(state, h) {
             call_proc(proc, h, WM_NCDESTROY, 0, 0)?;
         }
+        super::menu_ui::destroy_attached(state, h);
         state
             .windows
             .lock()
@@ -746,6 +770,12 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             None => return fail(state, call, 0, ERROR_NOACCESS),
         }
     };
+    if style & tequila_window::metrics::WS_CHILD == 0
+        && menu != 0
+        && state.menus.lock().expect("menus mutex").get(menu).is_none()
+    {
+        return fail(state, call, 0, 1401);
+    }
     let spec = WindowSpec {
         class: class.key(),
         style,
@@ -975,7 +1005,9 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     let next = loop {
         let found = RefCell::new(None);
         let incoming = RefCell::new(None);
-        place::pump_host_events(state);
+        if let Err(code) = place::pump_host_events(state) {
+            return call.request_exit(code);
+        }
         let host = RefCell::new(false);
         let arrived = wait_with_timers(state, thread, || {
             if place::host_events_pending(state) {
@@ -1034,7 +1066,9 @@ fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         .lock()
         .expect("windows mutex")
         .ensure_queue(thread);
-    place::pump_host_events(state);
+    if let Err(code) = place::pump_host_events(state) {
+        return call.request_exit(code);
+    }
     if let Err(GuestExit(code)) = run_all_sent(state) {
         return call.request_exit(code);
     }
@@ -1109,7 +1143,9 @@ fn wait_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         .expect("windows mutex")
         .ensure_queue(thread);
     let incoming = RefCell::new(None);
-    place::pump_host_events(state);
+    if let Err(code) = place::pump_host_events(state) {
+        return call.request_exit(code);
+    }
     let arrived = wait_with_timers(state, thread, || {
         if place::host_events_pending(state) {
             return true; // the caller's next look at its queue acts on it

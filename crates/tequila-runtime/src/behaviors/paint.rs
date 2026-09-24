@@ -228,9 +228,9 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
         let size = (client.width() as u32, client.height() as u32);
         let spec = SurfaceSpec {
             x,
-            y,
+            y: y - w.menu_height(),
             width: size.0,
-            height: size.1,
+            height: size.1 + w.menu_height() as u32,
             title: w.text.clone(),
             visible: w.style & metrics::WS_VISIBLE != 0,
         };
@@ -315,7 +315,8 @@ pub(super) fn resize_surface<H: Host>(
         s.id
     };
     if !from_host {
-        let _ = state.display.resize_surface(id, width, height);
+        let bar = super::menu_ui::height(state, hwnd);
+        let _ = state.display.resize_surface(id, width, height + bar as u32);
     }
 }
 
@@ -343,26 +344,28 @@ pub(super) fn move_surface<H: Host>(state: &State<'_, H>, hwnd: u64, x: i32, y: 
         .get(&hwnd)
         .map(|s| s.id);
     if let Some(id) = id {
-        let _ = state.display.move_surface(id, x, y);
+        let _ = state
+            .display
+            .move_surface(id, x, y - super::menu_ui::height(state, hwnd));
     }
 }
 
 /// Shows `top`'s bitmap on its surface, and records the frame's hash.
-fn present<H: Host>(state: &State<'_, H>, top: u64) {
-    let frame = {
+pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
+    let (id, bitmap) = {
         let surfaces = state.surfaces.lock().expect("surfaces mutex");
         let Some(s) = surfaces.get(&top) else {
             return;
         };
-        (
-            s.id,
-            s.bitmap.width(),
-            s.bitmap.height(),
-            s.bitmap.bytes(),
-            s.bitmap.hash(),
-        )
+        (s.id, s.bitmap.clone())
     };
-    let (id, width, height, pixels, hash) = frame;
+    let bitmap = super::menu_ui::compose(state, top, bitmap);
+    let (width, height, pixels, hash) = (
+        bitmap.width(),
+        bitmap.height(),
+        bitmap.bytes(),
+        bitmap.hash(),
+    );
     let presented = state
         .display
         .present(

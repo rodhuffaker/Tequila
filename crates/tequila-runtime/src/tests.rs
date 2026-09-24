@@ -1732,3 +1732,111 @@ fn menu_resources_and_item_lifecycle() {
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run menus");
     assert_eq!(outcome.exit_code, 0, "menu fixture failed at line {}", outcome.exit_code);
 }
+
+#[test]
+fn attached_menu_draws_and_mouse_selection_sends_a_command() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent, PointerButton};
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(include_bytes!("../../../tests/pe/entry_menu_ui.exe"), &host);
+    let display = std::sync::Arc::new(HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(&host, crate::ProcessOptions {
+        display: Some(display.clone()), ..Default::default()
+    });
+    let user = {
+        let display = display.clone();
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (id, surface) = loop {
+                assert!(std::time::Instant::now() < deadline, "menu was never painted");
+                if let Some((id,s)) = display.surfaces().into_iter().next() {
+                    if s.visible && s.pixel(200,50)==Some(0xffffffff) {break (id,s);}
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            assert_eq!(surface.pixel(200,5),Some(0xfff0f0f0));
+            let button = |pressed| DisplayEvent::PointerButton {button:PointerButton::Left,pressed};
+            for event in [DisplayEvent::PointerMoved{x:10,y:8},button(true),button(false)] {display.inject(id,event);}
+            loop {
+                assert!(std::time::Instant::now() < deadline, "popup was never painted");
+                if display.surface(id).is_some_and(|s| s.pixel(2,25)==Some(0xfff0f0f0)) {break;}
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            display.inject(id, DisplayEvent::Key { key: tequila_host::Key::Escape, scancode: 1, pressed: true, text: None });
+            loop {
+                assert!(std::time::Instant::now() < deadline, "popup was not dismissed");
+                if display.surface(id).is_some_and(|s| s.pixel(2,25)==Some(0xffffffff)) {break;}
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            // One Escape closes the popup; the second exits menu mode.
+            display.inject(id, DisplayEvent::Key { key: tequila_host::Key::Escape, scancode: 1, pressed: true, text: None });
+            // Host coordinates include the bar; guest client coordinates do not.
+            for event in [DisplayEvent::PointerMoved{x:200,y:50},button(true),button(false),DisplayEvent::PointerMoved{x:10,y:8},button(true),button(false)] {display.inject(id,event);}
+            // Disabled row must not dispatch; the enabled row closes the window.
+            for event in [DisplayEvent::PointerMoved{x:30,y:50},button(true),button(false),DisplayEvent::PointerMoved{x:30,y:28},button(true),button(false)] {display.inject(id,event);}
+        })
+    };
+    let outcome = run_entry_point(&image,&host,&registry,None).expect("run menu UI");
+    user.join().expect("headless user");
+    assert_eq!(outcome.exit_code,0,"guest failed at {}",outcome.exit_code);
+    assert!(display.surfaces().is_empty());
+}
+
+#[test]
+fn cascading_menus_support_mouse_keyboard_and_mnemonics() {
+    use tequila_display_headless::HeadlessDisplay;
+    use tequila_host::{DisplayEvent,Key,PointerButton};
+    let _guard=serial();let host=LinuxHostMemory::new();
+    let image=map(include_bytes!("../../../tests/pe/entry_menu_navigation.exe"),&host);
+    let display=std::sync::Arc::new(HeadlessDisplay::new());
+    let registry=crate::builtin_registry_with_options(&host,crate::ProcessOptions {display:Some(display.clone()),..Default::default()});
+    let user={let display=display.clone();std::thread::spawn(move || {
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+        let id=loop {
+            assert!(std::time::Instant::now()<deadline,"never painted");
+            if let Some((id,s))=display.surfaces().into_iter().next() {if s.visible && s.pixel(250,100)==Some(0xffffffff) {break id;}}
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let click=|pressed| DisplayEvent::PointerButton {button:PointerButton::Left,pressed};
+        for event in [DisplayEvent::PointerMoved{x:10,y:8},click(true),click(false),DisplayEvent::PointerMoved{x:30,y:70}] {display.inject(id,event);}
+        // Both the parent popup and its child must be visible at once.
+        let child_x=8 * tequila_gdi::GLYPH_WIDTH + 44;
+        loop {
+            assert!(std::time::Instant::now()<deadline,"no cascade");
+            if display.surface(id).is_some_and(|s| s.pixel((child_x+2) as u32,65)==Some(0xfff0f0f0) && s.pixel(2,25)==Some(0xfff0f0f0)) {break;}
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for event in [DisplayEvent::PointerMoved{x:child_x+30,y:70},click(true),click(false)] {display.inject(id,event);}
+        let key=|key,pressed| DisplayEvent::Key {key,pressed,scancode:0,text:None};
+        // Arrow navigation skips the disabled row and separator; Left and
+        // Escape retreat without dispatch, then Enter chooses Second.
+        for k in [Key::Function(10),Key::Down,Key::Right,Key::Left,Key::Right,Key::Escape,Key::Right,Key::End,Key::Home,Key::Down,Key::Enter] {
+            display.inject(id,key(k,true));display.inject(id,key(k,false));
+        }
+        display.inject(id,key(Key::Alt,true));
+        display.inject(id,key(Key::Letter('h'),true));
+        display.inject(id,key(Key::Letter('h'),false));
+        display.inject(id,key(Key::Alt,false));
+    })};
+    let outcome=run_entry_point(&image,&host,&registry,None).expect("run navigation");
+    user.join().expect("headless user");assert_eq!(outcome.exit_code,0,"guest failure {}",outcome.exit_code);
+}
+
+#[test]
+fn accelerator_tables_dispatch_synchronously_and_recheck_callback_changes() {
+    let _guard=serial();let host=LinuxHostMemory::new();
+    let image=map(include_bytes!("../../../tests/pe/entry_accelerators.exe"),&host);
+    let registry=builtin_registry(&host);
+    let outcome=run_entry_point(&image,&host,&registry,None).expect("run accelerators");
+    assert_eq!(outcome.exit_code,0,"accelerator fixture failed at line {}",outcome.exit_code);
+}
+
+#[test]
+fn exiting_from_accelerator_menu_initialization_stops_the_guest() {
+    let _guard=serial();let host=LinuxHostMemory::new();
+    let image=map(include_bytes!("../../../tests/pe/entry_accelerator_exit.exe"),&host);
+    let registry=builtin_registry(&host);
+    let outcome=run_entry_point(&image,&host,&registry,None).expect("run accelerator exit");
+    assert_eq!(outcome.exit_code,77);
+}

@@ -165,7 +165,7 @@ fn place<H: Host>(
 /// Acts on every event the display host has reported since the last time.
 /// Called by any guest thread looking at its queue; what each event means
 /// is sent to the thread that owns the window.
-pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) {
+pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64> {
     while let Some((surface, event)) = next_host_event(state) {
         let Some(hwnd) = paint::window_of_surface(state, surface) else {
             continue; // a window already gone
@@ -184,7 +184,11 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) {
                     let (Some(w), Some(client)) = (ws.window(hwnd), ws.client_rect(hwnd)) else {
                         continue;
                     };
-                    if (client.width() as u32, client.height() as u32) == (width, height) {
+                    if (
+                        client.width() as u32,
+                        (client.height() + w.menu_height()) as u32,
+                    ) == (width, height)
+                    {
                         continue; // an echo of a size the program set
                     }
                     let inset = metrics::insets(w.style, w.ex_style);
@@ -203,6 +207,7 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) {
                     let (Some(w), Some(origin)) = (ws.window(hwnd), ws.client_origin(hwnd)) else {
                         continue;
                     };
+                    let origin = (origin.0, origin.1 - w.menu_height());
                     if origin == (x, y) {
                         continue;
                     }
@@ -212,13 +217,14 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) {
             }
             other => {
                 let input = input::is_input(&other);
-                input::host_event(state, hwnd, other);
+                input::host_event(state, hwnd, other)?;
                 if input {
-                    return; // one input event at a time (see next_host_event)
+                    return Ok(()); // one input event at a time (see next_host_event)
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// The oldest host event, unless it is keyboard or mouse input while input

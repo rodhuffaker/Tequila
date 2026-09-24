@@ -78,7 +78,7 @@ const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 type State<'h, H> = ProcessState<'h, H>;
 
 /// The Windows virtual-key code for a key.
-fn vk_of(key: Key) -> u8 {
+pub(super) fn vk_of(key: Key) -> u8 {
     match key {
         Key::Letter(c) => c.to_ascii_uppercase() as u8,
         Key::Digit(d) => b'0' + d.min(9),
@@ -247,7 +247,21 @@ pub(super) fn is_input(event: &DisplayEvent) -> bool {
 }
 
 /// Acts on one host event about focus or input for top-level window `top`.
-pub(super) fn host_event<H: Host>(state: &State<'_, H>, top: u64, event: DisplayEvent) {
+pub(super) fn host_event<H: Host>(
+    state: &State<'_, H>,
+    top: u64,
+    event: DisplayEvent,
+) -> Result<(), u64> {
+    if super::menu_ui::host_event(state, top, &event)? {
+        return Ok(());
+    }
+    let event = match event {
+        DisplayEvent::PointerMoved { x, y } => DisplayEvent::PointerMoved {
+            x,
+            y: y - super::menu_ui::height(state, top),
+        },
+        other => other,
+    };
     let time = state.tick_count() as u32;
     match event {
         DisplayEvent::Focus { focused: true } => {
@@ -275,7 +289,7 @@ pub(super) fn host_event<H: Host>(state: &State<'_, H>, top: u64, event: Display
                 ws.input.active
             };
             let Some(owner) = ws.window(target).map(|w| w.thread) else {
-                return; // nobody has the focus: the key goes nowhere
+                return Ok(()); // nobody has the focus: the key goes nowhere
             };
             let alt = ws.input.is_down(VK_MENU);
             let system = alt || vk == VK_F10;
@@ -309,7 +323,7 @@ pub(super) fn host_event<H: Host>(state: &State<'_, H>, top: u64, event: Display
         DisplayEvent::PointerMoved { x, y } => {
             let mut ws = state.windows.lock().expect("windows mutex");
             let Some((ox, oy)) = ws.client_origin(top) else {
-                return;
+                return Ok(());
             };
             ws.input.cursor = (ox + x, oy + y);
             post_mouse(state, &mut ws, top, WM_MOUSEMOVE, time);
@@ -333,7 +347,7 @@ pub(super) fn host_event<H: Host>(state: &State<'_, H>, top: u64, event: Display
                 ws.input.active
             };
             let Some(owner) = ws.window(target).map(|w| w.thread) else {
-                return;
+                return Ok(());
             };
             let (cx, cy) = ws.input.cursor;
             let m = Message {
@@ -348,6 +362,7 @@ pub(super) fn host_event<H: Host>(state: &State<'_, H>, top: u64, event: Display
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// A mouse message to the window that captured the mouse, or else the one

@@ -62,6 +62,14 @@ pub struct Window {
 }
 
 impl Window {
+    pub fn menu_height(&self) -> i32 {
+        if self.style & crate::metrics::WS_CHILD == 0 && self.id != 0 {
+            19
+        } else {
+            0
+        }
+    }
+
     /// The `size`-byte value at `offset` in the extra bytes, if it fits.
     pub fn extra_get(&self, offset: usize, size: usize) -> Option<u64> {
         let bytes = self.extra.get(offset..offset.checked_add(size)?)?;

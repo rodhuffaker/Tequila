@@ -10,6 +10,7 @@
 //! Behaviors are added when an application first needs them; see
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
+mod accelerator;
 mod environment;
 mod error;
 mod event;
@@ -20,6 +21,7 @@ mod heap;
 mod input;
 mod memory;
 mod menu;
+mod menu_ui;
 mod paint;
 mod place;
 mod process;
@@ -39,6 +41,10 @@ use tequila_host::{DisplayHost, Host};
 
 use crate::registry::{ProcessHooks, Registry};
 
+pub use accelerator::{
+    ACCELERATOR_COPY, ACCELERATOR_CREATE, ACCELERATOR_DESTROY, ACCELERATOR_LOAD,
+    ACCELERATOR_TRANSLATE,
+};
 pub use environment::{
     ENVIRONMENT_EXPAND, ENVIRONMENT_GET, ENVIRONMENT_SET, ENVIRONMENT_STRINGS_FREE,
     ENVIRONMENT_STRINGS_GET,
@@ -63,6 +69,7 @@ pub use menu::{
     MENU_CREATE, MENU_DESTROY, MENU_ITEM_INSERT, MENU_ITEM_REMOVE, MENU_ITEM_STATE, MENU_LOAD,
     MENU_QUERY,
 };
+pub use menu_ui::{MENU_ATTACH, MENU_DRAW};
 pub use paint::{
     DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
     GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
@@ -201,6 +208,8 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     query::register(&mut registry, &state);
     resource::register(&mut registry, &state);
     menu::register(&mut registry, &state);
+    menu_ui::register(&mut registry, &state);
+    accelerator::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

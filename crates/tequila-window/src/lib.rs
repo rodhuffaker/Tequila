@@ -527,7 +527,7 @@ impl WindowSystem {
         let w = self.window(hwnd)?;
         let inset = metrics::insets(w.style, w.ex_style);
         let width = (w.rect.width() - inset.left - inset.right).max(0);
-        let height = (w.rect.height() - inset.top - inset.bottom).max(0);
+        let height = (w.rect.height() - inset.top - inset.bottom - w.menu_height()).max(0);
         Some(Rect::sized(width, height))
     }
 
@@ -540,7 +540,10 @@ impl WindowSystem {
         } else {
             self.client_origin(w.parent)?
         };
-        Some((px + w.rect.left + inset.left, py + w.rect.top + inset.top))
+        Some((
+            px + w.rect.left + inset.left,
+            py + w.rect.top + inset.top + w.menu_height(),
+        ))
     }
 
     /// The window in screen coordinates, non-client area included.

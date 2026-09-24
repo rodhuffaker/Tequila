@@ -16,14 +16,14 @@ for src in "$root"/tests/pe/entry_*.c; do
     extra=()
     case "$name" in
         entry_imports | entry_import_calls | entry_exit | entry_memory | entry_handles | entry_files | entry_threads | entry_thread_exit | entry_thread_sleeper | entry_thread_spinner | entry_cat | entry_environment) extra=(-lkernel32) ;;
-        entry_resources | entry_menus)
+        entry_resources | entry_menus | entry_accelerators | entry_accelerator_exit)
             mkdir -p "$root/target"
             "${cc%gcc}windres" "${src%.c}.rc" -o "$root/target/$name.o"
             extra=("$root/target/$name.o" -lkernel32 -luser32) ;;
         entry_unimplemented) extra=(-luser32) ;;
         entry_imports_multi) extra=(-lkernel32 -luser32 -ladvapi32) ;;
         entry_registry) extra=(-lkernel32 -ladvapi32) ;;
-        entry_window | entry_window_threads | entry_timers | entry_window_query) extra=(-lkernel32 -luser32) ;;
+        entry_window | entry_window_threads | entry_timers | entry_window_query | entry_menu_ui | entry_menu_navigation) extra=(-lkernel32 -luser32) ;;
         entry_window_place | entry_gui_hello | entry_input) extra=(-lkernel32 -luser32 -lgdi32) ;;
         entry_paint | entry_draw) extra=(-lkernel32 -luser32 -lgdi32) ;;
     esac

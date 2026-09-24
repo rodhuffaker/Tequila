@@ -332,8 +332,8 @@ resources, independent loads, and destruction through the Win64 ABI.
 Model tests exercise cycles and ownership; parser tests exercise truncation.
 No Windows oracle observation has been recorded.
 
-Scope: menu data only. Window attachment, class-default menus, rendering,
-menu navigation, command dispatch, TrackPopupMenu, MENUITEMINFO adapters,
+Initial menu-data scope (extended below): class-default menus, complete
+menu navigation, TrackPopupMenu, MENUITEMINFO adapters,
 ModifyMenu, and LoadMenuIndirect remain unimplemented. MENUEX, bitmaps,
 owner-drawn items and layout flags return ERROR_NOT_SUPPORTED. The parser
 limits resources to 1 MiB and nesting to 65 levels. Submenus have a single
@@ -341,3 +341,111 @@ owner and cycles are rejected; these defensive policies are Tequila-specific.
 Duplicate command IDs across different submenus have unspecified lookup order.
 Text uses the runtime's existing provisional ANSI conversion; resource
 language selection retains the deterministic fallback documented above.
+
+## Attached menu presentation and selection
+
+`MENU.ATTACH` implements SetMenu, `MENU.QUERY` includes GetMenu, and
+`MENU.DRAW` implements DrawMenuBar. A non-child window's explicit
+CreateWindowEx menu is validated. Replacing or removing a menu leaves the old
+tree alive; destroying the window releases the currently attached tree.
+Attaching a menu reserves a 19-pixel strip above the client area and reports
+the resulting client size. Display-host resize, move and pointer coordinates
+account for that strip.
+
+The presenter composites menu pixels over a copy of the client bitmap, so
+closing a popup restores the application pixels. Labels, disabled text,
+separators, check marks and submenu indicators share one layout with hit
+testing. Clicking a bar item opens its popup; clicking an enabled command
+sends WM_COMMAND with its low-word identifier and zero lParam. Disabled items
+and separators do not dispatch. Clicking outside or pressing Escape closes
+the popup, as does loss of host focus. Guest mouse capture bypasses menu input.
+
+Evidence: documented [SetMenu](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setmenu),
+[GetMenu](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmenu),
+and [DrawMenuBar](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawmenubar)
+contracts. The presentation itself is Tequila-specific, not Windows-observed.
+The headless `entry_menu_ui` test checks pixels, cancellation restoring client
+pixels, disabled items, WM_COMMAND, client mouse coordinates, attachment,
+replacement, detachment, geometry and destruction.
+
+Remaining limits: the software menu font/layout is provisional, with no
+wrapping, scrolling, or popups outside the host surface. Keyboard and cascade
+support is described below. The notification support added below does not yet provide a complete modal
+menu loop. Class-default menu resources, TrackPopupMenu and MENUEX
+remain unimplemented. A menu shared across windows is not modeled with
+reference counting; applications should attach a separate loaded menu per
+window.
+
+
+### Menu keyboard navigation and cascades
+
+The interaction state keeps the entire open menu path. Nested popups remain
+beside their parents and open to the left when the right edge has insufficient
+room. Mouse hover changes the active item and opens submenus immediately.
+F10 or an Alt press/release activates the menu bar; arrows traverse enabled
+items and skip separators, Home/End select the first/last enabled item, Enter
+opens or dispatches, and Escape retreats one level before leaving menu mode.
+Left retreats from a nested submenu. Single `&` marks a case-insensitive ASCII
+mnemonic; `&&` displays a literal ampersand. Alt+F4/Tab/Space pass through to
+the existing system-key path. Key releases consumed by menu mode do not leak
+into guest key messages, and repeated F10 does not repeatedly toggle mode.
+Open paths are checked against the current menu tree before interaction so a
+detached or destroyed submenu cannot dispatch through a stale open path.
+
+Evidence: documented navigation conventions in Microsoft's
+[keyboard input guide](https://learn.microsoft.com/windows/win32/learnwin32/keyboard-input)
+and [menu-bar navigation guidance](https://learn.microsoft.com/en-us/windows/win32/Controls/cc-faq-iemenubar).
+The headless `entry_menu_navigation` fixture checks simultaneous parent/child
+popup pixels and a sequence of mouse, keyboard and mnemonic commands. Focused
+state tests cover direct bar commands, repeat/release behavior, edge placement,
+removed submenus, and escaped ampersands. No Windows oracle comparison yet.
+
+Limits: mnemonic duplicates choose the first enabled match; Unicode mnemonic
+case folding, accelerator tables, delayed submenu opening, mnemonic underlines,
+and a full Windows modal menu loop are not implemented.
+The open path is limited to 64 levels. Popups remain clipped to the host
+surface, with no vertical scrolling or off-surface popup windows.
+
+
+### Menu notifications and accelerator tables
+
+Menu transitions synchronously send WM_ENTERMENULOOP, WM_INITMENU,
+WM_INITMENUPOPUP, WM_MENUSELECT, WM_UNINITMENUPOPUP and WM_EXITMENULOOP.
+Initialization runs before presentation, with no menu, window or input lock
+held across guest callbacks. Open paths and command eligibility are checked
+again after callbacks. Notifications use the existing cross-thread send path;
+callback exits propagate through GetMessage, PeekMessage and WaitMessage.
+This is the supported transition sequence, not a complete modal menu loop or
+an oracle-verified reproduction of every Windows message ordering detail.
+
+`ACCELERATOR.CREATE/COPY/DESTROY/LOAD/TRANSLATE` implements the A/W variants
+of CreateAcceleratorTable, CopyAcceleratorTable, LoadAccelerators and
+TranslateAccelerator, plus DestroyAcceleratorTable. In-memory ACCEL entries
+use their six-byte Win64 layout; RT_ACCELERATOR uses eight-byte resource
+entries and a final-entry marker. Creation copies the caller's entries.
+Resource loads cache by module/resource RVA and count loads; destruction
+releases the table when that count reaches zero. Tables reset at run start.
+
+Virtual-key translation matches Shift/Ctrl/Alt state exactly; character
+translation accepts WM_CHAR/WM_SYSCHAR. A matched command is delivered
+synchronously with WM_COMMAND's accelerator high word set to one. Commands
+present in an attached menu first receive initialization callbacks, then are
+rechecked for removal, disabled state, disabled ancestors, attachment changes,
+or window destruction. Callback code may reenter menu APIs or exit the guest.
+
+Evidence: documented
+[TranslateAccelerator](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-translateacceleratora),
+[ACCEL](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-accel),
+[resource layout](https://learn.microsoft.com/en-us/windows/win32/menurc/acceltableentry),
+and [table destruction](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-destroyacceleratortable).
+`entry_accelerators` covers copies, resource tables, translation and synchronous
+callback mutation/destruction. `entry_accelerator_exit` checks ExitProcess
+from WM_INITMENUPOPUP. The headless menu test checks transition notifications
+and disables an initially enabled item from its initialization callback.
+
+Limits: no system-menu accelerator commands or minimized-window special
+key-up translation. ANSI entries use the runtime's provisional character
+policy, with no active Windows code-page conversion. Menu-mode input is still
+handled before the application message loop, so accelerators competing with
+an active menu's mnemonic processing are not modeled. Popups remain clipped
+without scrolling; WM_MENUCHAR and full modal-loop behavior remain deferred.
