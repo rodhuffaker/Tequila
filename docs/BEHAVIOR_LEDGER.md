@@ -84,7 +84,7 @@ covers loader and runtime decisions that are not import behaviors.
 | `INPUT.FOCUS` / `INPUT.ACTIVATE` | `GetFocus`, `SetFocus`, `GetActiveWindow`, `SetActiveWindow`, `GetForegroundWindow`, `SetForegroundWindow`, and `ShowWindow`'s activating commands | DOCUMENTED / Tequila-specific (one set per process) | Activating a top-level window sends `WM_ACTIVATE(WA_INACTIVE)` to the window that was active, then `WM_ACTIVATE(WA_ACTIVE)` to it. `DefWindowProc`'s `WM_ACTIVATE` gives it the focus. `SetFocus` sends `WM_KILLFOCUS` to the old window and then `WM_SETFOCUS` to the new one, activating the new one's top-level window first. `SW_SHOWNORMAL`, `SW_SHOWMAXIMIZED`, `SW_SHOW`, `SW_RESTORE` and `SW_SHOWDEFAULT` activate a top-level window and ask the display for the focus. The host gaining or losing the focus activates or deactivates. Windows keeps focus, activation and capture per input queue (thread); Tequila keeps one set per process, which only differs for programs with windows on several threads. `WM_NCACTIVATE`, `WM_ACTIVATEAPP` and `WA_CLICKACTIVE` are not sent. |
 | `INPUT.CAPTURE` / `INPUT.KEY_STATE` / `INPUT.CURSOR` | `SetCapture`, `ReleaseCapture`, `GetCapture`, `GetKeyState`, `GetAsyncKeyState`, `GetCursorPos`, `ScreenToClient`, `ClientToScreen` | DOCUMENTED / INFERRED (key state timing) | Losing the capture sends `WM_CAPTURECHANGED`. `GetKeyState` and `GetAsyncKeyState` both read one key table, updated as host events are routed. The high bit means down and the low bit means toggled, for Caps/Num/Scroll Lock. Windows' `GetKeyState` follows the messages the thread has retrieved; Tequila's is as of the last input routed, which is the same thing given one-at-a-time routing. |
 | `TIMER.SET` / `TIMER.KILL`, `WM_TIMER` | `SetTimer`, `KillTimer`, `DispatchMessage` | DOCUMENTED / INFERRED (return values) | `WM_TIMER` is never queued. It is produced after everything else (posted messages, quit, input, paint) for a timer of the calling thread that has fallen due, with `wParam` the timer id and `lParam` its `TIMERPROC`. Taking it makes the timer due one interval later, so a timer that fell behind produces one message, not a backlog. Intervals are clamped to `USER_TIMER_MINIMUM` (10 ms) and `USER_TIMER_MAXIMUM`. Setting an existing timer (same window and id, or the same thread timer) restarts it. A thread timer (`hWnd` NULL) gets a new id (`0x7FF1` upward, Tequila-specific). A window timer returns its id, or 1 for id 0 (INFERRED). `KillTimer` of an unknown timer fails with `ERROR_INVALID_PARAMETER` (INFERRED). `DispatchMessage` calls a `TIMERPROC` instead of the window procedure, even with no window, but only if that timer really has that procedure, so a forged `WM_TIMER` calls nothing (as Windows checks). Timers go with their window and thread. `GetMessage`, `WaitMessage` and `MsgWaitForMultipleObjects` wake when a timer falls due. |
-| `WINDOW.TREE` / `WINDOW.ENUM` / `WINDOW.FIND` | `GetParent`, `GetWindow`, `IsChild`, `EnumWindows`, `EnumChildWindows`, `EnumThreadWindows`, `FindWindowA/W` | DOCUMENTED / Tequila-specific (top-level order) | Z-order among children is creation order, first on top: Windows puts a new child at the bottom, which is why dialog tab order is creation order. Top-level windows go newest first, and activation does not reorder them yet. Owned windows are not modeled, so `GetParent` of a top-level window and `GW_OWNER` are NULL. `EnumChildWindows` is depth first, and every enumeration stops (returning FALSE) when the callback returns FALSE, skipping windows destroyed along the way. `FindWindow` searches top-level windows, matching the class and the text case-insensitively. |
+| `WINDOW.TREE` / `WINDOW.ENUM` / `WINDOW.FIND` | `GetParent`, `GetWindow`, `IsChild`, `EnumWindows`, `EnumChildWindows`, `EnumThreadWindows`, `FindWindowA/W` | DOCUMENTED / Tequila-specific (top-level order) | Z-order among children is creation order, first on top: Windows puts a new child at the bottom, which is why dialog tab order is creation order. Top-level windows go newest first, and activation does not reorder them yet. A pop-up made with a parent is owned by it (TQ45): `GetParent` and `GW_OWNER` name the owner, and destroying the owner destroys it first; owned windows do not yet stay above their owner in Z-order. Any other top-level window has neither. `EnumChildWindows` is depth first, and every enumeration stops (returning FALSE) when the callback returns FALSE, skipping windows destroyed along the way. `FindWindow` searches top-level windows, matching the class and the text case-insensitively. |
 | `WINDOW.CLASS.GET` / `.SET`, `WINDOW.CONTROL` | `GetClassNameA/W`, `Get/SetClassLong{,Ptr}A/W`, `GetDlgCtrlID`, `GetDlgItem` | DOCUMENTED | Class longs are the `GCLP_*`/`GCL_*`/`GCW_ATOM` indexes and the `cbClsExtra` bytes, shared by every window of the class. The `GCL_CBWNDEXTRA`, `GCL_CBCLSEXTRA` and `GCW_ATOM` indexes are read-only. `GetDlgItem` looks only at direct children, failing with `ERROR_CONTROL_ID_NOT_FOUND` (`1421`). |
 | `RESOURCE.SYSTEM.LOAD` / `CURSOR.SET` / `SOUND.BEEP` | `LoadCursorA/W`, `LoadIconA/W`, `SetCursor`, `GetCursor`, `MessageBeep` | DOCUMENTED (results) / Tequila-specific (effects) | The system cursors (`IDC_*`) and icons (`IDI_*`) are distinct handles. An application's own cursor and icon resources are not loaded yet (`ERROR_RESOURCE_NAME_NOT_FOUND`, `1814`). `SetCursor` is recorded and returns the previous cursor (the arrow at first), but the host's pointer shape does not change. `MessageBeep` succeeds silently. |
 | `MESSAGE.SEND` | `SendMessage{A,W}`, `SendMessageTimeout{A,W}`, `SendNotifyMessage{A,W}` | DOCUMENTED | A window on the calling thread has its procedure called right away. A window on another thread gets the message queued as a *sent* message, and that thread runs it the next time it looks at its queue (`GetMessage`, `PeekMessage`, `WaitMessage`, or its own wait for a send to be answered). The sender waits, and meanwhile runs messages other threads send *it*, so two threads sending to each other do not deadlock. `WM_SETTEXT`/`WM_GETTEXT` are converted between ANSI and wide when the sender and window differ. `SendMessageTimeout` gives up with `ERROR_TIMEOUT` (`1460`), withdrawing the message if it has not started and discarding its later answer; on the window's own thread the timeout does not apply, and the `SMTO_*` flags have no effect. `SendNotifyMessage` to another thread returns at once. |
@@ -489,3 +489,56 @@ policy, with no active Windows code-page conversion. Menu-mode input is still
 handled before the application message loop, so accelerators competing with
 an active menu's mnemonic processing are not modeled. Popups remain clipped
 without scrolling; the complete modal-loop behavior remains deferred.
+
+## Dialog boxes (TQ45)
+
+Behaviors: `DIALOG.BOX` (`DialogBoxParam{A,W}`, `DialogBoxIndirectParam{A,W}`),
+`DIALOG.CREATE` (`CreateDialogParam{A,W}`, `CreateDialogIndirectParam{A,W}`),
+`DIALOG.END` (`EndDialog`), `DIALOG.PROC.DEFAULT` (`DefDlgProc{A,W}`),
+`DIALOG.MESSAGE` (`IsDialogMessage{A,W}`), `DIALOG.UNITS`
+(`GetDialogBaseUnits`, `MapDialogRect`), `DIALOG.NAVIGATE`
+(`GetNextDlgTabItem`, `GetNextDlgGroupItem`), `DIALOG.ITEM`
+(`Set/GetDlgItemText{A,W}`, `Set/GetDlgItemInt`, `SendDlgItemMessage{A,W}`),
+and `INPUT.ENABLE` (`EnableWindow`, `IsWindowEnabled`).
+
+DOCUMENTED, and checked by `entry_dialog`: the `DLGTEMPLATE`/`DLGTEMPLATEEX`
+layouts; that the `DLGPROC` runs first and its return value means
+`DWL_MSGRESULT` except for the messages whose result is the value itself;
+`WM_INITDIALOG`'s arguments and the focus rule for its result; the
+`DWLP_*` offsets; a modal dialog disabling its owner and returning
+`EndDialog`'s value; `-1` when a dialog cannot be created; `DS_CENTER`,
+`DS_MODALFRAME` and `DS_NOFAILCREATE`; `DM_GETDEFID`/`DM_SETDEFID`'s
+`DC_HASDEFID` encoding; `WM_NEXTDLGCTL`; `EnableWindow` returning whether the
+window *was* disabled and sending `WM_ENABLE`; `GetDlgItemInt` failing on
+overflow or non-digits and its `translated` flag; pop-ups with a parent
+being owned, and owners destroying what they own.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- The dialog base units are fixed at 8 by 16 (the system font's classic
+  values). Windows derives them from the dialog's font (`DS_SETFONT`); here
+  the template's font is parsed and ignored, and no `WM_SETFONT` is sent.
+- A template with neither `WS_CHILD` nor `WS_POPUP` gets `WS_POPUP`.
+- `DefDlgProc`'s `WM_CLOSE` *sends* `WM_COMMAND(IDCANCEL)` (some
+  implementations post it), and sends it even when the dialog has no
+  `IDCANCEL` control; it does nothing when that control exists but is
+  disabled (Windows beeps).
+- Escape sends `IDCANCEL` without checking that the control exists; Enter
+  with no default sends `IDOK` only if such a control exists and is enabled.
+- A `WM_QUIT` seen by a modal dialog's loop closes it and returns 0 (the
+  result `EndDialog` last set) after re-posting the quit.
+- `DialogBox` returns `EndDialog`'s value when the program destroyed the
+  dialog itself instead (0 unless set).
+- Error codes: a malformed template is `87`; an unreadable one `998`; a
+  missing owner window `1400`; a missing control `1421`.
+- The initial default button is unset (`DM_GETDEFID` is 0) because no
+  push button exists to be the default.
+
+Open / not implemented: the standard controls (`BUTTON`, `EDIT`, `STATIC`,
+...) so most real templates cannot be created yet; `CheckDlgButton` and its
+relatives; arrow-key and mnemonic navigation in `IsDialogMessage`;
+`WS_EX_CONTROLPARENT` and nested dialogs; `DS_CENTERMOUSE`, `DS_SYSMODAL`,
+`DS_CONTEXTHELP`; template titles given as ordinals (a picture's resource)
+make a control with no text; `WM_ENTERIDLE`; `DialogBox` from another
+thread than its owner's; owned windows do not stay above their owner in
+Z-order.

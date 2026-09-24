@@ -41,7 +41,7 @@ use std::collections::HashMap;
 
 use tequila_gdi::Rect;
 
-use metrics::{WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE};
+use metrics::{WS_CHILD, WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE};
 
 use queue::Queue;
 
@@ -154,6 +154,21 @@ impl WindowSystem {
         Ok(atom)
     }
 
+    /// Registers one of the system's own classes (the dialog class, say)
+    /// under its fixed atom, from the range below the one applications'
+    /// classes get.
+    pub fn register_system_class(&mut self, mut class: Class, atom: u16) -> Result<u16, WindowError> {
+        if self.find_class(&ClassKey::Name(&class.name)).is_some()
+            || self.find_class(&ClassKey::Atom(atom)).is_some()
+        {
+            return Err(WindowError::ClassExists);
+        }
+        class.atom = atom;
+        class.extra_bytes = vec![0; class.class_extra as usize];
+        self.classes.push(class);
+        Ok(atom)
+    }
+
     /// Removes a class no window still uses.
     pub fn unregister_class(&mut self, key: &ClassKey<'_>) -> Result<(), WindowError> {
         let index = self.find_class(key).ok_or(WindowError::ClassNotFound)?;
@@ -212,11 +227,18 @@ impl WindowSystem {
             self.screen,
             self.cascade.saturating_sub(1),
         );
+        // A pop-up made with a parent is owned by it, not a child of it.
+        let (parent, owner) = if style & (WS_CHILD | WS_POPUP) == WS_POPUP {
+            (0, spec.parent)
+        } else {
+            (spec.parent, 0)
+        };
         let window = Window {
             hwnd,
             class_atom,
             thread,
-            parent: spec.parent,
+            parent,
+            owner,
             style,
             ex_style: spec.ex_style,
             text: String::new(),
@@ -360,6 +382,26 @@ impl WindowSystem {
             .copied()
             .filter(|h| self.windows.get(h).is_some_and(|w| w.parent == hwnd))
             .collect()
+    }
+
+    /// The windows `hwnd` owns, in creation order.
+    pub fn owned_by(&self, hwnd: u64) -> Vec<u64> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|h| self.windows.get(h).is_some_and(|w| w.owner == hwnd))
+            .collect()
+    }
+
+    /// Whether `hwnd` and every window above it is enabled
+    /// (`IsWindowEnabled`): none has `WS_DISABLED`.
+    pub fn is_enabled(&self, hwnd: u64) -> bool {
+        match self.window(hwnd) {
+            Some(w) if w.style & metrics::WS_DISABLED == 0 => {
+                w.parent == 0 || self.is_enabled(w.parent)
+            }
+            _ => false,
+        }
     }
 
     /// Every top-level window in Z-order, topmost first. A new top-level

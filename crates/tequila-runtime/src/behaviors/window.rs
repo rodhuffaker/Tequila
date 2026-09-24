@@ -100,7 +100,7 @@ const HWND_THREAD_ONLY: u64 = u64::MAX;
 const HWND_BROADCAST: u64 = 0xFFFF;
 
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
-const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
+pub(super) const ERROR_CANNOT_FIND_WND_CLASS: u32 = 1407;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 const ERROR_CLASS_HAS_WINDOWS: u32 = 1412;
@@ -125,10 +125,10 @@ const MAX_EXTRA: i32 = 0x1_0000;
 const ATOM_LIMIT: u64 = 0x1_0000;
 
 /// The guest stopped inside a window procedure, with this exit code.
-struct GuestExit(u64);
+pub(super) struct GuestExit(pub(super) u64);
 
 /// Why a message could not be sent.
-enum SendError {
+pub(super) enum SendError {
     InvalidWindow,
     /// `SendMessageTimeout`'s time ran out first.
     Timeout,
@@ -256,13 +256,13 @@ pub(super) fn write_truncated<H: Host>(
 
 /// A buffer on the process heap for the length of one call: a
 /// `CREATESTRUCT`, or text converted between ANSI and wide.
-struct Scratch<'s, 'h, H: Host> {
+pub(super) struct Scratch<'s, 'h, H: Host> {
     state: &'s State<'h, H>,
     ptr: usize,
 }
 
 impl<'s, 'h, H: Host> Scratch<'s, 'h, H> {
-    fn new(state: &'s State<'h, H>, bytes: &[u8]) -> Result<Self, u32> {
+    pub(super) fn new(state: &'s State<'h, H>, bytes: &[u8]) -> Result<Self, u32> {
         let heap = state.heaps.process_heap().map_err(|e| error_of_heap(&e))?;
         let ptr = state
             .heaps
@@ -274,13 +274,13 @@ impl<'s, 'h, H: Host> Scratch<'s, 'h, H> {
     }
 
     /// `text`, terminated, in the encoding `wide` asks for.
-    fn text(state: &'s State<'h, H>, text: &str, wide: bool) -> Result<Self, u32> {
+    pub(super) fn text(state: &'s State<'h, H>, text: &str, wide: bool) -> Result<Self, u32> {
         let mut bytes = encode(text, wide);
         bytes.extend(if wide { &[0, 0][..] } else { &[0][..] });
         Self::new(state, &bytes)
     }
 
-    fn addr(&self) -> u64 {
+    pub(super) fn addr(&self) -> u64 {
         self.ptr as u64
     }
 }
@@ -298,13 +298,17 @@ impl<H: Host> Drop for Scratch<'_, '_, H> {
 /// Calls the window procedure `proc` with one message. Import calls the
 /// guest makes from inside it are recorded as children of the call that
 /// is sending the message, so the trace shows what the message caused.
-fn call_proc(
+pub(super) fn call_proc<H: Host>(
+    state: &State<'_, H>,
     proc: u64,
     hwnd: u64,
     message: u32,
     wparam: u64,
     lparam: u64,
 ) -> Result<u64, GuestExit> {
+    if proc == super::dialog::DIALOG_PROC {
+        return super::dialog::proc(state, hwnd, message, wparam, lparam);
+    }
     call_guest(proc, &[hwnd, u64::from(message), wparam, lparam]).map_err(GuestExit)
 }
 
@@ -353,7 +357,7 @@ fn deliver<H: Host>(
         return Ok(0);
     };
     if unicode == wide {
-        return call_proc(proc, hwnd, message, wparam, lparam);
+        return call_proc(state, proc, hwnd, message, wparam, lparam);
     }
     match message {
         WM_SETTEXT if lparam != 0 => {
@@ -361,7 +365,7 @@ fn deliver<H: Host>(
             let Ok(converted) = Scratch::text(state, &text, unicode) else {
                 return Ok(0);
             };
-            call_proc(proc, hwnd, message, wparam, converted.addr())
+            call_proc(state, proc, hwnd, message, wparam, converted.addr())
         }
         WM_GETTEXT if lparam != 0 && wparam != 0 => {
             let unit = if unicode { 2 } else { 1 };
@@ -369,11 +373,11 @@ fn deliver<H: Host>(
             let Ok(buffer) = Scratch::new(state, &vec![0; capacity as usize * unit]) else {
                 return Ok(0);
             };
-            call_proc(proc, hwnd, message, capacity, buffer.addr())?;
+            call_proc(state, proc, hwnd, message, capacity, buffer.addr())?;
             let text = read_text(state, unicode, buffer.addr()).unwrap_or_default();
             Ok(write_truncated(state, wide, &text, lparam, wparam).unwrap_or(0))
         }
-        _ => call_proc(proc, hwnd, message, wparam, lparam),
+        _ => call_proc(state, proc, hwnd, message, wparam, lparam),
     }
 }
 
@@ -392,6 +396,18 @@ pub(super) fn send_here<H: Host>(
         ws.window(hwnd).is_some_and(|w| w.unicode)
     };
     deliver(state, hwnd, message, wparam, lparam, unicode).map_err(|GuestExit(code)| code)
+}
+
+/// `SendMessage`, in the encoding `wide` says the caller's text is in.
+pub(super) fn send_message<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+    wide: bool,
+) -> Result<u64, SendError> {
+    send(state, hwnd, message, wparam, lparam, wide, SendWait::Forever)
 }
 
 /// Synchronous non-text notification, routed to the window's owning thread.
@@ -419,7 +435,7 @@ pub(super) fn send_notice<H: Host>(
 
 /// How a send to another thread's window waits for its answer.
 #[derive(Clone, Copy)]
-enum SendWait {
+pub(super) enum SendWait {
     /// `SendMessage`: until it is answered.
     Forever,
     /// `SendMessageTimeout`: until it is answered or this passes.
@@ -434,7 +450,7 @@ enum SendWait {
 /// waits, and runs any message sent *to it* in the meantime, which is
 /// what keeps two threads sending to each other from deadlocking (Windows
 /// does the same).
-fn send<H: Host>(
+pub(super) fn send<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
     message: u32,
@@ -574,7 +590,7 @@ fn run_all_sent<H: Host>(state: &State<'_, H>) -> Result<(), GuestExit> {
 
 /// Reports a failed send the way each message function does: zero, with
 /// the last error saying why, or a stop if the guest exited.
-fn report_send<H: Host>(
+pub(super) fn report_send<H: Host>(
     state: &State<'_, H>,
     call: &mut ImportCall,
     result: Result<u64, SendError>,
@@ -592,7 +608,7 @@ fn report_send<H: Host>(
 /// `DefWindowProcA`/`W`: what a window does with a message its own
 /// procedure passes on. `wide` is which of the two was called, and so how
 /// text in `lparam` is encoded.
-fn default_proc<H: Host>(
+pub(super) fn default_proc<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
     message: u32,
@@ -679,7 +695,7 @@ fn window_text<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<String> {
 // ---- creation and destruction -------------------------------------------------
 
 /// Why `DestroyWindow` refused.
-enum DestroyError {
+pub(super) enum DestroyError {
     InvalidWindow,
     OtherThread,
 }
@@ -689,11 +705,11 @@ enum DestroyError {
 /// (documented order). Destroying a window already being destroyed does
 /// nothing more. The outer `Result` is a guest exit; the inner one a
 /// refusal.
-fn destroy<H: Host>(
+pub(super) fn destroy<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
 ) -> Result<Result<(), DestroyError>, GuestExit> {
-    let tree = {
+    let (tree, owned) = {
         let mut ws = state.windows.lock().expect("windows mutex");
         let Some(w) = ws.window(hwnd) else {
             return Ok(Err(DestroyError::InvalidWindow));
@@ -712,18 +728,24 @@ fn destroy<H: Host>(
         for h in &tree {
             ws.window_mut(*h).expect("in the subtree").destroying = true;
         }
-        tree
+        let owned: Vec<u64> = tree.iter().flat_map(|h| ws.owned_by(*h)).collect();
+        (tree, owned)
     };
+    // Windows a destroyed window owns go first (documented).
+    for o in owned {
+        let _ = destroy(state, o)?;
+    }
     for &h in &tree {
         if let Some(proc) = wndproc_of(state, h) {
-            call_proc(proc, h, WM_DESTROY, 0, 0)?;
+            call_proc(state, proc, h, WM_DESTROY, 0, 0)?;
         }
     }
     for &h in tree.iter().rev() {
         if let Some(proc) = wndproc_of(state, h) {
-            call_proc(proc, h, WM_NCDESTROY, 0, 0)?;
+            call_proc(state, proc, h, WM_NCDESTROY, 0, 0)?;
         }
         super::menu_ui::destroy_attached(state, h);
+        super::dialog::forget(state, h);
         state
             .windows
             .lock()
@@ -734,9 +756,49 @@ fn destroy<H: Host>(
     Ok(Ok(()))
 }
 
-fn wndproc_of<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<u64> {
+pub(super) fn wndproc_of<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<u64> {
     let ws = state.windows.lock().expect("windows mutex");
     ws.window(hwnd).map(|w| w.wndproc)
+}
+
+/// What `CreateWindowEx` asks for, decoded: the arguments of
+/// `CreateWindowExA`/`W`, and what a dialog's template stands in for them.
+pub(super) struct NewWindow {
+    pub ex_style: u32,
+    pub class: ClassName,
+    /// The class argument as the guest's `CREATESTRUCT` shows it: a pointer
+    /// in the caller's encoding, or an atom.
+    pub class_ptr: u64,
+    pub name: Option<String>,
+    pub name_ptr: u64,
+    pub style: u32,
+    pub rect: Placement,
+    pub parent: u64,
+    pub menu: u64,
+    pub instance: u64,
+    pub param: u64,
+    /// The caller's encoding (the `W` functions', or a dialog's).
+    pub wide: bool,
+    /// Make the window expect this encoding whatever its class was
+    /// registered with, as the system's own classes do.
+    pub unicode: Option<bool>,
+}
+
+/// Why creating a window failed.
+pub(super) enum CreateError {
+    /// `GetLastError`'s value.
+    Code(u32),
+    /// Its procedure refused it (`WM_NCCREATE` returned FALSE, or
+    /// `WM_CREATE` returned -1): no error is set.
+    Refused,
+    /// The guest stopped inside a window procedure.
+    Exit(u64),
+}
+
+impl From<GuestExit> for CreateError {
+    fn from(e: GuestExit) -> Self {
+        CreateError::Exit(e.0)
+    }
 }
 
 /// `CreateWindowExA`/`W`. Sends `WM_NCCREATE` then `WM_CREATE`, each with
@@ -770,6 +832,52 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             None => return fail(state, call, 0, ERROR_NOACCESS),
         }
     };
+    let created = create_window_with(
+        state,
+        NewWindow {
+            ex_style,
+            class,
+            class_ptr,
+            name,
+            name_ptr,
+            style,
+            rect,
+            parent,
+            menu,
+            instance,
+            param,
+            wide,
+            unicode: None,
+        },
+    );
+    match created {
+        Ok(hwnd) => call.set_return_u64(hwnd),
+        Err(CreateError::Code(code)) => fail(state, call, 0, code),
+        Err(CreateError::Refused) => call.set_return_u64(0),
+        Err(CreateError::Exit(code)) => call.request_exit(code),
+    }
+}
+
+/// Creates a window and runs its creation messages; see [`create_window`].
+pub(super) fn create_window_with<H: Host>(
+    state: &State<'_, H>,
+    new: NewWindow,
+) -> Result<u64, CreateError> {
+    let NewWindow {
+        ex_style,
+        class,
+        class_ptr,
+        name,
+        name_ptr,
+        style,
+        rect,
+        parent,
+        menu,
+        instance,
+        param,
+        wide,
+        unicode: unicode_override,
+    } = new;
     let (class_menu_name, class_menu_wide) = {
         let ws = state.windows.lock().expect("windows mutex");
         ws.class(&class.key())
@@ -777,10 +885,8 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             .unwrap_or((0, wide))
     };
     let menu = if parent == 0 && menu == 0 && class_menu_name != 0 {
-        match super::menu::class_menu(state, instance, class_menu_name, class_menu_wide) {
-            Ok(menu) => menu,
-            Err(code) => return fail(state, call, 0, code),
-        }
+        super::menu::class_menu(state, instance, class_menu_name, class_menu_wide)
+            .map_err(CreateError::Code)?
     } else {
         menu
     };
@@ -788,7 +894,7 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
         && menu != 0
         && state.menus.lock().expect("menus mutex").get(menu).is_none()
     {
-        return fail(state, call, 0, 1401);
+        return Err(CreateError::Code(1401));
     }
     let spec = WindowSpec {
         class: class.key(),
@@ -807,16 +913,26 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
     let hwnd = match created {
         Ok(h) => h,
         Err(WindowError::ClassNotFound) => {
-            return fail(state, call, 0, ERROR_CANNOT_FIND_WND_CLASS)
+            return Err(CreateError::Code(ERROR_CANNOT_FIND_WND_CLASS))
         }
-        Err(e) => return fail(state, call, 0, error_code(e)),
+        Err(e) => return Err(CreateError::Code(error_code(e))),
     };
-    if parent == 0 {
+    // A top-level window (an owned pop-up included) has a surface.
+    let top_level = state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .window(hwnd)
+        .is_some_and(|w| w.parent == 0);
+    if top_level {
         paint::create_surface(state, hwnd);
     }
     let (proc, unicode) = {
-        let ws = state.windows.lock().expect("windows mutex");
-        let w = ws.window(hwnd).expect("just created");
+        let mut ws = state.windows.lock().expect("windows mutex");
+        let w = ws.window_mut(hwnd).expect("just created");
+        if let Some(unicode) = unicode_override {
+            w.unicode = unicode;
+        }
         (w.wndproc, w.unicode)
     };
 
@@ -863,42 +979,39 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
                 .lock()
                 .expect("windows mutex")
                 .remove_window(hwnd);
-            return fail(state, call, 0, code);
+            return Err(CreateError::Code(code));
         }
     };
 
-    let outcome = (|| -> Result<bool, GuestExit> {
-        if call_proc(proc, hwnd, WM_NCCREATE, 0, cs.addr())? == 0 {
-            call_proc(proc, hwnd, WM_NCDESTROY, 0, 0)?;
-            state
-                .windows
-                .lock()
-                .expect("windows mutex")
-                .remove_window(hwnd);
-            paint::destroy_surface(state, hwnd);
-            return Ok(false);
+    if call_proc(state, proc, hwnd, WM_NCCREATE, 0, cs.addr())? == 0 {
+        call_proc(state, proc, hwnd, WM_NCDESTROY, 0, 0)?;
+        state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .remove_window(hwnd);
+        paint::destroy_surface(state, hwnd);
+        return Err(CreateError::Refused);
+    }
+    // WM_NCCREATE's procedure may have replaced the window procedure.
+    let proc = wndproc_of(state, hwnd).unwrap_or(proc);
+    if call_proc(state, proc, hwnd, WM_CREATE, 0, cs.addr())? as i64 == -1 {
+        let _ = destroy(state, hwnd)?;
+        return Err(CreateError::Refused);
+    }
+    // WM_SIZE and WM_MOVE, so it lays itself out before it shows.
+    place::send_initial_size(state, hwnd).map_err(GuestExit)?;
+    // Created visible: shown now, so it needs painting all over.
+    state.dispatcher.locked(|| {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        if ws.is_visible(hwnd) {
+            ws.invalidate_shown(hwnd);
         }
-        // WM_NCCREATE's procedure may have replaced the window procedure.
-        let proc = wndproc_of(state, hwnd).unwrap_or(proc);
-        if call_proc(proc, hwnd, WM_CREATE, 0, cs.addr())? as i64 == -1 {
-            let _ = destroy(state, hwnd)?;
-            return Ok(false);
-        }
-        // WM_SIZE and WM_MOVE, so it lays itself out before it shows.
-        place::send_initial_size(state, hwnd).map_err(GuestExit)?;
-        // Created visible: shown now, so it needs painting all over.
-        state.dispatcher.locked(|| {
-            let mut ws = state.windows.lock().expect("windows mutex");
-            if ws.is_visible(hwnd) {
-                ws.invalidate_shown(hwnd);
-            }
-        });
-        Ok(state.windows.lock().expect("windows mutex").is_window(hwnd))
-    })();
-    match outcome {
-        Ok(true) => call.set_return_u64(hwnd),
-        Ok(false) => call.set_return_u64(0),
-        Err(GuestExit(code)) => call.request_exit(code),
+    });
+    if state.windows.lock().expect("windows mutex").is_window(hwnd) {
+        Ok(hwnd)
+    } else {
+        Err(CreateError::Refused)
     }
 }
 
@@ -1010,6 +1123,37 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     let Some(filter) = message_filter(state, call) else {
         return fail(state, call, u64::MAX, ERROR_INVALID_WINDOW_HANDLE);
     };
+    match wait_message_for(state, &filter, &|| false) {
+        Waited::Message(message, result) => {
+            if !write_msg(state, msg_ptr, &message) {
+                return fail(state, call, u64::MAX, ERROR_NOACCESS);
+            }
+            call.set_return_u64(result);
+        }
+        // The process is ending; this thread stops here.
+        Waited::Stop(Some(code)) => call.request_exit(code),
+        Waited::Stop(None) => {}
+    }
+}
+
+/// What waiting for a message came to.
+pub(super) enum Waited {
+    /// A message, and `GetMessage`'s result for it: 1, or 0 for `WM_QUIT`.
+    Message(Message, u64),
+    /// The thread must stop, with this exit code if the process has one.
+    Stop(Option<u64>),
+}
+
+/// Waits for a message `filter` accepts, running whatever other threads
+/// send this one, and pumping the host's events, meanwhile: `GetMessage`,
+/// and the loops that stand in for one (a modal dialog's). `stop` is asked
+/// each time the wait wakes; once it says so the wait ends with
+/// `Waited::Stop(None)`, whatever else is queued.
+pub(super) fn wait_message_for<H: Host>(
+    state: &State<'_, H>,
+    filter: &Filter,
+    stop: &dyn Fn() -> bool,
+) -> Waited {
     let thread = guest_thread::current_id();
     state
         .windows
@@ -1020,10 +1164,15 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         let found = RefCell::new(None);
         let incoming = RefCell::new(None);
         if let Err(code) = place::pump_host_events(state) {
-            return call.request_exit(code);
+            return Waited::Stop(Some(code));
         }
         let host = RefCell::new(false);
+        let stopped = RefCell::new(false);
         let arrived = wait_with_timers(state, thread, || {
+            if stop() {
+                *stopped.borrow_mut() = true;
+                return true;
+            }
             if place::host_events_pending(state) {
                 *host.borrow_mut() = true;
                 return true;
@@ -1033,38 +1182,69 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
                 *incoming.borrow_mut() = Some(s);
                 return true;
             }
-            let next = ws.next(thread, &filter, true, state.tick_count());
+            let next = ws.next(thread, filter, true, state.tick_count());
             let got = next.is_some();
             *found.borrow_mut() = next;
             got
         });
         if !arrived {
-            // The process is ending; this thread stops here.
-            if let Some(code) = state.exiting() {
-                call.request_exit(u64::from(code));
-            }
-            return;
+            return Waited::Stop(state.exiting().map(u64::from));
+        }
+        if stopped.into_inner() {
+            return Waited::Stop(None);
         }
         if host.into_inner() {
             continue; // pumped at the top of the loop
         }
         if let Some(s) = incoming.into_inner() {
             if let Err(GuestExit(code)) = run_sent(state, s) {
-                return call.request_exit(code);
+                return Waited::Stop(Some(code));
             }
             continue;
         }
         break found.into_inner().expect("arrived");
     };
-    let (message, result) = match next {
-        Next::Message(m) => (m, 1),
-        Next::Quit(code) => (quit_message(state, code), 0),
-        Next::Paint(hwnd) => (paint_message(state, hwnd), 1),
-    };
-    if !write_msg(state, msg_ptr, &message) {
-        return fail(state, call, u64::MAX, ERROR_NOACCESS);
+    match next {
+        Next::Message(m) => Waited::Message(m, 1),
+        Next::Quit(code) => Waited::Message(quit_message(state, code), 0),
+        Next::Paint(hwnd) => Waited::Message(paint_message(state, hwnd), 1),
     }
-    call.set_return_u64(result);
+}
+
+/// `DispatchMessage`: calls the message's window procedure and returns its
+/// result. A `WM_TIMER` with a `TIMERPROC` calls that instead, window or
+/// not, as long as it really is that timer's (Windows checks, so a forged
+/// `WM_TIMER` cannot call arbitrary code). Posted messages are not
+/// converted between ANSI and wide.
+pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64, CreateError> {
+    let Message {
+        hwnd,
+        message,
+        wparam,
+        lparam,
+        ..
+    } = *m;
+    if message == tequila_window::TIMER_MESSAGE && lparam != 0 {
+        let known = state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .has_timer_proc(hwnd, wparam, lparam);
+        if !known {
+            return Ok(0);
+        }
+        let now = state.tick_count() & 0xFFFF_FFFF;
+        return call_guest(lparam, &[hwnd, u64::from(message), wparam, now])
+            .map(|_| 0)
+            .map_err(CreateError::Exit);
+    }
+    if hwnd == 0 {
+        return Ok(0); // a thread message: no window to go to
+    }
+    let Some(proc) = wndproc_of(state, hwnd) else {
+        return Err(CreateError::Code(ERROR_INVALID_WINDOW_HANDLE));
+    };
+    Ok(call_proc(state, proc, hwnd, message, wparam, lparam)?)
 }
 
 /// `PeekMessageA`/`W`: runs any messages sent to this thread, then looks
@@ -1707,6 +1887,7 @@ pub(super) fn register<'h, H: Host + Sync>(
 
     // LRESULT CallWindowProcA/W(WNDPROC, HWND, UINT, WPARAM, LPARAM)
     for function in ["CallWindowProcA", "CallWindowProcW"] {
+        let s = state.clone();
         registry.register(
             WINDOW_PROC_CALL,
             Evidence::Documented,
@@ -1721,7 +1902,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     call.u64(3),
                     call.u64(4),
                 );
-                match call_proc(proc, hwnd, message, wparam, lparam) {
+                match call_proc(&s, proc, hwnd, message, wparam, lparam) {
                     Ok(r) => call.set_return_u64(r),
                     Err(GuestExit(code)) => call.request_exit(code),
                 }
@@ -2051,40 +2232,19 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some(msg) = read_bytes(&s, call.u64(0), MSG_SIZE) else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
-                let (hwnd, message, wparam, lparam) = (
-                    u64_at(&msg, 0),
-                    u32_at(&msg, 8),
-                    u64_at(&msg, 16),
-                    u64_at(&msg, 24),
-                );
-                // WM_TIMER with a TIMERPROC: the procedure is called instead
-                // of the window's, window or not, as long as it really is
-                // that timer's (Windows checks, so a forged WM_TIMER cannot
-                // call arbitrary code).
-                if message == tequila_window::TIMER_MESSAGE && lparam != 0 {
-                    let known = s
-                        .windows
-                        .lock()
-                        .expect("windows mutex")
-                        .has_timer_proc(hwnd, wparam, lparam);
-                    if !known {
-                        return call.set_return_u64(0);
-                    }
-                    let now = s.tick_count() & 0xFFFF_FFFF;
-                    return match call_guest(lparam, &[hwnd, u64::from(message), wparam, now]) {
-                        Ok(_) => call.set_return_u64(0),
-                        Err(code) => call.request_exit(code),
-                    };
-                }
-                if hwnd == 0 {
-                    return call.set_return_u64(0); // a thread message: no window to go to
-                }
-                let Some(proc) = wndproc_of(&s, hwnd) else {
-                    return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+                let m = Message {
+                    hwnd: u64_at(&msg, 0),
+                    message: u32_at(&msg, 8),
+                    wparam: u64_at(&msg, 16),
+                    lparam: u64_at(&msg, 24),
+                    time: u32_at(&msg, 32),
+                    pt: (u32_at(&msg, 36) as i32, u32_at(&msg, 40) as i32),
                 };
-                match call_proc(proc, hwnd, message, wparam, lparam) {
+                match dispatch(&s, &m) {
                     Ok(r) => call.set_return_u64(r),
-                    Err(GuestExit(code)) => call.request_exit(code),
+                    Err(CreateError::Code(code)) => fail(&s, call, 0, code),
+                    Err(CreateError::Exit(code)) => call.request_exit(code),
+                    Err(CreateError::Refused) => call.set_return_u64(0),
                 }
             },
         );

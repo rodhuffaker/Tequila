@@ -697,7 +697,7 @@ fn system_metric<H: Host>(state: &State<'_, H>, index: u32) -> i32 {
 
 /// `SM_CYMENU`: a menu bar's height, which `AdjustWindowRect` adds for
 /// `bMenu`.
-const MENU_HEIGHT: i32 = 19;
+pub(super) const MENU_HEIGHT: i32 = 19;
 /// `SM_CXPADDEDBORDER`: part of `metrics::SIZE_FRAME`.
 const PADDED_BORDER: i32 = 4;
 

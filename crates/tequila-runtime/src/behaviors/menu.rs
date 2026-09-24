@@ -118,6 +118,16 @@ pub(super) fn class_menu<H: Host>(
     let Some(name) = resource::id(state, wide, name_ptr) else {
         return Err(998);
     };
+    menu_resource(state, instance, &name)
+}
+
+/// Materializes a private menu tree from the RT_MENU resource `name` of
+/// module `instance` (0: the program's own image).
+pub(super) fn menu_resource<H: Host>(
+    state: &ProcessState<'_, H>,
+    instance: u64,
+    name: &tequila_pe::ResourceId,
+) -> Result<u64, u32> {
     let modules = state.modules.lock().expect("modules mutex");
     let module = if instance == 0 {
         modules.first()
@@ -125,7 +135,7 @@ pub(super) fn class_menu<H: Host>(
         modules.iter().find(|m| m.base == instance)
     }
     .ok_or(126u32)?;
-    let data = resource::find(module, &tequila_pe::ResourceId::Id(4), &name, 0)?;
+    let data = resource::find(module, &tequila_pe::ResourceId::Id(4), name, 0)?;
     let bytes = read_bytes(state, module.base + u64::from(data.data_rva), data.size as usize)
         .ok_or(998u32)?;
     let items = parse(&bytes)?;

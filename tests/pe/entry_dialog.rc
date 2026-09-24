@@ -1,0 +1,42 @@
+#include <windows.h>
+
+/* Classic template: a modal-frame dialog, hidden, whose controls are a
+   custom class (the standard controls do not exist yet). Two groups, a
+   disabled tab stop and a control without one. */
+300 DIALOG 10, 10, 100, 60
+STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME
+CAPTION "Test"
+BEGIN
+    CONTROL "Ok", 1, "DlgCtl", WS_VISIBLE, 5, 45, 30, 10
+    CONTROL "Cancel", 2, "DlgCtl", WS_VISIBLE, 40, 45, 30, 10
+    CONTROL "Alpha", 101, "DlgCtl", WS_TABSTOP | WS_VISIBLE | WS_GROUP, 5, 5, 40, 10
+    CONTROL "Beta", 102, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 5, 17, 40, 10
+    CONTROL "Gamma", 103, "DlgCtl", WS_TABSTOP | WS_VISIBLE | WS_DISABLED, 5, 29, 40, 10
+    CONTROL "Delta", 104, "DlgCtl", WS_VISIBLE | WS_GROUP, 50, 5, 40, 10
+END
+
+/* Extended template with a font, centered and visible. */
+301 DIALOGEX 0, 0, 80, 40
+STYLE WS_POPUP | WS_VISIBLE | WS_CAPTION | DS_SETFONT | DS_CENTER
+CAPTION "Extended"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    CONTROL "One", 201, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 4, 4, 30, 8, WS_EX_CLIENTEDGE
+END
+
+/* A standard control, which does not exist yet: the dialog cannot be made. */
+302 DIALOG 0, 0, 60, 30
+STYLE WS_POPUP | WS_CAPTION
+CAPTION "Button"
+BEGIN
+    PUSHBUTTON "X", 5, 5, 5, 30, 10
+END
+
+/* The same, told to go on without what it cannot make. */
+303 DIALOG 0, 0, 60, 30
+STYLE WS_POPUP | DS_NOFAILCREATE
+CAPTION "Lenient"
+BEGIN
+    PUSHBUTTON "X", 5, 5, 5, 30, 10
+    CONTROL "Y", 6, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 5, 15, 30, 10
+END

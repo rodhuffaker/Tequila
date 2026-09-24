@@ -474,3 +474,62 @@ its siblings, so children are in creation order, first on top. The same
 order drives hit-testing, `GetWindow`, `EnumChildWindows` and, later, a
 dialog's tab order. A new top-level window goes on top.
 
+
+## Dialog boxes (implemented, TQ45)
+
+A dialog is an ordinary window of the system class `#32770` (atom
+`0x8002`, registered with the process's window system when it starts), so
+everything that works on a window works on one. Its window procedure is
+Tequila's own: the class's `wndproc` is a sentinel address that
+`call_proc` recognizes and answers natively (`dialog.rs`), which also keeps
+`CallWindowProc` and `GetWindowLongPtr(GWLP_WNDPROC)` honest. The program's
+`DLGPROC` lives in the dialog's extra bytes at the offsets Windows
+documents (`DWLP_MSGRESULT` 0, `DWLP_DLGPROC` 8, `DWLP_USER` 16), so the
+usual `SetWindowLongPtr(hDlg, DWLP_USER, ...)` idiom works untouched.
+
+Every message goes to the `DLGPROC` first. If it returns zero the message
+gets `DefDlgProc`'s handling; if it returns nonzero the answer is
+`DWLP_MSGRESULT`, except for the handful of messages (`WM_INITDIALOG`,
+`WM_CTLCOLOR*`, `WM_QUERYDRAGICON`, ...) whose answer is the return value
+itself.
+
+Templates, `DLGTEMPLATE` and `DLGTEMPLATEEX` alike, are parsed completely
+before anything is created (`parse`), so a malformed one leaves no windows
+behind. A template's controls are created as children of the dialog, in
+template order, through the same `create_window_with` that
+`CreateWindowEx` uses; the predefined class atoms (`0x80` `BUTTON` ...
+`0x85` `COMBOBOX`) become their names. The standard controls do not exist
+yet, so a template naming one fails (`ERROR_CANNOT_FIND_WND_CLASS`) unless
+it has `DS_NOFAILCREATE`, and a program can use classes of its own.
+
+Geometry: dialog units convert at Tequila's fixed base units of 8 by 16
+(`GetDialogBaseUnits`); the template's rectangle is the *client* area, so
+the window is that plus the non-client insets its style needs, placed
+relative to its owner's client area (or centered with `DS_CENTER`).
+
+A pop-up made with a parent is now *owned* by it, not its child
+(`Window::owner`): `GetParent` and `GetWindow(GW_OWNER)` name the owner,
+destroying the owner destroys what it owns first, and the pop-up is a
+top-level window with a surface of its own. `EnableWindow` and
+`WS_DISABLED` exist: a disabled window (or one under a disabled window)
+gets no keyboard or mouse messages, loses the focus and capture when it
+is disabled, and is told with `WM_ENABLE`.
+
+`DialogBoxParam` disables the owner, creates the dialog, sends
+`WM_INITDIALOG` (its `wParam` the first tab stop, its `lParam` the
+program's; a nonzero answer gives that control the focus), then runs its
+own loop, the same wait as `GetMessage`'s (`wait_message_for`), until
+`EndDialog`, the dialog's destruction or `WM_QUIT`. Each message goes
+through `IsDialogMessage` and then the usual translate and dispatch. A
+`WM_QUIT` is put back for the program's own loop. Afterwards the owner is
+enabled and activated and the dialog destroyed. `CreateDialogParam` does
+the creation only.
+
+`IsDialogMessage` handles Tab (and Shift+Tab), Enter (the `DM_SETDEFID`
+button, else `IDOK`) and Escape (`IDCANCEL`), unless the control with the
+focus keeps the key by answering `WM_GETDLGCODE`. `DefDlgProc` turns
+`WM_CLOSE` into `WM_COMMAND(IDCANCEL)` and restores the focus to the
+control that had it when the dialog is activated.
+
+`tests/pe/entry_dialog.c` checks all of this from a MinGW-built guest;
+`dialog.rs` unit-tests the parser.

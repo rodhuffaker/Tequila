@@ -94,7 +94,7 @@ fn related<H: Host>(state: &State<'_, H>, hwnd: u64, relation: u32) -> Result<u6
         GW_HWNDLAST => siblings().last().copied().unwrap_or(0),
         GW_HWNDNEXT => at(siblings(), 1),
         GW_HWNDPREV => at(siblings(), -1),
-        GW_OWNER => 0, // owned windows are not modeled
+        GW_OWNER => w.owner,
         GW_CHILD => ws.children(hwnd).first().copied().unwrap_or(0),
         _ => return Err(ERROR_INVALID_PARAMETER),
     })
@@ -180,8 +180,8 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
-    // HWND GetParent(HWND): a child's parent. Owners are not modeled, so a
-    // top-level window's is NULL.
+    // HWND GetParent(HWND): a child's parent, or an owned pop-up's owner
+    // (documented); NULL for any other top-level window.
     let s = state.clone();
     registry.register(
         WINDOW_TREE,
@@ -195,7 +195,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .lock()
                 .expect("windows mutex")
                 .window(call.u64(0))
-                .map(|w| w.parent);
+                .map(|w| if w.parent != 0 { w.parent } else { w.owner });
             match parent {
                 Some(p) => call.set_return_u64(p),
                 None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),

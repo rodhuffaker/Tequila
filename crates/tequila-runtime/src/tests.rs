@@ -41,6 +41,7 @@ const ENTRY_GUI_HELLO: &[u8] = include_bytes!("../../../tests/pe/entry_gui_hello
 const ENTRY_INPUT: &[u8] = include_bytes!("../../../tests/pe/entry_input.exe");
 const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe");
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
+const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1709,6 +1710,20 @@ fn a_guest_asking_about_windows_and_classes_passes_its_own_checks() {
         outcome.exit_code,
         0,
         "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+#[test]
+fn a_guest_using_dialog_boxes_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_DIALOG, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "the first failed guest check is at line {}",
         outcome.exit_code.wrapping_sub(1)
     );
 }

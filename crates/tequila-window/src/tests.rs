@@ -686,3 +686,67 @@ fn timers_go_with_their_window_and_thread() {
     ws.thread_exited(2);
     assert_eq!(ws.next_timer_due(2), None);
 }
+
+#[test]
+fn a_popup_made_with_a_parent_is_owned_not_a_child() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let owner = ws.create_window(spec(ClassKey::Name("C"), 0), 1).unwrap();
+    let popup = ws
+        .create_window(
+            WindowSpec {
+                style: metrics::WS_POPUP,
+                ..spec(ClassKey::Name("C"), owner)
+            },
+            1,
+        )
+        .unwrap();
+    let child = ws
+        .create_window(
+            WindowSpec {
+                style: metrics::WS_CHILD,
+                ..spec(ClassKey::Name("C"), owner)
+            },
+            1,
+        )
+        .unwrap();
+    let w = ws.window(popup).unwrap();
+    assert_eq!((w.parent, w.owner), (0, owner));
+    assert_eq!(ws.window(child).unwrap().owner, 0);
+    assert_eq!(ws.owned_by(owner), vec![popup]);
+    assert_eq!(ws.children(owner), vec![child]);
+    assert_eq!(ws.top_level(popup), Some(popup));
+}
+
+#[test]
+fn a_window_is_enabled_only_if_everything_above_it_is() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let top = ws.create_window(spec(ClassKey::Name("C"), 0), 1).unwrap();
+    let child = ws
+        .create_window(
+            WindowSpec {
+                style: metrics::WS_CHILD,
+                ..spec(ClassKey::Name("C"), top)
+            },
+            1,
+        )
+        .unwrap();
+    assert!(ws.is_enabled(child));
+    ws.window_mut(top).unwrap().style |= metrics::WS_DISABLED;
+    assert!(!ws.is_enabled(top) && !ws.is_enabled(child));
+    assert!(!ws.is_enabled(0xdead));
+}
+
+#[test]
+fn system_classes_keep_their_fixed_atom() {
+    let mut ws = WindowSystem::new();
+    assert_eq!(ws.register_system_class(class("#32770"), 0x8002), Ok(0x8002));
+    assert_eq!(ws.class(&ClassKey::Atom(0x8002)).unwrap().name, "#32770");
+    assert_eq!(
+        ws.register_system_class(class("#32770"), 0x8003),
+        Err(WindowError::ClassExists)
+    );
+    let atom = ws.register_class(class("Mine")).unwrap();
+    assert!(atom >= 0xC000);
+}

@@ -33,12 +33,14 @@ pub const INPUT_ACTIVATE: &str = "INPUT.ACTIVATE";
 pub const INPUT_CAPTURE: &str = "INPUT.CAPTURE";
 pub const INPUT_KEY_STATE: &str = "INPUT.KEY_STATE";
 pub const INPUT_CURSOR: &str = "INPUT.CURSOR";
+pub const INPUT_ENABLE: &str = "INPUT.ENABLE";
 
 const USER32: &[&str] = &["user32.dll"];
 
+pub(super) const WM_ENABLE: u32 = 0x000A;
 pub(super) const WM_ACTIVATE: u32 = 0x0006;
-const WM_SETFOCUS: u32 = 0x0007;
-const WM_KILLFOCUS: u32 = 0x0008;
+pub(super) const WM_SETFOCUS: u32 = 0x0007;
+pub(super) const WM_KILLFOCUS: u32 = 0x0008;
 pub(super) const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
@@ -61,7 +63,7 @@ const WA_ACTIVE: u64 = 1;
 const VK_LBUTTON: u8 = 0x01;
 const VK_RBUTTON: u8 = 0x02;
 const VK_MBUTTON: u8 = 0x04;
-const VK_SHIFT: u8 = 0x10;
+pub(super) const VK_SHIFT: u8 = 0x10;
 const VK_CONTROL: u8 = 0x11;
 pub(super) const VK_MENU: u8 = 0x12;
 pub(super) const VK_F4: u64 = 0x73;
@@ -221,6 +223,50 @@ pub(super) fn set_focus<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<u64,
     Ok(old)
 }
 
+/// `EnableWindow`: enables or disables `hwnd` (`WS_DISABLED`), telling it
+/// with `WM_ENABLE` if that changed anything. A window that is disabled
+/// loses the keyboard focus and the mouse capture if it, or a window under
+/// it, had them (documented). Returns whether it *was* disabled.
+pub(super) fn set_enabled<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    enable: bool,
+) -> Result<bool, u64> {
+    let (was_disabled, lost_focus, lost_capture) = {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        let Some(w) = ws.window_mut(hwnd) else {
+            return Ok(false);
+        };
+        let was_disabled = w.style & tequila_window::metrics::WS_DISABLED != 0;
+        if enable {
+            w.style &= !tequila_window::metrics::WS_DISABLED;
+        } else {
+            w.style |= tequila_window::metrics::WS_DISABLED;
+        }
+        let changed = was_disabled == enable;
+        let inside = |h: u64| h != 0 && (h == hwnd || ws.descendants(hwnd).contains(&h));
+        (
+            was_disabled,
+            changed && !enable && inside(ws.input.focus),
+            changed && !enable && inside(ws.input.capture),
+        )
+    };
+    if was_disabled == enable {
+        if lost_capture {
+            let old = std::mem::replace(
+                &mut state.windows.lock().expect("windows mutex").input.capture,
+                0,
+            );
+            tell(state, old, WM_CAPTURECHANGED, 0, 0)?;
+        }
+        if lost_focus {
+            set_focus(state, 0)?;
+        }
+        tell(state, hwnd, WM_ENABLE, u64::from(enable), 0)?;
+    }
+    Ok(was_disabled)
+}
+
 /// The `MK_*` flags: which buttons and modifier keys are down.
 fn mouse_keys(input: &tequila_window::InputState) -> u64 {
     [
@@ -291,6 +337,9 @@ pub(super) fn host_event<H: Host>(
             let Some(owner) = ws.window(target).map(|w| w.thread) else {
                 return Ok(()); // nobody has the focus: the key goes nowhere
             };
+            if !ws.is_enabled(target) {
+                return Ok(()); // a disabled window gets no input
+            }
             let alt = ws.input.is_down(VK_MENU);
             let system = alt || vk == VK_F10;
             let message = match (pressed, system) {
@@ -349,6 +398,9 @@ pub(super) fn host_event<H: Host>(
             let Some(owner) = ws.window(target).map(|w| w.thread) else {
                 return Ok(());
             };
+            if !ws.is_enabled(target) {
+                return Ok(());
+            }
             let (cx, cy) = ws.input.cursor;
             let m = Message {
                 hwnd: target,
@@ -386,6 +438,9 @@ fn post_mouse<H: Host>(
     ) else {
         return;
     };
+    if !ws.is_enabled(target) {
+        return; // a disabled window gets no mouse input
+    }
     let m = Message {
         hwnd: target,
         message,
@@ -497,6 +552,39 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+
+    // BOOL EnableWindow(HWND, BOOL): whether the window was disabled.
+    // BOOL IsWindowEnabled(HWND).
+    let s = state.clone();
+    registry.register(
+        INPUT_ENABLE,
+        Evidence::Documented,
+        USER32,
+        "EnableWindow",
+        2,
+        move |call| {
+            let hwnd = call.u64(0);
+            if !s.windows.lock().expect("windows mutex").is_window(hwnd) {
+                return fail(&s, call, ERROR_INVALID_WINDOW_HANDLE);
+            }
+            report(
+                call,
+                set_enabled(&s, hwnd, call.u64(1) as u32 != 0).map(u64::from),
+            );
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        INPUT_ENABLE,
+        Evidence::Documented,
+        USER32,
+        "IsWindowEnabled",
+        1,
+        move |call| {
+            let enabled = s.windows.lock().expect("windows mutex").is_enabled(call.u64(0));
+            call.set_return_u64(u64::from(enabled));
+        },
+    );
 
     // HWND SetFocus(HWND): the window that had the focus.
     let s = state.clone();

@@ -11,6 +11,7 @@
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
 mod accelerator;
+mod dialog;
 mod environment;
 mod error;
 mod event;
@@ -45,6 +46,10 @@ pub use accelerator::{
     ACCELERATOR_COPY, ACCELERATOR_CREATE, ACCELERATOR_DESTROY, ACCELERATOR_LOAD,
     ACCELERATOR_TRANSLATE,
 };
+pub use dialog::{
+    DIALOG_BOX, DIALOG_CREATE, DIALOG_END, DIALOG_ITEM, DIALOG_MESSAGE, DIALOG_NAVIGATE,
+    DIALOG_PROC_DEFAULT, DIALOG_UNITS,
+};
 pub use environment::{
     ENVIRONMENT_EXPAND, ENVIRONMENT_GET, ENVIRONMENT_SET, ENVIRONMENT_STRINGS_FREE,
     ENVIRONMENT_STRINGS_GET,
@@ -63,7 +68,9 @@ pub use handle::{
 pub use heap::{
     HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
 };
-pub use input::{INPUT_ACTIVATE, INPUT_CAPTURE, INPUT_CURSOR, INPUT_FOCUS, INPUT_KEY_STATE};
+pub use input::{
+    INPUT_ACTIVATE, INPUT_CAPTURE, INPUT_CURSOR, INPUT_ENABLE, INPUT_FOCUS, INPUT_KEY_STATE,
+};
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
 pub use menu::{
     MENU_CREATE, MENU_DESTROY, MENU_INFO, MENU_ITEM_INSERT, MENU_ITEM_REMOVE, MENU_ITEM_STATE,
@@ -209,6 +216,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     resource::register(&mut registry, &state);
     menu::register(&mut registry, &state);
     menu_ui::register(&mut registry, &state);
+    dialog::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.

@@ -125,6 +125,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) surfaces: Mutex<HashMap<u64, TopSurface>>,
     /// Device contexts and brushes.
     pub(crate) gdi: Mutex<GdiObjects>,
+    /// What each live dialog box is doing (see `dialog.rs`).
+    pub(super) dialogs: Mutex<HashMap<u64, super::dialog::DialogInfo>>,
     /// What the display host has reported and no guest thread has acted on
     /// yet (see behaviors/place.rs).
     pub(crate) host_events: HostEvents,
@@ -216,6 +218,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             ),
             windows: Mutex::new({
                 let mut ws = WindowSystem::new();
+                super::dialog::register_class(&mut ws);
                 let (w, h) = display.screen_size();
                 ws.set_screen(w, h);
                 ws
@@ -231,6 +234,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             display,
             surfaces: Mutex::new(HashMap::new()),
             gdi: Mutex::new(GdiObjects::default()),
+            dialogs: Mutex::new(HashMap::new()),
         }
     }
 
