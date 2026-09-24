@@ -44,5 +44,7 @@ program with exit code 0.
 ## Not covered
 
 The status line's text is not compared. The pencil tool and the rubber band
-are not asserted. A person has not yet run it on the real X11 desktop (do:
-`tequila run lab/corpus/tqdraw/tqdraw.exe`).
+are not asserted. On the real X11 desktop (`tequila run --display linux
+lab/corpus/tqdraw/tqdraw.exe`) a person reported that the window appeared and
+the menus worked. Drawing with the mouse, Undo, the About box and New were not
+reported on, so they are unconfirmed there.
