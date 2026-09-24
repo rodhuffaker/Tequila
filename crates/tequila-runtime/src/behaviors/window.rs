@@ -19,16 +19,20 @@
 //! exit in turn, so no guest frame is ever resumed after an exit.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tequila_abi::{Arg, ImportCall};
 use tequila_host::Host;
+use tequila_objects::{Poll, WaitOutcome, Waitable};
 use tequila_window::{
-    Class, ClassKey, Filter, Message, Next, Rect, WindowError, WindowFilter, WindowSpec,
+    Class, ClassKey, Filter, Message, Next, Rect, Sent, WindowError, WindowFilter, WindowSpec,
+    WindowSystem,
 };
 
 use super::guest::{read_ansi, read_wide};
 use super::state::ProcessState;
+use super::sync::resolve_waitables;
 use super::win32::*;
 use crate::evidence::Evidence;
 use crate::guest_thread;
@@ -53,6 +57,8 @@ pub const MESSAGE_GET: &str = "MESSAGE.GET";
 pub const MESSAGE_PEEK: &str = "MESSAGE.PEEK";
 pub const MESSAGE_TRANSLATE: &str = "MESSAGE.TRANSLATE";
 pub const MESSAGE_DISPATCH: &str = "MESSAGE.DISPATCH";
+pub const MESSAGE_REPLY: &str = "MESSAGE.REPLY";
+pub const MESSAGE_WAIT: &str = "MESSAGE.WAIT";
 
 const DLLS: &[&str] = &["user32.dll"];
 
@@ -77,6 +83,14 @@ const GWLP_USERDATA: i32 = -21;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const SW_HIDE: u32 = 0;
 const PM_REMOVE: u32 = 0x0001;
+const MWMO_WAITALL: u32 = 0x0001;
+const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+const INFINITE: u32 = 0xFFFF_FFFF;
+const WAIT_ABANDONED_0: u64 = 0x80;
+const WAIT_TIMEOUT: u64 = 0x102;
+const WAIT_FAILED: u64 = 0xFFFF_FFFF;
+/// `MAXIMUM_WAIT_OBJECTS`, less the slot the queue itself takes.
+const MAX_MSG_WAIT_HANDLES: usize = 63;
 /// `GetMessage`/`PeekMessage`'s `hWnd` of `-1`: thread messages only.
 const HWND_THREAD_ONLY: u64 = u64::MAX;
 const HWND_BROADCAST: u64 = 0xFFFF;
@@ -88,6 +102,7 @@ const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 const ERROR_CLASS_HAS_WINDOWS: u32 = 1412;
 const ERROR_INVALID_INDEX: u32 = 1413;
 const ERROR_INVALID_THREAD_ID: u32 = 1444;
+const ERROR_TIMEOUT: u32 = 1460;
 
 /// `sizeof(WNDCLASSEXA/W)`, `sizeof(WNDCLASSA/W)`, `sizeof(CREATESTRUCTA/W)`
 /// and `sizeof(MSG)` on x64.
@@ -111,9 +126,8 @@ struct GuestExit(u64);
 /// Why a message could not be sent.
 enum SendError {
     InvalidWindow,
-    /// The window belongs to another thread: sending across threads is not
-    /// implemented yet.
-    OtherThread,
+    /// `SendMessageTimeout`'s time ran out first.
+    Timeout,
     Exit(GuestExit),
 }
 
@@ -311,28 +325,26 @@ fn call_proc(
     }
 }
 
-/// Sends `message` to `hwnd` on this thread, as `SendMessage` does: the
-/// window procedure runs now and its result is returned. `wide` is the
-/// caller's encoding; text messages crossing between an ANSI caller and a
+/// Runs `message` through `hwnd`'s window procedure on this thread, as a
+/// same-thread `SendMessage` does, and returns its result. `wide` is the
+/// sender's encoding; text messages crossing between an ANSI sender and a
 /// Unicode window (or back) are converted, as Windows converts them.
-fn send<H: Host>(
+fn deliver<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
     message: u32,
     wparam: u64,
     lparam: u64,
     wide: bool,
-) -> Result<u64, SendError> {
-    let (proc, unicode) = {
+) -> Result<u64, GuestExit> {
+    let Some((proc, unicode)) = ({
         let ws = state.windows.lock().expect("windows mutex");
-        let w = ws.window(hwnd).ok_or(SendError::InvalidWindow)?;
-        if w.thread != guest_thread::current_id() {
-            return Err(SendError::OtherThread);
-        }
-        (w.wndproc, w.unicode)
+        ws.window(hwnd).map(|w| (w.wndproc, w.unicode))
+    }) else {
+        return Ok(0);
     };
     if unicode == wide {
-        return Ok(call_proc(proc, hwnd, message, wparam, lparam)?);
+        return call_proc(proc, hwnd, message, wparam, lparam);
     }
     match message {
         WM_SETTEXT if lparam != 0 => {
@@ -340,7 +352,7 @@ fn send<H: Host>(
             let Ok(converted) = Scratch::text(state, &text, unicode) else {
                 return Ok(0);
             };
-            Ok(call_proc(proc, hwnd, message, wparam, converted.addr())?)
+            call_proc(proc, hwnd, message, wparam, converted.addr())
         }
         WM_GETTEXT if lparam != 0 && wparam != 0 => {
             let unit = if unicode { 2 } else { 1 };
@@ -352,7 +364,162 @@ fn send<H: Host>(
             let text = read_text(state, unicode, buffer.addr()).unwrap_or_default();
             Ok(write_truncated(state, wide, &text, lparam, wparam).unwrap_or(0))
         }
-        _ => Ok(call_proc(proc, hwnd, message, wparam, lparam)?),
+        _ => call_proc(proc, hwnd, message, wparam, lparam),
+    }
+}
+
+/// How a send to another thread's window waits for its answer.
+#[derive(Clone, Copy)]
+enum SendWait {
+    /// `SendMessage`: until it is answered.
+    Forever,
+    /// `SendMessageTimeout`: until it is answered or this passes.
+    Until(Instant),
+    /// `SendNotifyMessage`: not at all.
+    NoReply,
+}
+
+/// `SendMessage` and its variants. On this thread the window procedure runs
+/// now. For another thread's window the message is queued for that thread,
+/// which runs it the next time it looks at its queue. Meanwhile this thread
+/// waits, and runs any message sent *to it* in the meantime, which is
+/// what keeps two threads sending to each other from deadlocking (Windows
+/// does the same).
+fn send<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+    wide: bool,
+    wait: SendWait,
+) -> Result<u64, SendError> {
+    let me = guest_thread::current_id();
+    let owner = {
+        let ws = state.windows.lock().expect("windows mutex");
+        ws.window(hwnd).ok_or(SendError::InvalidWindow)?.thread
+    };
+    if owner == me {
+        return Ok(deliver(state, hwnd, message, wparam, lparam, wide)?);
+    }
+    let wants_reply = !matches!(wait, SendWait::NoReply);
+    let sent = Sent {
+        id: 0,
+        hwnd,
+        message,
+        wparam,
+        lparam,
+        from: me,
+        wide,
+        wants_reply,
+    };
+    let id = state
+        .dispatcher
+        .locked(|| {
+            state
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .send_to(owner, sent)
+        })
+        .ok_or(SendError::InvalidWindow)?;
+    if !wants_reply {
+        return Ok(1);
+    }
+    let deadline = match wait {
+        SendWait::Until(d) => Some(d),
+        _ => None,
+    };
+    loop {
+        let reply = RefCell::new(None);
+        let incoming = RefCell::new(None);
+        let outcome = state.dispatcher.wait_for_until(
+            || {
+                let mut ws = state.windows.lock().expect("windows mutex");
+                if let Some(r) = ws.take_reply(id) {
+                    *reply.borrow_mut() = Some(r);
+                } else if let Some(s) = ws.take_sent(me) {
+                    *incoming.borrow_mut() = Some(s);
+                } else {
+                    return false;
+                }
+                true
+            },
+            deadline,
+        );
+        match outcome {
+            WaitOutcome::Timeout => {
+                state
+                    .dispatcher
+                    .locked(|| state.windows.lock().expect("windows mutex").abandon(id));
+                return Err(SendError::Timeout);
+            }
+            WaitOutcome::Shutdown => {
+                return Err(SendError::Exit(GuestExit(u64::from(
+                    state.exiting().unwrap_or(0),
+                ))))
+            }
+            _ => {}
+        }
+        if let Some(r) = reply.into_inner() {
+            return Ok(r);
+        }
+        if let Some(s) = incoming.into_inner() {
+            run_sent(state, s)?;
+        }
+    }
+}
+
+/// Runs a message another thread sent this one, and answers it. A window
+/// destroyed (or no longer this thread's) since it was sent answers 0.
+fn run_sent<H: Host>(state: &State<'_, H>, sent: Sent) -> Result<(), GuestExit> {
+    let me = guest_thread::current_id();
+    let ours = {
+        let ws = state.windows.lock().expect("windows mutex");
+        ws.window(sent.hwnd).is_some_and(|w| w.thread == me)
+    };
+    state.emit(
+        "MESSAGE.RECEIVE",
+        guest_thread::call_event(),
+        serde_json::json!({
+            "hwnd": format!("{:#x}", sent.hwnd),
+            "message": format!("{:#x}", sent.message),
+            "from_thread": sent.from,
+            "wants_reply": sent.wants_reply,
+        }),
+        serde_json::json!({ "delivered": ours }),
+    );
+    let result = if ours {
+        deliver(
+            state,
+            sent.hwnd,
+            sent.message,
+            sent.wparam,
+            sent.lparam,
+            sent.wide,
+        )?
+    } else {
+        0
+    };
+    state.dispatcher.locked(|| {
+        state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .finish_sent(me, result)
+    });
+    Ok(())
+}
+
+/// Runs every message sent to this thread that is waiting.
+fn run_all_sent<H: Host>(state: &State<'_, H>) -> Result<(), GuestExit> {
+    let me = guest_thread::current_id();
+    loop {
+        let next = state.windows.lock().expect("windows mutex").take_sent(me);
+        match next {
+            Some(s) => run_sent(state, s)?,
+            None => return Ok(()),
+        }
     }
 }
 
@@ -366,7 +533,7 @@ fn report_send<H: Host>(
     match result {
         Ok(value) => call.set_return_u64(value),
         Err(SendError::InvalidWindow) => fail(state, call, 0, ERROR_INVALID_WINDOW_HANDLE),
-        Err(SendError::OtherThread) => fail(state, call, 0, ERROR_NOT_SUPPORTED),
+        Err(SendError::Timeout) => fail(state, call, 0, ERROR_TIMEOUT),
         Err(SendError::Exit(GuestExit(code))) => call.request_exit(code),
     }
 }
@@ -676,8 +843,10 @@ fn message_filter<H: Host>(state: &State<'_, H>, call: &ImportCall) -> Option<Fi
     })
 }
 
-/// `GetMessageA`/`W`: waits for a message the filter accepts. Returns
-/// nonzero for one, `0` for `WM_QUIT`, `-1` for an error.
+/// `GetMessageA`/`W`: waits for a message the filter accepts, running any
+/// messages other threads send this one while it waits (sent messages are
+/// never returned, only run). Returns nonzero for a message, `0` for
+/// `WM_QUIT`, `-1` for an error.
 fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     let msg_ptr = call.u64(0);
     let Some(filter) = message_filter(state, call) else {
@@ -689,25 +858,36 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         .lock()
         .expect("windows mutex")
         .ensure_queue(thread);
-    let found = RefCell::new(None);
-    let arrived = state.dispatcher.wait_for(|| {
-        let next = state
-            .windows
-            .lock()
-            .expect("windows mutex")
-            .next(thread, &filter, true);
-        let got = next.is_some();
-        *found.borrow_mut() = next;
-        got
-    });
-    if !arrived {
-        // The process is ending; this thread stops here.
-        if let Some(code) = state.exiting() {
-            call.request_exit(u64::from(code));
+    let next = loop {
+        let found = RefCell::new(None);
+        let incoming = RefCell::new(None);
+        let arrived = state.dispatcher.wait_for(|| {
+            let mut ws = state.windows.lock().expect("windows mutex");
+            if let Some(s) = ws.take_sent(thread) {
+                *incoming.borrow_mut() = Some(s);
+                return true;
+            }
+            let next = ws.next(thread, &filter, true);
+            let got = next.is_some();
+            *found.borrow_mut() = next;
+            got
+        });
+        if !arrived {
+            // The process is ending; this thread stops here.
+            if let Some(code) = state.exiting() {
+                call.request_exit(u64::from(code));
+            }
+            return;
         }
-        return;
-    }
-    let (message, result) = match found.into_inner().expect("arrived") {
+        if let Some(s) = incoming.into_inner() {
+            if let Err(GuestExit(code)) = run_sent(state, s) {
+                return call.request_exit(code);
+            }
+            continue;
+        }
+        break found.into_inner().expect("arrived");
+    };
+    let (message, result) = match next {
         Next::Message(m) => (m, 1),
         Next::Quit(code) => (quit_message(state, code), 0),
     };
@@ -717,18 +897,28 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     call.set_return_u64(result);
 }
 
-/// `PeekMessageA`/`W`: like `GetMessage`, without waiting.
+/// `PeekMessageA`/`W`: runs any messages sent to this thread, then looks
+/// for a posted one without waiting.
 fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     let (msg_ptr, flags) = (call.u64(0), call.u64(4) as u32);
     let Some(filter) = message_filter(state, call) else {
         return fail(state, call, 0, ERROR_INVALID_WINDOW_HANDLE);
     };
     let thread = guest_thread::current_id();
-    let next = {
-        let mut ws = state.windows.lock().expect("windows mutex");
-        ws.ensure_queue(thread);
-        ws.next(thread, &filter, flags & PM_REMOVE != 0)
-    };
+    state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .ensure_queue(thread);
+    if let Err(GuestExit(code)) = run_all_sent(state) {
+        return call.request_exit(code);
+    }
+    let next =
+        state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .next(thread, &filter, flags & PM_REMOVE != 0);
     let message = match next {
         None => return call.set_return_u64(0),
         Some(Next::Message(m)) => m,
@@ -738,6 +928,114 @@ fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         return fail(state, call, 0, ERROR_NOACCESS);
     }
     call.set_return_u64(1);
+}
+
+/// `WaitMessage`: waits until something new arrives in this thread's queue
+/// (running sent messages as they come), then marks it seen.
+fn wait_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
+    let thread = guest_thread::current_id();
+    state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .ensure_queue(thread);
+    let incoming = RefCell::new(None);
+    let arrived = state.dispatcher.wait_for(|| {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        if let Some(s) = ws.take_sent(thread) {
+            *incoming.borrow_mut() = Some(s);
+            return true;
+        }
+        let fresh = ws.has_input(thread, true);
+        if fresh {
+            ws.mark_seen(thread);
+        }
+        fresh
+    });
+    if !arrived {
+        if let Some(code) = state.exiting() {
+            call.request_exit(u64::from(code));
+        }
+        return;
+    }
+    if let Some(s) = incoming.into_inner() {
+        if let Err(GuestExit(code)) = run_sent(state, s) {
+            return call.request_exit(code);
+        }
+    }
+    call.set_return_u64(1);
+}
+
+/// A thread's message queue as something a kernel wait can include: what
+/// `MsgWaitForMultipleObjects` adds after the handles. Signaled when the
+/// queue has new input (or, with `MWMO_INPUTAVAILABLE`, any input). Being
+/// waited on changes nothing.
+struct QueueInput<'a> {
+    windows: &'a Mutex<WindowSystem>,
+    thread: u32,
+    only_new: bool,
+}
+
+impl Waitable for QueueInput<'_> {
+    fn poll(&self, _waiter: u32) -> Poll {
+        let ws = self.windows.lock().expect("windows mutex");
+        if ws.has_input(self.thread, self.only_new) {
+            Poll::Signaled
+        } else {
+            Poll::NotSignaled
+        }
+    }
+
+    fn acquire(&self, _waiter: u32) {}
+}
+
+/// `MsgWaitForMultipleObjects[Ex]`: a kernel wait on `handles` plus this
+/// thread's queue. The queue satisfies it as index `handles.len()`.
+fn msg_wait<H: Host>(
+    state: &State<'_, H>,
+    call: &mut ImportCall,
+    handles: &[u64],
+    milliseconds: u32,
+    wake_mask: u32,
+    flags: u32,
+) {
+    let resolved = match resolve_waitables(state, handles, flags & MWMO_WAITALL != 0) {
+        Ok(r) => r,
+        Err(code) => return fail(state, call, WAIT_FAILED, code),
+    };
+    let thread = guest_thread::current_id();
+    state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .ensure_queue(thread);
+    let queue = QueueInput {
+        windows: &state.windows,
+        thread,
+        only_new: flags & MWMO_INPUTAVAILABLE == 0,
+    };
+    let mut objects: Vec<&dyn Waitable> = resolved
+        .iter()
+        .map(|r| r.object.object().as_waitable().expect("checked"))
+        .collect();
+    // A wake mask of 0 asks for no kind of input, so the queue never
+    // satisfies the wait (INFERRED).
+    if wake_mask != 0 {
+        objects.push(&queue);
+    }
+    let timeout =
+        (milliseconds != INFINITE).then(|| Duration::from_millis(u64::from(milliseconds)));
+    let outcome = state
+        .dispatcher
+        .wait(&objects, flags & MWMO_WAITALL != 0, timeout, thread);
+    match outcome {
+        WaitOutcome::Signaled(i) => call.set_return_u64(i as u64),
+        WaitOutcome::Abandoned(i) => call.set_return_u64(WAIT_ABANDONED_0 + i as u64),
+        WaitOutcome::Timeout => call.set_return_u64(WAIT_TIMEOUT),
+        WaitOutcome::Shutdown => {
+            call.request_exit(u64::from(state.exiting().unwrap_or(0)));
+        }
+    }
 }
 
 // ---- window longs ---------------------------------------------------------------
@@ -1045,7 +1343,15 @@ pub(super) fn register<'h, H: Host + Sync>(
             function,
             2,
             move |call| {
-                let result = send(&s, call.u64(0), WM_SETTEXT, 0, call.u64(1), wide);
+                let result = send(
+                    &s,
+                    call.u64(0),
+                    WM_SETTEXT,
+                    0,
+                    call.u64(1),
+                    wide,
+                    SendWait::Forever,
+                );
                 report_send(&s, call, result.map(|r| u64::from(r != 0)));
             },
         );
@@ -1092,11 +1398,19 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return call.set_return_u64(result);
                 }
                 let result = if length {
-                    send(&s, hwnd, WM_GETTEXTLENGTH, 0, 0, wide)
+                    send(&s, hwnd, WM_GETTEXTLENGTH, 0, 0, wide, SendWait::Forever)
                 } else if buffer == 0 || capacity == 0 {
                     Ok(0)
                 } else {
-                    send(&s, hwnd, WM_GETTEXT, capacity, buffer, wide)
+                    send(
+                        &s,
+                        hwnd,
+                        WM_GETTEXT,
+                        capacity,
+                        buffer,
+                        wide,
+                        SendWait::Forever,
+                    )
                 };
                 report_send(&s, call, result);
             },
@@ -1164,8 +1478,164 @@ pub(super) fn register<'h, H: Host + Sync>(
                     call.u64(2),
                     call.u64(3),
                     wide,
+                    SendWait::Forever,
                 );
                 report_send(&s, call, result);
+            },
+        );
+    }
+
+    // LRESULT SendMessageTimeoutA/W(HWND, UINT, WPARAM, LPARAM, UINT fuFlags,
+    //     UINT uTimeout, PDWORD_PTR lpdwResult): nonzero on success, with the
+    // result stored through lpdwResult. On the window's own thread the
+    // procedure is simply called and the timeout does not apply
+    // (documented). The SMTO_* flags are accepted and have no effect.
+    for (function, wide) in [
+        ("SendMessageTimeoutA", false),
+        ("SendMessageTimeoutW", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            MESSAGE_SEND,
+            Evidence::Documented,
+            DLLS,
+            function,
+            7,
+            move |call| {
+                let (hwnd, message, wparam, lparam) =
+                    (call.u64(0), call.u64(1) as u32, call.u64(2), call.u64(3));
+                let (timeout, out) = (call.u64(5) as u32, call.u64(6));
+                let deadline = Instant::now() + Duration::from_millis(u64::from(timeout));
+                let result = send(
+                    &s,
+                    hwnd,
+                    message,
+                    wparam,
+                    lparam,
+                    wide,
+                    SendWait::Until(deadline),
+                );
+                if let Ok(value) = result {
+                    if out != 0 && s.host.write(out as usize, &value.to_le_bytes()).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                }
+                report_send(&s, call, result.map(|_| 1));
+            },
+        );
+    }
+
+    // BOOL SendNotifyMessageA/W(HWND, UINT, WPARAM, LPARAM): like
+    // SendMessage on the window's own thread; to another thread's window it
+    // is queued as a sent message and returns at once.
+    for (function, wide) in [("SendNotifyMessageA", false), ("SendNotifyMessageW", true)] {
+        let s = state.clone();
+        registry.register(
+            MESSAGE_SEND,
+            Evidence::Documented,
+            DLLS,
+            function,
+            4,
+            move |call| {
+                let (hwnd, message, wparam, lparam) =
+                    (call.u64(0), call.u64(1) as u32, call.u64(2), call.u64(3));
+                let result = send(&s, hwnd, message, wparam, lparam, wide, SendWait::NoReply);
+                report_send(&s, call, result.map(|_| 1));
+            },
+        );
+    }
+
+    // BOOL ReplyMessage(LRESULT): answers the message another thread sent,
+    // which is running now, so that thread resumes before the procedure
+    // returns. FALSE when there is none (a message from this same thread
+    // included, which has no one waiting on a queue).
+    let s = state.clone();
+    registry.register(
+        MESSAGE_REPLY,
+        Evidence::Documented,
+        DLLS,
+        "ReplyMessage",
+        1,
+        move |call| {
+            let result = call.u64(0);
+            let thread = guest_thread::current_id();
+            let replied = s.dispatcher.locked(|| {
+                s.windows
+                    .lock()
+                    .expect("windows mutex")
+                    .reply_early(thread, result)
+            });
+            call.set_return_u64(u64::from(replied));
+        },
+    );
+
+    // BOOL InSendMessage(void): whether this thread is running a message
+    // another thread sent it.
+    let s = state.clone();
+    registry.register(
+        MESSAGE_REPLY,
+        Evidence::Documented,
+        DLLS,
+        "InSendMessage",
+        0,
+        move |call| {
+            let thread = guest_thread::current_id();
+            let inside = s.windows.lock().expect("windows mutex").in_send(thread);
+            call.set_return_u64(u64::from(inside));
+        },
+    );
+
+    // BOOL WaitMessage(void)
+    let s = state.clone();
+    registry.register(
+        MESSAGE_WAIT,
+        Evidence::Documented,
+        DLLS,
+        "WaitMessage",
+        0,
+        move |call| wait_message(&s, call),
+    );
+
+    // DWORD MsgWaitForMultipleObjects(DWORD nCount, const HANDLE *, BOOL
+    //     fWaitAll, DWORD dwMilliseconds, DWORD dwWakeMask), and
+    // MsgWaitForMultipleObjectsEx(DWORD nCount, const HANDLE *, DWORD
+    //     dwMilliseconds, DWORD dwWakeMask, DWORD dwFlags). Every QS_* kind
+    // of input is one kind here: any message counts (INFERRED).
+    for (function, ex) in [
+        ("MsgWaitForMultipleObjects", false),
+        ("MsgWaitForMultipleObjectsEx", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            MESSAGE_WAIT,
+            Evidence::Documented,
+            DLLS,
+            function,
+            5,
+            move |call| {
+                let (count, array) = (call.u64(0) as u32 as usize, call.u64(1));
+                let (ms, mask, flags) = if ex {
+                    (call.u64(2) as u32, call.u64(3) as u32, call.u64(4) as u32)
+                } else {
+                    let all = if call.u64(2) as u32 != 0 {
+                        MWMO_WAITALL
+                    } else {
+                        0
+                    };
+                    (call.u64(3) as u32, call.u64(4) as u32, all)
+                };
+                if count > MAX_MSG_WAIT_HANDLES {
+                    return fail(&s, call, WAIT_FAILED, ERROR_INVALID_PARAMETER);
+                }
+                let handles = if count == 0 {
+                    Vec::new()
+                } else {
+                    let Some(raw) = read_bytes(&s, array, count * 8) else {
+                        return fail(&s, call, WAIT_FAILED, ERROR_NOACCESS);
+                    };
+                    raw.chunks_exact(8).map(|c| u64_at(c, 0)).collect()
+                };
+                msg_wait(&s, call, &handles, ms, mask, flags);
             },
         );
     }

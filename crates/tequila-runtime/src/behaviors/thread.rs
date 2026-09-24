@@ -407,11 +407,24 @@ fn run_guest_thread<H: Host + Sync>(
     // that it has ended.
     state.dispatcher.thread_exited(id);
     state.tls_thread_exited(id);
-    state
-        .windows
-        .lock()
-        .expect("windows mutex")
-        .thread_exited(id);
+    // Its queue and windows go with it; anyone waiting on a message sent
+    // to it is answered (under the dispatcher lock, so they wake).
+    let destroyed = state.dispatcher.locked(|| {
+        state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .thread_exited(id)
+    });
+    if !destroyed.is_empty() {
+        let windows: Vec<String> = destroyed.iter().map(|h| format!("{h:#x}")).collect();
+        state.emit(
+            "WINDOW.THREAD_CLEANUP",
+            start_event,
+            serde_json::json!({ "thread": id }),
+            serde_json::json!({ "destroyed": windows }),
+        );
+    }
     thread.exit(code);
     state.emit(
         "THREAD.END",

@@ -285,31 +285,10 @@ fn wait<H: Host>(
     all: bool,
     milliseconds: u32,
 ) {
-    let mut resolved: Vec<Resolved> = Vec::with_capacity(handles.len());
-    for &handle in handles {
-        let Some(r) = state.resolve(handle) else {
-            return fail(state, call, WAIT_FAILED, ERROR_INVALID_HANDLE);
-        };
-        if r.object.object().as_waitable().is_none() {
-            return fail(state, call, WAIT_FAILED, ERROR_INVALID_HANDLE);
-        }
-        // Documented: a handle needs SYNCHRONIZE access to be waited on.
-        if r.access & SYNCHRONIZE == 0 {
-            return fail(state, call, WAIT_FAILED, ERROR_ACCESS_DENIED);
-        }
-        resolved.push(r);
-    }
-    // Documented: waiting for all of an array that names one object twice
-    // fails.
-    if all
-        && resolved.iter().enumerate().any(|(i, a)| {
-            resolved[..i]
-                .iter()
-                .any(|b| a.object.same_object(&b.object))
-        })
-    {
-        return fail(state, call, WAIT_FAILED, ERROR_INVALID_PARAMETER);
-    }
+    let resolved = match resolve_waitables(state, handles, all) {
+        Ok(r) => r,
+        Err(code) => return fail(state, call, WAIT_FAILED, code),
+    };
 
     let objects: Vec<&dyn Waitable> = resolved
         .iter()
@@ -329,6 +308,40 @@ fn wait<H: Host>(
             call.request_exit(u64::from(state.exiting().unwrap_or(0)));
         }
     }
+}
+
+/// The objects `handles` name, checked as every wait checks them; the
+/// error is the Windows code the wait fails with. Shared with
+/// `MsgWaitForMultipleObjects` (behaviors/window.rs).
+pub(super) fn resolve_waitables<H: Host>(
+    state: &ProcessState<'_, H>,
+    handles: &[u64],
+    all: bool,
+) -> Result<Vec<Resolved>, u32> {
+    let mut resolved: Vec<Resolved> = Vec::with_capacity(handles.len());
+    for &handle in handles {
+        let r = state.resolve(handle).ok_or(ERROR_INVALID_HANDLE)?;
+        if r.object.object().as_waitable().is_none() {
+            return Err(ERROR_INVALID_HANDLE);
+        }
+        // Documented: a handle needs SYNCHRONIZE access to be waited on.
+        if r.access & SYNCHRONIZE == 0 {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+        resolved.push(r);
+    }
+    // Documented: waiting for all of an array that names one object twice
+    // fails.
+    if all
+        && resolved.iter().enumerate().any(|(i, a)| {
+            resolved[..i]
+                .iter()
+                .any(|b| a.object.same_object(&b.object))
+        })
+    {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(resolved)
 }
 
 /// Create-or-open a possibly named object and give the caller a handle.

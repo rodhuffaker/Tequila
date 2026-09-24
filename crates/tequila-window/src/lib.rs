@@ -26,7 +26,7 @@ mod queue;
 mod window;
 
 pub use class::{Class, ClassKey};
-pub use queue::{Filter, Message, Next, WindowFilter};
+pub use queue::{Filter, Message, Next, Sent, WindowFilter};
 pub use window::{Rect, Window, WindowSpec};
 
 use std::collections::HashMap;
@@ -76,6 +76,11 @@ pub struct WindowSystem {
     order: Vec<u64>,
     next_hwnd: u64,
     queues: HashMap<u32, Queue>,
+    next_sent: u64,
+    /// Answers to sent messages, by id: `None` while the sender waits,
+    /// `Some(result)` once answered, gone once the sender has it (or gave
+    /// up).
+    replies: HashMap<u64, Option<u64>>,
 }
 
 impl WindowSystem {
@@ -164,6 +169,8 @@ impl WindowSystem {
         };
         self.windows.insert(hwnd, window);
         self.order.push(hwnd);
+        // A thread that owns a window has a queue for its messages.
+        self.queues.entry(thread).or_default();
         Ok(hwnd)
     }
 
@@ -240,9 +247,127 @@ impl WindowSystem {
         self.queues.get_mut(&thread)?.next(filter, remove)
     }
 
-    /// `thread` has ended: its queue goes with it.
-    pub fn thread_exited(&mut self, thread: u32) {
-        self.queues.remove(&thread);
+    // ---- sent messages ----------------------------------------------------------
+
+    /// Queues `sent` (its `id` is assigned here) for `thread` to run, and
+    /// returns the id a waiting sender collects its answer by. `None` if
+    /// `thread` has no queue to receive it.
+    pub fn send_to(&mut self, thread: u32, mut sent: Sent) -> Option<u64> {
+        let queue = self.queues.get_mut(&thread)?;
+        self.next_sent += 1;
+        sent.id = self.next_sent;
+        if sent.wants_reply {
+            self.replies.insert(sent.id, None);
+        }
+        queue.push_sent(sent);
+        Some(sent.id)
+    }
+
+    /// The oldest message sent to `thread` that it has not yet run. It
+    /// counts as being received until [`WindowSystem::finish_sent`].
+    pub fn take_sent(&mut self, thread: u32) -> Option<Sent> {
+        self.queues.get_mut(&thread)?.take_sent()
+    }
+
+    /// `thread` has finished running the innermost message it received:
+    /// its sender gets `result`, unless `ReplyMessage` already answered.
+    pub fn finish_sent(&mut self, thread: u32, result: u64) {
+        if let Some(id) = self.queues.get_mut(&thread).and_then(Queue::finish) {
+            self.answer(id, result);
+        }
+    }
+
+    /// `ReplyMessage`: answers the message `thread` is running now, early.
+    /// `false` if it is not running one, or it was answered already.
+    pub fn reply_early(&mut self, thread: u32, result: u64) -> bool {
+        match self.queues.get_mut(&thread).and_then(Queue::reply_early) {
+            Some(id) => {
+                self.answer(id, result);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `thread` is running a message another thread sent it.
+    pub fn in_send(&self, thread: u32) -> bool {
+        self.queues.get(&thread).is_some_and(Queue::in_send)
+    }
+
+    /// Whether `thread` has sent messages waiting to be run.
+    pub fn has_sent(&self, thread: u32) -> bool {
+        self.queues.get(&thread).is_some_and(Queue::has_sent)
+    }
+
+    /// The answer to sent message `id`, once there is one; collecting it
+    /// forgets it.
+    pub fn take_reply(&mut self, id: u64) -> Option<u64> {
+        let answer = (*self.replies.get(&id)?)?;
+        self.replies.remove(&id);
+        Some(answer)
+    }
+
+    /// The sender of `id` gives up waiting (a timeout): the message is
+    /// withdrawn if no one has started on it, and any later answer is
+    /// dropped.
+    pub fn abandon(&mut self, id: u64) {
+        self.replies.remove(&id);
+        for queue in self.queues.values_mut() {
+            if queue.withdraw(id) {
+                break;
+            }
+        }
+    }
+
+    fn answer(&mut self, id: u64, result: u64) {
+        if let Some(slot) = self.replies.get_mut(&id) {
+            *slot = Some(result);
+        }
+    }
+
+    // ---- waiting for input ------------------------------------------------------
+
+    /// Whether `thread` has anything in its queue, or (`only_new`) whether
+    /// anything has arrived since it last looked.
+    pub fn has_input(&self, thread: u32, only_new: bool) -> bool {
+        self.queues
+            .get(&thread)
+            .is_some_and(|q| q.has_input(only_new))
+    }
+
+    /// `thread` has looked at its queue: nothing in it is new any more.
+    pub fn mark_seen(&mut self, thread: u32) {
+        if let Some(q) = self.queues.get_mut(&thread) {
+            q.mark_seen();
+        }
+    }
+
+    /// `thread` has ended. Its queue goes with it, every sender still
+    /// waiting on it is answered with 0 (as Windows answers a
+    /// `SendMessage` whose receiving thread ends), and its windows are
+    /// destroyed, with those under them. No window procedure can run for a
+    /// thread that is gone, so nothing is sent to them. Returns the
+    /// destroyed windows.
+    pub fn thread_exited(&mut self, thread: u32) -> Vec<u64> {
+        if let Some(queue) = self.queues.remove(&thread) {
+            for id in queue.unanswered() {
+                self.answer(id, 0);
+            }
+        }
+        let owned: Vec<u64> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|h| self.windows.get(h).is_some_and(|w| w.thread == thread))
+            .collect();
+        let mut destroyed = Vec::new();
+        for hwnd in owned {
+            for h in self.subtree(hwnd).into_iter().rev() {
+                self.remove_window(h);
+                destroyed.push(h);
+            }
+        }
+        destroyed
     }
 }
 

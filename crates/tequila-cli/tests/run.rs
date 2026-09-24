@@ -766,3 +766,30 @@ fn a_guest_using_windows_and_messages_reports_no_failed_checks() {
         "DefWindowProcA, called from the window procedure during creation, is a child of CreateWindowExA"
     );
 }
+
+/// Messages between threads (TQ22a). A message sent across threads is run
+/// on the receiving thread, and the trace records that as a
+/// `MESSAGE.RECEIVE` naming the sender.
+#[test]
+fn a_guest_sending_messages_between_threads_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_window_threads.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let receive = events
+        .iter()
+        .find(|e| e["behavior"] == "MESSAGE.RECEIVE")
+        .expect("MESSAGE.RECEIVE");
+    assert_ne!(
+        receive["arguments"]["from_thread"], receive["thread"],
+        "run on a different thread from the one that sent it"
+    );
+    for behavior in ["MESSAGE.WAIT", "MESSAGE.REPLY", "WINDOW.THREAD_CLEANUP"] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior} in the trace"
+        );
+    }
+}

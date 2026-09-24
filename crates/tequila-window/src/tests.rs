@@ -161,3 +161,114 @@ fn a_removed_windows_posted_messages_are_discarded() {
     );
     assert!(!ws.is_window(hwnd));
 }
+
+fn sent(hwnd: u64, from: u32, wants_reply: bool) -> Sent {
+    Sent {
+        id: 0,
+        hwnd,
+        message: 0x400,
+        wparam: 0,
+        lparam: 0,
+        from,
+        wide: false,
+        wants_reply,
+    }
+}
+
+#[test]
+fn a_sent_message_is_answered_once_whether_early_or_at_the_end() {
+    let mut ws = WindowSystem::new();
+    ws.ensure_queue(2);
+    assert_eq!(
+        ws.send_to(9, sent(0x10, 1, true)),
+        None,
+        "no queue, no send"
+    );
+    let id = ws.send_to(2, sent(0x10, 1, true)).unwrap();
+    assert!(ws.has_sent(2) && !ws.in_send(2));
+    assert_eq!(ws.take_reply(id), None, "not answered yet");
+
+    let s = ws.take_sent(2).unwrap();
+    assert_eq!((s.id, s.from), (id, 1));
+    assert!(ws.in_send(2) && !ws.has_sent(2));
+    assert!(ws.reply_early(2, 7));
+    assert!(!ws.reply_early(2, 8), "only once");
+    ws.finish_sent(2, 99);
+    assert!(!ws.in_send(2));
+    assert_eq!(ws.take_reply(id), Some(7), "the early answer stands");
+    assert_eq!(ws.take_reply(id), None, "collected once");
+}
+
+#[test]
+fn an_abandoned_send_is_withdrawn_and_its_late_answer_dropped() {
+    let mut ws = WindowSystem::new();
+    ws.ensure_queue(2);
+    let waiting = ws.send_to(2, sent(0x10, 1, true)).unwrap();
+    ws.abandon(waiting);
+    assert!(!ws.has_sent(2), "withdrawn before anyone ran it");
+
+    let running = ws.send_to(2, sent(0x10, 1, true)).unwrap();
+    ws.take_sent(2).unwrap();
+    ws.abandon(running);
+    ws.finish_sent(2, 5);
+    assert_eq!(ws.take_reply(running), None);
+}
+
+#[test]
+fn a_notification_needs_no_answer() {
+    let mut ws = WindowSystem::new();
+    ws.ensure_queue(2);
+    let id = ws.send_to(2, sent(0x10, 1, false)).unwrap();
+    ws.take_sent(2).unwrap();
+    assert!(!ws.reply_early(2, 1));
+    ws.finish_sent(2, 1);
+    assert_eq!(ws.take_reply(id), None);
+}
+
+#[test]
+fn a_threads_end_answers_its_senders_and_destroys_its_windows() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let mine = ws.create_window(spec(ClassKey::Name("C"), 0), 2).unwrap();
+    let child = ws
+        .create_window(spec(ClassKey::Name("C"), mine), 2)
+        .unwrap();
+    let other = ws.create_window(spec(ClassKey::Name("C"), 0), 3).unwrap();
+    let running = ws.send_to(2, sent(mine, 1, true)).unwrap();
+    let waiting = ws.send_to(2, sent(mine, 1, true)).unwrap();
+    ws.take_sent(2).unwrap(); // `running` is taken; `waiting` still waits
+    let destroyed = ws.thread_exited(2);
+    assert_eq!(destroyed, vec![child, mine]);
+    assert!(!ws.is_window(mine) && ws.is_window(other));
+    assert_eq!(ws.take_reply(waiting), Some(0));
+    assert_eq!(ws.take_reply(running), Some(0));
+    assert!(!ws.has_queue(2));
+}
+
+#[test]
+fn input_is_new_until_the_thread_looks() {
+    let mut ws = WindowSystem::new();
+    ws.ensure_queue(1);
+    assert!(!ws.has_input(1, false) && !ws.has_input(1, true));
+    ws.post(1, message(0, 0x400));
+    assert!(ws.has_input(1, true));
+    ws.next(1, &Filter::ALL, false); // looked, but left it there
+    assert!(ws.has_input(1, false) && !ws.has_input(1, true));
+    ws.post_quit(1, 0);
+    assert!(ws.has_input(1, true));
+    ws.mark_seen(1);
+    assert!(!ws.has_input(1, true));
+}
+
+#[test]
+fn a_waiting_sent_message_is_new_input_until_it_runs() {
+    let mut ws = WindowSystem::new();
+    ws.ensure_queue(2);
+    ws.send_to(2, sent(0x10, 1, true)).unwrap();
+    assert!(ws.has_input(2, true));
+    ws.mark_seen(2);
+    assert!(ws.has_input(2, true), "looking does not run it");
+    ws.take_sent(2).unwrap();
+    ws.finish_sent(2, 0);
+    assert!(!ws.has_input(2, true));
+}

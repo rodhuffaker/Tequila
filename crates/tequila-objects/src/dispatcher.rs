@@ -152,15 +152,38 @@ impl Dispatcher {
     /// Blocks until `condition` holds (re-checked whenever anything
     /// changes). `false` means the process shut down first.
     pub fn wait_for(&self, condition: impl Fn() -> bool) -> bool {
+        self.wait_for_until(condition, None) != WaitOutcome::Shutdown
+    }
+
+    /// Like [`Dispatcher::wait_for`], giving up at `deadline` (never, for
+    /// `None`): `Signaled(0)` once `condition` holds, else `Timeout` or
+    /// `Shutdown`. `condition` runs with the dispatcher lock held.
+    pub fn wait_for_until(
+        &self,
+        condition: impl Fn() -> bool,
+        deadline: Option<Instant>,
+    ) -> WaitOutcome {
         let mut guard: MutexGuard<'_, ()> = self.lock.lock().expect("dispatcher mutex");
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
-                return false;
+                return WaitOutcome::Shutdown;
             }
             if condition() {
-                return true;
+                return WaitOutcome::Signaled(0);
             }
-            guard = self.changed.wait(guard).expect("dispatcher mutex");
+            guard = match deadline {
+                None => self.changed.wait(guard).expect("dispatcher mutex"),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return WaitOutcome::Timeout;
+                    }
+                    self.changed
+                        .wait_timeout(guard, deadline - now)
+                        .expect("dispatcher mutex")
+                        .0
+                }
+            };
         }
     }
 

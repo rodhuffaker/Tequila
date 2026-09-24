@@ -33,6 +33,7 @@ const ENTRY_CAT: &[u8] = include_bytes!("../../../tests/pe/entry_cat.exe");
 const ENTRY_REGISTRY: &[u8] = include_bytes!("../../../tests/pe/entry_registry.exe");
 const ENTRY_ENVIRONMENT: &[u8] = include_bytes!("../../../tests/pe/entry_environment.exe");
 const ENTRY_WINDOW: &[u8] = include_bytes!("../../../tests/pe/entry_window.exe");
+const ENTRY_WINDOW_THREADS: &[u8] = include_bytes!("../../../tests/pe/entry_window_threads.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1271,6 +1272,24 @@ fn a_guest_using_windows_and_messages_passes_its_own_checks() {
     let image = map(ENTRY_WINDOW, &host);
     let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
     assert!(outcome.exited, "left through ExitProcess, not by returning");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+/// Messages between threads (TQ22a): cross-thread `SendMessage`, two
+/// threads sending to each other, `ReplyMessage`, timeouts, notifications,
+/// `MsgWaitForMultipleObjects`/`WaitMessage`, and a thread's end destroying
+/// its windows and releasing a sender blocked on it.
+#[test]
+fn a_guest_sending_messages_between_threads_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_WINDOW_THREADS, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
     assert_eq!(
         outcome.exit_code,
         0,

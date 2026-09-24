@@ -327,3 +327,33 @@ a `W` function makes Unicode windows, and `SendMessageA`/`SetWindowTextA`/
 `CreateWindowExA` aimed at one (or the reverse) have their text converted,
 as on Windows. Posted messages are not converted, also as on Windows.
 
+### Messages between threads (TQ22a)
+
+A window belongs to the thread that created it, and its procedure runs
+only on that thread. `SendMessage` to another thread's window therefore
+does not call the procedure itself. It queues a *sent* message in the
+owning thread's queue (`tequila_window::Sent`, separate from posted
+messages) and waits for the answer. The owning thread runs sent messages
+whenever it looks at its queue: in `GetMessage` and `PeekMessage` (before
+any posted message), in `WaitMessage`, and while it is itself waiting for
+the answer to a send of its own. Running them in that last place is what
+lets two threads send to each other without deadlocking, as on Windows.
+It also means a guest's window procedure can run nested inside another of
+its user32 calls, as Windows allows.
+
+The answer travels back through `WindowSystem`'s reply table, written
+under the dispatcher lock so the waiting sender wakes. `ReplyMessage`
+answers early. `SendMessageTimeout` gives up, withdrawing the message if
+nothing has started on it and dropping any later answer. When a thread
+ends, everything still waiting on it is answered 0, and its windows go
+with it.
+
+Queue waits use the dispatcher like every other wait. `WaitMessage` is a
+condition wait on "new input", and `MsgWaitForMultipleObjects` adds the
+thread's queue to an ordinary kernel wait as one more `Waitable`, so a
+mix of handles and window messages needs no second waiting mechanism.
+"New" follows Windows: posted input stops being new once the thread looks
+at its queue, while a sent message stays new until it has run.
+
+`tests/pe/entry_window_threads.c` covers all of this with real threads.
+

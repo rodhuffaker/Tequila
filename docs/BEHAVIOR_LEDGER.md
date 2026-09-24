@@ -66,7 +66,10 @@ covers loader and runtime decisions that are not import behaviors.
 | `WINDOW.LONG.GET` / `.SET` | `Get/SetWindowLong{,Ptr}{A,W}` | DOCUMENTED / INFERRED (32-bit forms) | Supported indexes are `GWLP_WNDPROC`, `GWLP_HINSTANCE`, `GWLP_ID`, `GWL_STYLE`, `GWL_EXSTYLE` and `GWLP_USERDATA`, plus `GWLP_HWNDPARENT` for reading only. Offsets `0..cbWndExtra` are extra bytes. Anything else, or a value running past the extra bytes, is `ERROR_INVALID_INDEX` (`1413`). Success leaves the last error alone. The 32-bit forms refuse the pointer-only indexes and sign-extend their result. Setting `GWLP_WNDPROC` through an `A` or `W` function makes the window ANSI or Unicode to match. |
 | `WINDOW.PROC.DEFAULT` / `.CALL` | `DefWindowProc{A,W}`, `CallWindowProc{A,W}` | DOCUMENTED | `DefWindowProc` handles `WM_NCCREATE` (sets the text, returns `TRUE`), `WM_SETTEXT`, `WM_GETTEXT`, `WM_GETTEXTLENGTH` and `WM_CLOSE` (destroys the window). Every other message returns 0. |
 | `WINDOW.QUERY` / `WINDOW.SHOW` | `IsWindow`, `ShowWindow` | DOCUMENTED (results) / Tequila-specific (no messages) | `ShowWindow` only changes `WS_VISIBLE` and returns whether the window was visible before. With no display, `WM_SHOWWINDOW`, `WM_SIZE`, `WM_MOVE`, activation and painting are not sent. |
-| `MESSAGE.SEND` | `SendMessage{A,W}` | DOCUMENTED | A window on the calling thread has its procedure called right away. `WM_SETTEXT` and `WM_GETTEXT` are converted between ANSI and wide when the caller and the window differ. Sending to another thread's window is not implemented: it fails with `ERROR_NOT_SUPPORTED` (`50`) and returns 0. |
+| `MESSAGE.SEND` | `SendMessage{A,W}`, `SendMessageTimeout{A,W}`, `SendNotifyMessage{A,W}` | DOCUMENTED | A window on the calling thread has its procedure called right away. A window on another thread gets the message queued as a *sent* message, and that thread runs it the next time it looks at its queue (`GetMessage`, `PeekMessage`, `WaitMessage`, or its own wait for a send to be answered). The sender waits, and meanwhile runs messages other threads send *it*, so two threads sending to each other do not deadlock. `WM_SETTEXT`/`WM_GETTEXT` are converted between ANSI and wide when the sender and window differ. `SendMessageTimeout` gives up with `ERROR_TIMEOUT` (`1460`), withdrawing the message if it has not started and discarding its later answer; on the window's own thread the timeout does not apply, and the `SMTO_*` flags have no effect. `SendNotifyMessage` to another thread returns at once. |
+| `MESSAGE.REPLY` | `ReplyMessage`, `InSendMessage` | DOCUMENTED | `ReplyMessage` answers the cross-thread message being run now, so its sender resumes early, and the procedure's own return value is then ignored. It returns `FALSE` when there is nothing to answer (a same-thread send included). `InSendMessage` is `TRUE` while running a message from another thread. |
+| `MESSAGE.WAIT` | `WaitMessage`, `MsgWaitForMultipleObjects{,Ex}` | DOCUMENTED / INFERRED (wake mask) | Both wait for *new* input: a message posted, or a quit requested, since the thread last looked (`GetMessage`/`PeekMessage`/`WaitMessage`), or a sent message not yet run. `MsgWaitForMultipleObjects` returns `WAIT_OBJECT_0 + nCount` for queue input, and `MWMO_INPUTAVAILABLE` counts input that is merely still there. Every `QS_*` kind of input is treated as one kind, and a wake mask of 0 means the queue never satisfies the wait. Waiting does not mark input seen. |
+| Messages sent to a thread that ends are answered 0, and its windows are destroyed silently | INFERRED | A sender blocked on a thread that ends without answering gets 0, as it would on Windows. The thread's windows (and the windows under them) are destroyed without `WM_DESTROY`/`WM_NCDESTROY`, since no window procedure can run on a thread that has gone. The trace records a `WINDOW.THREAD_CLEANUP` event. |
 | `MESSAGE.POST` / `.QUIT` | `PostMessage{A,W}`, `PostThreadMessage{A,W}`, `PostQuitMessage` | DOCUMENTED | Messages go to the window owner's queue, and a `NULL` window posts to the calling thread. `PostThreadMessage` needs a thread that already has a queue (one it gets by using any windowing function), otherwise `ERROR_INVALID_THREAD_ID` (`1444`). `HWND_BROADCAST` is not implemented. |
 | `MESSAGE.GET` / `.PEEK` | `GetMessage{A,W}`, `PeekMessage{A,W}` | DOCUMENTED / INFERRED (quit ordering) | Posted messages come out in order, filtered by window (`NULL` for all, `-1` for thread messages only) and by message range. `WM_QUIT` ignores the filter and is delivered only once no posted message the filter accepts remains; a second `PostQuitMessage` before then replaces its code. `GetMessage` waits, and wakes on a post from any thread or when the process ends. `MSG.pt` is always (0, 0) since there is no cursor, and `MSG.time` is the post time in `GetTickCount` milliseconds. |
 | `MESSAGE.TRANSLATE` / `.DISPATCH` | `TranslateMessage`, `DispatchMessage{A,W}` | DOCUMENTED | There is no keyboard, so `TranslateMessage` translates nothing and returns 0. `DispatchMessage` calls the message's window procedure and returns its result; a thread message (no window) is not dispatched. |
@@ -218,18 +221,11 @@ covers loader and runtime decisions that are not import behaviors.
   `WM_GETMINMAXINFO`, `WM_NCCALCSIZE`, `WM_SIZE`, `WM_MOVE` and, for a
   child, `WM_PARENTNOTIFY`. `CW_USEDEFAULT` is stored as given, never
   replaced by a real position.
-- **Cross-thread `SendMessage` is not implemented.** Windows blocks the
-  sender until the receiving thread's next `GetMessage`/`PeekMessage`/
-  `SendMessage` runs the message. Tequila fails the call instead (see
-  `MESSAGE.SEND` above).
-- **A thread's windows outlive it.** Windows destroys a thread's windows
-  when the thread ends. Tequila discards the thread's queue but leaves the
-  windows in place.
 - **`GetWindowLongPtr(GWLP_WNDPROC)` returns the procedure itself** even
   when the caller's encoding differs from the window's. Windows returns a
   conversion thunk in that case.
-- **Not implemented yet:** `SendMessageTimeout`, `SendNotifyMessage`,
-  `PostMessage(HWND_BROADCAST)`, `MsgWaitForMultipleObjects`, timers,
+- **Not implemented yet:** `SendMessageCallback`, `InSendMessageEx`,
+  `GetQueueStatus`, `PostMessage(HWND_BROADCAST)`, timers,
   hooks, `GetClassLongPtr`/`SetClassLongPtr`, window enumeration and
   hierarchy queries (`GetParent`, `GetWindow`, `EnumWindows`,
   `FindWindow`), and everything to do with painting, input, focus and
