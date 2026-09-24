@@ -441,7 +441,10 @@ closing the interaction releases its routing state. TrackPopupMenu pumps host
 events while the guest call is active, returns zero on cancellation, and
 returns the selected command for TPM_RETURNCMD; without that flag it returns a
 Boolean success result while dispatching WM_COMMAND. Popup scrollbar chrome
-and exact Windows modal-loop edge cases remain open.
+and exact Windows modal-loop edge cases remain open. The committed
+`entry_menu_track` guest fixture exercises command selection, Escape
+cancellation, and outside-click cancellation through the Win64 ABI; the full
+runtime suite passes with that coverage.
 
 
 ### Menu notifications and accelerator tables
