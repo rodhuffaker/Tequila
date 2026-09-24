@@ -499,9 +499,8 @@ behind. A template's controls are created as children of the dialog, in
 template order, through the same `create_window_with` that
 `CreateWindowEx` uses; the predefined class atoms (`0x80` `BUTTON` ...
 `0x85` `COMBOBOX`) become their names. A template naming a class that does
-not exist (the combo box, still) fails
-(`ERROR_CANNOT_FIND_WND_CLASS`) unless it has `DS_NOFAILCREATE`; a program
-can also use classes of its own.
+not exist fails (`ERROR_CANNOT_FIND_WND_CLASS`) unless it has
+`DS_NOFAILCREATE`; a program can also use classes of its own.
 
 Geometry: dialog units convert at Tequila's fixed base units of 8 by 16
 (`GetDialogBaseUnits`); the template's rectangle is the *client* area, so
@@ -651,3 +650,43 @@ list how long the item is and converts what it writes.
 leaves its window showing, with pixel checks in the runtime test. The form
 exhibit now has a list box too, chosen from with a real mouse click through
 the display.
+
+## Combo boxes (implemented, TQ49)
+
+`COMBOBOX` (atom `0x8007`) is built as Windows builds it, from controls that
+already exist (`combobox.rs`): an `EDIT` child (identifier `0x3E9`) for
+`CBS_SIMPLE` and `CBS_DROPDOWN`, and a `LISTBOX` (`0x3E8`) that holds the
+items. For `CBS_SIMPLE` the list is a child under the edit control, always
+showing. For the other two it is a pop-up window the combo box owns
+(`Window::owner`), created hidden, with a host surface of its own like any
+top-level window, and shown under the combo box, in screen coordinates,
+when it drops down. So the combo box's `CB_*` messages are the list's `LB_*`
+ones, its edit control is an ordinary edit control, and what they tell it
+(`EN_*`, `LBN_*`) it turns into `CBN_*` for its own parent.
+
+A control that has an owner but no parent (the pop-up list) sends its
+`WM_COMMAND` notifications to its owner, which is what `GetParent` answers
+for it too. A window inside a control (the edit control) counts as the
+control when a dialog tabs from it, so Tab from an editable combo box goes
+on to the next control of the dialog rather than starting again.
+
+A dropped-down list has the mouse: the combo box gives it the capture, so
+mouse events from the pop-up's own surface, and a click anywhere else,
+reach it. It highlights what the mouse is over without saying so, tells its
+combo box when the button comes up over an item (which chooses it) or goes
+down outside (which cancels), and keeps the capture when the button comes
+up for anything else, such as its scroll bar. The combo box takes the
+keyboard, on its edit control's behalf too: Up, Down, Page Up and Down move
+the list (the highlight when it is dropped, the choice when it is not),
+F4 drops or closes it, Enter chooses and Escape cancels, and while it is
+dropped it asks for every key (`DLGC_WANTALLKEYS`) so a dialog does not take
+Enter for its default button.
+
+For the two drop-down styles the window is only as tall as its box (20
+pixels); the height `CreateWindow` or a dialog template gave is what the
+list may take when it drops (`CB_GETDROPPEDCONTROLRECT`).
+
+`tests/pe/entry_combos.c` checks all of this from a MinGW-built guest, with
+pixel checks in the runtime test. The form exhibit has a billing drop-down,
+which its test drops by clicking through the display and then chooses from
+by clicking on the pop-up's own surface.

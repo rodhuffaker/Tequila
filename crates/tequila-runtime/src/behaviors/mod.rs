@@ -11,6 +11,7 @@
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
 mod accelerator;
+mod combobox;
 mod controls;
 mod dialog;
 mod listbox;

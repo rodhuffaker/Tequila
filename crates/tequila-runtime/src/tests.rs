@@ -43,6 +43,7 @@ const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe")
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
+const ENTRY_COMBOS: &[u8] = include_bytes!("../../../tests/pe/entry_combos.exe");
 const ENTRY_LISTS: &[u8] = include_bytes!("../../../tests/pe/entry_lists.exe");
 const ENTRY_GUI_FORM: &[u8] = include_bytes!("../../../tests/pe/entry_gui_form.exe");
 
@@ -1822,13 +1823,46 @@ fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
                 DisplayEvent::PointerMoved { x: 100, y: 59 },
                 button(true),
                 button(false),
+                // A click on the billing drop-down's box, which drops its list.
+                DisplayEvent::PointerMoved { x: 100, y: 110 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(form, event);
+            }
+            // The list is a window of its own, with a surface of its own,
+            // that appears under the box. A click on its second row chooses it.
+            let popup = loop {
+                assert!(std::time::Instant::now() < deadline, "the list never dropped");
+                let found = display
+                    .surfaces()
+                    .into_iter()
+                    .find(|(id, s)| *id != form && s.visible && s.presents > 0);
+                if let Some((id, _)) = found {
+                    break id;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            for event in [
+                DisplayEvent::PointerMoved { x: 20, y: 18 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(popup, event);
+            }
+            // Choosing closes it (its surface goes away, hidden).
+            while display.surface(popup).is_some_and(|s| s.visible) {
+                assert!(std::time::Instant::now() < deadline, "the list never closed");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for event in [
                 // Tab to the check box; the space bar checks it.
                 key(Key::Tab, 0x0F, true, None),
                 key(Key::Tab, 0x0F, false, None),
                 key(Key::Space, 0x39, true, Some(' ')),
                 key(Key::Space, 0x39, false, None),
                 // A click on "Large".
-                DisplayEvent::PointerMoved { x: 130, y: 156 },
+                DisplayEvent::PointerMoved { x: 130, y: 192 },
                 button(true),
                 button(false),
                 // Enter presses the default button, OK.
@@ -1848,9 +1882,9 @@ fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
     // What the program read back from the controls: the name typed with the
     // keyboard, the box checked with the space bar, the radio button
     // clicked with the mouse.
-    assert_eq!(result.title, "Registered: Bob, subscribed, Large, Pro");
-    // 120 by 114 dialog units of client area, at 2 pixels to the unit.
-    assert_eq!((form.width, form.height), (240, 228));
+    assert_eq!(result.title, "Registered: Bob, subscribed, Large, Pro, Yearly");
+    // 120 by 130 dialog units of client area, at 2 pixels to the unit.
+    assert_eq!((form.width, form.height), (240, 260));
 }
 
 /// Scroll bars and list boxes (TQ48): the guest's own checks, and what it
@@ -1879,6 +1913,27 @@ fn a_guest_using_scroll_bars_and_list_boxes_passes_its_own_checks() {
     assert_eq!(at(115, 68), TRACK, "the list's scroll bar below its thumb");
     // An extended-selection list scrolled by one, with its fourth item chosen.
     assert_eq!((at(110, 100), at(190, 130), at(190, 118)), (FRAME, HIGHLIGHT, WHITE));
+}
+
+/// The combo box (TQ49): the guest's own checks, and what it left showing.
+#[test]
+fn a_guest_using_combo_boxes_passes_its_own_checks() {
+    let _guard = serial();
+    let (_, s) = run_on_headless(ENTRY_COMBOS);
+    let at = |x, y| s.pixel(x, y).expect("inside the window");
+    const FACE: u32 = 0xFFF0_F0F0; // COLOR_BTNFACE
+    const SHADOW: u32 = 0xFFA0_A0A0; // COLOR_BTNSHADOW
+    const FRAME: u32 = 0xFF64_6464; // COLOR_WINDOWFRAME
+    const HIGHLIGHT: u32 = 0xFF00_78D7;
+
+    // A drop-down list combo box, 120 wide at (4, 4) and only as tall as its
+    // box: a sunken border, and a button at the right.
+    assert_eq!((at(4, 4), at(109, 9)), (SHADOW, FACE));
+    // A combo box with nothing chosen shows its border and nothing else.
+    assert_eq!(at(200, 60), SHADOW);
+    // The simple one has its list always showing under its edit control,
+    // with the chosen item highlighted.
+    assert_eq!((at(4, 170), at(100, 189)), (FRAME, HIGHLIGHT));
 }
 
 #[test]

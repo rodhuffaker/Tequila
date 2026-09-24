@@ -1,0 +1,12 @@
+#include <windows.h>
+
+/* A dialog with a drop-down list combo box among its controls. */
+600 DIALOG 0, 0, 100, 80
+STYLE WS_POPUP | WS_CAPTION | DS_MODALFRAME
+CAPTION "Combos"
+BEGIN
+    EDITTEXT 701, 5, 5, 60, 12, ES_AUTOHSCROLL
+    COMBOBOX 702, 5, 22, 60, 50, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    COMBOBOX 703, 5, 40, 60, 50, CBS_DROPDOWN | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "OK", 704, 5, 62, 40, 12
+END

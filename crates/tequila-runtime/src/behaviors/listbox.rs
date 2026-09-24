@@ -20,7 +20,7 @@ use super::input;
 use super::paint::{self, Canvas};
 use super::scrollbar::{self, Bar, Drag, Part};
 use super::state::ProcessState;
-use super::window::{read_text, write_truncated, GuestExit};
+use super::window::{read_text, send_here, write_truncated, GuestExit};
 
 pub(super) const LBS_NOTIFY: u32 = 0x0001;
 pub(super) const LBS_SORT: u32 = 0x0002;
@@ -58,13 +58,12 @@ const LB_FINDSTRINGEXACT: u32 = 0x01A2;
 const LB_INITSTORAGE: u32 = 0x01A8;
 const LB_ITEMFROMPOINT: u32 = 0x01A9;
 
-const LBN_SELCHANGE: u64 = 1;
+pub(super) const LBN_SELCHANGE: u64 = 1;
 const LBN_DBLCLK: u64 = 2;
 const LBN_SETFOCUS: u64 = 4;
 const LBN_KILLFOCUS: u64 = 5;
 
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
-const WM_MOUSEWHEEL: u32 = 0x020A;
 const MK_CONTROL: u64 = 0x0008;
 
 const VK_PRIOR: u64 = 0x21;
@@ -223,6 +222,14 @@ impl List {
 fn client_size<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> (i32, i32) {
     let ws = state.windows.lock().expect("windows mutex");
     ws.client_rect(hwnd).map_or((0, 0), |r| (r.width(), r.height()))
+}
+
+/// The combo box whose drop-down list `hwnd` is, if it is one: a pop-up
+/// owned by a combo box.
+fn combo_owner<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
+    let ws = state.windows.lock().expect("windows mutex");
+    let owner = ws.window(hwnd)?.owner;
+    (owner != 0 && ws.window(owner).is_some_and(|o| o.class_atom == COMBOBOX_ATOM)).then_some(owner)
 }
 
 fn multi(style: u32) -> bool {
@@ -583,7 +590,16 @@ pub(super) fn listbox_proc<H: Host>(
                 return Ok(0);
             }
             let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
-            if !with(state, hwnd, |c| c.focused) {
+            // A drop-down list has the mouse while it is dropped: a click
+            // outside it closes it, and it does not take the focus.
+            let dropdown = combo_owner(state, hwnd);
+            if let Some(owner) = dropdown {
+                if x < 0 || y < 0 || x >= size.0 || y >= size.1 {
+                    send_here(state, owner, super::combobox::INTERNAL_OUTSIDE, 0, 0)
+                        .map_err(GuestExit)?;
+                    return Ok(0);
+                }
+            } else if !with(state, hwnd, |c| c.focused) {
                 input::set_focus(state, hwnd).map_err(GuestExit)?;
             }
             let list = with(state, hwnd, |c| c.list.clone());
@@ -636,7 +652,22 @@ pub(super) fn listbox_proc<H: Host>(
             Ok(0)
         }
         input::WM_MOUSEMOVE => {
-            let y = i32::from((lparam >> 16) as u16 as i16);
+            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            // A drop-down list highlights what the mouse is over, silently.
+            if combo_owner(state, hwnd).is_some() && with(state, hwnd, |c| c.drag).is_none() {
+                let list = with(state, hwnd, |c| c.list.clone());
+                let items_width = bar_of(style, &list, size).map_or(size.0, |(rect, _)| rect.left);
+                if x >= 0 && x < items_width && y >= 0 && y < size.1 {
+                    if let Some(index) = item_at(&list, y) {
+                        with(state, hwnd, |c| {
+                            c.list.sel = Some(index);
+                            c.list.caret = index;
+                        });
+                        repaint();
+                    }
+                }
+                return Ok(0);
+            }
             if let Some(drag) = with(state, hwnd, |c| c.drag) {
                 let list = with(state, hwnd, |c| c.list.clone());
                 if let Some((rect, bar)) = bar_of(style, &list, size) {
@@ -671,6 +702,24 @@ pub(super) fn listbox_proc<H: Host>(
             }
             Ok(0)
         }
+        // A drop-down list keeps the mouse when the button comes up: it
+        // tells its combo box to take what was chosen.
+        input::WM_LBUTTONUP if combo_owner(state, hwnd).is_some() => {
+            let owner = combo_owner(state, hwnd).expect("checked");
+            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let list = with(state, hwnd, |c| c.list.clone());
+            let items_width = bar_of(style, &list, size).map_or(size.0, |(rect, _)| rect.left);
+            let tracking = with(state, hwnd, |c| {
+                c.drag = None;
+                c.held = Part::None;
+                std::mem::take(&mut c.tracking)
+            });
+            repaint();
+            if tracking && x >= 0 && x < items_width && y >= 0 && y < size.1 {
+                send_here(state, owner, super::combobox::INTERNAL_COMMIT, 0, 0).map_err(GuestExit)?;
+            }
+            Ok(0)
+        }
         input::WM_LBUTTONUP | input::WM_CAPTURECHANGED => {
             with(state, hwnd, |c| {
                 c.tracking = false;
@@ -683,7 +732,7 @@ pub(super) fn listbox_proc<H: Host>(
             repaint();
             Ok(0)
         }
-        WM_MOUSEWHEEL => {
+        input::WM_MOUSEWHEEL => {
             let notches = i32::from((wparam >> 16) as u16 as i16) / 120;
             edit(&mut |l| {
                 let top = l.top as i64 - i64::from(notches * WHEEL_LINES);
@@ -700,13 +749,16 @@ pub(super) fn listbox_proc<H: Host>(
             }
             let last = list.items.len() - 1;
             let page = list.visible(size.1).saturating_sub(1).max(1);
+            // Keys move from the selection (from the caret in a list that
+            // takes several); with nothing selected they choose the first.
+            let from = if multi(style) { Some(list.caret) } else { list.sel };
             let target = match wparam {
-                VK_UP => Some(list.caret.saturating_sub(1)),
-                VK_DOWN => Some((list.caret + 1).min(last)),
+                VK_UP => Some(from.map_or(0, |at| at.saturating_sub(1))),
+                VK_DOWN => Some(from.map_or(0, |at| (at + 1).min(last))),
                 VK_HOME => Some(0),
                 VK_END => Some(last),
-                VK_PRIOR => Some(list.caret.saturating_sub(page)),
-                VK_NEXT => Some((list.caret + page).min(last)),
+                VK_PRIOR => Some(from.map_or(0, |at| at.saturating_sub(page))),
+                VK_NEXT => Some(from.map_or(0, |at| (at + page).min(last))),
                 _ => None,
             };
             let changed = match target {
@@ -780,9 +832,16 @@ pub(super) fn takes_string(message: u32) -> bool {
     matches!(message, LB_ADDSTRING | LB_INSERTSTRING | LB_FINDSTRING | LB_FINDSTRINGEXACT | LB_SELECTSTRING)
 }
 
-/// `LB_GETTEXT` and its length message, for `deliver`'s conversion.
-pub(super) const GETTEXT: u32 = LB_GETTEXT;
-pub(super) const GETTEXTLEN: u32 = LB_GETTEXTLEN;
+/// For a message that writes an item's text into a buffer whose size is not
+/// told (`LB_GETTEXT`, `CB_GETLBTEXT`), the message that asks how long it
+/// is: `deliver` uses it to convert what is written between encodings.
+pub(super) fn text_getter(message: u32) -> Option<u32> {
+    match message {
+        LB_GETTEXT => Some(LB_GETTEXTLEN),
+        super::combobox::CB_GETLBTEXT => Some(super::combobox::CB_GETLBTEXTLEN),
+        _ => None,
+    }
+}
 
 fn paint_list<H: Host>(
     c: &Canvas<'_, '_, H>,

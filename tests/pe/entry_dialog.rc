@@ -24,13 +24,12 @@ BEGIN
     CONTROL "One", 201, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 4, 4, 30, 8, WS_EX_CLIENTEDGE
 END
 
-/* A standard control that does not exist yet (the combo box): the dialog
-   cannot be made. */
+/* A control of a class that does not exist: the dialog cannot be made. */
 302 DIALOG 0, 0, 60, 30
 STYLE WS_POPUP | WS_CAPTION
-CAPTION "Combobox"
+CAPTION "Missing"
 BEGIN
-    COMBOBOX 5, 5, 5, 30, 40, CBS_DROPDOWNLIST
+    CONTROL "", 5, "NoSuchControl", 0, 5, 5, 30, 10
 END
 
 /* The same, told to go on without what it cannot make. */
@@ -38,6 +37,6 @@ END
 STYLE WS_POPUP | DS_NOFAILCREATE
 CAPTION "Lenient"
 BEGIN
-    COMBOBOX 5, 5, 5, 30, 40, CBS_DROPDOWNLIST
+    CONTROL "", 5, "NoSuchControl", 0, 5, 5, 30, 10
     CONTROL "Y", 6, "DlgCtl", WS_TABSTOP | WS_VISIBLE, 5, 15, 30, 10
 END

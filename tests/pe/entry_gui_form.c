@@ -67,6 +67,10 @@ __declspec(dllimport) BOOL __stdcall TextOutW(HDC hdc, int x, int y, const WCHAR
 #define WS_VISIBLE 0x10000000u
 #define CW_USEDEFAULT ((int)0x80000000)
 #define COLOR_WINDOW 5
+#define CB_GETCURSEL 0x147
+#define CB_GETLBTEXT 0x148
+#define CB_ADDSTRING 0x143
+#define CB_SETCURSEL 0x14E
 #define LB_ADDSTRING 0x180
 #define LB_SETCURSEL 0x186
 #define LB_GETCURSEL 0x188
@@ -76,7 +80,7 @@ __declspec(dllimport) BOOL __stdcall TextOutW(HDC hdc, int x, int y, const WCHAR
 #define MAKEINT(n) ((const WCHAR *)(uintptr_t)(n))
 
 static const WCHAR empty[] = {0};
-static WCHAR name[64], plan[32];
+static WCHAR name[64], plan[32], billing[32];
 static int subscribed, large;
 
 static int lines(WCHAR *out, const WCHAR *a, const WCHAR *b, const WCHAR *c) {
@@ -95,6 +99,9 @@ static INT_PTR __stdcall form_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         static const WCHAR plans[3][5] = {{'F', 'r', 'e', 'e', 0}, {'P', 'r', 'o', 0}, {'T', 'e', 'a', 'm', 0}};
         for (int i = 0; i < 3; i++) SendDlgItemMessageW(h, 507, LB_ADDSTRING, 0, (LPARAM)plans[i]);
         SendDlgItemMessageW(h, 507, LB_SETCURSEL, 0, 0);
+        static const WCHAR terms[2][8] = {{'M', 'o', 'n', 't', 'h', 'l', 'y', 0}, {'Y', 'e', 'a', 'r', 'l', 'y', 0, 0}};
+        for (int i = 0; i < 2; i++) SendDlgItemMessageW(h, 509, CB_ADDSTRING, 0, (LPARAM)terms[i]);
+        SendDlgItemMessageW(h, 509, CB_SETCURSEL, 0, 0);
         CheckRadioButton(h, 505, 506, 505);
         return 1; /* the focus goes to the name */
     }
@@ -105,6 +112,8 @@ static INT_PTR __stdcall form_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             large = IsDlgButtonChecked(h, 506) == 1;
             LRESULT chosen = SendDlgItemMessageW(h, 507, LB_GETCURSEL, 0, 0);
             if (chosen >= 0) SendDlgItemMessageW(h, 507, LB_GETTEXT, (WPARAM)chosen, (LPARAM)plan);
+            chosen = SendDlgItemMessageW(h, 509, CB_GETCURSEL, 0, 0);
+            if (chosen >= 0) SendDlgItemMessageW(h, 509, CB_GETLBTEXT, (WPARAM)chosen, (LPARAM)billing);
             EndDialog(h, IDOK);
             return 1;
         }
@@ -153,9 +162,12 @@ unsigned entry(void) {
     static const WCHAR small[] = {',', ' ', 'S', 'm', 'a', 'l', 'l', 0};
     WCHAR title[160], rest[96];
     static const WCHAR comma[] = {',', ' ', 0};
-    WCHAR plan_part[40];
+    WCHAR plan_part[80];
     lines(rest, name, subscribed ? yes : no, large ? big : small);
-    lines(plan_part, comma, plan, empty);
+    int n = lines(plan_part, comma, plan, empty);
+    for (const WCHAR *p = comma; *p; p++) plan_part[n++] = *p;
+    for (const WCHAR *p = billing; *p; p++) plan_part[n++] = *p;
+    plan_part[n] = 0;
     lines(title, head, rest, plan_part);
 
     HWND w = CreateWindowExW(0, cls, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 320, 120, 0, 0, 0, 0);

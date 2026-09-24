@@ -26,8 +26,8 @@ use super::paint::{self, Canvas};
 use super::state::ProcessState;
 use super::win32::*;
 use super::window::{
-    default_proc, fail, report_send, send_message, send_notice, set_window_text, window_text,
-    GuestExit,
+    default_proc, fail, report_send, send_here, send_message, send_notice, set_window_text,
+    window_text, GuestExit,
 };
 use crate::evidence::Evidence;
 use crate::registry::Registry;
@@ -43,12 +43,14 @@ pub(super) const BUTTON_PROC: u64 = NATIVE_PROCS | 0x34;
 pub(super) const STATIC_PROC: u64 = NATIVE_PROCS | 0x35;
 const LISTBOX_PROC: u64 = NATIVE_PROCS | 0x36;
 const SCROLLBAR_PROC: u64 = NATIVE_PROCS | 0x37;
+const COMBOBOX_PROC: u64 = NATIVE_PROCS | 0x38;
 
 pub(super) const EDIT_ATOM: u16 = 0x8001;
 pub(super) const BUTTON_ATOM: u16 = 0x8003;
 pub(super) const STATIC_ATOM: u16 = 0x8004;
 const LISTBOX_ATOM: u16 = 0x8005;
 const SCROLLBAR_ATOM: u16 = 0x8006;
+pub(super) const COMBOBOX_ATOM: u16 = 0x8007;
 
 /// Whether `proc` is one of Tequila's own window procedures.
 pub(super) fn is_native(proc: u64) -> bool {
@@ -92,6 +94,7 @@ pub(super) const EN_CHANGE: u64 = 0x0300;
 pub(super) const EN_UPDATE: u64 = 0x0400;
 
 pub(super) const DLGC_WANTARROWS: u64 = 0x0001;
+pub(super) const DLGC_WANTALLKEYS: u64 = 0x0004;
 pub(super) const DLGC_HASSETSEL: u64 = 0x0008;
 pub(super) const DLGC_DEFPUSHBUTTON: u64 = 0x0010;
 pub(super) const DLGC_UNDEFPUSHBUTTON: u64 = 0x0020;
@@ -188,6 +191,8 @@ pub(super) struct ControlState {
     pub(super) held: super::scrollbar::Part,
     /// A list box's items.
     pub(super) list: super::listbox::List,
+    /// A combo box's parts and whether it is dropped down.
+    pub(super) combo: super::combobox::Combo,
 }
 
 impl Default for ControlState {
@@ -207,6 +212,7 @@ impl Default for ControlState {
             drag: None,
             held: Default::default(),
             list: Default::default(),
+            combo: Default::default(),
         }
     }
 }
@@ -229,13 +235,14 @@ pub(super) fn register_classes(ws: &mut WindowSystem) {
         ("STATIC", STATIC_ATOM, STATIC_PROC, 0),
         ("LISTBOX", LISTBOX_ATOM, LISTBOX_PROC, 0x0008),
         ("SCROLLBAR", SCROLLBAR_ATOM, SCROLLBAR_PROC, 0x0008),
+        ("COMBOBOX", COMBOBOX_ATOM, COMBOBOX_PROC, 0x0008),
     ] {
         let class = Class {
             name: name.to_string(),
             style,
             wndproc,
             background: u64::from(match name {
-                "EDIT" | "LISTBOX" => COLOR_WINDOW,
+                "EDIT" | "LISTBOX" | "COMBOBOX" => COLOR_WINDOW,
                 "SCROLLBAR" => COLOR_SCROLLBAR,
                 _ => COLOR_BTNFACE,
             }) + 1,
@@ -262,6 +269,7 @@ pub(super) fn call<H: Host>(
         STATIC_PROC => static_proc(state, hwnd, message, wparam, lparam),
         LISTBOX_PROC => super::listbox::listbox_proc(state, hwnd, message, wparam, lparam),
         SCROLLBAR_PROC => super::scrollbar::scrollbar_proc(state, hwnd, message, wparam, lparam),
+        COMBOBOX_PROC => super::combobox::combobox_proc(state, hwnd, message, wparam, lparam),
         _ => Ok(0),
     }
 }
@@ -272,6 +280,7 @@ pub(super) struct Info {
     pub(super) style: u32,
     pub(super) unicode: bool,
     pub(super) parent: u64,
+    pub(super) owner: u64,
     pub(super) id: u64,
 }
 
@@ -281,6 +290,7 @@ pub(super) fn info<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<Info> {
         style: w.style,
         unicode: w.unicode,
         parent: w.parent,
+        owner: w.owner,
         id: w.id,
     })
 }
@@ -295,12 +305,15 @@ pub(super) fn notify<H: Host>(state: &State<'_, H>, hwnd: u64, code: u64) -> Res
     let Some(info) = info(state, hwnd) else {
         return Ok(());
     };
-    if info.parent == 0 {
+    // A pop-up control (a combo box's drop-down list) has an owner where
+    // others have a parent; `GetParent` names the owner too.
+    let target = if info.parent != 0 { info.parent } else { info.owner };
+    if target == 0 {
         return Ok(());
     }
     send_notice(
         state,
-        info.parent,
+        target,
         WM_COMMAND,
         (code << 16) | (info.id & 0xFFFF),
         hwnd,
@@ -363,6 +376,13 @@ fn wrap(text: &str, columns: usize) -> Vec<String> {
 
 pub(super) fn text_width(text: &str) -> i32 {
     text.chars().count() as i32 * GLYPH_WIDTH
+}
+
+/// The combo box an edit control is the edit control of, if it is.
+fn combo_of<H: Host>(state: &State<'_, H>, info: &Info) -> Option<u64> {
+    let ws = state.windows.lock().expect("windows mutex");
+    let parent = ws.window(info.parent)?;
+    (parent.class_atom == COMBOBOX_ATOM).then_some(info.parent)
 }
 
 /// Sets whether the mouse passes through `hwnd` (`HTTRANSPARENT`): a group
@@ -938,7 +958,21 @@ fn edit_proc<H: Host>(
             notify(state, hwnd, EN_CHANGE)?;
             Ok(result)
         }
-        WM_GETDLGCODE => Ok(DLGC_HASSETSEL | DLGC_WANTCHARS | DLGC_WANTARROWS),
+        WM_GETDLGCODE => {
+            // The edit control of a combo box wants what the combo wants
+            // (every key, while it is dropped down).
+            let extra = match combo_of(state, &info) {
+                Some(combo) => send_here(state, combo, WM_GETDLGCODE, wparam, lparam).map_err(GuestExit)?,
+                None => 0,
+            };
+            Ok(DLGC_HASSETSEL | DLGC_WANTCHARS | DLGC_WANTARROWS | extra)
+        }
+        // A combo box's edit control passes on the keys that move through
+        // the list and the ones that end it.
+        input::WM_KEYDOWN if combo_of(state, &info).is_some() && super::combobox::forwards(wparam) => {
+            let combo = combo_of(state, &info).expect("checked");
+            send_here(state, combo, message, wparam, lparam).map_err(GuestExit)
+        }
         input::WM_CHAR => {
             let Some(ch) = char::from_u32(wparam as u32) else {
                 return Ok(0);

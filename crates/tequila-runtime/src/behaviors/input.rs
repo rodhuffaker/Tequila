@@ -54,7 +54,7 @@ const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
-const WM_MOUSEWHEEL: u32 = 0x020A;
+pub(super) const WM_MOUSEWHEEL: u32 = 0x020A;
 pub(super) const WM_CAPTURECHANGED: u32 = 0x0215;
 
 const WA_INACTIVE: u64 = 0;

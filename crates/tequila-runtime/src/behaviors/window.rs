@@ -362,7 +362,10 @@ fn deliver<H: Host>(
     }
     match message {
         m if lparam != 0
-            && (m == WM_SETTEXT || m == EM_REPLACESEL || super::listbox::takes_string(m)) =>
+            && (m == WM_SETTEXT
+                || m == EM_REPLACESEL
+                || super::listbox::takes_string(m)
+                || super::combobox::takes_string(m)) =>
         {
             let text = read_text(state, wide, lparam).unwrap_or_default();
             let Ok(converted) = Scratch::text(state, &text, unicode) else {
@@ -372,15 +375,9 @@ fn deliver<H: Host>(
         }
         // A list item's text comes back in the caller's encoding; how much
         // room the caller's buffer has is not told, so ask how long it is.
-        super::listbox::GETTEXT if lparam != 0 => {
-            let length = call_proc(
-                state,
-                proc,
-                hwnd,
-                super::listbox::GETTEXTLEN,
-                wparam,
-                0,
-            )?;
+        m if lparam != 0 && super::listbox::text_getter(m).is_some() => {
+            let length_message = super::listbox::text_getter(m).expect("checked");
+            let length = call_proc(state, proc, hwnd, length_message, wparam, 0)?;
             if length as i64 <= 0 && length != 0 {
                 return Ok(length);
             }

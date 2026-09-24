@@ -111,7 +111,7 @@ pub(super) fn send_initial_size<H: Host>(state: &State<'_, H>, hwnd: u64) -> Res
 /// report what changed: sent right away when the calling thread owns the
 /// window (as `SetWindowPos` sends them), queued for its thread otherwise.
 /// `from_host` means the host already made the change on its side.
-fn place<H: Host>(
+pub(super) fn place<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
     rect: Rect,

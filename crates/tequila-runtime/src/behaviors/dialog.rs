@@ -12,9 +12,8 @@
 //!
 //! A template's controls are created from their class names as
 //! `CreateWindowEx` would. A template naming a class that does not exist
-//! (the combo box does not yet) fails to create,
-//! unless it has `DS_NOFAILCREATE`; a program can use its own control
-//! classes too.
+//! fails to create, unless it has `DS_NOFAILCREATE`; a program can use its
+//! own control classes too.
 
 use std::sync::Arc;
 
@@ -357,6 +356,12 @@ fn next_tab<H: Host>(state: &State<'_, H>, dialog: u64, from: u64, back: bool) -
     let ws = state.windows.lock().expect("windows mutex");
     let children = ws.children(dialog);
     let n = children.len();
+    // A window inside a control (a combo box's edit control) counts as the
+    // control of the dialog it is in.
+    let mut from = from;
+    while from != 0 && ws.window(from).is_some_and(|w| w.parent != dialog && w.parent != 0) {
+        from = ws.window(from).map_or(0, |w| w.parent);
+    }
     let at = children.iter().position(|&h| h == from);
     for step in 1..=n {
         let i = match (at, back) {

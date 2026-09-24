@@ -534,9 +534,7 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - The initial default button is unset (`DM_GETDEFID` is 0) because no
   push button exists to be the default.
 
-Open / not implemented: the combo box, so
-templates using it cannot be created yet (the other standard controls are
-in TQ46, below); arrow-key and mnemonic navigation in `IsDialogMessage`;
+Open / not implemented: arrow-key and mnemonic navigation in `IsDialogMessage`;
 `WS_EX_CONTROLPARENT` and nested dialogs; `DS_CENTERMOUSE`, `DS_SYSMODAL`,
 `DS_CONTEXTHELP`; template titles given as ordinals (a picture's resource)
 make a control with no text; `WM_ENTERIDLE`; `DialogBox` from another
@@ -660,7 +658,7 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - A page-size scroll of a list is one less than fits (for Page Up/Down) and
   a whole page of items for a click in the track.
 
-Open / not implemented: the combo box; `LBS_OWNERDRAWFIXED` and
+Open / not implemented: `LBS_OWNERDRAWFIXED` and
 `VARIABLE`, `LBS_MULTICOLUMN`, `LBS_USETABSTOPS`, `LBS_NODATA`,
 `LBS_WANTKEYBOARDINPUT` and `LBS_DISABLENOSCROLL` (all treated as an
 ordinary list); `LB_DIR`, `LB_SETTABSTOPS`, `LB_SETHORIZONTALEXTENT`,
@@ -672,3 +670,60 @@ the track is held; scroll bars in the non-client area of ordinary windows
 `SBS_SIZEGRIP`, `SBS_*ALIGN`, `SBM_ENABLE_ARROWS` (accepted, does nothing)
 and `ESB_*`; a scroll bar taking the keyboard focus when clicked; and
 `WM_CTLCOLORLISTBOX` and `WM_CTLCOLORSCROLLBAR`.
+
+## Combo boxes (TQ49)
+
+Behavior: the `COMBOBOX` class, in `CBS_SIMPLE`, `CBS_DROPDOWN` and
+`CBS_DROPDOWNLIST`. With it every class a dialog template can name by the
+predefined atoms exists.
+
+DOCUMENTED, and checked by `entry_combos`: the `CB_*` and `CBN_*` values
+and the child identifiers `0x3E8` (the list) and `0x3E9` (the edit
+control); that a drop-down combo box's window is only as tall as its box
+while `CB_GETDROPPEDCONTROLRECT` gives the height `CreateWindow` was
+given; that a drop-down list is a pop-up owned by its combo box, which
+holds the mouse while it is down; that an editable combo box's text is its
+edit control's and a list one's is its choice; that choosing puts the item
+in the edit control and selects all of it; that a combo box without a kind
+(`CBS_SIMPLE`, `CBS_DROPDOWN` or `CBS_DROPDOWNLIST`) cannot be created; the
+ANSI/Unicode conversion of its string messages; and the order of the
+notifications for a choice made with the mouse or Enter: `CBN_DROPDOWN`
+when it drops, then `CBN_SELENDOK`, `CBN_CLOSEUP` and `CBN_SELCHANGE` when
+something is chosen (the last only if the choice changed), or
+`CBN_SELENDCANCEL` and `CBN_CLOSEUP` when the user backs out with Escape,
+a click outside, or by leaving it.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- The order `CBN_SELENDOK`, `CBN_CLOSEUP`, `CBN_SELCHANGE` for a choice from
+  a dropped-down list. That `CBN_SELCHANGE` comes last is recalled from
+  message traces, not from the documentation.
+- A box is 20 pixels high with a 2-pixel border and a 16-pixel button;
+  Windows derives them from the font.
+- The text follows the highlight while a list is dropped down, whether the
+  mouse or the keyboard moved it, and Escape puts it back. Windows may leave
+  the edit control alone until something is chosen when the mouse hovers.
+- Setting the choice from a program (`CB_SETCURSEL`, `CB_SELECTSTRING`)
+  puts the text in the edit control without `CBN_EDITCHANGE` or
+  `CBN_EDITUPDATE`, which is what typing produces.
+- `CB_SETCURSEL` of `-1` empties the edit control and answers `CB_ERR`.
+- A dropped-down list is as tall as its items, up to the room the template
+  gave it, and never less than a sliver.
+- `CBN_SETFOCUS` and `CBN_KILLFOCUS` come from the edit control's own
+  focus, and from the combo box itself for a list one.
+- With nothing chosen the first press of Down chooses the first item (the
+  list box rule, now for list boxes too).
+- The pop-up list has no identifier (a non-child window's `hMenu` slot is a
+  menu, and an identifier would make room for a menu bar), so it is known
+  by its handle, and `GetDlgCtrlID` of it is 0.
+
+Open / not implemented: `CB_GETCOMBOBOXINFO`, `CB_SETMINVISIBLE`,
+`CB_SETDROPPEDWIDTH`, `CB_DIR`, `CB_SETHORIZONTALEXTENT`, `CB_SETLOCALE`,
+the extended user interface's behavior (`CB_SETEXTENDEDUI` only remembers
+what it was given), `CBS_OWNERDRAWFIXED` and `VARIABLE`, `CBS_HASSTRINGS`
+and `CBS_AUTOHSCROLL` (an edit control always scrolls), `CBS_NOINTEGRALHEIGHT`
+and `CBS_DISABLENOSCROLL`, `CBS_OEMCONVERT`, drawing the pop-up list over the
+edge of the screen (it is placed under the box wherever that is), the
+mouse wheel changing the choice of a closed combo box, `WM_CTLCOLOR*`, and
+`ComboLBox` as a class a program can find by name (the pop-up is a list
+box; `FindWindow("ListBox", NULL)` finds it).
