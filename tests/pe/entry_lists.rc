@@ -1,0 +1,11 @@
+#include <windows.h>
+
+/* A dialog with a list box and a scroll bar control among its controls. */
+500 DIALOG 0, 0, 100, 70
+STYLE WS_POPUP | WS_CAPTION | DS_MODALFRAME
+CAPTION "Lists"
+BEGIN
+    CONTROL "", 601, "LISTBOX", LBS_NOTIFY | WS_BORDER | WS_TABSTOP | WS_VSCROLL, 5, 5, 60, 40
+    CONTROL "", 602, "SCROLLBAR", SBS_VERT | WS_TABSTOP, 70, 5, 8, 40
+    DEFPUSHBUTTON "OK", 1, 5, 52, 40, 12
+END

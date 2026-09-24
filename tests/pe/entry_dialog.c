@@ -340,7 +340,7 @@ unsigned entry(void) {
     /* ---- a control that cannot be made ---- */
     SetLastError(0);
     CHECK(CreateDialogParamA(0, TEMPLATE(302), 0, dlgproc, 0) == 0 && GetLastError() == ERROR_CANNOT_FIND_WND_CLASS);
-    CHECK(FindWindowA(0, "Listbox") == 0); /* nothing was left behind */
+    CHECK(FindWindowA(0, "Combobox") == 0); /* nothing was left behind */
     HWND lenient = CreateDialogParamA(0, TEMPLATE(303), 0, dlgproc, 0);
     SetLastError(0);
     CHECK(lenient && GetDlgItem(lenient, 5) == 0 && GetLastError() == ERROR_CONTROL_ID_NOT_FOUND);

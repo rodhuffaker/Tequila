@@ -1,8 +1,8 @@
-GDI32.dll iat=0x000040e8
+GDI32.dll iat=0x000040f0
   TextOutW hint=936
-KERNEL32.dll iat=0x000040f8
+KERNEL32.dll iat=0x00004100
   ExitProcess hint=364
-USER32.dll iat=0x00004108
+USER32.dll iat=0x00004110
   BeginPaint hint=17
   CheckRadioButton hint=70
   CreateWindowExW hint=116
@@ -16,4 +16,5 @@ USER32.dll iat=0x00004108
   IsDlgButtonChecked hint=538
   PostQuitMessage hint=656
   RegisterClassExW hint=698
+  SendDlgItemMessageW hint=745
   TranslateMessage hint=897

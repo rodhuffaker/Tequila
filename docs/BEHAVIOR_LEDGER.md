@@ -534,8 +534,8 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - The initial default button is unset (`DM_GETDEFID` is 0) because no
   push button exists to be the default.
 
-Open / not implemented: the list box, combo box and scroll bar, so
-templates using them cannot be created yet (the other standard controls are
+Open / not implemented: the combo box, so
+templates using it cannot be created yet (the other standard controls are
 in TQ46, below); arrow-key and mnemonic navigation in `IsDialogMessage`;
 `WS_EX_CONTROLPARENT` and nested dialogs; `DS_CENTERMOUSE`, `DS_SYSMODAL`,
 `DS_CONTEXTHELP`; template titles given as ordinals (a picture's resource)
@@ -614,3 +614,61 @@ Mouse hit-testing passes through group boxes and static controls without
 rather than by sending `WM_NCHITTEST`, so a program's own window classes
 cannot be transparent, and a program that subclasses a control to answer
 `WM_NCHITTEST` differently is not obeyed.
+
+## Scroll bars and list boxes (TQ48)
+
+Behaviors: the `SCROLLBAR` and `LISTBOX` classes, and `SCROLL.INFO`
+(`SetScrollInfo`, `GetScrollInfo`, `SetScrollPos`, `GetScrollPos`,
+`SetScrollRange`, `GetScrollRange`).
+
+DOCUMENTED, and checked by `entry_lists`: the `SBM_*`, `SB_*`, `SIF_*`,
+`LB_*`, `LBN_*` and `LBS_*` values; that a scroll bar's largest position
+is `max - page + 1` and positions are clamped to the range; that a scroll
+bar reports user actions to its parent and does not move itself, the
+`SB_THUMBTRACK`/`SB_THUMBPOSITION`/`SB_ENDSCROLL` sequence with the
+position in the high word, and `WM_HSCROLL` versus `WM_VSCROLL`; that
+`LB_SETCURSEL` does not notify and is refused (`LB_ERR`) for a multiple
+list while `LB_SETSEL` is refused for a single one; that only `LBS_NOTIFY`
+lists notify; that `LB_FINDSTRING` matches a prefix and wraps and
+`LB_FINDSTRINGEXACT` a whole item, both ignoring case; that `LB_ADDSTRING`
+on a sorted list places the item and answers its index; and
+`LB_ITEMFROMPOINT`'s packed result.
+
+INFERRED (recalled or reasoned, not checked against Windows):
+
+- `LB_SETSEL` and `LB_SETITEMDATA` answer 0 (`LB_OKAY`) on success. The
+  documentation says only that an error is `LB_ERR`; 0 is what other
+  implementations of the messages, tested against Windows, answer.
+- `LB_SETCURSEL` of `-1` (clearing the selection) answers `LB_ERR`.
+- An item is 12 pixels high (`LB_GETITEMHEIGHT`), and a scroll bar 16 wide
+  with a thumb at least 16 long, as Windows' are at 96 DPI.
+- A scroll bar's thumb, with a page of 0, is 16 pixels; and one that has
+  nothing to scroll has no thumb and its track does nothing.
+- The last page of a list is always full: the first item shown never goes
+  beyond `count - visible`. Windows lets a list without
+  `LBS_NOINTEGRALHEIGHT` do this too but not all versions agree.
+- A selection change from the mouse is told on the button going down (and
+  on each item a drag reaches), and only if it changed. Windows may
+  notify on the same item again.
+- A wheel notch scrolls three lines (the default setting); there is no
+  setting to change it. A key that types a letter goes to the next item
+  that starts with it, one letter at a time, where Windows collects a
+  short run of letters typed in quick succession.
+- A list's own scroll bar is drawn inside its client area, taking 16 pixels
+  of its width only while there is more than fits, and it shows nothing
+  (rather than a disabled bar) when there is not.
+- A page-size scroll of a list is one less than fits (for Page Up/Down) and
+  a whole page of items for a click in the track.
+
+Open / not implemented: the combo box; `LBS_OWNERDRAWFIXED` and
+`VARIABLE`, `LBS_MULTICOLUMN`, `LBS_USETABSTOPS`, `LBS_NODATA`,
+`LBS_WANTKEYBOARDINPUT` and `LBS_DISABLENOSCROLL` (all treated as an
+ordinary list); `LB_DIR`, `LB_SETTABSTOPS`, `LB_SETHORIZONTALEXTENT`,
+`LB_SETCOUNT`, `LB_SELITEMRANGE` and `LB_SETLOCALE`; drag lists;
+double-click detection (`LBN_DBLCLK` is sent for a `WM_LBUTTONDBLCLK` a
+program sends, but nothing generates one); auto-repeat while an arrow or
+the track is held; scroll bars in the non-client area of ordinary windows
+(`WS_VSCROLL`, `WS_HSCROLL`), drawn or hit-tested; `SBS_SIZEBOX`,
+`SBS_SIZEGRIP`, `SBS_*ALIGN`, `SBM_ENABLE_ARROWS` (accepted, does nothing)
+and `ESB_*`; a scroll bar taking the keyboard focus when clicked; and
+`WM_CTLCOLORLISTBOX` and `WM_CTLCOLORSCROLLBAR`.

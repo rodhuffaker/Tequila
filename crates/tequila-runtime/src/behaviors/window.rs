@@ -361,12 +361,36 @@ fn deliver<H: Host>(
         return call_proc(state, proc, hwnd, message, wparam, lparam);
     }
     match message {
-        WM_SETTEXT | EM_REPLACESEL if lparam != 0 => {
+        m if lparam != 0
+            && (m == WM_SETTEXT || m == EM_REPLACESEL || super::listbox::takes_string(m)) =>
+        {
             let text = read_text(state, wide, lparam).unwrap_or_default();
             let Ok(converted) = Scratch::text(state, &text, unicode) else {
                 return Ok(0);
             };
             call_proc(state, proc, hwnd, message, wparam, converted.addr())
+        }
+        // A list item's text comes back in the caller's encoding; how much
+        // room the caller's buffer has is not told, so ask how long it is.
+        super::listbox::GETTEXT if lparam != 0 => {
+            let length = call_proc(
+                state,
+                proc,
+                hwnd,
+                super::listbox::GETTEXTLEN,
+                wparam,
+                0,
+            )?;
+            if length as i64 <= 0 && length != 0 {
+                return Ok(length);
+            }
+            let unit = if unicode { 2 } else { 1 };
+            let Ok(buffer) = Scratch::new(state, &vec![0; (length as usize + 1) * unit]) else {
+                return Ok(u64::MAX);
+            };
+            call_proc(state, proc, hwnd, message, wparam, buffer.addr())?;
+            let text = read_text(state, unicode, buffer.addr()).unwrap_or_default();
+            Ok(write_truncated(state, wide, &text, lparam, length + 1).unwrap_or(u64::MAX))
         }
         WM_GETTEXT if lparam != 0 && wparam != 0 => {
             let unit = if unicode { 2 } else { 1 };

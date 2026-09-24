@@ -12,7 +12,7 @@
 //!
 //! A template's controls are created from their class names as
 //! `CreateWindowEx` would. A template naming a class that does not exist
-//! (the list box, combo box and scroll bar do not yet) fails to create,
+//! (the combo box does not yet) fails to create,
 //! unless it has `DS_NOFAILCREATE`; a program can use its own control
 //! classes too.
 

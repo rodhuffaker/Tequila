@@ -34,122 +34,127 @@ use crate::registry::Registry;
 
 pub const CONTROL_BUTTON_CHECK: &str = "CONTROL.BUTTON.CHECK";
 
-const DLLS: &[&str] = &["user32.dll"];
+pub(super) const DLLS: &[&str] = &["user32.dll"];
 
 /// The classes' window procedures: addresses no guest can have mapped.
 pub(super) const NATIVE_PROCS: u64 = 0x7E00_0000_0000_0000;
-const EDIT_PROC: u64 = NATIVE_PROCS | 0x33;
-const BUTTON_PROC: u64 = NATIVE_PROCS | 0x34;
-const STATIC_PROC: u64 = NATIVE_PROCS | 0x35;
+pub(super) const EDIT_PROC: u64 = NATIVE_PROCS | 0x33;
+pub(super) const BUTTON_PROC: u64 = NATIVE_PROCS | 0x34;
+pub(super) const STATIC_PROC: u64 = NATIVE_PROCS | 0x35;
+const LISTBOX_PROC: u64 = NATIVE_PROCS | 0x36;
+const SCROLLBAR_PROC: u64 = NATIVE_PROCS | 0x37;
 
-const EDIT_ATOM: u16 = 0x8001;
+pub(super) const EDIT_ATOM: u16 = 0x8001;
 pub(super) const BUTTON_ATOM: u16 = 0x8003;
-const STATIC_ATOM: u16 = 0x8004;
+pub(super) const STATIC_ATOM: u16 = 0x8004;
+const LISTBOX_ATOM: u16 = 0x8005;
+const SCROLLBAR_ATOM: u16 = 0x8006;
 
 /// Whether `proc` is one of Tequila's own window procedures.
 pub(super) fn is_native(proc: u64) -> bool {
     proc & !0xFF == NATIVE_PROCS
 }
 
-const WM_NCCREATE: u32 = 0x0081;
-const WM_SETTEXT: u32 = 0x000C;
-const WM_ENABLE: u32 = 0x000A;
-const WM_PAINT: u32 = 0x000F;
-const WM_SETFOCUS: u32 = 0x0007;
-const WM_KILLFOCUS: u32 = 0x0008;
-const WM_GETDLGCODE: u32 = 0x0087;
-const WM_CLEAR: u32 = 0x0303;
-const WM_COMMAND: u32 = 0x0111;
+pub(super) const WM_NCCREATE: u32 = 0x0081;
+pub(super) const WM_SETTEXT: u32 = 0x000C;
+pub(super) const WM_ENABLE: u32 = 0x000A;
+pub(super) const WM_PAINT: u32 = 0x000F;
+pub(super) const WM_SETFOCUS: u32 = 0x0007;
+pub(super) const WM_KILLFOCUS: u32 = 0x0008;
+pub(super) const WM_GETDLGCODE: u32 = 0x0087;
+pub(super) const WM_CLEAR: u32 = 0x0303;
+pub(super) const WM_COMMAND: u32 = 0x0111;
 
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BM_GETSTATE: u32 = 0x00F2;
-const BM_SETSTATE: u32 = 0x00F3;
-const BM_SETSTYLE: u32 = 0x00F4;
-const BM_CLICK: u32 = 0x00F5;
-const BN_CLICKED: u64 = 0;
+pub(super) const BM_GETCHECK: u32 = 0x00F0;
+pub(super) const BM_SETCHECK: u32 = 0x00F1;
+pub(super) const BM_GETSTATE: u32 = 0x00F2;
+pub(super) const BM_SETSTATE: u32 = 0x00F3;
+pub(super) const BM_SETSTYLE: u32 = 0x00F4;
+pub(super) const BM_CLICK: u32 = 0x00F5;
+pub(super) const BN_CLICKED: u64 = 0;
 
-const EM_GETSEL: u32 = 0x00B0;
-const EM_SETSEL: u32 = 0x00B1;
-const EM_GETMODIFY: u32 = 0x00B8;
-const EM_SETMODIFY: u32 = 0x00B9;
-const EM_GETLINECOUNT: u32 = 0x00BA;
-const EM_LINELENGTH: u32 = 0x00C1;
-const EM_REPLACESEL: u32 = 0x00C2;
-const EM_CANUNDO: u32 = 0x00C6;
-const EM_SETLIMITTEXT: u32 = 0x00C5;
-const EM_SETPASSWORDCHAR: u32 = 0x00CC;
-const EM_SETREADONLY: u32 = 0x00CF;
-const EM_GETPASSWORDCHAR: u32 = 0x00D2;
-const EM_GETLIMITTEXT: u32 = 0x00D5;
-const EN_SETFOCUS: u64 = 0x0100;
-const EN_KILLFOCUS: u64 = 0x0200;
-const EN_CHANGE: u64 = 0x0300;
-const EN_UPDATE: u64 = 0x0400;
+pub(super) const EM_GETSEL: u32 = 0x00B0;
+pub(super) const EM_SETSEL: u32 = 0x00B1;
+pub(super) const EM_GETMODIFY: u32 = 0x00B8;
+pub(super) const EM_SETMODIFY: u32 = 0x00B9;
+pub(super) const EM_GETLINECOUNT: u32 = 0x00BA;
+pub(super) const EM_LINELENGTH: u32 = 0x00C1;
+pub(super) const EM_REPLACESEL: u32 = 0x00C2;
+pub(super) const EM_CANUNDO: u32 = 0x00C6;
+pub(super) const EM_SETLIMITTEXT: u32 = 0x00C5;
+pub(super) const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+pub(super) const EM_SETREADONLY: u32 = 0x00CF;
+pub(super) const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+pub(super) const EM_GETLIMITTEXT: u32 = 0x00D5;
+pub(super) const EN_SETFOCUS: u64 = 0x0100;
+pub(super) const EN_KILLFOCUS: u64 = 0x0200;
+pub(super) const EN_CHANGE: u64 = 0x0300;
+pub(super) const EN_UPDATE: u64 = 0x0400;
 
-const DLGC_WANTARROWS: u64 = 0x0001;
-const DLGC_HASSETSEL: u64 = 0x0008;
-const DLGC_DEFPUSHBUTTON: u64 = 0x0010;
-const DLGC_UNDEFPUSHBUTTON: u64 = 0x0020;
-const DLGC_RADIOBUTTON: u64 = 0x0040;
-const DLGC_WANTCHARS: u64 = 0x0080;
-const DLGC_STATIC: u64 = 0x0100;
-const DLGC_BUTTON: u64 = 0x2000;
+pub(super) const DLGC_WANTARROWS: u64 = 0x0001;
+pub(super) const DLGC_HASSETSEL: u64 = 0x0008;
+pub(super) const DLGC_DEFPUSHBUTTON: u64 = 0x0010;
+pub(super) const DLGC_UNDEFPUSHBUTTON: u64 = 0x0020;
+pub(super) const DLGC_RADIOBUTTON: u64 = 0x0040;
+pub(super) const DLGC_WANTCHARS: u64 = 0x0080;
+pub(super) const DLGC_STATIC: u64 = 0x0100;
+pub(super) const DLGC_BUTTON: u64 = 0x2000;
 
-const BS_TYPEMASK: u32 = 0x0F;
+pub(super) const BS_TYPEMASK: u32 = 0x0F;
 pub(super) const BS_PUSHBUTTON: u32 = 0;
 pub(super) const BS_DEFPUSHBUTTON: u32 = 1;
-const BS_CHECKBOX: u32 = 2;
-const BS_AUTOCHECKBOX: u32 = 3;
-const BS_RADIOBUTTON: u32 = 4;
-const BS_3STATE: u32 = 5;
-const BS_AUTO3STATE: u32 = 6;
-const BS_GROUPBOX: u32 = 7;
-const BS_AUTORADIOBUTTON: u32 = 9;
-const BS_LEFTTEXT: u32 = 0x20;
-const BS_ALIGN: u32 = 0x300;
+pub(super) const BS_CHECKBOX: u32 = 2;
+pub(super) const BS_AUTOCHECKBOX: u32 = 3;
+pub(super) const BS_RADIOBUTTON: u32 = 4;
+pub(super) const BS_3STATE: u32 = 5;
+pub(super) const BS_AUTO3STATE: u32 = 6;
+pub(super) const BS_GROUPBOX: u32 = 7;
+pub(super) const BS_AUTORADIOBUTTON: u32 = 9;
+pub(super) const BS_LEFTTEXT: u32 = 0x20;
+pub(super) const BS_ALIGN: u32 = 0x300;
 
-const SS_TYPEMASK: u32 = 0x1F;
-const SS_NOPREFIX: u32 = 0x80;
-const SS_NOTIFY: u32 = 0x100;
+pub(super) const SS_TYPEMASK: u32 = 0x1F;
+pub(super) const SS_NOPREFIX: u32 = 0x80;
+pub(super) const SS_NOTIFY: u32 = 0x100;
 
-const ES_CENTER: u32 = 0x0001;
-const ES_RIGHT: u32 = 0x0002;
-const ES_UPPERCASE: u32 = 0x0008;
-const ES_LOWERCASE: u32 = 0x0010;
-const ES_PASSWORD: u32 = 0x0020;
-const ES_READONLY: u32 = 0x0800;
-const ES_NUMBER: u32 = 0x2000;
+pub(super) const ES_CENTER: u32 = 0x0001;
+pub(super) const ES_RIGHT: u32 = 0x0002;
+pub(super) const ES_UPPERCASE: u32 = 0x0008;
+pub(super) const ES_LOWERCASE: u32 = 0x0010;
+pub(super) const ES_PASSWORD: u32 = 0x0020;
+pub(super) const ES_READONLY: u32 = 0x0800;
+pub(super) const ES_NUMBER: u32 = 0x2000;
 
-const WS_DISABLED: u32 = 0x0800_0000;
-const WS_GROUP: u32 = 0x0002_0000;
+pub(super) const WS_DISABLED: u32 = 0x0800_0000;
+pub(super) const WS_GROUP: u32 = 0x0002_0000;
 
-const VK_SPACE: u64 = 0x20;
-const VK_END: u64 = 0x23;
-const VK_HOME: u64 = 0x24;
-const VK_LEFT: u64 = 0x25;
-const VK_RIGHT: u64 = 0x27;
-const VK_DELETE: u64 = 0x2E;
+pub(super) const VK_SPACE: u64 = 0x20;
+pub(super) const VK_END: u64 = 0x23;
+pub(super) const VK_HOME: u64 = 0x24;
+pub(super) const VK_LEFT: u64 = 0x25;
+pub(super) const VK_RIGHT: u64 = 0x27;
+pub(super) const VK_DELETE: u64 = 0x2E;
 
-const COLOR_BACKGROUND: u32 = 1;
-const COLOR_WINDOW: u32 = 5;
-const COLOR_WINDOWFRAME: u32 = 6;
-const COLOR_WINDOWTEXT: u32 = 8;
-const COLOR_HIGHLIGHT: u32 = 13;
-const COLOR_HIGHLIGHTTEXT: u32 = 14;
-const COLOR_BTNFACE: u32 = 15;
-const COLOR_BTNSHADOW: u32 = 16;
-const COLOR_GRAYTEXT: u32 = 17;
-const COLOR_BTNTEXT: u32 = 18;
-const COLOR_BTNHIGHLIGHT: u32 = 20;
-const COLOR_3DDKSHADOW: u32 = 21;
+pub(super) const COLOR_SCROLLBAR: u32 = 0;
+pub(super) const COLOR_BACKGROUND: u32 = 1;
+pub(super) const COLOR_WINDOW: u32 = 5;
+pub(super) const COLOR_WINDOWFRAME: u32 = 6;
+pub(super) const COLOR_WINDOWTEXT: u32 = 8;
+pub(super) const COLOR_HIGHLIGHT: u32 = 13;
+pub(super) const COLOR_HIGHLIGHTTEXT: u32 = 14;
+pub(super) const COLOR_BTNFACE: u32 = 15;
+pub(super) const COLOR_BTNSHADOW: u32 = 16;
+pub(super) const COLOR_GRAYTEXT: u32 = 17;
+pub(super) const COLOR_BTNTEXT: u32 = 18;
+pub(super) const COLOR_BTNHIGHLIGHT: u32 = 20;
+pub(super) const COLOR_3DDKSHADOW: u32 = 21;
 
 /// The most an edit control holds unless told otherwise.
-const DEFAULT_LIMIT: usize = 32_767;
+pub(super) const DEFAULT_LIMIT: usize = 32_767;
 /// The edit control's text starts this far in from its client edge.
-const EDIT_MARGIN: i32 = 2;
+pub(super) const EDIT_MARGIN: i32 = 2;
 /// A check box's or radio button's box.
-const BOX: i32 = 13;
+pub(super) const BOX: i32 = 13;
 
 type State<'h, H> = ProcessState<'h, H>;
 
@@ -162,8 +167,8 @@ pub(super) struct ControlState {
     /// or by the space bar.
     pressed: bool,
     /// The mouse button went down on it and has not come up.
-    tracking: bool,
-    focused: bool,
+    pub(super) tracking: bool,
+    pub(super) focused: bool,
     /// An edit control's selection: where it started (the anchor) and where
     /// the caret is, in characters.
     anchor: usize,
@@ -174,6 +179,15 @@ pub(super) struct ControlState {
     password: u32,
     /// The first character shown, when the text is wider than the control.
     scroll: usize,
+    /// Scroll bar ranges by `SB_HORZ`, `SB_VERT` and `SB_CTL`: any window's
+    /// (kept, not drawn) and a scroll bar control's own.
+    pub(super) bars: [super::scrollbar::Bar; 3],
+    /// A scroll bar's thumb being dragged, or a list box's own.
+    pub(super) drag: Option<super::scrollbar::Drag>,
+    /// The scroll bar arrow the mouse is holding down.
+    pub(super) held: super::scrollbar::Part,
+    /// A list box's items.
+    pub(super) list: super::listbox::List,
 }
 
 impl Default for ControlState {
@@ -189,6 +203,10 @@ impl Default for ControlState {
             modified: false,
             password: 0,
             scroll: 0,
+            bars: Default::default(),
+            drag: None,
+            held: Default::default(),
+            list: Default::default(),
         }
     }
 }
@@ -197,7 +215,7 @@ pub(super) fn forget<H: Host>(state: &State<'_, H>, hwnd: u64) {
     state.controls.lock().expect("controls mutex").remove(&hwnd);
 }
 
-fn with<H: Host, R>(state: &State<'_, H>, hwnd: u64, f: impl FnOnce(&mut ControlState) -> R) -> R {
+pub(super) fn with<H: Host, R>(state: &State<'_, H>, hwnd: u64, f: impl FnOnce(&mut ControlState) -> R) -> R {
     let mut controls = state.controls.lock().expect("controls mutex");
     f(controls.entry(hwnd).or_default())
 }
@@ -209,15 +227,17 @@ pub(super) fn register_classes(ws: &mut WindowSystem) {
         ("EDIT", EDIT_ATOM, EDIT_PROC, 0x0008), // CS_DBLCLKS
         ("BUTTON", BUTTON_ATOM, BUTTON_PROC, 0x0008),
         ("STATIC", STATIC_ATOM, STATIC_PROC, 0),
+        ("LISTBOX", LISTBOX_ATOM, LISTBOX_PROC, 0x0008),
+        ("SCROLLBAR", SCROLLBAR_ATOM, SCROLLBAR_PROC, 0x0008),
     ] {
         let class = Class {
             name: name.to_string(),
             style,
             wndproc,
-            background: u64::from(if name == "EDIT" {
-                COLOR_WINDOW
-            } else {
-                COLOR_BTNFACE
+            background: u64::from(match name {
+                "EDIT" | "LISTBOX" => COLOR_WINDOW,
+                "SCROLLBAR" => COLOR_SCROLLBAR,
+                _ => COLOR_BTNFACE,
             }) + 1,
             ..Class::default()
         };
@@ -240,20 +260,22 @@ pub(super) fn call<H: Host>(
         EDIT_PROC => edit_proc(state, hwnd, message, wparam, lparam),
         BUTTON_PROC => button_proc(state, hwnd, message, wparam, lparam),
         STATIC_PROC => static_proc(state, hwnd, message, wparam, lparam),
+        LISTBOX_PROC => super::listbox::listbox_proc(state, hwnd, message, wparam, lparam),
+        SCROLLBAR_PROC => super::scrollbar::scrollbar_proc(state, hwnd, message, wparam, lparam),
         _ => Ok(0),
     }
 }
 
 // ---- shared -------------------------------------------------------------------------
 
-struct Info {
-    style: u32,
-    unicode: bool,
-    parent: u64,
-    id: u64,
+pub(super) struct Info {
+    pub(super) style: u32,
+    pub(super) unicode: bool,
+    pub(super) parent: u64,
+    pub(super) id: u64,
 }
 
-fn info<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<Info> {
+pub(super) fn info<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<Info> {
     let ws = state.windows.lock().expect("windows mutex");
     ws.window(hwnd).map(|w| Info {
         style: w.style,
@@ -263,13 +285,13 @@ fn info<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<Info> {
     })
 }
 
-fn color(index: u32) -> u32 {
+pub(super) fn color(index: u32) -> u32 {
     sys_color(index).unwrap_or(0)
 }
 
 /// Tells a control's parent what happened, as `WM_COMMAND`: the
 /// notification code and the control's id, and the control's handle.
-fn notify<H: Host>(state: &State<'_, H>, hwnd: u64, code: u64) -> Result<(), GuestExit> {
+pub(super) fn notify<H: Host>(state: &State<'_, H>, hwnd: u64, code: u64) -> Result<(), GuestExit> {
     let Some(info) = info(state, hwnd) else {
         return Ok(());
     };
@@ -287,13 +309,13 @@ fn notify<H: Host>(state: &State<'_, H>, hwnd: u64, code: u64) -> Result<(), Gue
     .map_err(GuestExit)
 }
 
-fn enabled<H: Host>(state: &State<'_, H>, hwnd: u64) -> bool {
+pub(super) fn enabled<H: Host>(state: &State<'_, H>, hwnd: u64) -> bool {
     state.windows.lock().expect("windows mutex").is_enabled(hwnd)
 }
 
 /// `text` as a control shows it: `&x` is `x` (Windows underlines it) and
 /// `&&` is `&`, unless `keep`.
-fn strip_prefix(text: &str, keep: bool) -> String {
+pub(super) fn strip_prefix(text: &str, keep: bool) -> String {
     if keep {
         return text.to_string();
     }
@@ -339,7 +361,7 @@ fn wrap(text: &str, columns: usize) -> Vec<String> {
     lines
 }
 
-fn text_width(text: &str) -> i32 {
+pub(super) fn text_width(text: &str) -> i32 {
     text.chars().count() as i32 * GLYPH_WIDTH
 }
 
@@ -357,7 +379,7 @@ fn sync_transparency<H: Host>(state: &State<'_, H>, hwnd: u64) {
 }
 
 /// What every control does with the messages it does not care about.
-fn other<H: Host>(
+pub(super) fn other<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
     message: u32,
@@ -662,7 +684,7 @@ fn point_inside<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> bool {
 
 /// A 3-D rectangle: `top_left` along the top and left edges, `bottom_right`
 /// along the bottom and right.
-fn bevel<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect, top_left: u32, bottom_right: u32) {
+pub(super) fn bevel<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect, top_left: u32, bottom_right: u32) {
     c.fill(&Rect::new(r.left, r.top, r.right - 1, r.top + 1), top_left);
     c.fill(&Rect::new(r.left, r.top, r.left + 1, r.bottom - 1), top_left);
     c.fill(&Rect::new(r.left, r.bottom - 1, r.right, r.bottom), bottom_right);
@@ -670,7 +692,7 @@ fn bevel<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect, top_left: u32, bottom_right: 
 }
 
 /// A dotted focus rectangle.
-fn focus_rect<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect) {
+pub(super) fn focus_rect<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect) {
     let ink = color(COLOR_BTNTEXT);
     for x in r.left..r.right {
         if (x - r.left) % 2 == 0 {
@@ -1088,18 +1110,9 @@ fn edit_index<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> usize {
     (column as usize).min(edit_chars(state, hwnd).len())
 }
 
-/// Paints an edit control; returns the scroll position it settled on, so
-/// the caret is in view.
-fn paint_edit<H: Host>(
-    c: &Canvas<'_, '_, H>,
-    info: &Info,
-    chars: &[char],
-    control: &ControlState,
-    flat: bool,
-    style: u32,
-    ex_style: u32,
-) -> usize {
-    // The border first: it is outside the client area.
+/// Draws a window's own border (`WS_BORDER`, `WS_EX_CLIENTEDGE`), which is
+/// outside its client area.
+pub(super) fn paint_border<H: Host>(c: &Canvas<'_, '_, H>, style: u32, ex_style: u32) {
     let inset = metrics::insets(style, ex_style);
     if inset.left > 0 {
         let edge = Rect::new(-inset.left, -inset.top, c.width + inset.right, c.height + inset.bottom);
@@ -1111,6 +1124,20 @@ fn paint_edit<H: Host>(
             c.frame(&edge, color(COLOR_WINDOWFRAME));
         }
     }
+}
+
+/// Paints an edit control; returns the scroll position it settled on, so
+/// the caret is in view.
+fn paint_edit<H: Host>(
+    c: &Canvas<'_, '_, H>,
+    info: &Info,
+    chars: &[char],
+    control: &ControlState,
+    flat: bool,
+    style: u32,
+    ex_style: u32,
+) -> usize {
+    paint_border(c, style, ex_style);
     let ink = color(if flat && info.style & ES_READONLY == 0 {
         COLOR_GRAYTEXT
     } else {

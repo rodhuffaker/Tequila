@@ -43,6 +43,7 @@ const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe")
 const ENTRY_WINDOW_QUERY: &[u8] = include_bytes!("../../../tests/pe/entry_window_query.exe");
 const ENTRY_DIALOG: &[u8] = include_bytes!("../../../tests/pe/entry_dialog.exe");
 const ENTRY_CONTROLS: &[u8] = include_bytes!("../../../tests/pe/entry_controls.exe");
+const ENTRY_LISTS: &[u8] = include_bytes!("../../../tests/pe/entry_lists.exe");
 const ENTRY_GUI_FORM: &[u8] = include_bytes!("../../../tests/pe/entry_gui_form.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
@@ -1817,13 +1818,17 @@ fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
                 key(Key::Letter('O'), 0x18, false, None),
                 key(Key::Letter('B'), 0x30, true, Some('b')),
                 key(Key::Letter('B'), 0x30, false, None),
+                // A click on "Pro" in the list: the second row, inside its frame.
+                DisplayEvent::PointerMoved { x: 100, y: 59 },
+                button(true),
+                button(false),
                 // Tab to the check box; the space bar checks it.
                 key(Key::Tab, 0x0F, true, None),
                 key(Key::Tab, 0x0F, false, None),
                 key(Key::Space, 0x39, true, Some(' ')),
                 key(Key::Space, 0x39, false, None),
                 // A click on "Large".
-                DisplayEvent::PointerMoved { x: 130, y: 94 },
+                DisplayEvent::PointerMoved { x: 130, y: 156 },
                 button(true),
                 button(false),
                 // Enter presses the default button, OK.
@@ -1843,9 +1848,37 @@ fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
     // What the program read back from the controls: the name typed with the
     // keyboard, the box checked with the space bar, the radio button
     // clicked with the mouse.
-    assert_eq!(result.title, "Registered: Bob, subscribed, Large");
-    // 120 by 84 dialog units of client area, at 2 pixels to the unit.
-    assert_eq!((form.width, form.height), (240, 168));
+    assert_eq!(result.title, "Registered: Bob, subscribed, Large, Pro");
+    // 120 by 114 dialog units of client area, at 2 pixels to the unit.
+    assert_eq!((form.width, form.height), (240, 228));
+}
+
+/// Scroll bars and list boxes (TQ48): the guest's own checks, and what it
+/// left showing.
+#[test]
+fn a_guest_using_scroll_bars_and_list_boxes_passes_its_own_checks() {
+    let _guard = serial();
+    let (_, s) = run_on_headless(ENTRY_LISTS);
+    let at = |x, y| s.pixel(x, y).expect("inside the window");
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const FACE: u32 = 0xFFF0_F0F0; // COLOR_BTNFACE
+    const TRACK: u32 = 0xFFC8_C8C8; // COLOR_SCROLLBAR
+    const FRAME: u32 = 0xFF64_6464; // COLOR_WINDOWFRAME
+    const HIGHLIGHT: u32 = 0xFF00_78D7;
+    const BLACK: u32 = 0xFF00_0000;
+
+    // A horizontal scroll bar 120 wide at (4, 4), its position 20 of 0-99 with
+    // a page of 10: arrows 16 wide, the thumb (16 wide) starting 16 pixels
+    // into the 88-pixel track.
+    assert_eq!(at(28, 12), TRACK, "track before the thumb");
+    assert_eq!(at(44, 12), FACE, "the thumb");
+    assert_eq!(at(12, 12), BLACK, "the arrow's triangle");
+    // A list box: a frame, its second item selected, its own scroll bar.
+    assert_eq!(at(4, 30), FRAME);
+    assert_eq!((at(100, 37), at(100, 45)), (WHITE, HIGHLIGHT));
+    assert_eq!(at(115, 68), TRACK, "the list's scroll bar below its thumb");
+    // An extended-selection list scrolled by one, with its fourth item chosen.
+    assert_eq!((at(110, 100), at(190, 130), at(190, 118)), (FRAME, HIGHLIGHT, WHITE));
 }
 
 #[test]

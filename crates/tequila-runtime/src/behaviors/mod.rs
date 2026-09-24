@@ -13,6 +13,7 @@
 mod accelerator;
 mod controls;
 mod dialog;
+mod listbox;
 mod environment;
 mod error;
 mod event;
@@ -30,6 +31,7 @@ mod process;
 mod query;
 mod registry;
 mod resource;
+mod scrollbar;
 mod state;
 mod sync;
 mod thread;
@@ -48,6 +50,7 @@ pub use accelerator::{
     ACCELERATOR_TRANSLATE,
 };
 pub use controls::CONTROL_BUTTON_CHECK;
+pub use scrollbar::SCROLL_INFO;
 pub use dialog::{
     DIALOG_BOX, DIALOG_CREATE, DIALOG_END, DIALOG_ITEM, DIALOG_MESSAGE, DIALOG_NAVIGATE,
     DIALOG_PROC_DEFAULT, DIALOG_UNITS,
@@ -220,6 +223,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     menu_ui::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
     controls::register(&mut registry, &state);
+    scrollbar::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.

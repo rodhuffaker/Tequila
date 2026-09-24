@@ -499,7 +499,7 @@ behind. A template's controls are created as children of the dialog, in
 template order, through the same `create_window_with` that
 `CreateWindowEx` uses; the predefined class atoms (`0x80` `BUTTON` ...
 `0x85` `COMBOBOX`) become their names. A template naming a class that does
-not exist (the list box, combo box and scroll bar, still) fails
+not exist (the combo box, still) fails
 (`ERROR_CANNOT_FIND_WND_CLASS`) unless it has `DS_NOFAILCREATE`; a program
 can also use classes of its own.
 
@@ -604,3 +604,50 @@ person would, with the keyboard and mouse events that reach the controls
 through the ordinary input path, and checks what the program read back.
 `tequila run --display linux tests/pe/entry_gui_form.exe` shows it on the
 desktop.
+
+## Scroll bars and list boxes (implemented, TQ48)
+
+`SCROLLBAR` and `LISTBOX` are system classes made like the other controls
+(atoms `0x8006` and `0x8005`).
+
+A scroll bar (`scrollbar.rs`) has a range, a page and a position, with
+Windows' rule that the largest position is `max - page + 1`. Its geometry
+(two arrow buttons, a track, a thumb sized by the page) is pure arithmetic,
+unit-tested, and shared with the list box's own bar. As in Windows, a scroll
+bar does not move itself when the user clicks it: the arrows, the track and
+the keyboard tell the parent (`WM_HSCROLL` or `WM_VSCROLL`, by the bar's
+orientation, with `SB_LINEUP` and its relatives in the low word of `wParam`
+and the position in the high word for the thumb), and the program answers
+with `SetScrollInfo`. Only dragging the thumb moves it, and only for the
+drawing: `SB_THUMBTRACK` as it goes, `SB_THUMBPOSITION` then `SB_ENDSCROLL`
+on release, after which the thumb is back at the position the program last
+set. `SetScrollInfo`, `GetScrollInfo`, `SetScrollPos`, `GetScrollPos`,
+`SetScrollRange` and `GetScrollRange` work on a control (`SB_CTL`) and,
+keeping the numbers without drawing anything, on an ordinary window's
+`SB_HORZ` and `SB_VERT`, since Tequila has no non-client area to draw
+those in.
+
+A list box (`listbox.rs`) is a `List` (items, selection, caret, first item
+shown), whose rules are plain methods, unit-tested: sorted insertion,
+case-insensitive prefix and exact search that wraps, inserting and deleting
+with the selection following its item, and scrolling that keeps an index in
+view and the last page full. The control draws it and takes the mouse
+(a click selects, dragging follows the mouse, the wheel scrolls three lines
+a notch), the keyboard (arrows, Home, End, Page Up and Down, the space bar
+in a multiple-selection list, typing a letter) and the `LB_*` messages,
+for single, multiple (`LBS_MULTIPLESEL`) and extended (`LBS_EXTENDEDSEL`:
+shift extends from an anchor, control adds) selection. A list with
+`LBS_NOTIFY` tells its parent `LBN_SELCHANGE`, `LBN_DBLCLK` (from
+`WM_LBUTTONDBLCLK`) and `LBN_SETFOCUS`/`LBN_KILLFOCUS`, and only when the
+selection really changes. A list with `WS_VSCROLL` draws its own scroll bar
+inside its client area while there is more than fits.
+
+A message that carries a string (`LB_ADDSTRING`, `LB_INSERTSTRING`, the
+find and select messages) is converted between ANSI and Unicode callers
+like `WM_SETTEXT`; `LB_GETTEXT`, whose buffer's size is not told, asks the
+list how long the item is and converts what it writes.
+
+`tests/pe/entry_lists.c` checks all of this from a MinGW-built guest and
+leaves its window showing, with pixel checks in the runtime test. The form
+exhibit now has a list box too, chosen from with a real mouse click through
+the display.

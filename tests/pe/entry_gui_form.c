@@ -2,7 +2,8 @@
  * An ordinary Win32 program that uses a dialog of standard controls, the
  * second meant to be looked at (after entry_gui_hello) and the first to
  * take input through real controls (TQ47): a registration form (a name, a
- * check box, two radio buttons, OK and Cancel, its default button OK) run
+ * plan chosen from a list, a check box, two radio buttons, OK and Cancel,
+ * its default button OK) run
  * with DialogBoxParam, then a window that shows what was entered and stays
  * until it is closed. Cancel (or closing the form) exits with 3; closing the
  * result window exits with 0. Nothing in it knows about Tequila.
@@ -55,6 +56,7 @@ __declspec(dllimport) BOOL __stdcall EndDialog(HWND dlg, INT_PTR result);
 __declspec(dllimport) UINT __stdcall GetDlgItemTextW(HWND dlg, int id, WCHAR *buf, int max);
 __declspec(dllimport) UINT __stdcall IsDlgButtonChecked(HWND dlg, int id);
 __declspec(dllimport) BOOL __stdcall CheckRadioButton(HWND dlg, int first, int last, int checked);
+__declspec(dllimport) LRESULT __stdcall SendDlgItemMessageW(HWND dlg, int id, UINT m, WPARAM w, LPARAM l);
 __declspec(dllimport) BOOL __stdcall TextOutW(HDC hdc, int x, int y, const WCHAR *text, int count);
 
 #define WM_DESTROY 0x0002
@@ -65,12 +67,16 @@ __declspec(dllimport) BOOL __stdcall TextOutW(HDC hdc, int x, int y, const WCHAR
 #define WS_VISIBLE 0x10000000u
 #define CW_USEDEFAULT ((int)0x80000000)
 #define COLOR_WINDOW 5
+#define LB_ADDSTRING 0x180
+#define LB_SETCURSEL 0x186
+#define LB_GETCURSEL 0x188
+#define LB_GETTEXT 0x189
 #define IDOK 1
 #define IDCANCEL 2
 #define MAKEINT(n) ((const WCHAR *)(uintptr_t)(n))
 
 static const WCHAR empty[] = {0};
-static WCHAR name[64];
+static WCHAR name[64], plan[32];
 static int subscribed, large;
 
 static int lines(WCHAR *out, const WCHAR *a, const WCHAR *b, const WCHAR *c) {
@@ -85,14 +91,20 @@ static int lines(WCHAR *out, const WCHAR *a, const WCHAR *b, const WCHAR *c) {
 static INT_PTR __stdcall form_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     (void)l;
     switch (m) {
-    case WM_INITDIALOG:
+    case WM_INITDIALOG: {
+        static const WCHAR plans[3][5] = {{'F', 'r', 'e', 'e', 0}, {'P', 'r', 'o', 0}, {'T', 'e', 'a', 'm', 0}};
+        for (int i = 0; i < 3; i++) SendDlgItemMessageW(h, 507, LB_ADDSTRING, 0, (LPARAM)plans[i]);
+        SendDlgItemMessageW(h, 507, LB_SETCURSEL, 0, 0);
         CheckRadioButton(h, 505, 506, 505);
         return 1; /* the focus goes to the name */
+    }
     case WM_COMMAND:
         if ((w & 0xFFFF) == IDOK) {
             GetDlgItemTextW(h, 502, name, 64);
             subscribed = IsDlgButtonChecked(h, 503) == 1;
             large = IsDlgButtonChecked(h, 506) == 1;
+            LRESULT chosen = SendDlgItemMessageW(h, 507, LB_GETCURSEL, 0, 0);
+            if (chosen >= 0) SendDlgItemMessageW(h, 507, LB_GETTEXT, (WPARAM)chosen, (LPARAM)plan);
             EndDialog(h, IDOK);
             return 1;
         }
@@ -140,8 +152,11 @@ unsigned entry(void) {
     static const WCHAR big[] = {',', ' ', 'L', 'a', 'r', 'g', 'e', 0};
     static const WCHAR small[] = {',', ' ', 'S', 'm', 'a', 'l', 'l', 0};
     WCHAR title[160], rest[96];
+    static const WCHAR comma[] = {',', ' ', 0};
+    WCHAR plan_part[40];
     lines(rest, name, subscribed ? yes : no, large ? big : small);
-    lines(title, head, rest, empty);
+    lines(plan_part, comma, plan, empty);
+    lines(title, head, rest, plan_part);
 
     HWND w = CreateWindowExW(0, cls, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 320, 120, 0, 0, 0, 0);
     if (!w) ExitProcess(4);
