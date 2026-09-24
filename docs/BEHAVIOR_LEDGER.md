@@ -54,6 +54,11 @@ covers loader and runtime decisions that are not import behaviors.
 | `RegDeleteKeyEx` on a key with subkeys fails | INFERRED | Documented to fail, but the exact code (`ERROR_ACCESS_DENIED`, `5`) is recalled from widely repeated descriptions, not confirmed against a Windows SDK reference for every version. |
 | A value name and a key path component are matched case-insensitively; two spellings reach one key or value | DOCUMENTED | Windows registry names are case-insensitive, like Windows path names. |
 | Access rights (`samDesired`) are accepted and recorded on the handle but not enforced | Not implemented yet | No registry operation currently checks a handle's access before acting; every open handle can read and write whatever its key holds. |
+| `ENVIRONMENT.GET` / `.SET` | `GetEnvironmentVariableA/W`, `SetEnvironmentVariableA/W` | DOCUMENTED (semantics) / Tequila-specific (starting contents) | A fresh process's environment is empty: no synthesized `PATH`, `TEMP` or `SystemRoot` the way a real process inherits them from its parent, only what `tequila run --env NAME=VALUE` gave it. Names are case-insensitive and keep the spelling they were set with. An unset name is `ERROR_ENVVAR_NOT_FOUND` (`203`); a too-small buffer writes nothing and returns the size needed, counting the terminator; success returns the length without it. A `NULL` value deletes the variable. |
+| `ENVIRONMENT.STRINGS.GET` / `.FREE` | `GetEnvironmentStrings`, `GetEnvironmentStringsW`, `FreeEnvironmentStringsA/W` | DOCUMENTED | A snapshot copied onto the process heap: `NAME=VALUE` strings, each NUL-terminated, then an empty string. Tequila orders it by lowercase name so it is deterministic; Windows keeps its block sorted too, though not necessarily by the same rule. The ANSI getter really has no `A` suffix. |
+| `ENVIRONMENT.EXPAND` | `ExpandEnvironmentStringsA/W` | DOCUMENTED | `%NAME%` is replaced by the variable's value; an unset name or an unterminated `%` is left exactly as written. The return value counts the terminator, unlike `GetEnvironmentVariable`; a too-small buffer returns the size needed. |
+| `SetEnvironmentVariable` refuses an empty name or one containing `=` | INFERRED | `ERROR_INVALID_PARAMETER` (`87`), as widely described; not confirmed against every Windows version. Windows' own hidden `=C:`-style per-drive variables (a leading `=`) are therefore not settable here either. |
+| Deleting an unset variable succeeds | INFERRED | `SetEnvironmentVariable(name, NULL)` reports success whether or not `name` was set, as widely described. |
 
 ## Loader and runtime decisions
 
@@ -176,11 +181,22 @@ covers loader and runtime decisions that are not import behaviors.
   security descriptors (access is recorded but never checked). `REG_LINK`
   and other unmodeled value types are refused by `RegSetValueEx` rather
   than stored.
-- **`REG_EXPAND_SZ` is never expanded.** `ExpandEnvironmentStrings` is not
-  implemented (there is no environment-variable behavior yet at all), so a
-  `%ProgramFiles%`-style value round-trips as the literal string it was
-  given, never substituted.
+- **`REG_EXPAND_SZ` is never expanded by the registry.** This matches
+  `RegQueryValueEx`, which hands the stored string back untouched and
+  leaves expansion to the caller's own `ExpandEnvironmentStrings` (now
+  implemented, TQ20). `RegGetValue`, which can expand, is not implemented.
 - **Nothing persists.** A registry is one process, like a handle table;
   ending the process discards everything written to it. Real Windows
   persists `HKLM`/`HKCU`/etc. across reboots. Whether anything needs that
   before an application demands it is unknown.
+- **An empty starting environment.** Windows hands a new process a copy of
+  its parent's environment, so real programs routinely find `PATH`,
+  `TEMP`, `SystemRoot`, `USERPROFILE` and the rest already set. Tequila
+  gives a guest only what `tequila run --env` named, and nothing else;
+  whether (and how) to derive a default set from the host is left until
+  an application needs one.
+- **`%%` in `ExpandEnvironmentStrings` is not special.** It is copied
+  through as two `%` characters, not treated as an escape.
+- **Not implemented yet:** `GetEnvironmentStringsA` (an alias some SDKs
+  declare), `SetEnvironmentStrings{,W}`, and the hidden per-drive current
+  directory variables (`=C:=C:\...`).

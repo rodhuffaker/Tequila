@@ -674,3 +674,49 @@ fn a_guest_exercising_the_registry_reports_no_failed_checks() {
         "advapi32.dll!RegCreateKeyExA"
     );
 }
+
+// ---------------------------------------------------------------------
+// Environment variables (Phase 9 / TQ20)
+// ---------------------------------------------------------------------
+
+/// `entry_environment` self-checks like `entry_registry`; its last check
+/// passes only if `PRESET`, when set, is exactly "from env", so a wrong
+/// value proves `--env` really reached the guest.
+#[test]
+fn env_options_become_the_guests_starting_environment() {
+    let path = fixture("entry_environment.exe");
+    let output = run_path(&path, &["--trace", "--env", "PRESET=from env"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    for behavior in [
+        "ENVIRONMENT.GET",
+        "ENVIRONMENT.SET",
+        "ENVIRONMENT.STRINGS.GET",
+        "ENVIRONMENT.STRINGS.FREE",
+        "ENVIRONMENT.EXPAND",
+    ] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior} in the trace"
+        );
+    }
+
+    let output = run_path(&path, &["--env", "PRESET=wrong"]);
+    assert_eq!(exit_code(&output), 19, "{}", stderr(&output));
+}
+
+#[test]
+fn a_bad_env_option_is_a_usage_error() {
+    for spec in ["NOEQUALS", "=value"] {
+        let output = tequila(&["run", "--env", spec, "x.exe"]);
+        assert_ne!(exit_code(&output), 0, "{spec}");
+        assert!(
+            stderr(&output).contains("--env"),
+            "{spec}: {}",
+            stderr(&output)
+        );
+    }
+}

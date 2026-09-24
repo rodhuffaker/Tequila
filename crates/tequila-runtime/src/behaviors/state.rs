@@ -98,10 +98,22 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// predefined roots (`tequila_registry::Registry::new`'s own doc
     /// comment). One per process, like everything else here.
     pub(crate) registry: WindowsRegistry,
+    /// The process's environment variables: keyed by lowercase name (they
+    /// are case-insensitive, like path names), holding the as-set name and
+    /// the value. Begins with whatever `tequila run --env` gave it —
+    /// nothing, by default, rather than a synthesized `PATH`/`TEMP`/
+    /// `SystemRoot` a real process would inherit from its parent; see
+    /// docs/BEHAVIOR_LEDGER.md.
+    environment: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
-    pub(crate) fn new(host: &'h H, namespace: Namespace, command_line: String) -> Self {
+    pub(crate) fn new(
+        host: &'h H,
+        namespace: Namespace,
+        command_line: String,
+        environment: Vec<(String, String)>,
+    ) -> Self {
         let space = Arc::new(VirtualSpace::new(host));
         let log = KernelLog::new();
         let objects = ObjectManager::new(log.clone());
@@ -155,6 +167,12 @@ impl<'h, H: Host> ProcessState<'h, H> {
             command_line,
             command_line_ptrs: Mutex::new((None, None)),
             registry: WindowsRegistry::new(),
+            environment: Mutex::new(
+                environment
+                    .into_iter()
+                    .map(|(name, value)| (name.to_ascii_lowercase(), (name, value)))
+                    .collect(),
+            ),
         }
     }
 
@@ -199,6 +217,43 @@ impl<'h, H: Host> ProcessState<'h, H> {
             .expect("a block this heap just allocated is guest-writable");
         *slot = Some(ptr as u64);
         Ok(ptr as u64)
+    }
+
+    // ---- environment variables ----------------------------------------------
+
+    /// The value of `name` (case-insensitive), if it is set.
+    pub(crate) fn env_get(&self, name: &str) -> Option<String> {
+        self.environment
+            .lock()
+            .expect("environment mutex")
+            .get(&name.to_ascii_lowercase())
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Sets `name` to `value`, or, with `None`, removes it (documented:
+    /// `SetEnvironmentVariable` with a `NULL` value deletes the variable).
+    /// Returns whether it was already set; `SetEnvironmentVariable` reports
+    /// success either way (see docs/BEHAVIOR_LEDGER.md).
+    pub(crate) fn env_set(&self, name: &str, value: Option<&str>) -> bool {
+        let mut env = self.environment.lock().expect("environment mutex");
+        let key = name.to_ascii_lowercase();
+        match value {
+            Some(value) => {
+                env.insert(key, (name.to_string(), value.to_string()));
+                true
+            }
+            None => env.remove(&key).is_some(),
+        }
+    }
+
+    /// Every variable, as `(as-set name, value)`, in a fixed order (sorted
+    /// by lowercase name): what `GetEnvironmentStrings` hands back is a
+    /// snapshot, and a deterministic one makes it testable.
+    pub(crate) fn env_snapshot(&self) -> Vec<(String, String)> {
+        let env = self.environment.lock().expect("environment mutex");
+        let mut keys: Vec<&String> = env.keys().collect();
+        keys.sort();
+        keys.into_iter().map(|k| env[k].clone()).collect()
     }
 
     // ---- objects for pseudo-handles ----------------------------------------

@@ -258,3 +258,29 @@ delete a value, a key with subkeys refusing to delete, and a value visible
 through a second handle on the same key — a self-checking guest, not
 useful work, since Campaign 2 is building the next layer of foundation
 before its own "useful application" milestone.
+
+## Environment Variables (implemented, TQ20)
+
+A process's environment is part of its `ProcessState`, like its command
+line: a case-insensitive map from name to value, keeping each name's
+as-set spelling. It starts with exactly what `tequila run --env
+NAME=VALUE` gave it, and by default that is nothing. A real Windows
+process inherits its parent's environment; Tequila has no Windows parent
+to inherit from, and deriving `PATH` or `TEMP` from the Linux host would be
+inventing values no application has asked for yet. The ledger records this
+as a Tequila-specific divergence.
+
+`tequila-runtime`'s `behaviors/environment.rs` implements
+`Get`/`SetEnvironmentVariable`, `GetEnvironmentStrings{,W}` with
+`FreeEnvironmentStrings{A,W}` (a heap-allocated snapshot, released through
+the process heap like any other allocation), and
+`ExpandEnvironmentStrings`, the other half of TQ19's `REG_EXPAND_SZ`.
+Buffer sizing follows the documented two-call idiom `GetCurrentDirectory`
+already uses, apart from `ExpandEnvironmentStrings`, which counts the
+terminator in its return value.
+
+`tests/pe/entry_environment.c` is a self-checking guest in the same style
+as `entry_registry.c`. Its last check looks at `PRESET` only when it is
+set, so the same fixture proves, both in-process and through the CLI, that
+a starting variable reaches the guest unchanged.
+

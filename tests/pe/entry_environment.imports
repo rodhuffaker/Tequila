@@ -1,0 +1,11 @@
+KERNEL32.dll iat=0x00004080
+  ExitProcess hint=364
+  ExpandEnvironmentStringsA hint=367
+  FreeEnvironmentStringsA hint=439
+  GetEnvironmentStrings hint=583
+  GetEnvironmentVariableA hint=586
+  GetLastError hint=628
+  GetStdHandle hint=744
+  SetEnvironmentVariableA hint=1301
+  SetLastError hint=1332
+  WriteFile hint=1564

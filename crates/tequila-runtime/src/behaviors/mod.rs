@@ -10,6 +10,7 @@
 //! Behaviors are added when an application first needs them; see
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
+mod environment;
 mod error;
 mod event;
 mod file;
@@ -31,6 +32,10 @@ use tequila_host::Host;
 
 use crate::registry::{ProcessHooks, Registry};
 
+pub use environment::{
+    ENVIRONMENT_EXPAND, ENVIRONMENT_GET, ENVIRONMENT_SET, ENVIRONMENT_STRINGS_FREE,
+    ENVIRONMENT_STRINGS_GET,
+};
 pub use error::{ERROR_GET, ERROR_SET};
 pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
 pub use file::{
@@ -83,13 +88,32 @@ pub fn builtin_registry_with<'h, H: Host + Sync + 'h>(
 /// Like [`builtin_registry_with`], with `command_line` as the text
 /// `GetCommandLineA`/`W` return: the same, unparsed string a real process
 /// gets from whatever started it (conventionally the program's own path,
-/// then its arguments, `tequila run`'s job to assemble).
+/// then its arguments, `tequila run`'s job to assemble). Its environment is
+/// empty; use [`builtin_registry_with_environment`] to give it one.
 pub fn builtin_registry_with_command_line<'h, H: Host + Sync + 'h>(
     host: &'h H,
     namespace: Namespace,
     command_line: String,
 ) -> Registry<'h> {
-    let state = Arc::new(state::ProcessState::new(host, namespace, command_line));
+    builtin_registry_with_environment(host, namespace, command_line, Vec::new())
+}
+
+/// Like [`builtin_registry_with_command_line`], with `environment` as its
+/// starting variables (`tequila run --env NAME=VALUE`): not a synthesized
+/// default environment the way a real child process inherits one, only
+/// what it was explicitly given.
+pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
+    host: &'h H,
+    namespace: Namespace,
+    command_line: String,
+    environment: Vec<(String, String)>,
+) -> Registry<'h> {
+    let state = Arc::new(state::ProcessState::new(
+        host,
+        namespace,
+        command_line,
+        environment,
+    ));
     let mut registry = Registry::new();
     process::register(&mut registry, &state);
     error::register(&mut registry, &state);
@@ -101,6 +125,7 @@ pub fn builtin_registry_with_command_line<'h, H: Host + Sync + 'h>(
     thread::register(&mut registry, &state);
     sync::register(&mut registry, &state);
     self::registry::register(&mut registry, &state);
+    self::environment::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

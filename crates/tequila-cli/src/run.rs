@@ -4,7 +4,7 @@ use tequila_fs::Namespace;
 use tequila_host_linux::LinuxHost;
 use tequila_loader::map_image;
 use tequila_observe::FlightRecorder;
-use tequila_runtime::{builtin_registry_with_command_line, run_image, DirectoryModules};
+use tequila_runtime::{builtin_registry_with_environment, run_image, DirectoryModules};
 
 /// The command could not be started, as opposed to the guest running and
 /// exiting non-zero. Follows the shell convention.
@@ -16,6 +16,10 @@ struct Options<'a> {
     trace: bool,
     path: &'a str,
     drives: Vec<(char, &'a str)>,
+    /// `--env NAME=VALUE`: the guest's starting environment variables. Not
+    /// a default: with none given, the guest's environment is empty, as a
+    /// fresh registry's is (see `builtin_registry_with_environment`).
+    env: Vec<(&'a str, &'a str)>,
     /// Everything after a literal `--`: the guest's own arguments, passed
     /// through untouched. `tequila`'s own flags must come before the path;
     /// nothing after `--` is looked at.
@@ -30,10 +34,18 @@ fn parse_drive(spec: &str) -> Option<(char, &str)> {
     (rest.is_none() && l.is_ascii_alphabetic() && !dir.is_empty()).then_some((l, dir))
 }
 
+/// `--env NAME=VALUE`: `NAME` non-empty, no `=` inside it (`VALUE` may
+/// contain one).
+fn parse_env(spec: &str) -> Option<(&str, &str)> {
+    let (name, value) = spec.split_once('=')?;
+    (!name.is_empty()).then_some((name, value))
+}
+
 fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut trace = false;
     let mut path = None;
     let mut drives = Vec::new();
+    let mut env = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -48,11 +60,19 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     })?,
                 );
             }
+            "--env" => {
+                let spec = iter.next().ok_or("--env needs a value like NAME=VALUE")?;
+                env.push(
+                    parse_env(spec)
+                        .ok_or_else(|| format!("bad --env '{spec}': expected NAME=VALUE"))?,
+                );
+            }
             "--" if path.is_some() => {
                 return Ok(Options {
                     trace,
                     path: path.expect("checked above"),
                     drives,
+                    env,
                     guest_args: iter.map(String::as_str).collect(),
                 });
             }
@@ -64,6 +84,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
         trace,
         path: path.ok_or("no executable given")?,
         drives,
+        env,
         guest_args: Vec::new(),
     })
 }
@@ -100,14 +121,16 @@ fn quote_arg(arg: &str) -> String {
     quoted
 }
 
-/// Runs `tequila run [--trace] [--drive X=DIR]... <path> [-- args...]`: maps
-/// the PE32+ executable and the application DLLs beside it, runs it, and
-/// exits with the process's exit code (Linux keeps only the low 8 bits of
-/// an exit status).
+/// Runs `tequila run [--trace] [--drive X=DIR]... [--env NAME=VALUE]...
+/// <path> [-- args...]`: maps the PE32+ executable and the application DLLs
+/// beside it, runs it, and exits with the process's exit code (Linux keeps
+/// only the low 8 bits of an exit status).
 ///
 /// `--drive` says which host directory a drive letter is; only mapped
 /// drives exist. With none given, `C:` is the executable's own directory,
-/// as an installed application would see it. With `--trace` the flight
+/// as an installed application would see it. `--env` sets a starting
+/// environment variable; with none given, the guest's environment is
+/// empty, not a default inherited from anywhere. With `--trace` the flight
 /// recorder is written to stderr as newline-delimited JSON afterwards.
 /// Anything after a literal `--` is the guest's own command-line
 /// arguments: `GetCommandLineA`/`W` return `path` followed by them, quoted
@@ -148,6 +171,11 @@ pub fn run(args: &[String]) -> i32 {
     let host = LinuxHost::new();
     let recorder = FlightRecorder::new(1024);
     let command_line = build_command_line(path, &options.guest_args);
+    let environment = options
+        .env
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect();
     execute(
         path,
         &data,
@@ -155,6 +183,7 @@ pub fn run(args: &[String]) -> i32 {
         &DirectoryModules::new(dir),
         namespace,
         command_line,
+        environment,
         &recorder,
         options.trace,
     )
@@ -174,6 +203,7 @@ fn execute(
     modules: &DirectoryModules,
     namespace: Namespace,
     command_line: String,
+    environment: Vec<(String, String)>,
     recorder: &FlightRecorder,
     trace: bool,
 ) -> ! {
@@ -194,7 +224,7 @@ fn execute(
         }
     };
     // An image runs until it calls an import Tequila does not implement.
-    let registry = builtin_registry_with_command_line(host, namespace, command_line);
+    let registry = builtin_registry_with_environment(host, namespace, command_line, environment);
     match run_image(&image, host, modules, &registry, Some(recorder)) {
         Ok(outcome) => finish((outcome.exit_code & 0xff) as i32),
         Err(e) => {
@@ -205,6 +235,8 @@ fn execute(
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: tequila run [--trace] [--drive LETTER=DIR]... <file.exe> [-- args...]");
+    eprintln!(
+        "usage: tequila run [--trace] [--drive LETTER=DIR]... [--env NAME=VALUE]... <file.exe> [-- args...]"
+    );
     EXIT_USAGE
 }

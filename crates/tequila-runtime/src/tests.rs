@@ -10,8 +10,9 @@ use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
 
 use crate::{
-    builtin_registry, builtin_registry_with, builtin_registry_with_command_line, run_entry_point,
-    Evidence, GuestStack, Registry, RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE,
+    builtin_registry, builtin_registry_with, builtin_registry_with_command_line,
+    builtin_registry_with_environment, run_entry_point, Evidence, GuestStack, Registry,
+    RuntimeError, MAX_STACK_SIZE, MIN_STACK_SIZE,
 };
 
 const ENTRY_CONST: &[u8] = include_bytes!("../../../tests/pe/entry_const.exe");
@@ -30,6 +31,7 @@ const ENTRY_EXIT: &[u8] = include_bytes!("../../../tests/pe/entry_exit.exe");
 const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import_calls.exe");
 const ENTRY_CAT: &[u8] = include_bytes!("../../../tests/pe/entry_cat.exe");
 const ENTRY_REGISTRY: &[u8] = include_bytes!("../../../tests/pe/entry_registry.exe");
+const ENTRY_ENVIRONMENT: &[u8] = include_bytes!("../../../tests/pe/entry_environment.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1211,4 +1213,45 @@ fn two_registries_have_two_separate_windows_registries() {
         let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
         assert_eq!(outcome.exit_code, 0, "each process passes independently");
     }
+}
+
+// ---------------------------------------------------------------------
+// Process environment variables (Phase 9 / TQ20), through a real
+// MinGW-built guest
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_guest_using_environment_variables_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_ENVIRONMENT, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+}
+
+/// A starting variable is visible to the guest exactly as given, and does
+/// not disturb its other checks (`PRESET` sorts after the `A`/`B` it lists).
+#[test]
+fn a_starting_environment_variable_reaches_the_guest() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_ENVIRONMENT, &host);
+    let run = |value: &str| {
+        let registry = builtin_registry_with_environment(
+            &host,
+            tequila_fs::Namespace::new(),
+            String::new(),
+            vec![("PRESET".to_string(), value.to_string())],
+        );
+        run_entry_point(&image, &host, &registry, None)
+            .expect("run")
+            .exit_code
+    };
+    assert_eq!(run("from env"), 0, "the value as given");
+    assert_eq!(run("something else"), 19, "check 18 sees a different value");
 }
