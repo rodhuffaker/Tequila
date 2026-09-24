@@ -188,3 +188,54 @@ fn a_blit_copies_a_region_clipped_and_leaves_what_the_source_lacks() {
     pat.blit(&Rect::new(0, 0, 2, 2), &pat.bounds(), &src, (100, 100), Rop::PatCopy, INK);
     assert_eq!(pat.pixel(1, 1), Some(0xFF11_2233));
 }
+
+#[test]
+fn a_packed_dib_is_decoded_in_each_depth_and_orientation() {
+    // A 2x2 header; `bits` per pixel, `height` as given (negative: top-down).
+    fn header(bits: u16, height: i32, colors: u32) -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend(40u32.to_le_bytes());
+        h.extend(2i32.to_le_bytes());
+        h.extend(height.to_le_bytes());
+        h.extend(1u16.to_le_bytes());
+        h.extend(bits.to_le_bytes());
+        h.extend([0u8; 4]); // BI_RGB
+        h.extend([0u8; 12]);
+        h.extend(colors.to_le_bytes());
+        h.extend([0u8; 4]);
+        h
+    }
+    // 24 bits, bottom-up: the first row in the file is the bottom row. Rows
+    // pad to 4 bytes (2 * 3 = 6, so 2 bytes of padding).
+    let mut dib = header(24, 2, 0);
+    dib.extend([255, 0, 0, 0, 255, 0, 0, 0]); // bottom: blue, green (B,G,R order)
+    dib.extend([0, 0, 255, 255, 255, 255, 0, 0]); // top: red, white
+    let bitmap = Bitmap::from_dib(&dib).expect("24-bit");
+    assert_eq!((bitmap.width(), bitmap.height()), (2, 2));
+    assert_eq!(bitmap.pixel(0, 0), Some(0xFFFF_0000), "top left is red");
+    assert_eq!(bitmap.pixel(1, 0), Some(0xFFFF_FFFF));
+    assert_eq!(bitmap.pixel(0, 1), Some(0xFF00_00FF), "bottom left is blue");
+    assert_eq!(bitmap.pixel(1, 1), Some(0xFF00_FF00));
+    // 8 bits with a two-entry table, top-down.
+    let mut dib = header(8, -2, 2);
+    dib.extend([0, 0, 0, 0, 10, 20, 30, 0]); // black, and B=10 G=20 R=30
+    dib.extend([0, 1, 0, 0, 1, 0, 0, 0]);
+    let bitmap = Bitmap::from_dib(&dib).expect("8-bit");
+    assert_eq!(bitmap.pixel(0, 0), Some(0xFF00_0000));
+    assert_eq!(bitmap.pixel(1, 0), Some(0xFF1E_140A));
+    assert_eq!(bitmap.pixel(0, 1), Some(0xFF1E_140A));
+    // 1 bit, two colors, most significant bit first.
+    let mut dib = header(1, -2, 2);
+    dib.extend([0, 0, 0, 0, 255, 255, 255, 0]);
+    dib.extend([0b0100_0000, 0, 0, 0, 0b1000_0000, 0, 0, 0]);
+    let bitmap = Bitmap::from_dib(&dib).expect("1-bit");
+    assert_eq!(bitmap.pixel(0, 0), Some(0xFF00_0000));
+    assert_eq!(bitmap.pixel(1, 0), Some(0xFFFF_FFFF));
+    assert_eq!(bitmap.pixel(0, 1), Some(0xFFFF_FFFF));
+    // Compressed, truncated and absurd headers are refused, not misread.
+    let mut compressed = header(24, 2, 0);
+    compressed[16] = 1;
+    assert!(Bitmap::from_dib(&compressed).is_none());
+    assert!(Bitmap::from_dib(&header(24, 2, 0)).is_none(), "no pixels at all");
+    assert!(Bitmap::from_dib(&[0u8; 8]).is_none());
+}

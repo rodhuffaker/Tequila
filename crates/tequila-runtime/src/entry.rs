@@ -182,6 +182,13 @@ fn run_process<'a, H: HostMemory>(
         }),
     );
 
+    // The thread environment block, before any guest code runs: real
+    // programs read `gs:[0x30]` and `gs:[0x60]` from their first
+    // instructions.
+    if let Some(hooks) = registry.process_hooks() {
+        (hooks.main_thread_block)(image.base() as u64, stack.top() as u64, stack.limit() as u64);
+    }
+
     // DLL_PROCESS_ATTACH, dependencies first. A DllMain that stops the
     // guest (ExitProcess, or an unimplemented import) ends the run there.
     let mut attached: Vec<&Loaded<'_, H>> = Vec::new();

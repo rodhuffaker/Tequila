@@ -1,0 +1,585 @@
+//! The C runtime (`ucrtbase.dll`, and `msvcrt.dll` for programs built
+//! against the older name) that programs built with MinGW or MSVC call
+//! instead of the system's own functions (TQ57): the startup hooks the
+//! runtime's `main` glue calls, `printf`'s engine, the string and memory
+//! functions, the heap, `rand`, `time` and the math a program calls.
+//!
+//! It is Tequila's own implementation, in terms of the same process heap,
+//! environment and command line the `kernel32` behaviors use, so a program
+//! that allocates with `HeapAlloc` and frees with `free` (as some
+//! compilers' runtimes do) sees one heap.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use tequila_host::{Host, Stdio};
+
+use super::guest::{read_ansi, read_wide};
+use super::state::ProcessState;
+use super::strings;
+use crate::evidence::Evidence;
+use crate::registry::Registry;
+
+pub const CRT_STARTUP: &str = "CRT.STARTUP";
+pub const CRT_MEMORY: &str = "CRT.MEMORY";
+pub const CRT_STRING: &str = "CRT.STRING";
+pub const CRT_FORMAT: &str = "CRT.FORMAT";
+pub const CRT_STREAM: &str = "CRT.STREAM";
+pub const CRT_MISC: &str = "CRT.MISC";
+pub const CRT_MATH: &str = "CRT.MATH";
+
+const DLLS: &[&str] = &["ucrtbase.dll", "msvcrt.dll"];
+const NTDLL: &[&str] = &["ntdll.dll"];
+const MAX_CHARS: usize = 1 << 20;
+/// The most `printf` will write or `memcpy` will move in one call.
+const MAX_BYTES: usize = 64 << 20;
+/// How many `va_list` slots a format may consume.
+const MAX_VA_ARGS: usize = 64;
+
+/// What the C runtime keeps between calls.
+#[derive(Default)]
+struct Crt {
+    /// `int argc`'s cell, `wchar_t **argv`'s and `char **argv`'s cells,
+    /// the environment blocks, and the three standard `FILE`s.
+    argc: u64,
+    argv: [u64; 2],
+    argv_cell: [u64; 2],
+    envp: [u64; 2],
+    iob: u64,
+    /// `rand`'s state (the MSVC linear congruential generator).
+    seed: u32,
+    /// Strings handed out by `getenv`, by name, so a pointer stays valid.
+    env_strings: HashMap<String, u64>,
+}
+
+/// Splits a command line as the C runtime does: white space separates
+/// arguments, and double quotes group.
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+type State<'h, H> = ProcessState<'h, H>;
+
+fn alloc<H: Host>(s: &State<'_, H>, bytes: &[u8]) -> Option<u64> {
+    let heap = s.heaps.process_heap().ok()?;
+    let ptr = s.heaps.alloc(heap, bytes.len().max(1), true).ok()?;
+    s.host.write(ptr, bytes).ok()?;
+    Some(ptr as u64)
+}
+
+/// A NULL-terminated array of pointers to `strings`, each stored as the
+/// encoding asks for.
+fn string_array<H: Host>(s: &State<'_, H>, strings: &[String], wide: bool) -> Option<u64> {
+    let mut pointers = Vec::new();
+    for text in strings {
+        let mut bytes = super::window::encode(text, wide);
+        bytes.extend(if wide { &[0u8, 0][..] } else { &[0u8][..] });
+        pointers.push(alloc(s, &bytes)?);
+    }
+    pointers.push(0);
+    let bytes: Vec<u8> = pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
+    alloc(s, &bytes)
+}
+
+fn bytes_at<H: Host>(s: &State<'_, H>, ptr: u64, len: usize) -> Option<Vec<u8>> {
+    if len > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    (len == 0 || s.host.read(ptr as usize, &mut bytes).is_ok()).then_some(bytes)
+}
+
+/// The bytes of the C string at `ptr`, without the terminator.
+fn c_string<H: Host>(s: &State<'_, H>, ptr: u64) -> Option<Vec<u8>> {
+    read_ansi(s.host, ptr as usize, MAX_CHARS)
+        .ok()
+        .map(|t| t.chars().map(|c| c as u8).collect())
+}
+
+fn sign(o: std::cmp::Ordering) -> u64 {
+    o as i32 as i64 as u64
+}
+
+pub(super) fn register<'h, H: Host + Sync>(
+    registry: &mut Registry<'h>,
+    state: &Arc<ProcessState<'h, H>>,
+) {
+    let crt = Arc::new(Mutex::new(Crt {
+        seed: 1,
+        ..Default::default()
+    }));
+
+    // ---- startup -------------------------------------------------------------
+    // The hooks a C runtime's startup code calls before `main`. Nothing is
+    // needed of most: the program is already running with its command line
+    // and environment.
+    for function in [
+        "_set_app_type",
+        "_set_fmode",
+        "_set_new_mode",
+        "__setusermatherr",
+        "_crt_atexit",
+        "_initterm",
+        "_initterm_e",
+        "_controlfp_s",
+        "_configthreadlocale",
+        "_set_invalid_parameter_handler",
+        "_cexit",
+        "_c_exit",
+    ] {
+        registry.register(CRT_STARTUP, Evidence::Inferred, DLLS, function, 4, move |call| {
+            call.set_return_u64(0);
+        });
+    }
+    for function in [
+        "_configure_narrow_argv",
+        "_configure_wide_argv",
+        "_initialize_narrow_environment",
+        "_initialize_wide_environment",
+    ] {
+        registry.register(CRT_STARTUP, Evidence::Inferred, DLLS, function, 1, move |call| {
+            call.set_return_u64(0);
+        });
+    }
+
+    // int *__p___argc(void); char ***__p___argv(void); wchar_t ***__p___wargv(void)
+    for (function, kind) in [("__p___argc", 2), ("__p___argv", 0), ("__p___wargv", 1)] {
+        let (s, crt) = (state.clone(), crt.clone());
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, function, 0, move |call| {
+            let mut crt = crt.lock().expect("crt mutex");
+            let args = split_command_line(&s.command_line);
+            if crt.argc == 0 {
+                crt.argc = alloc(&s, &(args.len() as u64).to_le_bytes()).unwrap_or(0);
+            }
+            let result = if kind == 2 {
+                crt.argc
+            } else {
+                let wide = kind == 1;
+                if crt.argv_cell[kind] == 0 {
+                    let array = string_array(&s, &args, wide).unwrap_or(0);
+                    crt.argv[kind] = array;
+                    crt.argv_cell[kind] = alloc(&s, &array.to_le_bytes()).unwrap_or(0);
+                }
+                crt.argv_cell[kind]
+            };
+            call.set_return_u64(result);
+        });
+    }
+
+    // char **_get_initial_narrow_environment(void) and the wide one
+    for (function, wide) in [
+        ("_get_initial_narrow_environment", false),
+        ("_get_initial_wide_environment", true),
+    ] {
+        let (s, crt) = (state.clone(), crt.clone());
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, function, 0, move |call| {
+            let mut crt = crt.lock().expect("crt mutex");
+            let slot = usize::from(wide);
+            if crt.envp[slot] == 0 {
+                let vars: Vec<String> =
+                    s.env_snapshot().into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+                crt.envp[slot] = string_array(&s, &vars, wide).unwrap_or(0);
+            }
+            call.set_return_u64(crt.envp[slot]);
+        });
+    }
+
+    // void exit(int); void _exit(int)
+    for function in ["exit", "_exit", "quick_exit"] {
+        let s = state.clone();
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, function, 1, move |call| {
+            let code = call.u64(0) as u32;
+            s.begin_process_exit(code);
+            call.request_exit(u64::from(code));
+        });
+    }
+    // void abort(void): exit code 3, as the C runtime documents.
+    {
+        let s = state.clone();
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, "abort", 0, move |call| {
+            s.begin_process_exit(3);
+            call.request_exit(3);
+        });
+    }
+
+    // ---- memory --------------------------------------------------------------
+    // void *malloc(size_t), calloc(n, size), realloc(p, size); void free(p)
+    {
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, "malloc", 1, move |call| {
+            let ptr = s.heaps.process_heap().ok().and_then(|h| {
+                s.heaps.alloc(h, (call.u64(0) as usize).max(1), false).ok()
+            });
+            call.set_return_u64(ptr.unwrap_or(0) as u64);
+        });
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, "calloc", 2, move |call| {
+            let bytes = (call.u64(0) as usize).checked_mul(call.u64(1) as usize);
+            let ptr = bytes.and_then(|n| {
+                s.heaps.process_heap().ok().and_then(|h| s.heaps.alloc(h, n.max(1), true).ok())
+            });
+            call.set_return_u64(ptr.unwrap_or(0) as u64);
+        });
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, "realloc", 2, move |call| {
+            let (ptr, size) = (call.u64(0) as usize, call.u64(1) as usize);
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(0);
+            };
+            let result = if ptr == 0 {
+                s.heaps.alloc(heap, size.max(1), false)
+            } else {
+                s.heaps.realloc(heap, ptr, size.max(1), false, false)
+            };
+            call.set_return_u64(result.unwrap_or(0) as u64);
+        });
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, "free", 1, move |call| {
+            if call.u64(0) != 0 {
+                if let Ok(heap) = s.heaps.process_heap() {
+                    let _ = s.heaps.free(heap, call.u64(0) as usize);
+                }
+            }
+        });
+    }
+    // void *memcpy(dst, src, n); memmove; memset(dst, c, n); int memcmp(a, b, n)
+    for function in ["memcpy", "memmove"] {
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, function, 3, move |call| {
+            let (dst, src, n) = (call.u64(0), call.u64(1), call.u64(2) as usize);
+            if let Some(bytes) = bytes_at(&s, src, n) {
+                let _ = s.host.write(dst as usize, &bytes);
+            }
+            call.set_return_u64(dst);
+        });
+    }
+    {
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, "memset", 3, move |call| {
+            let (dst, byte, n) = (call.u64(0), call.u64(1) as u8, call.u64(2) as usize);
+            if n <= MAX_BYTES {
+                let _ = s.host.write(dst as usize, &vec![byte; n]);
+            }
+            call.set_return_u64(dst);
+        });
+        let s = state.clone();
+        registry.register(CRT_MEMORY, Evidence::Documented, DLLS, "memcmp", 3, move |call| {
+            let n = call.u64(2) as usize;
+            let (Some(a), Some(b)) = (bytes_at(&s, call.u64(0), n), bytes_at(&s, call.u64(1), n))
+            else {
+                return call.set_return_u64(0);
+            };
+            call.set_return_u64(sign(a.cmp(&b)));
+        });
+    }
+
+    // ---- strings -------------------------------------------------------------
+    {
+        let s = state.clone();
+        registry.register(CRT_STRING, Evidence::Documented, DLLS, "strlen", 1, move |call| {
+            call.set_return_u64(c_string(&s, call.u64(0)).map_or(0, |t| t.len() as u64));
+        });
+        let s = state.clone();
+        registry.register(CRT_STRING, Evidence::Documented, DLLS, "wcslen", 1, move |call| {
+            let n = read_wide(s.host, call.u64(0) as usize, MAX_CHARS)
+                .map_or(0, |t| t.encode_utf16().count());
+            call.set_return_u64(n as u64);
+        });
+        for (function, limit) in [("strcmp", false), ("strncmp", true)] {
+            let s = state.clone();
+            registry.register(CRT_STRING, Evidence::Documented, DLLS, function, 2 + usize::from(limit), move |call| {
+                let (Some(mut a), Some(mut b)) = (c_string(&s, call.u64(0)), c_string(&s, call.u64(1)))
+                else {
+                    return call.set_return_u64(0);
+                };
+                if limit {
+                    let n = call.u64(2) as usize;
+                    a.truncate(n);
+                    b.truncate(n);
+                }
+                call.set_return_u64(sign(a.cmp(&b)));
+            });
+        }
+        let s = state.clone();
+        registry.register(CRT_STRING, Evidence::Documented, DLLS, "_stricmp", 2, move |call| {
+            let (Some(a), Some(b)) = (c_string(&s, call.u64(0)), c_string(&s, call.u64(1))) else {
+                return call.set_return_u64(0);
+            };
+            call.set_return_u64(sign(a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())));
+        });
+        // char *strchr(s, c): the terminator counts as part of the string.
+        let s = state.clone();
+        registry.register(CRT_STRING, Evidence::Documented, DLLS, "strchr", 2, move |call| {
+            let Some(text) = c_string(&s, call.u64(0)) else {
+                return call.set_return_u64(0);
+            };
+            let wanted = call.u64(1) as u8;
+            let at = if wanted == 0 {
+                Some(text.len())
+            } else {
+                text.iter().position(|&b| b == wanted)
+            };
+            call.set_return_u64(at.map_or(0, |i| call.u64(0) + i as u64));
+        });
+        // size_t strcspn(s, reject)
+        let s = state.clone();
+        registry.register(CRT_STRING, Evidence::Documented, DLLS, "strcspn", 2, move |call| {
+            let (Some(text), Some(set)) = (c_string(&s, call.u64(0)), c_string(&s, call.u64(1)))
+            else {
+                return call.set_return_u64(0);
+            };
+            let n = text.iter().position(|b| set.contains(b)).unwrap_or(text.len());
+            call.set_return_u64(n as u64);
+        });
+        // char *strcpy(dst, src); strcat(dst, src); _strdup(src)
+        for (function, append) in [("strcpy", false), ("strcat", true)] {
+            let s = state.clone();
+            registry.register(CRT_STRING, Evidence::Documented, DLLS, function, 2, move |call| {
+                let dst = call.u64(0);
+                let Some(mut tail) = c_string(&s, call.u64(1)) else {
+                    return call.set_return_u64(0);
+                };
+                tail.push(0);
+                let at = if append {
+                    dst + c_string(&s, dst).map_or(0, |t| t.len() as u64)
+                } else {
+                    dst
+                };
+                let _ = s.host.write(at as usize, &tail);
+                call.set_return_u64(dst);
+            });
+        }
+        let s = state.clone();
+        registry.register(CRT_STRING, Evidence::Documented, DLLS, "_strdup", 1, move |call| {
+            let Some(mut text) = c_string(&s, call.u64(0)) else {
+                return call.set_return_u64(0);
+            };
+            text.push(0);
+            call.set_return_u64(alloc(&s, &text).unwrap_or(0));
+        });
+        for (function, upper) in [("toupper", true), ("tolower", false)] {
+            registry.register(CRT_STRING, Evidence::Documented, DLLS, function, 1, move |call| {
+                let c = call.u64(0) as i32;
+                let out = match u8::try_from(c) {
+                    Ok(b) if upper => i32::from(b.to_ascii_uppercase()),
+                    Ok(b) => i32::from(b.to_ascii_lowercase()),
+                    Err(_) => c,
+                };
+                call.set_return_u64(out as i64 as u64);
+            });
+        }
+    }
+
+    // ---- formatted output ----------------------------------------------------
+    // int __stdio_common_vsprintf(options, buffer, count, format, locale, va_list)
+    // int _vsnprintf(buffer, count, format, va_list)   (ntdll's and msvcrt's)
+    // A `va_list` on x64 is a pointer to the arguments, one 8-byte slot each.
+    // Returns the length the whole output has (not counting the terminator);
+    // at most `count - 1` characters and a terminator are stored.
+    for (dlls, function, arity) in [
+        (DLLS, "__stdio_common_vsprintf", 6),
+        (DLLS, "_vsnprintf", 4),
+        (NTDLL, "_vsnprintf", 4),
+        (DLLS, "vsnprintf", 4),
+    ] {
+        let s = state.clone();
+        registry.register(CRT_FORMAT, Evidence::Documented, dlls, function, arity, move |call| {
+            let (buffer, count, fmt_ptr, list) = if arity == 6 {
+                (call.u64(1), call.u64(2) as usize, call.u64(3), call.u64(5))
+            } else {
+                (call.u64(0), call.u64(1) as usize, call.u64(2), call.u64(3))
+            };
+            let Some(fmt) = c_string(&s, fmt_ptr) else {
+                return call.set_return_u64(-1i64 as u64);
+            };
+            let fmt: Vec<char> = fmt.into_iter().map(char::from).collect();
+            let mut slot = 0usize;
+            let mut next = || {
+                let mut word = [0u8; 8];
+                let ok = slot < MAX_VA_ARGS && s.host.read((list as usize) + slot * 8, &mut word).is_ok();
+                slot += 1;
+                if ok { u64::from_le_bytes(word) } else { 0 }
+            };
+            let mut string_at = |ptr: u64, wide: bool| {
+                if wide {
+                    read_wide(s.host, ptr as usize, MAX_CHARS).unwrap_or_default()
+                } else {
+                    read_ansi(s.host, ptr as usize, MAX_CHARS).unwrap_or_default()
+                }
+            };
+            let text = strings::format(&fmt, false, true, &mut next, &mut string_at);
+            let bytes = super::window::encode(&text, false);
+            if count > 0 && buffer != 0 {
+                let mut stored: Vec<u8> = bytes.iter().copied().take(count - 1).collect();
+                stored.push(0);
+                let _ = s.host.write(buffer as usize, &stored);
+            }
+            call.set_return_u64(bytes.len() as u64);
+        });
+    }
+
+    // ---- streams -------------------------------------------------------------
+    // FILE *__acrt_iob_func(unsigned index): the three standard streams.
+    // Each is an address of its own; `fwrite` knows them by it.
+    {
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(CRT_STREAM, Evidence::Documented, DLLS, "__acrt_iob_func", 1, move |call| {
+            let mut crt = crt_state.lock().expect("crt mutex");
+            if crt.iob == 0 {
+                crt.iob = alloc(&s, &[0u8; 48]).unwrap_or(0);
+            }
+            let index = call.u64(0) as u32 as u64;
+            call.set_return_u64(if index < 3 { crt.iob + index * 16 } else { 0 });
+        });
+        let (s, crt_state) = (state.clone(), crt.clone());
+        // size_t fwrite(buffer, size, count, FILE *): to stdout or stderr
+        // only; another stream writes nothing and returns 0.
+        registry.register(CRT_STREAM, Evidence::Documented, DLLS, "fwrite", 4, move |call| {
+            let (size, count) = (call.u64(1) as usize, call.u64(2) as usize);
+            let stream = call.u64(3);
+            let iob = crt_state.lock().expect("crt mutex").iob;
+            let which = match stream.checked_sub(iob) {
+                Some(16) if iob != 0 => Stdio::Out,
+                Some(32) if iob != 0 => Stdio::Err,
+                _ => return call.set_return_u64(0),
+            };
+            let Some(bytes) = size.checked_mul(count).and_then(|n| bytes_at(&s, call.u64(0), n))
+            else {
+                return call.set_return_u64(0);
+            };
+            let written = s.host.stdio(which).write(0, &bytes).is_ok();
+            call.set_return_u64(if written { count as u64 } else { 0 });
+        });
+    }
+
+    // ---- time, random numbers, environment -----------------------------------
+    // __time64_t _time64(__time64_t *)
+    {
+        let s = state.clone();
+        registry.register(CRT_MISC, Evidence::Documented, DLLS, "_time64", 1, move |call| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            if call.u64(0) != 0 {
+                let _ = s.host.write(call.u64(0) as usize, &now.to_le_bytes());
+            }
+            call.set_return_u64(now);
+        });
+    }
+    // void srand(unsigned); int rand(void): the generator the Microsoft
+    // runtime has always had (seed * 214013 + 2531011, bits 16..30), so a
+    // program that seeds it gets the sequence it gets on Windows.
+    {
+        let crt_state = crt.clone();
+        registry.register(CRT_MISC, Evidence::Documented, DLLS, "srand", 1, move |call| {
+            crt_state.lock().expect("crt mutex").seed = call.u64(0) as u32;
+        });
+        let crt_state = crt.clone();
+        registry.register(CRT_MISC, Evidence::Inferred, DLLS, "rand", 0, move |call| {
+            let mut crt = crt_state.lock().expect("crt mutex");
+            crt.seed = crt.seed.wrapping_mul(214_013).wrapping_add(2_531_011);
+            call.set_return_u64(u64::from((crt.seed >> 16) & 0x7fff));
+        });
+    }
+    // char *getenv(const char *)
+    {
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(CRT_MISC, Evidence::Documented, DLLS, "getenv", 1, move |call| {
+            let Some(name) = c_string(&s, call.u64(0)) else {
+                return call.set_return_u64(0);
+            };
+            let name: String = name.into_iter().map(char::from).collect();
+            let Some(value) = s.env_get(&name) else {
+                return call.set_return_u64(0);
+            };
+            let mut crt = crt_state.lock().expect("crt mutex");
+            let ptr = match crt.env_strings.get(&name.to_ascii_lowercase()) {
+                Some(&p) => p,
+                None => {
+                    let mut bytes = super::window::encode(&value, false);
+                    bytes.push(0);
+                    let p = alloc(&s, &bytes).unwrap_or(0);
+                    crt.env_strings.insert(name.to_ascii_lowercase(), p);
+                    p
+                }
+            };
+            call.set_return_u64(ptr);
+        });
+    }
+    registry.register(CRT_MISC, Evidence::Documented, DLLS, "abs", 1, move |call| {
+        call.set_return_u64((call.u64(0) as i32).unsigned_abs().into());
+    });
+
+    // ---- math ----------------------------------------------------------------
+    for (function, f) in [
+        ("sin", f64::sin as fn(f64) -> f64),
+        ("cos", f64::cos),
+        ("tan", f64::tan),
+        ("sqrt", f64::sqrt),
+        ("floor", f64::floor),
+        ("ceil", f64::ceil),
+        ("fabs", f64::abs),
+        ("atan", f64::atan),
+        ("exp", f64::exp),
+        ("log", f64::ln),
+    ] {
+        registry.register(CRT_MATH, Evidence::Inferred, DLLS, function, 1, move |call| {
+            call.set_return_f64(f(call.f64(0)));
+        });
+    }
+    for (function, f) in [
+        ("sinf", f32::sin as fn(f32) -> f32),
+        ("cosf", f32::cos),
+        ("sqrtf", f32::sqrt),
+        ("floorf", f32::floor),
+        ("ceilf", f32::ceil),
+        ("fabsf", f32::abs),
+    ] {
+        registry.register(CRT_MATH, Evidence::Inferred, DLLS, function, 1, move |call| {
+            call.set_return_f32(f(call.f32(0)));
+        });
+    }
+    for (function, f) in [("pow", f64::powf as fn(f64, f64) -> f64), ("atan2", f64::atan2), ("fmod", |a, b| a % b)] {
+        registry.register(CRT_MATH, Evidence::Inferred, DLLS, function, 2, move |call| {
+            call.set_return_f64(f(call.f64(0), call.f64(1)));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command_line;
+
+    #[test]
+    fn a_command_line_splits_on_white_space_and_quotes() {
+        assert_eq!(split_command_line("prog.exe a  b"), ["prog.exe", "a", "b"]);
+        assert_eq!(split_command_line(r#""C:\Program Files\x.exe" "a b" c"#), [r"C:\Program Files\x.exe", "a b", "c"]);
+        assert_eq!(split_command_line(r#"x "" y"#), ["x", "", "y"], "an empty quoted argument is one");
+        assert!(split_command_line("   ").is_empty());
+    }
+}

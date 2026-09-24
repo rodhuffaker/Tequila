@@ -91,7 +91,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// (the image path, then any arguments after `--`). Windows hands a
     /// process the same text it was invoked with, unparsed; splitting it
     /// into words is the caller's job, not the kernel's.
-    command_line: String,
+    pub(crate) command_line: String,
+    /// The process environment block, once made.
+    peb: Mutex<Option<usize>>,
     /// Where `command_line` has been copied for `GetCommandLineA`/`W`, on
     /// the process heap, the first time each is asked for (ANSI, wide).
     /// Windows makes the same promise: one buffer, valid for the life of
@@ -213,6 +215,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             exit: Mutex::new(ExitState::default()),
             started: Instant::now(),
             command_line,
+            peb: Mutex::new(None),
             command_line_ptrs: Mutex::new((None, None)),
             registry: WindowsRegistry::new(),
             environment: Mutex::new(
@@ -399,6 +402,65 @@ impl<'h, H: Host> ProcessState<'h, H> {
         }
         recorder.record(event.build());
         Some(id)
+    }
+
+    // ---- the thread environment block ---------------------------------------
+
+    /// The process environment block's address, made the first time it is
+    /// asked for: on the process heap, zeroed, with the few fields programs
+    /// read filled in (the image base, the process heap, the number of
+    /// processors, the Windows version).
+    fn peb(&self, image_base: u64) -> Option<usize> {
+        let mut peb = self.peb.lock().expect("peb mutex");
+        if let Some(address) = *peb {
+            return Some(address);
+        }
+        let heap = self.heaps.process_heap().ok()?;
+        let address = self.heaps.alloc(heap, 0x800, true).ok()?;
+        let mut block = vec![0u8; 0x800];
+        block[0x10..0x18].copy_from_slice(&image_base.to_le_bytes());
+        block[0x30..0x38].copy_from_slice(&(heap as u64).to_le_bytes());
+        block[0xB8..0xBC].copy_from_slice(&1u32.to_le_bytes()); // NumberOfProcessors
+        block[0x118..0x11C].copy_from_slice(&10u32.to_le_bytes()); // OSMajorVersion
+        block[0x120..0x122].copy_from_slice(&19045u16.to_le_bytes()); // OSBuildNumber
+        block[0x124..0x128].copy_from_slice(&2u32.to_le_bytes()); // OSPlatformId
+        self.host.write(address, &block).ok()?;
+        *peb = Some(address);
+        Some(address)
+    }
+
+    /// Gives the calling host thread a thread environment block and points
+    /// `gs` at it: the stack bounds, its own address at `+0x30`, the process
+    /// and thread ids, and the PEB at `+0x60`. Returns the block's address
+    /// (to be freed with [`Self::free_thread_block`] when the thread ends),
+    /// or `None` if it could not be made.
+    pub(crate) fn install_thread_block(
+        &self,
+        image_base: u64,
+        stack_top: u64,
+        stack_limit: u64,
+        thread_id: u32,
+    ) -> Option<usize> {
+        let peb = self.peb(image_base)?;
+        let heap = self.heaps.process_heap().ok()?;
+        let teb = self.heaps.alloc(heap, 0x1000, true).ok()?;
+        let mut block = vec![0u8; 0x1000];
+        block[0x00..0x08].copy_from_slice(&u64::MAX.to_le_bytes()); // ExceptionList: end of chain
+        block[0x08..0x10].copy_from_slice(&stack_top.to_le_bytes());
+        block[0x10..0x18].copy_from_slice(&stack_limit.to_le_bytes());
+        block[0x30..0x38].copy_from_slice(&(teb as u64).to_le_bytes());
+        block[0x40..0x48].copy_from_slice(&u64::from(guest_thread::PROCESS_ID).to_le_bytes());
+        block[0x48..0x50].copy_from_slice(&u64::from(thread_id).to_le_bytes());
+        block[0x60..0x68].copy_from_slice(&(peb as u64).to_le_bytes());
+        self.host.write(teb, &block).ok()?;
+        guest_thread::set_gs_base(teb).then_some(teb)
+    }
+
+    /// Frees a block [`Self::install_thread_block`] made.
+    pub(crate) fn free_thread_block(&self, teb: usize) {
+        if let Ok(heap) = self.heaps.process_heap() {
+            let _ = self.heaps.free(heap, teb);
+        }
     }
 
     // ---- process life ----------------------------------------------------------

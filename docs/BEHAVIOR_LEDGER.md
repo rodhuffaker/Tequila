@@ -942,3 +942,32 @@ operations are the eleven that need no mask, and any other returns
 Open / not implemented: `StretchBlt`, `MaskBlt`, `PlgBlt`, `SetDIBits`, `GetDIBits`,
 `CreateDIBSection`, palettes, `%f`-style conversions in `wsprintf`, `wvsprintf`,
 `GetObject` on a bitmap, drawing a bitmap in a menu.
+
+## A program nobody wrote for Tequila: TEB, the C runtime, delay imports (TQ57)
+
+`lab/corpus/winemine` (Wine's Minesweeper, see its README) ran a real person
+through the game on the X11 desktop.
+
+DOCUMENTED: a thread has a TEB at `gs:[0]` with `Self` at `+0x30`, the stack
+bounds at `+0x08`/`+0x10`, the process and thread ids at `+0x40`/`+0x48` and
+the PEB at `+0x60`; the PEB has the image base at `+0x10` and the process heap
+at `+0x30`. The C runtime functions behave as Microsoft documents them;
+`__stdio_common_vsprintf` and `_vsnprintf` take a `va_list` that is a pointer to
+8-byte argument slots. A DIB is a header, a color table for 8 bits or fewer,
+and rows padded to 4 bytes, bottom row first unless the height is negative.
+
+INFERRED: the PEB's version fields (Windows 10, build 19045), one processor,
+`ExceptionList` -1, no `ProcessParameters`, no `Ldr`, no TLS pointer (`+0x58`
+is 0); the TEB's last-error field (`+0x68`) is not kept in step with
+`GetLastError`; `rand` is the Microsoft generator (`seed * 214013 + 2531011`,
+bits 16 to 30) and its default seed is 1; `getenv` hands out a pointer that is
+stable per name; `fwrite` only writes to stdout and stderr; `abort` exits 3;
+`GetProcAddress` always fails with `ERROR_PROC_NOT_FOUND`; there is one
+monitor whose work area is its whole screen; `RedrawWindow` ignores regions and
+`RDW_ALLCHILDREN`; delay-load imports are bound when the image is loaded, not
+on first call (so a delay-loaded DLL beside the program is loaded eagerly).
+
+Open / not implemented: `GetProcAddress` for anything; `ProcessParameters`
+and `Ldr` in the PEB; TLS through `gs:[0x58]`; SEH through `ExceptionList`;
+floating point in `printf`; `LoadImage` of icons and cursors; the wide
+`ucrtbase` string functions beyond `wcslen`.

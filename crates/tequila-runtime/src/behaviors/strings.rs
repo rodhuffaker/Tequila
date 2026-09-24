@@ -44,6 +44,10 @@ type StringAt<'a> = dyn FnMut(u64, bool) -> String + 'a;
 /// `wide_default` is which `%s` and `%c` mean: `false` for `wsprintfA`
 /// (`%S` and `%C` mean the other kind), `true` for `wsprintfW`.
 ///
+/// With `c_style` the C runtime's rules apply instead: `%s` and `%c` are
+/// narrow unless `l` (or `w`) says wide, `h` says narrow, and `z`, `t` and
+/// `j` are 64-bit sizes.
+///
 /// Supported: `%c %C %d %i %u %x %X %s %S %p %%`, the flags `-`, `+`, ` `,
 /// `0` and `#`, a width and (for strings) precision that may be `*`, and the
 /// sizes `h`, `l`, `ll` and `I64`. Anything else, including the floating
@@ -51,6 +55,7 @@ type StringAt<'a> = dyn FnMut(u64, bool) -> String + 'a;
 pub(super) fn format(
     fmt: &[char],
     wide_default: bool,
+    c_style: bool,
     next: &mut dyn FnMut() -> u64,
     string_at: &mut StringAt<'_>,
 ) -> String {
@@ -98,15 +103,17 @@ pub(super) fn format(
             None
         };
         // The size: `h`, `l`, `ll`, `I64`; a plain integer is 32 bits.
-        let (mut short, mut long) = (false, false);
+        let (mut short, mut long, mut el) = (false, false, false);
         loop {
             match fmt.get(i) {
                 Some('h') => short = true,
+                Some('z' | 't' | 'j') if c_style => long = true,
+                Some('w') if c_style => el = true,
                 Some('l') if fmt.get(i + 1) == Some(&'l') => {
                     long = true;
                     i += 1;
                 }
-                Some('l') => {}
+                Some('l') => el = true,
                 Some('I') if fmt[i..].starts_with(&['I', '6', '4']) => {
                     long = true;
                     i += 2;
@@ -123,13 +130,21 @@ pub(super) fn format(
         let mut text = match kind {
             '%' => "%".to_string(),
             'c' | 'C' => {
-                let wide = (kind == 'c') == wide_default;
+                let wide = if c_style {
+                    (kind == 'C') != el && !short
+                } else {
+                    (kind == 'c') == wide_default
+                };
                 let v = next();
                 let code = if wide { v as u16 as u32 } else { v as u8 as u32 };
                 char::from_u32(code).map_or_else(String::new, String::from)
             }
             's' | 'S' => {
-                let wide = (kind == 's') == wide_default;
+                let wide = if c_style {
+                    (kind == 'S') != el && !short
+                } else {
+                    (kind == 's') == wide_default
+                };
                 let address = next();
                 let mut text = if address == 0 {
                     "(null)".to_string()
@@ -328,7 +343,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let mut string_at =
                     |ptr: u64, wide_string: bool| text_at(&s, ptr, wide_string).unwrap_or_default();
                 let chars: Vec<char> = fmt.chars().collect();
-                let text: String = format(&chars, wide, &mut next, &mut string_at)
+                let text: String = format(&chars, wide, false, &mut next, &mut string_at)
                     .chars()
                     .take(WSPRINTF_LIMIT)
                     .collect();
@@ -359,7 +374,7 @@ mod tests {
         let mut string_at = |ptr: u64, _wide: bool| {
             strings.iter().find(|(a, _)| *a == ptr).map_or(String::new(), |(_, t)| (*t).to_string())
         };
-        format(&chars, wide, &mut next, &mut string_at)
+        format(&chars, wide, false, &mut next, &mut string_at)
     }
 
     #[test]

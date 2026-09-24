@@ -56,6 +56,10 @@ pub(crate) struct ProcessHooks<'a> {
     /// These are the process's modules (the executable first), loaded and
     /// about to run.
     pub(crate) modules: Box<dyn Fn(Vec<ModuleInfo>) + Send + Sync + 'a>,
+    /// The calling host thread is about to run guest code as the main
+    /// thread: give it its thread environment block. The arguments are the
+    /// main image's base, its stack's top and its stack's limit.
+    pub(crate) main_thread_block: Box<dyn Fn(u64, u64, u64) + Send + Sync + 'a>,
 }
 
 /// One module of the running process, as behaviors that look things up in

@@ -120,3 +120,38 @@ pub fn parse_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -
     }
     Ok(modules)
 }
+
+const DELAY_DESCRIPTOR_SIZE: usize = 32;
+
+/// The delay-load import directory (`IMAGE_DELAYLOAD_DESCRIPTOR`s), as the
+/// same modules-and-functions a normal import table gives: each function's
+/// `iat_rva` is its slot in the delay-load address table, which initially
+/// points at a thunk that loads the module on first use. A loader that
+/// binds those slots up front makes the delay a no-op, which is what
+/// Tequila does. Only the RVA form (attribute bit 0, what every modern
+/// linker writes) is understood.
+pub fn parse_delay_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -> Result<Vec<ImportedModule>, PeError> {
+    let mut modules = Vec::new();
+    for i in 0..MAX_MODULES {
+        let at = dir.virtual_address as usize + i * DELAY_DESCRIPTOR_SIZE;
+        if at as u32 >= dir.virtual_address.saturating_add(dir.size) {
+            break; // the directory's size ended without a terminator; accept it
+        }
+        let offset = rva_to_offset(sections, at as u32, "delay import descriptor")? as usize;
+        let attributes = crate::reader::read_u32(data, offset, "delay import attributes")?;
+        let name_rva = crate::reader::read_u32(data, offset + 4, "delay import name")?;
+        let iat_rva = crate::reader::read_u32(data, offset + 12, "delay import address table")?;
+        let int_rva = crate::reader::read_u32(data, offset + 16, "delay import name table")?;
+        if attributes == 0 && name_rva == 0 && iat_rva == 0 && int_rva == 0 {
+            break;
+        }
+        if attributes & 1 == 0 {
+            return Err(PeError::Malformed("delay import descriptor uses virtual addresses"));
+        }
+        let name_offset = rva_to_offset(sections, name_rva, "delay import module name")?;
+        let name = read_cstr(data, name_offset as usize, "delay import module name")?;
+        let functions = read_thunk_chain(data, sections, int_rva, iat_rva)?;
+        modules.push(ImportedModule { name, iat_rva, functions });
+    }
+    Ok(modules)
+}

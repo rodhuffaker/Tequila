@@ -20,6 +20,13 @@ impl Bitmap {
         }
     }
 
+    /// A bitmap of `width` by `height` from its pixels, row by row from the
+    /// top (`0xAARRGGBB`). `pixels` must have exactly that many.
+    pub fn from_pixels(width: u32, height: u32, pixels: Vec<u32>) -> Self {
+        assert_eq!(pixels.len(), width as usize * height as usize);
+        Self { width, height, pixels }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

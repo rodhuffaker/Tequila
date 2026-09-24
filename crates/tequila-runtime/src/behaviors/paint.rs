@@ -59,6 +59,8 @@ pub(super) const WM_ERASEBKGND: u32 = 0x0014;
 
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_DC_NOT_FOUND: u32 = 1425;
+const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
 
 /// `sizeof(PAINTSTRUCT)` on x64.
 const PAINTSTRUCT_SIZE: usize = 72;
@@ -81,6 +83,8 @@ const FIRST_STOCK: u64 = 0x0180_0010;
 const STOCK_COUNT: u64 = 18;
 /// The bitmap a new memory DC has selected: 1 by 1 in Windows, and here it
 /// holds nothing at all.
+/// The one monitor there is.
+const PRIMARY_MONITOR: u64 = 0x10001;
 const DEFAULT_BITMAP: u64 = FIRST_STOCK + STOCK_COUNT * HANDLE_STEP;
 const WHITE_BRUSH: u32 = 0;
 const BLACK_PEN: u32 = 7;
@@ -1278,6 +1282,123 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // BOOL IntersectRect(RECT *out, const RECT *a, const RECT *b): TRUE and
+    // the overlap, or FALSE and an empty rectangle.
+    let s = state.clone();
+    registry.register(
+        GDI_SHAPE,
+        Evidence::Documented,
+        USER32,
+        "IntersectRect",
+        3,
+        move |call| {
+            let (Some(a), Some(b)) = (read_rect(&s, call.u64(1)), read_rect(&s, call.u64(2)))
+            else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            let overlap = a.intersect(&b);
+            let empty = a.is_empty() || b.is_empty() || overlap.is_empty();
+            let shown = if empty { Rect::new(0, 0, 0, 0) } else { overlap };
+            if !write_rect(&s, call.u64(0), &shown) {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(u64::from(!empty));
+        },
+    );
+
+    // HMONITOR MonitorFromRect/Window/Point(...): there is one monitor,
+    // whatever is asked about it.
+    for (function, arity) in [("MonitorFromRect", 2), ("MonitorFromWindow", 2), ("MonitorFromPoint", 2)] {
+        registry.register(SYSTEM_METRICS_GET, Evidence::Inferred, USER32, function, arity, move |call| {
+            call.set_return_u64(PRIMARY_MONITOR);
+        });
+    }
+    // BOOL GetMonitorInfoA/W(HMONITOR, MONITORINFO *): the screen, the same
+    // rectangle as the work area (Tequila has no task bar), primary.
+    for function in ["GetMonitorInfoA", "GetMonitorInfoW"] {
+        let s = state.clone();
+        registry.register(SYSTEM_METRICS_GET, Evidence::Inferred, USER32, function, 2, move |call| {
+            if call.u64(0) != PRIMARY_MONITOR {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
+            let Some(head) = super::window::read_bytes(&s, call.u64(1), 4) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            // cbSize is 40 (MONITORINFO) or 104 (MONITORINFOEX).
+            let cb = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
+            if cb != 40 && cb != 104 {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let (w, h) = (system_metric(&s, 0), system_metric(&s, 1));
+            let mut info = Vec::new();
+            for v in [cb as i32, 0, 0, w, h, 0, 0, w, h, 1] {
+                info.extend(v.to_le_bytes());
+            }
+            if s.host.write(call.u64(1) as usize, &info).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // BOOL RedrawWindow(HWND, const RECT *, HRGN, UINT flags): invalidates
+    // (RDW_INVALIDATE) or validates (RDW_VALIDATE) the rectangle, or the
+    // whole client area, and paints at once with RDW_UPDATENOW. Regions and
+    // child windows (RDW_ALLCHILDREN) are not understood.
+    let s = state.clone();
+    registry.register(
+        PAINT_INVALIDATE,
+        Evidence::Documented,
+        USER32,
+        "RedrawWindow",
+        4,
+        move |call| {
+            const RDW_INVALIDATE: u32 = 0x1;
+            const RDW_ERASE: u32 = 0x4;
+            const RDW_VALIDATE: u32 = 0x8;
+            const RDW_UPDATENOW: u32 = 0x100;
+            let (mut hwnd, rect_ptr, flags) = (call.u64(0), call.u64(1), call.u64(3) as u32);
+            let rect = if rect_ptr == 0 {
+                None
+            } else {
+                match read_rect(&s, rect_ptr) {
+                    Some(r) => Some(r),
+                    None => return fail(&s, call, 0, ERROR_NOACCESS),
+                }
+            };
+            let known = {
+                let ws = s.windows.lock().expect("windows mutex");
+                if hwnd == 0 {
+                    hwnd = ws.top_levels().first().copied().unwrap_or(0);
+                }
+                ws.window(hwnd).is_some()
+            };
+            if !known {
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            }
+            s.dispatcher.locked(|| {
+                let mut ws = s.windows.lock().expect("windows mutex");
+                if flags & RDW_INVALIDATE != 0 {
+                    ws.invalidate(hwnd, rect, flags & RDW_ERASE != 0, true);
+                } else if flags & RDW_VALIDATE != 0 {
+                    ws.validate(hwnd, rect);
+                }
+            });
+            if flags & RDW_UPDATENOW != 0 {
+                let needs = {
+                    let ws = s.windows.lock().expect("windows mutex");
+                    ws.window(hwnd).is_some_and(|w| !w.update.is_empty() && ws.is_visible(hwnd))
+                };
+                if needs {
+                    if let Err(code) = super::window::send_here(&s, hwnd, WM_PAINT, 0, 0) {
+                        return call.request_exit(code);
+                    }
+                }
+            }
+            call.set_return_u64(1);
+        },
+    );
+
     // HPEN CreatePen(int iStyle, int cWidth, COLORREF): solid and null pens;
     // the dashed and dotted styles draw solid (not implemented).
     let s = state.clone();
@@ -1573,6 +1694,61 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(handle);
         },
     );
+
+    // HBITMAP LoadBitmapA/W(HINSTANCE, LPCSTR); HANDLE LoadImageA/W(HINSTANCE,
+    // LPCSTR, UINT type, int cx, int cy, UINT flags): a bitmap resource of
+    // the module (a NULL instance is the program), decoded from its DIB. The
+    // image is loaded at its own size (cx and cy are ignored) and in color
+    // (LR_MONOCHROME is ignored). LoadImage of icons and cursors is not
+    // implemented: NULL and ERROR_RESOURCE_NAME_NOT_FOUND.
+    for (function, wide, image) in [
+        ("LoadBitmapA", false, false),
+        ("LoadBitmapW", true, false),
+        ("LoadImageA", false, true),
+        ("LoadImageW", true, true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            GDI_BITMAP,
+            Evidence::Documented,
+            USER32,
+            function,
+            if image { 6 } else { 2 },
+            move |call| {
+                const IMAGE_BITMAP: u64 = 0;
+                if image && call.u64(2) != IMAGE_BITMAP {
+                    return fail(&s, call, 0, ERROR_RESOURCE_NAME_NOT_FOUND);
+                }
+                let Some(name) = super::resource::id(&s, wide, call.u64(1)) else {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                };
+                let data = {
+                    let modules = s.modules.lock().expect("modules mutex");
+                    let module = if call.u64(0) == 0 {
+                        modules.first()
+                    } else {
+                        modules.iter().find(|m| m.base == call.u64(0))
+                    };
+                    let Some(module) = module else {
+                        return fail(&s, call, 0, ERROR_MOD_NOT_FOUND);
+                    };
+                    match super::resource::find(module, &tequila_pe::ResourceId::Id(2), &name, 0) {
+                        Ok(entry) => (module.base + u64::from(entry.data_rva), entry.size as usize),
+                        Err(code) => return fail(&s, call, 0, code),
+                    }
+                };
+                let Some(bytes) = super::window::read_bytes(&s, data.0, data.1) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                let Some(bitmap) = Bitmap::from_dib(&bytes) else {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                };
+                let handle = insert_object(&s, Object::Bitmap);
+                s.gdi.lock().expect("gdi mutex").bitmaps.insert(handle, bitmap);
+                call.set_return_u64(handle);
+            },
+        );
+    }
 
     // BOOL DeleteDC(HDC): a memory DC goes (the bitmap selected into it is
     // not deleted); a DC from GetDC does not (ReleaseDC does that).

@@ -12,6 +12,7 @@
 //! and the Win32 calls are the ABI adapter's (`tequila-runtime`).
 
 mod bitmap;
+mod dib;
 mod draw;
 mod rect;
 

@@ -70,3 +70,27 @@ pub(crate) fn call_event() -> Option<EventId> {
 pub(crate) fn set_call_event(call: Option<EventId>) {
     CALL.set(call);
 }
+
+/// Points the calling host thread's `gs` segment base at `teb`, so guest
+/// code reading `gs:[0x30]` (`NtCurrentTeb`) finds it. Linux's x86-64 user
+/// space does not use `gs` itself, so nothing else is disturbed. Returns
+/// whether the kernel accepted it.
+pub(crate) fn set_gs_base(teb: usize) -> bool {
+    const SYS_ARCH_PRCTL: usize = 158;
+    const ARCH_SET_GS: usize = 0x1001;
+    let result: isize;
+    // Safety: `arch_prctl(ARCH_SET_GS, teb)` only changes this thread's gs
+    // base; the registers it clobbers (rcx, r11) are declared.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_ARCH_PRCTL as isize => result,
+            in("rdi") ARCH_SET_GS,
+            in("rsi") teb,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    result == 0
+}

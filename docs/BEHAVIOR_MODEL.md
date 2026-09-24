@@ -854,3 +854,11 @@ raster operations (`tequila_gdi::Rop`), and `Ellipse`; menus gained
 unit-tested formatter) were added. The behaviors are in
 `behaviors/paint.rs` and `behaviors/strings.rs`; the ledger says what each
 rests on.
+
+## A program nobody wrote for Tequila (implemented, TQ57)
+
+Wine's Minesweeper runs. Every guest thread now has a thread environment
+block and PEB (`gs` is pointed at it with `arch_prctl`, per host thread), a
+native C runtime answers `ucrtbase.dll` and `msvcrt.dll` (`behaviors/crt.rs`),
+delay-load imports are bound with the ordinary ones (`tequila-pe`), and
+bitmap resources are decoded (`tequila_gdi::Bitmap::from_dib`).

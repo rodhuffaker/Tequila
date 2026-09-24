@@ -13,6 +13,7 @@
 mod accelerator;
 mod combobox;
 mod controls;
+mod crt;
 mod dialog;
 mod listbox;
 mod environment;
@@ -47,6 +48,7 @@ use std::sync::Arc;
 use tequila_fs::Namespace;
 use tequila_host::{DisplayHost, Host};
 
+use crate::guest_thread;
 use crate::registry::{ProcessHooks, Registry};
 
 pub use accelerator::{
@@ -54,6 +56,7 @@ pub use accelerator::{
     ACCELERATOR_TRANSLATE,
 };
 pub use controls::CONTROL_BUTTON_CHECK;
+pub use crt::{CRT_FORMAT, CRT_MATH, CRT_MEMORY, CRT_MISC, CRT_STARTUP, CRT_STREAM, CRT_STRING};
 pub use scrollbar::SCROLL_INFO;
 pub use winbars::SCROLL_SHOW;
 pub use dialog::{
@@ -229,6 +232,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     menu::register(&mut registry, &state);
     menu_ui::register(&mut registry, &state);
     strings::register(&mut registry, &state);
+    crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
     msgbox::register(&mut registry, &state);
     controls::register(&mut registry, &state);
@@ -241,7 +245,8 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     registry.set_telemetry_source(move || s.drain_telemetry());
     // How the runner tells this process's behaviors that a run is starting,
     // and when and how it ends.
-    let (begin, end, exiting, loaded, abort) = (
+    let (begin, end, exiting, loaded, abort, block) = (
+        state.clone(),
         state.clone(),
         state.clone(),
         state.clone(),
@@ -253,6 +258,9 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         end: Box::new(move |code, grace| end.end_process(code, grace)),
         exiting: Box::new(move || exiting.exiting()),
         abort: Box::new(move |code| abort.begin_process_exit(code)),
+        main_thread_block: Box::new(move |image, top, limit| {
+            block.install_thread_block(image, top, limit, guest_thread::MAIN_THREAD_ID);
+        }),
         modules: Box::new(move |modules| {
             *loaded.modules.lock().expect("modules mutex") = modules;
         }),

@@ -41,10 +41,15 @@ impl<'a> PeImage<'a> {
     }
 
     pub fn imports(&self) -> Result<Vec<ImportedModule>, PeError> {
-        match self.optional_header.data_directory(DataDirectoryIndex::Import) {
-            Some(dir) => imports::parse_imports(self.data, &self.sections, dir),
-            None => Ok(Vec::new()),
+        let mut modules = match self.optional_header.data_directory(DataDirectoryIndex::Import) {
+            Some(dir) => imports::parse_imports(self.data, &self.sections, dir)?,
+            None => Vec::new(),
+        };
+        // Delay-load imports are listed after the ordinary ones.
+        if let Some(dir) = self.optional_header.data_directory(DataDirectoryIndex::DelayImport) {
+            modules.extend(imports::parse_delay_imports(self.data, &self.sections, dir)?);
         }
+        Ok(modules)
     }
 
     pub fn exports(&self) -> Result<Vec<ExportedFunction>, PeError> {

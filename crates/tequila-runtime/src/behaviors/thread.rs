@@ -377,6 +377,8 @@ fn run_guest_thread<H: Host + Sync>(
     creating_call: Option<tequila_observe::EventId>,
 ) {
     guest_thread::enter_thread(id);
+    // Its thread environment block (gs:[0x30]), for as long as it runs.
+    let teb = state.install_thread_block(0, stack.top() as u64, stack.limit() as u64, id);
     let start_event = state.emit(
         "THREAD.START",
         creating_call,
@@ -427,6 +429,9 @@ fn run_guest_thread<H: Host + Sync>(
             serde_json::json!({ "thread": id }),
             serde_json::json!({ "destroyed": windows }),
         );
+    }
+    if let Some(teb) = teb {
+        state.free_thread_block(teb);
     }
     thread.exit(code);
     state.emit(
