@@ -146,6 +146,9 @@ enum Object {
     /// A bitmap (`CreateCompatibleBitmap`); its pixels are in
     /// `GdiObjects::bitmaps`, since an object is a small copyable value.
     Bitmap,
+    /// A region, kept as its bounding rectangle (an elliptic one is its
+    /// box: nothing here clips to a region's shape).
+    Region(Rect),
 }
 
 /// `GetSysColorBrush`'s brushes, one per system color, at fixed handles.
@@ -189,6 +192,10 @@ struct Dc {
     /// The bitmap selected into a memory DC, 0 for the default one (which
     /// holds nothing, so drawing on it goes nowhere).
     bitmap: u64,
+    /// `SetViewportOrgEx`'s and `SetWindowOrgEx`'s origins: drawing is
+    /// shifted by the first minus the second (already added to `origin`).
+    viewport: (i32, i32),
+    window_org: (i32, i32),
 }
 
 /// The process's GDI objects: device contexts, and the brushes and pens it
@@ -469,6 +476,8 @@ fn open_dc<H: Host>(
             position: (0, 0),
             memory: false,
             bitmap: 0,
+            viewport: (0, 0),
+            window_org: (0, 0),
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
@@ -495,6 +504,8 @@ fn open_memory_dc<H: Host>(state: &State<'_, H>) -> u64 {
         position: (0, 0),
         memory: true,
         bitmap: 0,
+        viewport: (0, 0),
+        window_org: (0, 0),
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
@@ -1456,6 +1467,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                         return Some(if before == 0 { DEFAULT_BITMAP } else { before });
                     }
                     Object::Bitmap => return None, // a window's DC has no bitmap to swap
+                    Object::Region(_) => return None, // a region is not selected, it is clipped to
                 };
                 Some(std::mem::replace(slot, handle))
             })
@@ -1750,6 +1762,119 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // HFONT CreateFontIndirectA/W(const LOGFONT *): every font is the one
+    // font Tequila has (its size, weight and face are not honored).
+    for function in ["CreateFontIndirectA", "CreateFontIndirectW"] {
+        let s = state.clone();
+        registry.register(GDI_BRUSH_CREATE, Evidence::Inferred, GDI32, function, 1, move |call| {
+            if super::window::read_bytes(&s, call.u64(0), 28).is_none() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(insert_object(&s, Object::Font));
+        });
+    }
+
+    // HRGN CreateRectRgn(l, t, r, b), CreateEllipticRgn(l, t, r, b); int
+    // OffsetRgn(HRGN, dx, dy). A region is its bounding box; OffsetRgn
+    // returns SIMPLEREGION (2), or NULLREGION (1) for an empty one.
+    for function in ["CreateRectRgn", "CreateEllipticRgn"] {
+        let s = state.clone();
+        registry.register(GDI_BRUSH_CREATE, Evidence::Inferred, GDI32, function, 4, move |call| {
+            let v = |i| call.u64(i) as i32;
+            call.set_return_u64(insert_object(&s, Object::Region(Rect::new(v(0), v(1), v(2), v(3)))));
+        });
+    }
+    let s = state.clone();
+    registry.register(GDI_OBJECT_SELECT, Evidence::Documented, GDI32, "OffsetRgn", 3, move |call| {
+        let (handle, dx, dy) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32);
+        let mut gdi = s.gdi.lock().expect("gdi mutex");
+        match gdi.objects.get_mut(&handle) {
+            Some(Object::Region(r)) => {
+                *r = Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy);
+                call.set_return_u64(if r.is_empty() { 1 } else { 2 });
+            }
+            _ => {
+                drop(gdi);
+                fail(&s, call, 0, ERROR_INVALID_HANDLE)
+            }
+        }
+    });
+    // int SetWindowRgn(HWND, HRGN, BOOL redraw): the window's shape. A window
+    // here is always its rectangle, so the region is accepted (and, as
+    // Windows does, owned by the system afterwards) and has no effect.
+    let s = state.clone();
+    registry.register(GDI_OBJECT_SELECT, Evidence::Inferred, USER32, "SetWindowRgn", 3, move |call| {
+        let known = s.windows.lock().expect("windows mutex").window(call.u64(0)).is_some();
+        if known {
+            call.set_return_u64(1);
+        } else {
+            fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+        }
+    });
+
+    // BOOL SetViewportOrgEx(HDC, x, y, POINT *previous); BOOL
+    // OffsetWindowOrgEx(HDC, dx, dy, POINT *previous): move where logical
+    // (0, 0) is drawn. `previous` gets the old origin, if it is not NULL.
+    for (function, viewport) in [("SetViewportOrgEx", true), ("OffsetWindowOrgEx", false)] {
+        let s = state.clone();
+        registry.register(GDI_DC_STATE, Evidence::Documented, GDI32, function, 4, move |call| {
+            let (hdc, x, y, out) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32, call.u64(3));
+            let before = update_dc(&s, hdc, |dc| {
+                let (old, shift) = if viewport {
+                    let old = dc.viewport;
+                    dc.viewport = (x, y);
+                    (old, (x - old.0, y - old.1))
+                } else {
+                    let old = dc.window_org;
+                    dc.window_org = (old.0 + x, old.1 + y);
+                    (old, (-x, -y))
+                };
+                dc.origin = (dc.origin.0 + shift.0, dc.origin.1 + shift.1);
+                old
+            });
+            let Some(old) = before else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            if out != 0 {
+                let mut b = [0u8; 8];
+                b[..4].copy_from_slice(&old.0.to_le_bytes());
+                b[4..].copy_from_slice(&old.1.to_le_bytes());
+                if s.host.write(out as usize, &b).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+            }
+            call.set_return_u64(1);
+        });
+    }
+
+    // int MapWindowPoints(HWND from, HWND to, POINT *points, UINT count): a
+    // NULL window is the screen. Returns the shift as (dy << 16) | dx.
+    let s = state.clone();
+    registry.register(GDI_SHAPE, Evidence::Documented, USER32, "MapWindowPoints", 4, move |call| {
+        let (from, to, ptr, count) = (call.u64(0), call.u64(1), call.u64(2), call.u64(3) as usize);
+        let origin = |hwnd: u64| {
+            if hwnd == 0 {
+                Some((0, 0))
+            } else {
+                s.windows.lock().expect("windows mutex").client_origin(hwnd)
+            }
+        };
+        let (Some(a), Some(b)) = (origin(from), origin(to)) else {
+            return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+        };
+        let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+        for i in 0..count.min(4096) {
+            let at = ptr + i as u64 * 8;
+            let Some((x, y)) = super::input::read_point(&s, at) else {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            };
+            if !super::input::write_point(&s, at, (x + dx, y + dy)) {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+        }
+        call.set_return_u64((((dy as u32) << 16) | (dx as u32 & 0xFFFF)) as u64);
+    });
+
     // BOOL DeleteDC(HDC): a memory DC goes (the bitmap selected into it is
     // not deleted); a DC from GetDC does not (ReleaseDC does that).
     let s = state.clone();
@@ -1911,6 +2036,8 @@ pub(super) fn register<'h, H: Host + Sync>(
     for (function, wide) in [
         ("GetTextExtentPoint32A", false),
         ("GetTextExtentPoint32W", true),
+        ("GetTextExtentPointA", false),
+        ("GetTextExtentPointW", true),
     ] {
         let s = state.clone();
         registry.register(

@@ -73,6 +73,16 @@ pub trait HostMemory {
 
 /// A complete host: memory and files. The runtime is written against this so
 /// a backend is one type.
-pub trait Host: HostMemory + HostFiles {}
+pub trait Host: HostMemory + HostFiles + HostClock {}
 
-impl<T: HostMemory + HostFiles> Host for T {}
+impl<T: HostMemory + HostFiles + HostClock> Host for T {}
+
+/// The host's wall clock and time zone: what `GetLocalTime` needs beyond
+/// the seconds since the epoch, which the standard library gives.
+pub trait HostClock {
+    /// Seconds the local time is east of UTC at `unix_seconds` (negative
+    /// west of it), daylight saving included. A host with no zone is UTC.
+    fn utc_offset_seconds(&self, _unix_seconds: i64) -> i32 {
+        0
+    }
+}

@@ -418,3 +418,18 @@ mod tests {
         assert_eq!(out.write(0, b"").unwrap(), 0);
     }
 }
+
+impl tequila_host::HostClock for LinuxHost {
+    fn utc_offset_seconds(&self, unix_seconds: i64) -> i32 {
+        // Safety: `localtime_r` writes only the `tm` it is given, and reads
+        // the time zone the C library already loaded.
+        unsafe {
+            let t: libc::time_t = unix_seconds as libc::time_t;
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&t, &mut tm).is_null() {
+                return 0;
+            }
+            tm.tm_gmtoff as i32
+        }
+    }
+}

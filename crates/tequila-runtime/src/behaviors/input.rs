@@ -531,7 +531,7 @@ fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, code: u32) {
     call.set_return_u64(0);
 }
 
-fn read_point<H: Host>(state: &State<'_, H>, ptr: u64) -> Option<(i32, i32)> {
+pub(super) fn read_point<H: Host>(state: &State<'_, H>, ptr: u64) -> Option<(i32, i32)> {
     let mut b = [0u8; 8];
     if ptr == 0 || state.host.read(ptr as usize, &mut b).is_err() {
         return None;
@@ -542,7 +542,7 @@ fn read_point<H: Host>(state: &State<'_, H>, ptr: u64) -> Option<(i32, i32)> {
     ))
 }
 
-fn write_point<H: Host>(state: &State<'_, H>, ptr: u64, (x, y): (i32, i32)) -> bool {
+pub(super) fn write_point<H: Host>(state: &State<'_, H>, ptr: u64, (x, y): (i32, i32)) -> bool {
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&x.to_le_bytes());
     b[4..].copy_from_slice(&y.to_le_bytes());

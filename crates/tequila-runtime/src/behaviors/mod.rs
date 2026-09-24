@@ -39,6 +39,7 @@ mod state;
 mod strings;
 mod sync;
 mod thread;
+mod time;
 mod win32;
 mod window;
 mod winbars;
@@ -113,6 +114,7 @@ pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
 };
+pub use time::{TIME_FORMAT, TIME_GET};
 pub use thread::{
     THREAD_CREATE, THREAD_EXIT, THREAD_EXIT_CODE, THREAD_RESUME, THREAD_SLEEP, THREAD_YIELD,
     TIME_TICKS, TLS_ALLOC, TLS_FREE, TLS_GET, TLS_SET,
@@ -232,6 +234,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     menu::register(&mut registry, &state);
     menu_ui::register(&mut registry, &state);
     strings::register(&mut registry, &state);
+    time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
     msgbox::register(&mut registry, &state);

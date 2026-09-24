@@ -16,6 +16,9 @@ pub const RESOURCE_FIND: &str = "RESOURCE.FIND";
 pub const RESOURCE_STRING_LOAD: &str = "RESOURCE.STRING.LOAD";
 pub const RESOURCE_LOAD: &str = "RESOURCE.LOAD";
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
+/// The language Tequila's user has: US English (INFERRED; see the ledger).
+const USER_LANGUAGE: u16 = 0x0409;
+const PRIMARY_ENGLISH: u32 = 0x09;
 
 pub(super) fn id<H: Host>(s: &ProcessState<'_, H>, wide: bool, ptr: u64) -> Option<ResourceId> {
     if ptr <= 0xffff {
@@ -48,19 +51,25 @@ pub(super) fn find<'a>(
     let tree = m.resources.as_ref().ok_or(1812u32)?;
     let kind = directory(tree, kind).ok_or(1813u32)?;
     let names = directory(kind, name).ok_or(1814u32)?;
-    let exact = names
-        .entries
-        .iter()
-        .find(|e| e.id == ResourceId::Id(language.into()));
-    let selected = exact
-        .or_else(|| {
-            if language == 0 {
-                names.entries.first()
-            } else {
-                None
-            }
-        })
-        .ok_or(1815u32)?;
+    let with = |lang: u16| names.entries.iter().find(|e| e.id == ResourceId::Id(lang.into()));
+    // A request for a language gets that language. A request for "any" (0,
+    // what LoadString, LoadMenu and the rest ask for) gets what the user's
+    // language would: Tequila's user speaks US English, so English, then the
+    // language-neutral one, then any English, then whatever comes first. (A
+    // program with an Arabic menu listed first must not show it to them.)
+    let selected = if language == 0 {
+        with(USER_LANGUAGE)
+            .or_else(|| with(0))
+            .or_else(|| {
+                names.entries.iter().find(|e| {
+                    matches!(e.id, ResourceId::Id(l) if l & 0x3ff == PRIMARY_ENGLISH)
+                })
+            })
+            .or_else(|| names.entries.first())
+    } else {
+        with(language)
+    }
+    .ok_or(1815u32)?;
     let ResourceNode::Data(data) = &selected.node else {
         return Err(1812);
     };
@@ -406,5 +415,36 @@ mod tests {
             find(&module, &ResourceId::Id(10), &ResourceId::Id(101), 0),
             Err(1812)
         );
+    }
+
+    #[test]
+    fn a_request_for_any_language_gets_english_not_the_first_listed() {
+        // Languages listed Arabic (1), German (0x407), neutral (0), US English (0x409).
+        let entry = |lang: u32, rva: u32| ResourceEntry {
+            id: ResourceId::Id(lang),
+            node: ResourceNode::Data(ResourceDataEntry { data_rva: rva, size: 4, code_page: 0 }),
+        };
+        let names = |entries| ResourceDirectory {
+            characteristics: 0, time_date_stamp: 0, major_version: 0, minor_version: 0, entries,
+        };
+        let module = |langs: Vec<ResourceEntry>| ModuleInfo {
+            name: String::new(),
+            base: 0x10000,
+            size: 4096,
+            resources: Some(tree(4, ResourceNode::Directory(tree(1, ResourceNode::Directory(names(langs)))))),
+        };
+        let chosen = |m: &ModuleInfo, language| {
+            find(m, &ResourceId::Id(4), &ResourceId::Id(1), language).map(|d| d.data_rva)
+        };
+        let all = module(vec![entry(1, 10), entry(0x407, 20), entry(0, 30), entry(0x409, 40)]);
+        assert_eq!(chosen(&all, 0), Ok(40), "US English first");
+        assert_eq!(chosen(&all, 0x407), Ok(20), "a language asked for by name");
+        assert_eq!(chosen(&all, 0x40c), Err(1815), "and not another when it is not there");
+        let no_us = module(vec![entry(1, 10), entry(0x407, 20), entry(0, 30), entry(0x809, 50)]);
+        assert_eq!(chosen(&no_us, 0), Ok(30), "then neutral");
+        let english = module(vec![entry(1, 10), entry(0x809, 50)]);
+        assert_eq!(chosen(&english, 0), Ok(50), "then any English");
+        let other = module(vec![entry(1, 10), entry(0x407, 20)]);
+        assert_eq!(chosen(&other, 0), Ok(10), "then the first");
     }
 }

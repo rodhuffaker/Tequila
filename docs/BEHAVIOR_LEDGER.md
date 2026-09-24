@@ -971,3 +971,28 @@ Open / not implemented: `GetProcAddress` for anything; `ProcessParameters`
 and `Ldr` in the PEB; TLS through `gs:[0x58]`; SEH through `ExceptionList`;
 floating point in `printf`; `LoadImage` of icons and cursors; the wide
 `ucrtbase` string functions beyond `wcslen`.
+
+## The clock: wall time, regions, and which language a resource is (TQ58)
+
+`lab/corpus/clock` (Wine's clock) ran on the X11 desktop.
+
+DOCUMENTED: `GetLocalTime`/`GetSystemTime` fill a `SYSTEMTIME`; the format
+pictures `d dd ddd dddd M MM MMM MMMM y yy yyyy h hh H HH m mm s ss t tt` and
+single-quoted literals; `GetDateFormatW`/`GetTimeFormatW` return the size with
+the terminator when the buffer size is 0, and fail with
+`ERROR_INSUFFICIENT_BUFFER` when it is too small; a request for a resource in
+language 0 ("any") gets the user's language.
+
+INFERRED: the user's language is US English (0x0409), then neutral, then any
+English, then the first listed; the default formats are en-US (`M/d/yyyy`,
+`dddd, MMMM d, yyyy`, `h:mm:ss tt`) whatever the locale asked for; the local
+time zone is the Linux host's (through `localtime_r`); a region is its bounding
+box and clips nothing; `SetWindowRgn` is accepted and does nothing; every font
+is the one built-in font; `SetViewportOrgEx` and `OffsetWindowOrgEx` shift
+drawing by their difference and are not applied to queries such as
+`GetWindowOrgEx` (not implemented).
+
+Open / not implemented: real regions (`CombineRgn`, `PtInRegion`,
+`SelectClipRgn`), window shapes, font selection (`ChooseFontW`, `CreateFont`
+metrics, `GetTextMetrics` for other fonts), `ShellAboutW`, locale-specific
+formats, `EnumDateFormats`.
