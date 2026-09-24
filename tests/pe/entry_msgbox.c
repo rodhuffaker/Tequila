@@ -47,6 +47,7 @@ __declspec(dllimport) HWND __stdcall CreateWindowExA(DWORD ex, const char *cls, 
 __declspec(dllimport) LRESULT __stdcall DefWindowProcA(HWND, UINT, WPARAM, LPARAM);
 __declspec(dllimport) BOOL __stdcall IsWindow(HWND hwnd);
 __declspec(dllimport) BOOL __stdcall IsWindowEnabled(HWND hwnd);
+__declspec(dllimport) BOOL __stdcall EnableWindow(HWND hwnd, BOOL enable);
 __declspec(dllimport) BOOL __stdcall IsWindowVisible(HWND hwnd);
 __declspec(dllimport) HWND __stdcall FindWindowA(const char *cls, const char *name);
 __declspec(dllimport) HWND __stdcall GetDlgItem(HWND dlg, int id);
@@ -67,6 +68,7 @@ __declspec(dllimport) int __stdcall MessageBoxW(HWND owner, const WCHAR *text, c
 __declspec(dllimport) int __stdcall MessageBoxExA(HWND owner, const char *text, const char *caption, UINT type, unsigned short lang);
 
 #define WS_POPUP 0x80000000u
+#define WS_VISIBLE 0x10000000u
 #define WM_CLOSE 0x0010
 #define WM_KEYDOWN 0x0100
 #define BM_CLICK 0xF5
@@ -87,6 +89,7 @@ __declspec(dllimport) int __stdcall MessageBoxExA(HWND owner, const char *text, 
 #define MB_ICONINFORMATION 0x40
 #define MB_DEFBUTTON2 0x100
 #define MB_DEFBUTTON3 0x200
+#define MB_TASKMODAL 0x2000
 #define IDOK 1
 #define IDCANCEL 2
 #define IDABORT 3
@@ -134,6 +137,8 @@ static struct {
     HWND owner;
     int seen_class, seen_owner_disabled, seen_default, seen_text, seen_buttons, seen_icon, seen_close_ignored;
     int width;
+    HWND w1, w2, w3;
+    int seen_task;
 } g;
 static HWND the_box(void) { return FindWindowA("#32770", 0); }
 
@@ -178,6 +183,15 @@ static void __stdcall tick(HWND h, UINT m, UINT_PTR id, DWORD t) {
         break;
     case 11: /* no caption: "Error"; no icon: no icon control */
         g.seen_text = text_is(box, "Error") && text_is(GetDlgItem(box, 0xFFFF), "No owner") && !GetDlgItem(box, 20);
+        break;
+    case 13: /* MB_TASKMODAL, no owner: every top-level window of the thread is disabled */
+        g.seen_task = !IsWindowEnabled(g.w1) && !IsWindowEnabled(g.w2) && !IsWindowEnabled(g.w3) && !IsWindowEnabled(g.owner);
+        break;
+    case 14: /* MB_TASKMODAL with an owner: an ordinary box, only the owner is disabled */
+        g.seen_task = IsWindowEnabled(g.w1) && IsWindowEnabled(g.w2) && !IsWindowEnabled(g.owner);
+        break;
+    case 15: /* an ordinary box with no owner disables nothing */
+        g.seen_task = IsWindowEnabled(g.w1) && IsWindowEnabled(g.w2);
         break;
     case 12: { /* Unicode text and caption */
         WCHAR w[16];
@@ -261,6 +275,29 @@ unsigned entry(void) {
     int narrow = g.width;
     show(10, PRESS, IDOK, "This is a rather long piece of text that will have to be wrapped over several lines of the message box.", "Box", MB_OK);
     CHECK(g.width > narrow && g.width <= 44 * 8 + 12 + 12 + 32 + 12 + 8);
+    /* MB_TASKMODAL: with no owner, all of the thread's top-level windows are disabled while the
+       box is up, and only the ones it disabled are enabled after. */
+    g.w1 = CreateWindowExA(0, "BoxOwner", "One", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, 0, 0, 0, 0);
+    g.w2 = CreateWindowExA(0, "BoxOwner", "Two", WS_POPUP, 0, 0, 50, 50, 0, 0, 0, 0); /* hidden */
+    g.w3 = CreateWindowExA(0, "BoxOwner", "Three", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, 0, 0, 0, 0);
+    EnableWindow(g.w3, 0); /* already disabled: it stays so */
+    HWND real_owner = g.owner;
+    g.owner = 0;
+    g.seen_task = 0;
+    CHECK(show(13, PRESS, IDOK, "Everything waits.", "Task", MB_OK | MB_TASKMODAL) == IDOK);
+    CHECK(g.seen_task);
+    CHECK(IsWindowEnabled(g.w1) && IsWindowEnabled(g.w2) && IsWindowEnabled(real_owner) && !IsWindowEnabled(g.w3));
+    /* With an owner the flag changes nothing. */
+    g.owner = real_owner;
+    g.seen_task = 0;
+    CHECK(show(14, PRESS, IDOK, "Only the owner waits.", "Task", MB_OK | MB_TASKMODAL) == IDOK);
+    CHECK(g.seen_task && IsWindowEnabled(g.owner));
+    /* And without the flag, no owner means nothing is disabled. */
+    g.owner = 0;
+    g.seen_task = 0;
+    CHECK(show(15, PRESS, IDOK, "Nothing waits.", "Plain", MB_OK) == IDOK);
+    CHECK(g.seen_task && IsWindowEnabled(real_owner) && !IsWindowEnabled(g.w3));
+
     /* No owner, no caption: the box is called "Error"; and MessageBoxEx takes the same arguments. */
     g.owner = 0;
     g.step = 11; g.how = PRESS; g.press = IDOK;

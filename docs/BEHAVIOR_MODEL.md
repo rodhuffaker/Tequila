@@ -710,6 +710,10 @@ Escape mean `IDCANCEL`: a box with a Cancel button ends with it, one that has
 only OK ends with `IDOK`, and the others (yes/no, abort/retry/ignore) ignore
 them, as Windows' do.
 
+A box made with `MB_TASKMODAL` and no owner disables all the enabled
+top-level windows of its thread while it is up, so the whole program waits
+(the ones it disabled are enabled again after, and only those).
+
 A button's ids are `IDOK` 1, `IDCANCEL` 2, `IDABORT` 3, `IDRETRY` 4,
 `IDIGNORE` 5, `IDYES` 6, `IDNO` 7, `IDTRYAGAIN` 10 and `IDCONTINUE` 11;
 `MB_DEFBUTTON1` to `4` choose which is the default. The text is a

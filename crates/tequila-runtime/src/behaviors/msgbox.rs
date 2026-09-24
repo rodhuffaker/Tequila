@@ -34,6 +34,7 @@ pub(super) const DLGPROC: u64 = NATIVE_PROCS | 0x39;
 const MB_TYPE_MASK: u32 = 0x0000_000F;
 const MB_ICON_MASK: u32 = 0x0000_00F0;
 const MB_DEFMASK: u32 = 0x0000_0F00;
+const MB_TASKMODAL: u32 = 0x0000_2000;
 
 const WM_INITDIALOG: u32 = 0x0110;
 const WM_COMMAND: u32 = 0x0111;
@@ -74,6 +75,17 @@ const BUTTON_H: i32 = 24;
 const BUTTON_GAP: i32 = 8;
 const MAX_COLUMNS: usize = 44;
 const LINE_HEIGHT: i32 = 8;
+
+/// The enabled top-level windows of this thread: what a task-modal message
+/// box disables.
+fn task_windows<H: Host>(state: &ProcessState<'_, H>) -> Vec<u64> {
+    let me = crate::guest_thread::current_id();
+    let ws = state.windows.lock().expect("windows mutex");
+    ws.top_levels()
+        .into_iter()
+        .filter(|&h| ws.window(h).is_some_and(|w| w.thread == me) && ws.is_enabled(h))
+        .collect()
+}
 
 /// The buttons a `MB_*` type asks for, as (id, caption), left to right.
 pub(super) fn buttons(kind: u32) -> Vec<(u32, &'static str)> {
@@ -291,7 +303,26 @@ pub(super) fn register<'h, H: Host + Sync>(
                     wide,
                     modal: true,
                 };
-                match run_template_modal(&s, &template, &origin) {
+                // `MB_TASKMODAL` with no owner disables every top-level window of
+                // this thread while the box is up (with an owner it is an
+                // ordinary box: only the owner is disabled).
+                let mut disabled = Vec::new();
+                if kind & MB_TASKMODAL != 0 && owner == 0 {
+                    disabled = task_windows(&s);
+                    for &h in &disabled {
+                        if let Err(code) = input::set_enabled(&s, h, false) {
+                            return call.request_exit(code);
+                        }
+                    }
+                }
+                let result = run_template_modal(&s, &template, &origin);
+                // Only what the box disabled is enabled again, and only if it is still there.
+                for h in disabled {
+                    if s.windows.lock().expect("windows mutex").is_window(h) {
+                        let _ = input::set_enabled(&s, h, true);
+                    }
+                }
+                match result {
                     Ok(id) => call.set_return_u64(id as u64),
                     Err(CreateError::Code(code)) => fail(&s, call, 0, code),
                     Err(CreateError::Refused) => call.set_return_u64(0),

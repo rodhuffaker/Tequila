@@ -751,9 +751,12 @@ INFERRED (recalled or reasoned, not checked against Windows):
   sizes them from the message font and the screen.
 - The icon control's identifier is 20 and the text's is `0xFFFF`. That is
   recalled from window inspectors, not the documentation.
-- A box with no owner is modal to nothing else (Windows disables only the
-  owner, and with `MB_TASKMODAL` the thread's windows; that flag is not
-  implemented).
+- A box with no owner is modal to nothing else: Windows disables only the
+  owner. With `MB_TASKMODAL` and no owner (TQ55) it disables every enabled
+  top-level window of the calling thread (owned pop-ups and hidden windows
+  included) while the box is up, and enables again only those it disabled,
+  so a window that was already disabled stays so. With an owner the flag
+  changes nothing.
 - The close box of a yes/no or abort/retry/ignore box does nothing (a box
   without a Cancel button has no close box to use, except OK-only); one with
   a Cancel button, including cancel/try/continue, closes with `IDCANCEL`.
@@ -762,7 +765,7 @@ INFERRED (recalled or reasoned, not checked against Windows):
 - The sound (`MessageBeep`) is not played.
 
 Open / not implemented: `MB_HELP`, `MB_RIGHT`, `MB_RTLREADING`,
-`MB_SYSTEMMODAL`, `MB_TASKMODAL`, `MB_TOPMOST`, `MB_SERVICE_NOTIFICATION`,
+`MB_SYSTEMMODAL`, `MB_TOPMOST`, `MB_SERVICE_NOTIFICATION`,
 `MB_DEFAULT_DESKTOP_ONLY` and `MB_USERICON` (accepted and ignored);
 `MessageBoxIndirect` and `MessageBoxTimeout`; `WM_HELP`; the box being resized
 by the user or moved off the center; and the message box class being found by
