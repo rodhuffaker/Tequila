@@ -812,3 +812,27 @@ guest. Run with `host` on its command line it scrolls as programs do and the
 runtime test uses its bars with the mouse: an arrow, the track, a dragged
 thumb, on both bars, checking the positions the program reports and the
 pixels of what is left.
+
+## The Linux display on a high-resolution desktop (implemented, TQ53)
+
+The program's pixels are *logical* pixels: a window it makes 240 by 260 is 240
+by 260 of them, whatever the screen. On a 3840 by 2400 laptop panel with the
+desktop scaled 2x that was a window a quarter of the size anyone expects, so
+the Linux display (`tequila-display-linux`) now scales, and only it does:
+nothing above the `DisplayHost` trait sees a scale, and the headless display
+has none.
+
+Each surface has a whole-number scale, the desktop's scale factor for its
+monitor rounded (a factor of 1.5 gives 2, 1.25 gives 1), or the value of the
+environment variable `TEQUILA_SCALE` (1 to 16) if that is set. Its window is
+that many times the surface's size; a presented frame is shown with each pixel
+as a square of that many (nearest neighbor, so text stays crisp); and
+everything crossing the crate is converted in both directions: the size and
+position asked for, the sizes and positions the desktop reports (the user
+resizing or moving the window), the pointer's position, and the screen's size
+(`screen_size` is in logical pixels, so the program sees the 1920 by 1200 a
+2x display is worth). When a window moves to a monitor of another scale
+(`ScaleFactorChanged`) it keeps its logical size and is shown at the new scale.
+
+The arithmetic (`scale_for`, `physical`, `logical`, `scale_into`) is pure and
+unit-tested without a display.

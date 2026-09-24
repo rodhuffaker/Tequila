@@ -857,3 +857,32 @@ decorations, beyond the surface's own edge; `ESB_DISABLE_*` on
 `EnableScrollBar` (accepted, nothing is drawn differently); and
 `WM_NCLBUTTONDOWN` with `HTVSCROLL`/`HTHSCROLL` (the mouse is handled before
 the program can see it, so a program cannot forward or refuse the press).
+
+## The Linux display on a real desktop (TQ53)
+
+First run of the exhibits on a real X11 session (a 3840 by 2400 panel at 2x,
+`Xft.dpi` 192, GNOME), through `tequila run --display linux`.
+
+Observed, with a screenshot of the window and by using it: the form exhibit
+opens as a decorated top-level window with the right title and class
+(`tequila`), renders all of its controls correctly, and the pointer works on
+it (a click on a list item and on a radio button, made by a person, took
+effect at the right controls, so the pointer conversion at 2x is right).
+Closing it with the window manager ends the program.
+
+Found, and fixed: the window opened at the program's raw size, 240 by 260
+physical pixels, a quarter of the size a person expects on that screen. The
+display now scales (see BEHAVIOR_MODEL.md).
+
+INFERRED, and not checked on any desktop but this one: that a fractional
+scale factor rounds to a whole number (1.5 gives 2, so a 150% desktop shows
+the program a little large); that `ScaleFactorChanged` arrives when a window
+is dragged between monitors of different scales; that Wayland behaves like
+X11 here (winit is the same, and only X11 was tried).
+
+Not checked: the keyboard on a real desktop. An attempt to type into the
+form with synthetic X11 key events was made while a person was also using the
+window, so what it showed proves nothing either way. Also not checked:
+the mouse wheel, a drop-down list combo box's pop-up on a real window
+manager (it is a second top-level window, which a compositor may place or
+focus in ways the headless display does not), and multi-monitor setups.

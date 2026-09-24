@@ -8,6 +8,17 @@
 //! them. If winit cannot do something Tequila needs, this crate can drop
 //! it without anything above the `DisplayHost` trait noticing.
 //!
+//! # Scaling
+//!
+//! The program's pixels are *logical* pixels: a window it makes 240 by 260 is
+//! 240 by 260 of them, whatever the screen. On a high-resolution desktop that
+//! would be a tiny window, so each surface has a whole-number scale (the
+//! desktop's scale factor rounded, or `TEQUILA_SCALE` if set): its window is
+//! that many times bigger, each pixel of its frames is shown as a square of
+//! that many, and everything that crosses this crate in either direction is
+//! converted (sizes, positions, the pointer, the screen's size). Nothing
+//! above the [`DisplayHost`] trait sees the scale.
+//!
 //! winit's event loop wants a thread of its own, and guest threads must
 //! never block on it, so it runs on a host thread this display starts. The
 //! trait's methods send it commands through an [`EventLoopProxy`], and the
@@ -31,6 +42,55 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::window::{Window, WindowAttributes, WindowId};
+
+/// The whole-number scale for a desktop scale factor: rounded, and never
+/// less than 1 (a factor of 1.5 gives 2, 1.25 gives 1). `TEQUILA_SCALE`
+/// overrides what the desktop says, for a display that reports it wrongly or
+/// a person who wants a different size.
+fn scale_for(factor: f64) -> u32 {
+    if let Some(forced) = std::env::var("TEQUILA_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|s| (1..=16).contains(s))
+    {
+        return forced;
+    }
+    if factor.is_finite() {
+        (factor.round() as u32).clamp(1, 16)
+    } else {
+        1
+    }
+}
+
+/// A length in logical pixels, as physical ones.
+fn physical(logical: u32, scale: u32) -> u32 {
+    logical.saturating_mul(scale)
+}
+
+/// A physical length as logical pixels (at least 1, so a window is never
+/// reported as empty).
+fn logical(physical: u32, scale: u32) -> u32 {
+    (physical / scale.max(1)).max(1)
+}
+
+/// Shows a BGRA8 frame of `fw` by `fh` logical pixels in `out`, a
+/// `width` by `height` buffer of physical pixels (`0x00RRGGBB`), each pixel
+/// of the frame as a `scale` by `scale` square. What the frame does not
+/// cover, or what does not fit, is left as it is.
+fn scale_into(out: &mut [u32], width: usize, height: usize, frame: &[u8], fw: usize, fh: usize, scale: usize) {
+    let scale = scale.max(1);
+    let (cols, rows) = ((fw * scale).min(width), (fh * scale).min(height));
+    for y in 0..rows {
+        let source = (y / scale) * fw;
+        let row = &mut out[y * width..y * width + cols];
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let at = (source + x / scale) * 4;
+            // BGRA8 as 0xAARRGGBB; softbuffer wants 0x00RRGGBB.
+            let p = u32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
+            *pixel = p & 0x00FF_FFFF;
+        }
+    }
+}
 
 /// What the display asks its event-loop thread to do.
 enum Command {
@@ -179,6 +239,8 @@ struct Surface {
     window: Arc<Window>,
     buffer: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     frame: Option<(u32, u32, Vec<u8>)>,
+    /// Physical pixels per logical one (see the crate docs).
+    scale: u32,
 }
 
 struct App {
@@ -198,15 +260,30 @@ impl App {
     }
 
     fn create(&mut self, event_loop: &ActiveEventLoop, id: u64, spec: SurfaceSpec) {
+        // The scale of the monitor it will most likely open on; corrected
+        // below if the window turns out to be on another.
+        let guess = event_loop
+            .primary_monitor()
+            .map_or(1, |m| scale_for(m.scale_factor()));
         let attributes = WindowAttributes::default()
             .with_title(spec.title)
-            .with_inner_size(PhysicalSize::new(spec.width.max(1), spec.height.max(1)))
-            .with_position(PhysicalPosition::new(spec.x, spec.y))
+            .with_inner_size(PhysicalSize::new(
+                physical(spec.width.max(1), guess),
+                physical(spec.height.max(1), guess),
+            ))
+            .with_position(PhysicalPosition::new(spec.x * guess as i32, spec.y * guess as i32))
             .with_visible(spec.visible);
         let Ok(window) = event_loop.create_window(attributes) else {
             return; // no window: this surface's commands will find nothing
         };
         let window = Arc::new(window);
+        let scale = scale_for(window.scale_factor());
+        if scale != guess {
+            let _ = window.request_inner_size(PhysicalSize::new(
+                physical(spec.width.max(1), scale),
+                physical(spec.height.max(1), scale),
+            ));
+        }
         let Ok(context) = softbuffer::Context::new(window.clone()) else {
             return;
         };
@@ -220,12 +297,13 @@ impl App {
                 window,
                 buffer,
                 frame: None,
+                scale,
             },
         );
     }
 
-    /// Shows the surface's last frame, clipped or padded with black to the
-    /// window's current size.
+    /// Shows the surface's last frame, scaled up and clipped or padded with
+    /// black to the window's current size.
     fn redraw(&mut self, id: u64) {
         let Some(s) = self.windows.get_mut(&id) else {
             return;
@@ -242,23 +320,15 @@ impl App {
         };
         buffer.fill(0);
         if let Some((fw, fh, pixels)) = &s.frame {
-            let (cw, ch) = (
-                (*fw).min(size.width) as usize,
-                (*fh).min(size.height) as usize,
+            scale_into(
+                &mut buffer,
+                size.width as usize,
+                size.height as usize,
+                pixels,
+                *fw as usize,
+                *fh as usize,
+                s.scale as usize,
             );
-            for y in 0..ch {
-                for x in 0..cw {
-                    let at = (y * *fw as usize + x) * 4;
-                    let p = u32::from_le_bytes([
-                        pixels[at],
-                        pixels[at + 1],
-                        pixels[at + 2],
-                        pixels[at + 3],
-                    ]);
-                    // BGRA8 as 0xAARRGGBB; softbuffer wants 0x00RRGGBB.
-                    buffer[y * size.width as usize + x] = p & 0x00FF_FFFF;
-                }
-            }
         }
         let _ = buffer.present();
     }
@@ -267,10 +337,13 @@ impl App {
 impl ApplicationHandler<Command> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some((ready, proxy)) = self.ready.take() {
-            let screen = event_loop
+            let monitor = event_loop
                 .primary_monitor()
-                .or_else(|| event_loop.available_monitors().next())
-                .map(|m| (m.size().width, m.size().height))
+                .or_else(|| event_loop.available_monitors().next());
+            // The screen as the program sees it: in logical pixels.
+            let scale = monitor.as_ref().map_or(1, |m| scale_for(m.scale_factor()));
+            let screen = monitor
+                .map(|m| (logical(m.size().width, scale), logical(m.size().height, scale)))
                 .unwrap_or((1024, 768));
             let _ = ready.send(Ok((proxy, screen)));
         }
@@ -286,14 +359,16 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Resize(id, w, h) => {
                 if let Some(s) = self.windows.get(&id) {
-                    let _ = s
-                        .window
-                        .request_inner_size(PhysicalSize::new(w.max(1), h.max(1)));
+                    let _ = s.window.request_inner_size(PhysicalSize::new(
+                        physical(w.max(1), s.scale),
+                        physical(h.max(1), s.scale),
+                    ));
                 }
             }
             Command::Move(id, x, y) => {
                 if let Some(s) = self.windows.get(&id) {
-                    s.window.set_outer_position(PhysicalPosition::new(x, y));
+                    let k = s.scale as i32;
+                    s.window.set_outer_position(PhysicalPosition::new(x * k, y * k));
                 }
             }
             Command::Title(id, title) => {
@@ -334,11 +409,12 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::RedrawRequested => self.redraw(id),
             WindowEvent::CloseRequested => self.report(id, DisplayEvent::CloseRequested),
             WindowEvent::Resized(size) => {
+                let scale = self.windows.get(&id).map_or(1, |s| s.scale);
                 self.report(
                     id,
                     DisplayEvent::Resized {
-                        width: size.width,
-                        height: size.height,
+                        width: logical(size.width, scale),
+                        height: logical(size.height, scale),
                     },
                 );
                 if let Some(s) = self.windows.get(&id) {
@@ -358,13 +434,16 @@ impl ApplicationHandler<Command> for App {
                     },
                 );
             }
-            WindowEvent::CursorMoved { position, .. } => self.report(
-                id,
-                DisplayEvent::PointerMoved {
-                    x: position.x.floor() as i32,
-                    y: position.y.floor() as i32,
-                },
-            ),
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = f64::from(self.windows.get(&id).map_or(1, |s| s.scale));
+                self.report(
+                    id,
+                    DisplayEvent::PointerMoved {
+                        x: (position.x / scale).floor() as i32,
+                        y: (position.y / scale).floor() as i32,
+                    },
+                );
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     MouseButton::Left => PointerButton::Left,
@@ -390,7 +469,31 @@ impl ApplicationHandler<Command> for App {
                     .get(&id)
                     .and_then(|s| s.window.inner_position().ok())
                     .unwrap_or(outer);
-                self.report(id, DisplayEvent::Moved { x: at.x, y: at.y });
+                let k = self.windows.get(&id).map_or(1, |s| s.scale as i32);
+                self.report(
+                    id,
+                    DisplayEvent::Moved {
+                        x: at.x.div_euclid(k),
+                        y: at.y.div_euclid(k),
+                    },
+                );
+            }
+            // The window went to a monitor of another scale (or the desktop's
+            // setting changed): keep the logical size, and show it at the new
+            // scale.
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let Some(s) = self.windows.get_mut(&id) else {
+                    return;
+                };
+                let now = s.window.inner_size();
+                let (w, h) = (logical(now.width, s.scale), logical(now.height, s.scale));
+                s.scale = scale_for(scale_factor);
+                let _ = inner_size_writer
+                    .request_inner_size(PhysicalSize::new(physical(w, s.scale), physical(h, s.scale)));
+                s.window.request_redraw();
             }
             _ => {}
         }
@@ -507,5 +610,71 @@ fn scancode_of(physical: PhysicalKey, key: Key) -> u32 {
             Some(code) if code < 0x59 => code,
             _ => 0,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scale_is_the_desktops_factor_rounded_and_at_least_one() {
+        // (TEQUILA_SCALE is not set in the tests' environment.)
+        assert_eq!(scale_for(1.0), 1);
+        assert_eq!(scale_for(1.25), 1);
+        assert_eq!(scale_for(1.5), 2);
+        assert_eq!(scale_for(2.0), 2);
+        assert_eq!(scale_for(3.0), 3);
+        assert_eq!(scale_for(0.5), 1, "never smaller than the program's pixels");
+        assert_eq!(scale_for(f64::NAN), 1);
+        assert_eq!(scale_for(1000.0), 16, "and not absurdly large");
+    }
+
+    #[test]
+    fn sizes_convert_both_ways_without_ever_being_empty() {
+        assert_eq!((physical(240, 2), physical(260, 2)), (480, 520));
+        assert_eq!((logical(480, 2), logical(521, 2)), (240, 260), "a partial pixel is dropped");
+        assert_eq!(logical(1, 2), 1, "a window is never reported as empty");
+        assert_eq!(logical(10, 0), 10, "a scale of 0 is treated as 1");
+    }
+
+    /// A 2x2 frame of four different colors (BGRA8).
+    fn frame() -> Vec<u8> {
+        [
+            [0x10, 0x20, 0x30, 0xFF], // 0x00302010 after masking
+            [0x11, 0x21, 0x31, 0xFF],
+            [0x12, 0x22, 0x32, 0xFF],
+            [0x13, 0x23, 0x33, 0xFF],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn each_pixel_of_a_frame_becomes_a_square() {
+        let (a, b, c, d) = (0x0030_2010, 0x0031_2111, 0x0032_2212, 0x0033_2313);
+        let mut out = vec![0xDEAD; 4 * 4];
+        scale_into(&mut out, 4, 4, &frame(), 2, 2, 2);
+        #[rustfmt::skip]
+        let want = [
+            a, a, b, b,
+            a, a, b, b,
+            c, c, d, d,
+            c, c, d, d,
+        ];
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn a_frame_is_clipped_to_the_buffer_and_the_rest_is_left_alone() {
+        // A 5 by 3 buffer is wider than the frame's 4 columns and shorter than its 4 rows.
+        let mut out = vec![0xDEAD; 5 * 3];
+        scale_into(&mut out, 5, 3, &frame(), 2, 2, 2);
+        assert_eq!(&out[..4], &[0x0030_2010, 0x0030_2010, 0x0031_2111, 0x0031_2111]);
+        assert_eq!(out[4], 0xDEAD, "past the frame's last column");
+        assert_eq!(out[2 * 5], 0x0032_2212, "the third row is the second frame row");
+        // Scale 1 is a plain copy.
+        let mut same = vec![0; 4];
+        scale_into(&mut same, 2, 2, &frame(), 2, 2, 1);
+        assert_eq!(same, [0x0030_2010, 0x0031_2111, 0x0032_2212, 0x0033_2313]);
     }
 }
