@@ -880,9 +880,14 @@ the program a little large); that `ScaleFactorChanged` arrives when a window
 is dragged between monitors of different scales; that Wayland behaves like
 X11 here (winit is the same, and only X11 was tried).
 
-Not checked: the keyboard on a real desktop. An attempt to type into the
-form with synthetic X11 key events was made while a person was also using the
-window, so what it showed proves nothing either way. Also not checked:
-the mouse wheel, a drop-down list combo box's pop-up on a real window
-manager (it is a second top-level window, which a compositor may place or
-focus in ways the headless display does not), and multi-monitor setups.
+Keyboard: a person typed into the form's edit control on the real X11
+desktop and it worked (reported by the person; nothing automated has
+checked it there). An attempt to type into it with synthetic X11 key events
+was made while that person was also using the window, so what it showed
+proves nothing either way.
+
+Not checked: the mouse wheel, a drop-down list combo box's pop-up on a real
+window manager (it is a second top-level window, which a compositor may place
+or focus in ways the headless display does not), Alt-key mnemonics and menus
+(the window manager may take some Alt combinations), and multi-monitor
+setups.
