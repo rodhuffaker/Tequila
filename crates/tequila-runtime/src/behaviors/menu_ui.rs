@@ -755,6 +755,19 @@ pub(super) fn host_event<H: Host>(
     }
     let selected_command = command;
     if let Some(command) = selected_command {
+        if s
+            .tracked_menus
+            .lock()
+            .expect("tracked menus mutex")
+            .contains_key(&hwnd)
+        {
+            s.tracked_results
+                .lock()
+                .expect("tracked results mutex")
+                .insert(hwnd, Some(command));
+        }
+    }
+    if let Some(command) = selected_command {
         let allowed = {
             let menus = s.menus.lock().expect("menus mutex");
             menus
@@ -781,11 +794,11 @@ pub(super) fn host_event<H: Host>(
             .lock()
             .expect("tracked menus mutex")
             .contains_key(&hwnd);
-        if tracked {
+        if tracked && selected_command.is_none() {
             s.tracked_results
                 .lock()
                 .expect("tracked results mutex")
-                .insert(hwnd, selected_command);
+                .insert(hwnd, None);
         }
         s.tracked_menus
             .lock()
