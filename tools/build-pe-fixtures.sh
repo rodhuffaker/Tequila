@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Rebuilds tests/pe/*.exe from tests/pe/*.c with MinGW-w64.
 #
+# The build is reproducible: --no-insert-timestamp keeps the linker from
+# writing the build time (and the checksum that depends on it) into every
+# image, so rebuilding changes no file unless its source changed. Check with
+#   tools/build-pe-fixtures.sh && sha256sum tests/pe/*.exe tests/pe/dll/*.{exe,dll} > a
+#   tools/build-pe-fixtures.sh && sha256sum tests/pe/*.exe tests/pe/dll/*.{exe,dll} | cmp - a
+#
 # Each fixture is a freestanding console executable with entry point
 # `entry`. --dynamicbase makes the linker emit base relocations, so the
 # loader's relocation path is exercised when the image lands away from its
@@ -31,7 +37,7 @@ for src in "$root"/tests/pe/entry_*.c; do
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \
         -fno-stack-protector -mno-stack-arg-probe -Wall -Wextra \
         -Wl,-e,entry -Wl,--subsystem,console -Wl,--dynamicbase \
-        -Wl,--stack,0x40000 -Wl,--file-alignment,0x200 \
+        -Wl,--stack,0x40000 -Wl,--file-alignment,0x200 -Wl,--no-insert-timestamp \
         "$src" "${extra[@]}" -o "$root/tests/pe/$name.exe"
     # Independent record of the import table, from binutils rather than
     # from Tequila: "<dll> iat=<FirstThunk RVA>" then "  <function> hint=<n>".
@@ -49,7 +55,7 @@ done
 # libbad (DllMain fails) -> libbase.
 dll="$root/tests/pe/dll"
 dllflags=(-O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident
-          -fno-stack-protector -Wall -Wextra -Wl,--dynamicbase)
+          -fno-stack-protector -Wall -Wextra -Wl,--dynamicbase -Wl,--no-insert-timestamp)
 dlltool="${cc%gcc}dlltool"
 
 build_dll() {  # build_dll name [extra args...]
