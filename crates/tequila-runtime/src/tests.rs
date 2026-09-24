@@ -32,6 +32,7 @@ const ENTRY_IMPORT_CALLS: &[u8] = include_bytes!("../../../tests/pe/entry_import
 const ENTRY_CAT: &[u8] = include_bytes!("../../../tests/pe/entry_cat.exe");
 const ENTRY_REGISTRY: &[u8] = include_bytes!("../../../tests/pe/entry_registry.exe");
 const ENTRY_ENVIRONMENT: &[u8] = include_bytes!("../../../tests/pe/entry_environment.exe");
+const ENTRY_WINDOW: &[u8] = include_bytes!("../../../tests/pe/entry_window.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1254,4 +1255,26 @@ fn a_starting_environment_variable_reaches_the_guest() {
     };
     assert_eq!(run("from env"), 0, "the value as given");
     assert_eq!(run("something else"), 19, "check 18 sees a different value");
+}
+
+// ---------------------------------------------------------------------
+// Windows and messages (Phase 10 / TQ21), through a real MinGW-built guest
+// ---------------------------------------------------------------------
+
+/// `entry_window` ends by calling `ExitProcess` from inside its own window
+/// procedure, so a pass also shows a guest exit from a nested callback
+/// unwinding cleanly through the handler that made the call.
+#[test]
+fn a_guest_using_windows_and_messages_passes_its_own_checks() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_WINDOW, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert!(outcome.exited, "left through ExitProcess, not by returning");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
 }

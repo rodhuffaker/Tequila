@@ -284,3 +284,46 @@ as `entry_registry.c`. Its last check looks at `PRESET` only when it is
 set, so the same fixture proves, both in-process and through the CLI, that
 a starting variable reaches the guest unchanged.
 
+## Windows and Messages (implemented, TQ21)
+
+The first USER work in Campaign 2 covers the windowing model with nothing
+drawn: classes, windows, window procedures and message queues. There is
+no host display capability yet, because nothing needs a pixel yet
+(`docs/ARCHITECTURE.md`: host capabilities are defined "as actual
+requirements emerge").
+
+`tequila-window` is the pure model, host-independent in the same way as
+`tequila-registry`. It holds registered classes (case-insensitive names,
+atoms from `0xC000`), the window tree (owner thread, parent, styles, text,
+procedure, extra bytes) and one posted-message queue per thread, along
+with the pending quit request. It knows nothing of `WNDCLASSEX`,
+`CREATESTRUCT` or `MSG` layouts, and it never runs guest code.
+`tequila-runtime`'s `behaviors/window.rs` is the user32 adapter over it.
+
+A window procedure is called from inside an import handler as a nested
+Win64 call on the guest's own stack. `tequila-abi` already supported that
+and tested it (`callbacks_can_reenter_the_trampoline`). Three rules keep
+it sound:
+
+- The window system's lock is never held while guest code runs, since a
+  window procedure calls straight back into user32.
+- A guest exit inside a window procedure (`ExitProcess`, or an
+  unimplemented import) returns from the nested call marked "exited". The
+  handler that made that call then asks to exit in turn, so exits pass
+  outward and no abandoned guest frame is ever resumed. `entry_window.c`
+  ends by exiting from inside its own window procedure to prove it.
+- While a window procedure runs, the calls it makes are recorded as
+  children of the call that sent the message. The trace therefore shows,
+  for example, `DefWindowProcA` under the `CreateWindowExA` whose
+  `WM_NCCREATE` it handled.
+
+`GetMessage` waits through the dispatcher, the same single wait mechanism
+every kernel wait uses. A post from another thread wakes it, and so does
+the end of the process. Posting takes the dispatcher's lock and then the
+window system's, in that order and nowhere the other way round.
+
+Text in messages follows the window's encoding. A class registered through
+a `W` function makes Unicode windows, and `SendMessageA`/`SetWindowTextA`/
+`CreateWindowExA` aimed at one (or the reverse) have their text converted,
+as on Windows. Posted messages are not converted, also as on Windows.
+

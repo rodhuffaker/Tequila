@@ -407,6 +407,11 @@ fn run_guest_thread<H: Host + Sync>(
     // that it has ended.
     state.dispatcher.thread_exited(id);
     state.tls_thread_exited(id);
+    state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .thread_exited(id);
     thread.exit(code);
     state.emit(
         "THREAD.END",

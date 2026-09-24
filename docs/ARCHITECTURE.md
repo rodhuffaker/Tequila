@@ -83,6 +83,7 @@ tequila/
 │   ├── tequila-memory
 │   ├── tequila-fs
 │   ├── tequila-registry
+│   ├── tequila-window
 │   ├── tequila-host
 │   ├── tequila-host-linux
 │   ├── tequila-observe

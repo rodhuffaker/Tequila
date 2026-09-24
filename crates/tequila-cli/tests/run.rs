@@ -720,3 +720,49 @@ fn a_bad_env_option_is_a_usage_error() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Windows and messages (Phase 10 / TQ21)
+// ---------------------------------------------------------------------
+
+/// `entry_window` self-checks like `entry_registry`. Its window procedure
+/// calls back into user32 (`DefWindowProcA`, `SetWindowLongPtrA`), and those
+/// calls must be traced as children of the call that sent the message.
+#[test]
+fn a_guest_using_windows_and_messages_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_window.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    for behavior in [
+        "WINDOW.CLASS.REGISTER",
+        "WINDOW.CREATE",
+        "WINDOW.DESTROY",
+        "WINDOW.PROC.DEFAULT",
+        "MESSAGE.SEND",
+        "MESSAGE.POST",
+        "MESSAGE.GET",
+        "MESSAGE.DISPATCH",
+        "MESSAGE.QUIT",
+    ] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior} in the trace"
+        );
+    }
+    let create = events
+        .iter()
+        .find(|e| e["behavior"] == "WINDOW.CREATE")
+        .expect("WINDOW.CREATE");
+    assert_eq!(create["arguments"]["symbol"], "user32.dll!CreateWindowExA");
+    let nested = events
+        .iter()
+        .find(|e| e["behavior"] == "WINDOW.PROC.DEFAULT")
+        .expect("WINDOW.PROC.DEFAULT");
+    assert_eq!(
+        nested["parent_event_id"], create["event_id"],
+        "DefWindowProcA, called from the window procedure during creation, is a child of CreateWindowExA"
+    );
+}

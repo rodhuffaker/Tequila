@@ -194,7 +194,12 @@ dependencies = [
  "tequila-observe",
  "tequila-pe",
  "tequila-registry",
+ "tequila-window",
 ]
+
+[[package]]
+name = "tequila-window"
+version = "0.1.0"
 
 [[package]]
 name = "unicode-ident"

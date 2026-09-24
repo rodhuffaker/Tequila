@@ -59,6 +59,18 @@ covers loader and runtime decisions that are not import behaviors.
 | `ENVIRONMENT.EXPAND` | `ExpandEnvironmentStringsA/W` | DOCUMENTED | `%NAME%` is replaced by the variable's value; an unset name or an unterminated `%` is left exactly as written. The return value counts the terminator, unlike `GetEnvironmentVariable`; a too-small buffer returns the size needed. |
 | `SetEnvironmentVariable` refuses an empty name or one containing `=` | INFERRED | `ERROR_INVALID_PARAMETER` (`87`), as widely described; not confirmed against every Windows version. Windows' own hidden `=C:`-style per-drive variables (a leading `=`) are therefore not settable here either. |
 | Deleting an unset variable succeeds | INFERRED | `SetEnvironmentVariable(name, NULL)` reports success whether or not `name` was set, as widely described. |
+| `WINDOW.CLASS.REGISTER` / `.UNREGISTER` | `RegisterClass{,Ex}{A,W}`, `UnregisterClass{A,W}` | DOCUMENTED | Class names are unique per process and matched case-insensitively. Atoms come from `0xC000..`. A repeated name fails with `ERROR_CLASS_ALREADY_EXISTS` (`1410`), and unregistering a class that still has windows fails with `ERROR_CLASS_HAS_WINDOWS` (`1412`). `hInstance` is recorded but plays no part in lookup, and neither does the application/global class distinction. Registering under an existing global atom is not implemented and is refused. |
+| `WINDOW.CREATE` | `CreateWindowEx{A,W}` | DOCUMENTED | Sends `WM_NCCREATE` and then `WM_CREATE`, each with a `CREATESTRUCT` in the window's own encoding (converted when an ANSI call creates a Unicode window, or the reverse). `FALSE` from the first sends `WM_NCDESTROY` and fails the call. `-1` from the second destroys the window and fails the call. An unknown class is `ERROR_CANNOT_FIND_WND_CLASS` (`1407`). |
+| `WINDOW.DESTROY` | `DestroyWindow` | DOCUMENTED | `WM_DESTROY` goes to the window and then its descendants, parents first. `WM_NCDESTROY` goes to the descendants and then the window, children first. Messages still posted to a destroyed window are discarded. Destroying another thread's window fails with `ERROR_ACCESS_DENIED` (`5`). |
+| `WINDOW.TEXT.GET` / `.SET` | `Get/SetWindowText{A,W}`, `GetWindowTextLength{A,W}` | DOCUMENTED | On the window's own thread these send `WM_GETTEXT` / `WM_SETTEXT` / `WM_GETTEXTLENGTH`. On another thread, the text is read directly. `DefWindowProc` stores the text, taking its initial value from `WM_NCCREATE`'s `lpszName`. Results are truncated to the buffer, always terminated, and count characters without the terminator. |
+| `WINDOW.LONG.GET` / `.SET` | `Get/SetWindowLong{,Ptr}{A,W}` | DOCUMENTED / INFERRED (32-bit forms) | Supported indexes are `GWLP_WNDPROC`, `GWLP_HINSTANCE`, `GWLP_ID`, `GWL_STYLE`, `GWL_EXSTYLE` and `GWLP_USERDATA`, plus `GWLP_HWNDPARENT` for reading only. Offsets `0..cbWndExtra` are extra bytes. Anything else, or a value running past the extra bytes, is `ERROR_INVALID_INDEX` (`1413`). Success leaves the last error alone. The 32-bit forms refuse the pointer-only indexes and sign-extend their result. Setting `GWLP_WNDPROC` through an `A` or `W` function makes the window ANSI or Unicode to match. |
+| `WINDOW.PROC.DEFAULT` / `.CALL` | `DefWindowProc{A,W}`, `CallWindowProc{A,W}` | DOCUMENTED | `DefWindowProc` handles `WM_NCCREATE` (sets the text, returns `TRUE`), `WM_SETTEXT`, `WM_GETTEXT`, `WM_GETTEXTLENGTH` and `WM_CLOSE` (destroys the window). Every other message returns 0. |
+| `WINDOW.QUERY` / `WINDOW.SHOW` | `IsWindow`, `ShowWindow` | DOCUMENTED (results) / Tequila-specific (no messages) | `ShowWindow` only changes `WS_VISIBLE` and returns whether the window was visible before. With no display, `WM_SHOWWINDOW`, `WM_SIZE`, `WM_MOVE`, activation and painting are not sent. |
+| `MESSAGE.SEND` | `SendMessage{A,W}` | DOCUMENTED | A window on the calling thread has its procedure called right away. `WM_SETTEXT` and `WM_GETTEXT` are converted between ANSI and wide when the caller and the window differ. Sending to another thread's window is not implemented: it fails with `ERROR_NOT_SUPPORTED` (`50`) and returns 0. |
+| `MESSAGE.POST` / `.QUIT` | `PostMessage{A,W}`, `PostThreadMessage{A,W}`, `PostQuitMessage` | DOCUMENTED | Messages go to the window owner's queue, and a `NULL` window posts to the calling thread. `PostThreadMessage` needs a thread that already has a queue (one it gets by using any windowing function), otherwise `ERROR_INVALID_THREAD_ID` (`1444`). `HWND_BROADCAST` is not implemented. |
+| `MESSAGE.GET` / `.PEEK` | `GetMessage{A,W}`, `PeekMessage{A,W}` | DOCUMENTED / INFERRED (quit ordering) | Posted messages come out in order, filtered by window (`NULL` for all, `-1` for thread messages only) and by message range. `WM_QUIT` ignores the filter and is delivered only once no posted message the filter accepts remains; a second `PostQuitMessage` before then replaces its code. `GetMessage` waits, and wakes on a post from any thread or when the process ends. `MSG.pt` is always (0, 0) since there is no cursor, and `MSG.time` is the post time in `GetTickCount` milliseconds. |
+| `MESSAGE.TRANSLATE` / `.DISPATCH` | `TranslateMessage`, `DispatchMessage{A,W}` | DOCUMENTED | There is no keyboard, so `TranslateMessage` translates nothing and returns 0. `DispatchMessage` calls the message's window procedure and returns its result; a thread message (no window) is not dispatched. |
+| Window handles are `0x10010` upward in steps of 4, never reused within a run | Tequila-specific | Windows' `HWND`s are opaque and do get reused. These values are fixed only so runs repeat exactly. |
 
 ## Loader and runtime decisions
 
@@ -200,3 +212,25 @@ covers loader and runtime decisions that are not import behaviors.
 - **Not implemented yet:** `GetEnvironmentStringsA` (an alias some SDKs
   declare), `SetEnvironmentStrings{,W}`, and the hidden per-drive current
   directory variables (`=C:=C:\...`).
+- **Windows are not drawn, and the messages that come from a display are
+  never sent.** There is no host display yet. `CreateWindowEx` sends only
+  `WM_NCCREATE` and `WM_CREATE`. Windows also sends
+  `WM_GETMINMAXINFO`, `WM_NCCALCSIZE`, `WM_SIZE`, `WM_MOVE` and, for a
+  child, `WM_PARENTNOTIFY`. `CW_USEDEFAULT` is stored as given, never
+  replaced by a real position.
+- **Cross-thread `SendMessage` is not implemented.** Windows blocks the
+  sender until the receiving thread's next `GetMessage`/`PeekMessage`/
+  `SendMessage` runs the message. Tequila fails the call instead (see
+  `MESSAGE.SEND` above).
+- **A thread's windows outlive it.** Windows destroys a thread's windows
+  when the thread ends. Tequila discards the thread's queue but leaves the
+  windows in place.
+- **`GetWindowLongPtr(GWLP_WNDPROC)` returns the procedure itself** even
+  when the caller's encoding differs from the window's. Windows returns a
+  conversion thunk in that case.
+- **Not implemented yet:** `SendMessageTimeout`, `SendNotifyMessage`,
+  `PostMessage(HWND_BROADCAST)`, `MsgWaitForMultipleObjects`, timers,
+  hooks, `GetClassLongPtr`/`SetClassLongPtr`, window enumeration and
+  hierarchy queries (`GetParent`, `GetWindow`, `EnumWindows`,
+  `FindWindow`), and everything to do with painting, input, focus and
+  activation.

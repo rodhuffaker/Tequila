@@ -13,6 +13,7 @@ use tequila_objects::{
 };
 use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 use tequila_registry::Registry as WindowsRegistry;
+use tequila_window::WindowSystem;
 
 use crate::guest_thread::{self, MAIN_THREAD_ID, PROCESS_ID};
 use crate::registry::Telemetry;
@@ -105,6 +106,11 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// `SystemRoot` a real process would inherit from its parent; see
     /// docs/BEHAVIOR_LEDGER.md.
     environment: Mutex<HashMap<String, (String, String)>>,
+    /// Window classes, windows and each thread's message queue. Never
+    /// locked while guest code runs (a window procedure may call straight
+    /// back in); when taken together with the dispatcher's lock, the
+    /// dispatcher's is taken first.
+    pub(crate) windows: Mutex<WindowSystem>,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
@@ -173,6 +179,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
                     .map(|(name, value)| (name.to_ascii_lowercase(), (name, value)))
                     .collect(),
             ),
+            windows: Mutex::new(WindowSystem::new()),
         }
     }
 

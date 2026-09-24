@@ -24,6 +24,7 @@ mod state;
 mod sync;
 mod thread;
 mod win32;
+mod window;
 
 use std::sync::Arc;
 
@@ -63,6 +64,12 @@ pub use sync::{
 pub use thread::{
     THREAD_CREATE, THREAD_EXIT, THREAD_EXIT_CODE, THREAD_RESUME, THREAD_SLEEP, THREAD_YIELD,
     TIME_TICKS, TLS_ALLOC, TLS_FREE, TLS_GET, TLS_SET,
+};
+pub use window::{
+    MESSAGE_DISPATCH, MESSAGE_GET, MESSAGE_PEEK, MESSAGE_POST, MESSAGE_QUIT, MESSAGE_SEND,
+    MESSAGE_TRANSLATE, WINDOW_CLASS_REGISTER, WINDOW_CLASS_UNREGISTER, WINDOW_CREATE,
+    WINDOW_DESTROY, WINDOW_LONG_GET, WINDOW_LONG_SET, WINDOW_PROC_CALL, WINDOW_PROC_DEFAULT,
+    WINDOW_QUERY, WINDOW_SHOW, WINDOW_TEXT_GET, WINDOW_TEXT_SET,
 };
 
 /// A registry holding every behavior Tequila implements so far, over a
@@ -126,6 +133,7 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
     sync::register(&mut registry, &state);
     self::registry::register(&mut registry, &state);
     self::environment::register(&mut registry, &state);
+    window::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

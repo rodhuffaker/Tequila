@@ -1,0 +1,69 @@
+use crate::ClassKey;
+
+/// A window's position and size as it was asked for, in the parent's
+/// coordinates (the screen's, for a top-level window). With no display,
+/// nothing adjusts it: `CW_USEDEFAULT` is kept as the value it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// What `CreateWindowEx` asks for, minus its text (see
+/// [`crate::WindowSystem::create_window`]).
+#[derive(Debug, Clone, Copy)]
+pub struct WindowSpec<'a> {
+    pub class: ClassKey<'a>,
+    pub style: u32,
+    pub ex_style: u32,
+    pub rect: Rect,
+    pub parent: u64,
+    /// The menu handle, or for a child window its identifier.
+    pub id: u64,
+    pub instance: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    pub hwnd: u64,
+    pub class_atom: u16,
+    /// The thread that created it: the one whose queue its messages go to,
+    /// and the only one allowed to destroy it.
+    pub thread: u32,
+    pub parent: u64,
+    pub style: u32,
+    pub ex_style: u32,
+    pub text: String,
+    pub wndproc: u64,
+    /// Whether `wndproc` expects UTF-16 text in messages.
+    pub unicode: bool,
+    pub user_data: u64,
+    pub id: u64,
+    pub instance: u64,
+    /// `cbWndExtra` bytes, zeroed at creation.
+    pub extra: Vec<u8>,
+    pub rect: Rect,
+    /// `DestroyWindow` has begun on it: its `WM_DESTROY` has been or is
+    /// being sent, and destroying it again does nothing.
+    pub destroying: bool,
+}
+
+impl Window {
+    /// The `size`-byte value at `offset` in the extra bytes, if it fits.
+    pub fn extra_get(&self, offset: usize, size: usize) -> Option<u64> {
+        let bytes = self.extra.get(offset..offset.checked_add(size)?)?;
+        let mut value = [0u8; 8];
+        value[..size].copy_from_slice(bytes);
+        Some(u64::from_le_bytes(value))
+    }
+
+    /// Stores the low `size` bytes of `value` at `offset`; returns what was
+    /// there, or `None` (changing nothing) if it does not fit.
+    pub fn extra_set(&mut self, offset: usize, size: usize, value: u64) -> Option<u64> {
+        let previous = self.extra_get(offset, size)?;
+        self.extra[offset..offset + size].copy_from_slice(&value.to_le_bytes()[..size]);
+        Some(previous)
+    }
+}
