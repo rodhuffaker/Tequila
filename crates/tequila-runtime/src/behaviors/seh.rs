@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::cell::RefCell;
 
 use tequila_abi::{Arg, GuestRegisters, ImportCall, CONTEXT_SIZE};
-use tequila_host::Host;
+use tequila_host::{FaultFrame, FaultKind, Host, ACCESS_EXECUTE, ACCESS_WRITE};
 use tequila_unwind::{Context, Memory, RuntimeFunction};
 
 use super::state::ProcessState;
@@ -28,6 +28,10 @@ pub const UNWIND_STEP: &str = "UNWIND.STEP";
 pub const EXCEPTION_RAISE: &str = "EXCEPTION.RAISE";
 pub const EXCEPTION_UNWIND: &str = "EXCEPTION.UNWIND";
 pub const EXCEPTION_HANDLER_SET: &str = "EXCEPTION.HANDLER.SET";
+pub const EXCEPTION_FAULT: &str = "EXCEPTION.FAULT";
+/// The import a hardware fault is delivered to (see `tequila_host::HostFaults`).
+pub(super) const FAULT_DLL: &str = "tequila-internal.dll";
+pub(super) const FAULT_FUNCTION: &str = "__tequila_fault";
 pub const EXCEPTION_HANDLER_C: &str = "EXCEPTION.HANDLER.C";
 
 const DLLS: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
@@ -407,11 +411,19 @@ fn unhandled<H: Host>(
             _ => {}
         }
     }
-    eprintln!(
-        "tequila: unhandled exception {:#010x} at {:#x}",
-        record.code(),
-        u64::from_le_bytes(record.0[16..24].try_into().expect("8 bytes"))
-    );
+    let quad = |o: usize| u64::from_le_bytes(record.0[o..o + 8].try_into().expect("8 bytes"));
+    // An access violation says what was attempted, and where.
+    let detail = if record.code() == 0xC000_0005 {
+        let what = match quad(32) {
+            0 => "read of",
+            1 => "write to",
+            _ => "execution of",
+        };
+        format!(" ({what} {:#x})", quad(40))
+    } else {
+        String::new()
+    };
+    eprintln!("tequila: unhandled exception {:#010x} at {:#x}{detail}", record.code(), quad(16));
     s.begin_process_exit(record.code());
     call.request_exit(u64::from(record.code()));
 }
@@ -791,6 +803,55 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(CONTINUE_SEARCH);
         },
     );
+
+    // The entry a hardware fault is delivered to: `void fault(FaultFrame *)`.
+    // The host saved the machine state on the guest's stack; this builds the
+    // exception a Windows program would have seen, and raises it there.
+    let s = state.clone();
+    registry.register(EXCEPTION_FAULT, Evidence::Inferred, &[FAULT_DLL], FAULT_FUNCTION, 1, move |call| {
+        let Some(bytes) = read_bytes(&s, call.u64(0), std::mem::size_of::<FaultFrame>()) else {
+            return call.request_exit(0xC000_0005);
+        };
+        // Safety: `FaultFrame` is plain integers, and `bytes` is exactly its size.
+        let frame: FaultFrame = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const FaultFrame) };
+        let (code, address, parameters): (u32, u64, Vec<u64>) = match FaultKind::from_u32(frame.kind) {
+            Some(FaultKind::AccessViolation) => (
+                0xC000_0005,
+                frame.rip,
+                vec![
+                    match frame.access {
+                        ACCESS_WRITE => 1,
+                        ACCESS_EXECUTE => 8,
+                        _ => 0,
+                    },
+                    frame.address,
+                ],
+            ),
+            Some(FaultKind::IntegerDivideByZero) => (0xC000_0094, frame.rip, vec![]),
+            Some(FaultKind::IntegerOverflow) => (0xC000_0095, frame.rip, vec![]),
+            Some(FaultKind::FloatDivideByZero) => (0xC000_008E, frame.rip, vec![]),
+            Some(FaultKind::FloatInvalidOperation) => (0xC000_0090, frame.rip, vec![]),
+            Some(FaultKind::FloatOverflow) => (0xC000_0091, frame.rip, vec![]),
+            Some(FaultKind::FloatUnderflow) => (0xC000_0093, frame.rip, vec![]),
+            Some(FaultKind::FloatInexact) => (0xC000_008F, frame.rip, vec![]),
+            Some(FaultKind::IllegalInstruction) => (0xC000_001D, frame.rip, vec![]),
+            // An `int3`: reported at the instruction, resumed after it.
+            Some(FaultKind::Breakpoint) => (0x8000_0003, frame.rip.wrapping_sub(1), vec![]),
+            Some(FaultKind::DataMisaligned) => (0x8000_0002, frame.rip, vec![]),
+            Some(FaultKind::SingleStep) => (0x8000_0004, frame.rip, vec![]),
+            None => (0xC000_0005, frame.rip, vec![]),
+        };
+        let mut context = vec![0u8; CONTEXT_SIZE];
+        let mut regs = Context::default();
+        regs.gpr = frame.gpr;
+        regs.rip = frame.rip;
+        regs.xmm = frame.xmm;
+        context_into_bytes(&regs, &mut context);
+        context[at::FLAGS..at::FLAGS + 4].copy_from_slice(&CONTEXT_CAPTURED.to_le_bytes());
+        context[at::MXCSR..at::MXCSR + 4].copy_from_slice(&frame.mxcsr.to_le_bytes());
+        context[at::EFLAGS..at::EFLAGS + 4].copy_from_slice(&(frame.eflags as u32).to_le_bytes());
+        raise(&s, call, GuestRecord::new(code, 0, address, &parameters), context);
+    });
 }
 
 #[cfg(test)]

@@ -1,0 +1,2 @@
+KERNEL32.dll iat=0x00005038
+  __C_specific_handler hint=1581

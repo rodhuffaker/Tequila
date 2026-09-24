@@ -1047,3 +1047,47 @@ called for new threads, only its TLS callbacks); TLS of a library loaded by
 `LoadLibrary` at run time (there are none); `TlsAlloc` slots living in the
 TEB's `TlsSlots`; the alignment `Characteristics` asks for; the
 `.CRT$XLx` callback arrays (only the directory's pointer is used).
+
+## Stack unwinding and structured exception handling (TQ61)
+
+DOCUMENTED: an x86-64 function's `RUNTIME_FUNCTION` names an `UNWIND_INFO`
+whose codes (push, allocate, set frame register, save register, save XMM,
+machine frame) undo its prologue, in reverse, and whose flags say whether it
+has a handler (`EHANDLER` to be asked, `UHANDLER` to clean up) and chains to
+another; `RtlVirtualUnwind` steps a `CONTEXT` to the caller's and reports the
+handler and the establisher frame; an exception is offered to each frame's
+handler from the innermost out, each called as `(record, establisher frame,
+context, dispatcher context)`; `ExceptionContinueExecution` resumes where it
+was raised, `ContinueSearch` goes on; C's `__C_specific_handler` reads a scope
+table of (begin, end, filter, continue-at), runs the filter (1 is "handle",
+0 "decline", -1 "continue"), and on "handle" unwinds to the frame and
+continues at the block; `RtlUnwindEx` runs termination handlers on the way and
+continues at the target; `RaiseException` and hardware faults raise the same
+way; an exception nothing handles goes to `SetUnhandledExceptionFilter`'s
+filter, and then ends the process with the exception's code; vectored handlers
+run before frame handlers.
+
+INFERRED: hardware faults map as Linux delivers them (`SIGSEGV` to
+`STATUS_ACCESS_VIOLATION` with read, write or execute and the address,
+`SIGFPE` to the divide and floating-point statuses, `SIGILL`, `SIGTRAP` to
+the breakpoint, `SIGBUS` to a misalignment) and are only exceptions when the
+faulting instruction is in a loaded image; the exception's address for a
+`RaiseException` is the caller's return address; an unhandled exception is
+reported on standard error and ends the process with the code (a Linux exit
+status keeps the low byte); the context a handler sees is the frame's own
+registers with the volatile ones as they were at the fault (zero for a
+`RaiseException`, which cannot know them); a nested exception raised inside a
+handler is dispatched afresh, not chained (`EXCEPTION_NESTED_CALL` is never
+set); the walk stops at the boundary of a call from the host into the guest,
+so an exception raised inside a callback (a window procedure, a thread
+routine) is not offered to frames outside it.
+
+Open / not implemented: unwinding out of the middle of an epilogue by decoding
+its instructions; faults whose instruction pointer is not in an image (a call
+through a null pointer) and stack overflows (`STATUS_STACK_OVERFLOW`); `setjmp`
+and `longjmp`; dynamic function tables (`RtlAddFunctionTable`); `EHANDLER`
+handlers other than C's being tested (C++'s `__gxx_personality_seh0` should
+work through `RtlUnwindEx` but has not been run: there is no C++ compiler
+here); `EXCEPTION_COLLIDED_UNWIND`; `RtlUnwindEx`'s history table and the
+context it is asked to fill in; `__try`/`__finally` termination through
+`UHANDLER` for functions with both.

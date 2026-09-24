@@ -14,6 +14,8 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_unwind` | walking the stack back with `RtlLookupFunctionEntry`/`RtlVirtualUnwind` on the compiler's own unwind tables, and `RtlRestoreContext` jumping back to a capture |
 | `entry_seh` | `RaiseException` and C's `__C_specific_handler` with hand-written scope tables: filters that handle, decline and continue, propagation through a declining frame, a vectored handler |
 | `entry_seh_crash` | an unhandled exception ends the process with its code |
+| `entry_seh_faults` | hardware faults as exceptions: an access violation (read and write, with the address), an integer divide by zero, an `int3` continued after |
+| `entry_seh_segv` | an unhandled access violation ends the process, saying what and where |
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |

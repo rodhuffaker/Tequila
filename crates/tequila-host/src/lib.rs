@@ -16,6 +16,7 @@
 
 pub mod display;
 mod error;
+mod faults;
 mod files;
 mod protection;
 
@@ -24,6 +25,7 @@ pub use display::{
     SurfaceSpec,
 };
 pub use error::HostError;
+pub use faults::{FaultFrame, FaultKind, HostFaults, ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE};
 pub use files::{
     EntryKind, FileError, FileErrorKind, FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,
 };
@@ -73,9 +75,9 @@ pub trait HostMemory {
 
 /// A complete host: memory and files. The runtime is written against this so
 /// a backend is one type.
-pub trait Host: HostMemory + HostFiles + HostClock {}
+pub trait Host: HostMemory + HostFiles + HostClock + HostFaults {}
 
-impl<T: HostMemory + HostFiles + HostClock> Host for T {}
+impl<T: HostMemory + HostFiles + HostClock + HostFaults> Host for T {}
 
 /// The host's wall clock and time zone: what `GetLocalTime` needs beyond
 /// the seconds since the epoch, which the standard library gives.

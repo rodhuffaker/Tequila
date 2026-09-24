@@ -112,7 +112,7 @@ pub use registry::{
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
 };
 pub use resource::{MODULE_GET, RESOURCE_FIND, RESOURCE_LOAD, RESOURCE_STRING_LOAD};
-pub use seh::{EXCEPTION_HANDLER_C, EXCEPTION_HANDLER_SET, EXCEPTION_RAISE, EXCEPTION_UNWIND, CONTEXT_CAPTURE, CONTEXT_RESTORE, UNWIND_FUNCTION_FIND, UNWIND_STEP};
+pub use seh::{EXCEPTION_FAULT, EXCEPTION_HANDLER_C, EXCEPTION_HANDLER_SET, EXCEPTION_RAISE, EXCEPTION_UNWIND, CONTEXT_CAPTURE, CONTEXT_RESTORE, UNWIND_FUNCTION_FIND, UNWIND_STEP};
 pub use strings::{STRING_COMPARE, STRING_COPY, STRING_FORMAT, STRING_LENGTH};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
@@ -279,6 +279,20 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
             block.install_thread_block(image, top, limit, guest_thread::MAIN_THREAD_ID);
         }),
         modules: Box::new(move |modules| {
+            // Hardware faults in these images become exceptions; with none
+            // loaded, the run is over and they are left alone again.
+            if modules.is_empty() {
+                loaded.host.stop_delivering_faults();
+            } else if let Some(&entry) = loaded
+                .symbols
+                .lock()
+                .expect("symbols mutex")
+                .get(&(seh::FAULT_DLL.to_string(), seh::FAULT_FUNCTION.to_string()))
+            {
+                let ranges: Vec<(u64, u64)> =
+                    modules.iter().map(|m| (m.base, m.base + m.size as u64)).collect();
+                loaded.host.deliver_faults(&ranges, entry);
+            }
             *loaded.modules.lock().expect("modules mutex") = modules;
         }),
     });

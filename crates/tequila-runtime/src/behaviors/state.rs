@@ -467,6 +467,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
         stack_limit: u64,
         thread_id: u32,
     ) -> Option<usize> {
+        self.host.prepare_faulting_thread();
         let peb = self.peb(image_base)?;
         let heap = self.heaps.process_heap().ok()?;
         let teb = self.heaps.alloc(heap, 0x1000, true).ok()?;

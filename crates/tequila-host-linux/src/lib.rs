@@ -12,6 +12,7 @@ use std::ptr;
 
 use tequila_host::{HostError, HostMemory, Protection};
 
+mod faults;
 mod files;
 
 /// The Linux host backend: memory through `mmap`, files through the

@@ -943,3 +943,21 @@ fn an_unhandled_exception_ends_the_process_with_its_code() {
     assert_eq!(exit_code(&output), 0x42, "{}", stderr(&output));
     assert!(stderr(&output).contains("unhandled exception 0xe0000042"), "{}", stderr(&output));
 }
+
+/// Hardware faults become exceptions: an access violation says what was
+/// attempted and where, an integer divide by zero is caught, an int3 is
+/// continued after.
+#[test]
+fn a_guest_taking_hardware_faults_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_seh_faults.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}
+
+/// A fault nothing handles ends the process as Windows' does.
+#[test]
+fn an_unhandled_access_violation_ends_the_process_and_says_why() {
+    let output = run_path(&fixture("entry_seh_segv.exe"), &[]);
+    assert_eq!(exit_code(&output), 0x05, "{}", stderr(&output));
+    assert!(stderr(&output).contains("unhandled exception 0xc0000005"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("write to 0x10"), "{}", stderr(&output));
+}

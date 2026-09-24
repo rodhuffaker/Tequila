@@ -862,3 +862,16 @@ block and PEB (`gs` is pointed at it with `arch_prctl`, per host thread), a
 native C runtime answers `ucrtbase.dll` and `msvcrt.dll` (`behaviors/crt.rs`),
 delay-load imports are bound with the ordinary ones (`tequila-pe`), and
 bitmap resources are decoded (`tequila_gdi::Bitmap::from_dib`).
+
+## Structured exception handling (implemented, TQ61)
+
+`tequila-unwind` undoes a frame from its `UNWIND_INFO` and is pure. The
+natives are in `behaviors/seh.rs`: `RtlLookupFunctionEntry`,
+`RtlVirtualUnwind`, `RtlCaptureContext`, `RtlRestoreContext`, `RtlUnwindEx`,
+`RaiseException`, `__C_specific_handler`, vectored handlers and the
+unhandled-exception filter. Two pieces of machinery sit under them: the import
+dispatcher can continue the guest from a `CONTEXT` instead of returning (so an
+unwind is a jump that abandons the frames below it, and `tequila-abi` drops the
+calls it abandoned), and `HostFaults` (`tequila-host`, `tequila-host-linux`)
+turns a signal in guest code into a `FaultFrame` on the guest stack and a call
+to an entry the runtime supplied.
