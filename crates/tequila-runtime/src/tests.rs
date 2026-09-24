@@ -1325,6 +1325,80 @@ fn run_paint() -> (
     run_on_headless(ENTRY_PAINT)
 }
 
+/// The exit code a guest is given when the harness stops it: what a guest
+/// that waited for input that never came ends with.
+const HARNESS_ABORT: u32 = 0xDEAD_5107;
+
+/// How long a program gets to finish after its user script has run out of
+/// things to do, unless a test says otherwise.
+const FINISH_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Runs `image` on a headless display of its own while `user` plays the
+/// person at it (typing, clicking, closing windows through the display), and
+/// returns how the program ended, what `user` returned, and the display
+/// (for what is left on it afterwards).
+///
+/// A program that shows windows waits for input, so a script that fails, or
+/// one that never does what the program is waiting for, must not leave it
+/// waiting for ever: if `user` panics the program is stopped at once
+/// ([`Registry::abort`]) and the panic is the test's failure; and if `user`
+/// finishes but the program has not ended within `grace` it is stopped and
+/// the test fails saying so.
+fn run_hosted<T: Send>(
+    image_bytes: &[u8],
+    command_line: &str,
+    grace: std::time::Duration,
+    user: impl FnOnce(&std::sync::Arc<tequila_display_headless::HeadlessDisplay>) -> T + Send,
+) -> (
+    crate::EntryOutcome,
+    T,
+    std::sync::Arc<tequila_display_headless::HeadlessDisplay>,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let host = LinuxHostMemory::new();
+    let image = map(image_bytes, &host);
+    let display = std::sync::Arc::new(tequila_display_headless::HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            command_line: command_line.to_string(),
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let script = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| user(&display)));
+            if script.is_err() {
+                registry.abort(HARNESS_ABORT);
+            } else {
+                let deadline = std::time::Instant::now() + grace;
+                while !finished.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                if !finished.load(Ordering::SeqCst) {
+                    registry.abort(HARNESS_ABORT);
+                }
+            }
+            script
+        });
+        let outcome = run_entry_point(&image, &host, &registry, None);
+        finished.store(true, Ordering::SeqCst);
+        // The user's own failure, if it had one, is the one to report.
+        let seen = match watcher.join().expect("the watcher does not panic") {
+            Ok(seen) => seen,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        let outcome = outcome.expect("run");
+        assert!(
+            outcome.exit_code != HARNESS_ABORT,
+            "the program did not finish within {grace:?} of its user's last action, so the harness stopped it"
+        );
+        (outcome, seen, display.clone())
+    })
+}
+
 /// Runs a fixture that must pass its own checks on a headless display of
 /// its own; returns the display and the first surface created.
 fn run_on_headless(
@@ -1496,54 +1570,37 @@ fn lines_rectangles_pixels_and_text_land_where_windows_puts_them() {
 /// before arrived.
 #[test]
 fn a_user_resizing_moving_and_closing_a_window_reaches_the_program() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent, SurfaceId};
 
     let _guard = serial();
-    let host = LinuxHostMemory::new();
-    let image = map(ENTRY_WINDOW_PLACE, &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(
-        &host,
-        crate::ProcessOptions {
-            display: Some(display.clone()),
-            ..Default::default()
-        },
-    );
-
-    let user = {
-        let display = display.clone();
-        std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            // Waits until the window has been presented `n` times.
-            let wait_for = |n: u64| -> Option<(SurfaceId, tequila_display_headless::Surface)> {
-                while std::time::Instant::now() < deadline {
-                    if let Some((id, s)) = display.surfaces().into_iter().next() {
-                        if s.presents >= n {
-                            return Some((id, s));
-                        }
+    let (outcome, resized, display) = run_hosted(ENTRY_WINDOW_PLACE, "", FINISH_GRACE, |display| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Waits until the window has been presented `n` times.
+        let wait_for = |n: u64| -> Option<(SurfaceId, tequila_display_headless::Surface)> {
+            while std::time::Instant::now() < deadline {
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.presents >= n {
+                        return Some((id, s));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                None
-            };
-            let (id, _) = wait_for(1).expect("the first paint");
-            display.inject(
-                id,
-                DisplayEvent::Resized {
-                    width: 300,
-                    height: 150,
-                },
-            );
-            let (_, resized) = wait_for(2).expect("the repaint after the resize");
-            display.inject(id, DisplayEvent::Moved { x: 400, y: 300 });
-            wait_for(3).expect("the repaint the move asked for");
-            display.inject(id, DisplayEvent::CloseRequested);
-            resized
-        })
-    };
-    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
-    let resized = user.join().expect("the user thread");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            None
+        };
+        let (id, _) = wait_for(1).expect("the first paint");
+        display.inject(
+            id,
+            DisplayEvent::Resized {
+                width: 300,
+                height: 150,
+            },
+        );
+        let (_, resized) = wait_for(2).expect("the repaint after the resize");
+        display.inject(id, DisplayEvent::Moved { x: 400, y: 300 });
+        wait_for(3).expect("the repaint the move asked for");
+        display.inject(id, DisplayEvent::CloseRequested);
+        resized
+    });
     assert_eq!(
         outcome.exit_code,
         0,
@@ -1568,23 +1625,10 @@ fn a_user_resizing_moving_and_closing_a_window_reaches_the_program() {
 /// window (as a user would, through the display) ends it with exit code 0.
 #[test]
 fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::DisplayEvent;
 
     let _guard = serial();
-    let host = LinuxHostMemory::new();
-    let image = map(ENTRY_GUI_HELLO, &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(
-        &host,
-        crate::ProcessOptions {
-            display: Some(display.clone()),
-            ..Default::default()
-        },
-    );
-    let user = {
-        let display = display.clone();
-        std::thread::spawn(move || {
+    let (outcome, __seen, _) = run_hosted(ENTRY_GUI_HELLO, "", FINISH_GRACE, |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 if let Some((id, s)) = display.surfaces().into_iter().next() {
@@ -1596,10 +1640,8 @@ fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             None
-        })
-    };
-    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
-    let shown = user.join().expect("user thread").expect("it painted");
+        });
+    let shown = __seen.expect("it painted");
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(shown.title, "Hello from Tequila");
     // 480x260 overall, less an overlapped window's frame and caption.
@@ -1620,23 +1662,10 @@ fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
 /// drag goes.
 #[test]
 fn typing_clicking_dragging_and_alt_f4_reach_the_program() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent, Key, PointerButton};
 
     let _guard = serial();
-    let host = LinuxHostMemory::new();
-    let image = map(ENTRY_INPUT, &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(
-        &host,
-        crate::ProcessOptions {
-            display: Some(display.clone()),
-            ..Default::default()
-        },
-    );
-    let user = {
-        let display = display.clone();
-        std::thread::spawn(move || {
+    let (outcome, _, display) = run_hosted(ENTRY_INPUT, "", FINISH_GRACE, |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let id = loop {
                 assert!(std::time::Instant::now() < deadline, "never painted");
@@ -1675,10 +1704,7 @@ fn typing_clicking_dragging_and_alt_f4_reach_the_program() {
             ] {
                 display.inject(id, event);
             }
-        })
-    };
-    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
-    user.join().expect("user thread");
+        });
     assert_eq!(
         outcome.exit_code,
         0,
@@ -1771,23 +1797,10 @@ fn a_guest_using_the_standard_controls_passes_its_own_checks() {
 /// with what it read back from the controls, and its close.
 #[test]
 fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent, Key, PointerButton};
 
     let _guard = serial();
-    let host = LinuxHostMemory::new();
-    let image = map(ENTRY_GUI_FORM, &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(
-        &host,
-        crate::ProcessOptions {
-            display: Some(display.clone()),
-            ..Default::default()
-        },
-    );
-    let user = {
-        let display = display.clone();
-        std::thread::spawn(move || {
+    let (outcome, (form, result), _) = run_hosted(ENTRY_GUI_FORM, "", FINISH_GRACE, |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let wait_for = |title: &str| loop {
                 assert!(std::time::Instant::now() < deadline, "never showed {title}");
@@ -1876,10 +1889,7 @@ fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
             let (result, done) = wait_for("Registered");
             display.inject(result, DisplayEvent::CloseRequested);
             (shown, done)
-        })
-    };
-    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
-    let (form, result) = user.join().expect("user thread");
+        });
     assert_eq!(outcome.exit_code, 0, "closing the result window exits 0");
     // What the program read back from the controls: the name typed with the
     // keyboard, the box checked with the space bar, the radio button
@@ -1975,24 +1985,10 @@ fn a_guest_using_dialog_menus_and_keys_passes_its_own_checks() {
 /// `WM_COMMAND` from a real menu, on a dialog, that ends `DialogBox`.
 #[test]
 fn a_dialog_menu_is_chosen_from_with_the_mouse() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent, PointerButton};
 
     let _guard = serial();
-    let host = LinuxHostMemory::new();
-    let image = map(ENTRY_DIALOG_KEYS, &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(
-        &host,
-        crate::ProcessOptions {
-            command_line: "entry_dialog_keys.exe host".to_string(),
-            display: Some(display.clone()),
-            ..Default::default()
-        },
-    );
-    let user = {
-        let display = display.clone();
-        std::thread::spawn(move || {
+    let (outcome, _, _) = run_hosted(ENTRY_DIALOG_KEYS, "entry_dialog_keys.exe host", FINISH_GRACE, |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let (id, surface) = loop {
                 assert!(std::time::Instant::now() < deadline, "the dialog never showed");
@@ -2062,16 +2058,68 @@ fn a_dialog_menu_is_chosen_from_with_the_mouse() {
             ] {
                 display.inject(id, event);
             }
-        })
-    };
-    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
-    user.join().expect("user thread");
+        });
     assert_eq!(
         outcome.exit_code,
         0,
         "the first failed guest check is at line {}",
         outcome.exit_code.wrapping_sub(1)
     );
+}
+
+/// The harness must not hang. `entry_dialog_keys` in its "host" mode waits
+/// for the display to choose its menu's Exit, so a user who fails, or who
+/// does nothing, leaves it waiting for ever unless the harness steps in.
+#[test]
+#[should_panic(expected = "the user's script failed")]
+fn a_user_script_that_fails_stops_the_program_instead_of_hanging() {
+    let _guard = serial();
+    run_hosted(ENTRY_DIALOG_KEYS, "entry_dialog_keys.exe host", FINISH_GRACE, |display| {
+        // Wait until the program is waiting, then fail.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while display.surfaces().iter().all(|(_, s)| s.title != "Menu dialog" || !s.visible) {
+            assert!(std::time::Instant::now() < deadline, "the dialog never showed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("the user's script failed");
+    });
+}
+
+#[test]
+#[should_panic(expected = "the program did not finish")]
+fn a_program_the_user_never_answers_is_stopped_and_reported() {
+    let _guard = serial();
+    // The user does nothing at all; the program waits for the menu.
+    run_hosted(
+        ENTRY_DIALOG_KEYS,
+        "entry_dialog_keys.exe host",
+        std::time::Duration::from_millis(300),
+        |_| (),
+    );
+}
+
+#[test]
+fn a_user_who_does_what_the_program_waits_for_lets_it_finish() {
+    let _guard = serial();
+    let (outcome, (), _) = run_hosted(
+        ENTRY_GUI_HELLO,
+        "",
+        FINISH_GRACE,
+        |display| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                assert!(std::time::Instant::now() < deadline, "it never painted");
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.presents > 0 {
+                        display.inject(id, tequila_host::DisplayEvent::CloseRequested);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        },
+    );
+    assert_eq!(outcome.exit_code, 0);
 }
 
 #[test]
@@ -2096,18 +2144,9 @@ fn menu_resources_and_item_lifecycle() {
 
 #[test]
 fn attached_menu_draws_and_mouse_selection_sends_a_command() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent, PointerButton};
     let _guard = serial();
-    let host = LinuxHostMemory::new();
-    let image = map(include_bytes!("../../../tests/pe/entry_menu_ui.exe"), &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(&host, crate::ProcessOptions {
-        display: Some(display.clone()), ..Default::default()
-    });
-    let user = {
-        let display = display.clone();
-        std::thread::spawn(move || {
+    let (outcome, _, display) = run_hosted(include_bytes!("../../../tests/pe/entry_menu_ui.exe"), "", FINISH_GRACE, |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let (id, surface) = loop {
                 assert!(std::time::Instant::now() < deadline, "menu was never painted");
@@ -2136,23 +2175,15 @@ fn attached_menu_draws_and_mouse_selection_sends_a_command() {
             for event in [DisplayEvent::PointerMoved{x:200,y:50},button(true),button(false),DisplayEvent::PointerMoved{x:10,y:8},button(true),button(false)] {display.inject(id,event);}
             // Disabled row must not dispatch; the enabled row closes the window.
             for event in [DisplayEvent::PointerMoved{x:30,y:50},button(true),button(false),DisplayEvent::PointerMoved{x:30,y:28},button(true),button(false)] {display.inject(id,event);}
-        })
-    };
-    let outcome = run_entry_point(&image,&host,&registry,None).expect("run menu UI");
-    user.join().expect("headless user");
+        });
     assert_eq!(outcome.exit_code,0,"guest failed at {}",outcome.exit_code);
     assert!(display.surfaces().is_empty());
 }
 
 #[test]
 fn tracked_popup_fixture_exercises_selection_and_cancellation() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent, Key, PointerButton};
-    let _guard = serial(); let host = LinuxHostMemory::new();
-    let image = map(include_bytes!("../../../tests/pe/entry_menu_track.exe"), &host);
-    let display = std::sync::Arc::new(HeadlessDisplay::new());
-    let registry = crate::builtin_registry_with_options(&host, crate::ProcessOptions { display: Some(display.clone()), ..Default::default() });
-    let user = { let display = display.clone(); std::thread::spawn(move || {
+    let _guard = serial(); let (outcome, _, _) = run_hosted(include_bytes!("../../../tests/pe/entry_menu_track.exe"), "", FINISH_GRACE, |display| {
         let id = loop { if let Some((id, s)) = display.surfaces().into_iter().next() { if s.visible { break id; } } std::thread::sleep(std::time::Duration::from_millis(2)); };
         let click = |pressed| DisplayEvent::PointerButton { button: PointerButton::Left, pressed };
         display.inject(id, DisplayEvent::PointerMoved { x: 10, y: 50 }); display.inject(id, click(true)); display.inject(id, click(false));
@@ -2162,20 +2193,14 @@ fn tracked_popup_fixture_exercises_selection_and_cancellation() {
         display.inject(id, DisplayEvent::Key { key: Key::Escape, scancode: 1, pressed: true, text: None });
         std::thread::sleep(std::time::Duration::from_millis(10));
         display.inject(id, DisplayEvent::PointerMoved { x: 250, y: 150 }); display.inject(id, click(true)); display.inject(id, click(false));
-    })};
-    let outcome = run_entry_point(&image, &host, &registry, None).expect("run tracked popup"); user.join().expect("headless user");
+    });
     assert_eq!(outcome.exit_code, 0, "tracked popup failed at {}", outcome.exit_code);
 }
 
 #[test]
 fn cascading_menus_support_mouse_keyboard_and_mnemonics() {
-    use tequila_display_headless::HeadlessDisplay;
     use tequila_host::{DisplayEvent,Key,PointerButton};
-    let _guard=serial();let host=LinuxHostMemory::new();
-    let image=map(include_bytes!("../../../tests/pe/entry_menu_navigation.exe"),&host);
-    let display=std::sync::Arc::new(HeadlessDisplay::new());
-    let registry=crate::builtin_registry_with_options(&host,crate::ProcessOptions {display:Some(display.clone()),..Default::default()});
-    let user={let display=display.clone();std::thread::spawn(move || {
+    let _guard=serial();let (outcome, _, _) = run_hosted(include_bytes!("../../../tests/pe/entry_menu_navigation.exe"), "", FINISH_GRACE, |display| {
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
         let id=loop {
             assert!(std::time::Instant::now()<deadline,"never painted");
@@ -2202,9 +2227,7 @@ fn cascading_menus_support_mouse_keyboard_and_mnemonics() {
         display.inject(id,key(Key::Letter('h'),true));
         display.inject(id,key(Key::Letter('h'),false));
         display.inject(id,key(Key::Alt,false));
-    })};
-    let outcome=run_entry_point(&image,&host,&registry,None).expect("run navigation");
-    user.join().expect("headless user");assert_eq!(outcome.exit_code,0,"guest failure {}",outcome.exit_code);
+    });assert_eq!(outcome.exit_code,0,"guest failure {}",outcome.exit_code);
 }
 
 #[test]

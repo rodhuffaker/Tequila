@@ -235,12 +235,18 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     registry.set_telemetry_source(move || s.drain_telemetry());
     // How the runner tells this process's behaviors that a run is starting,
     // and when and how it ends.
-    let (begin, end, exiting, loaded) =
-        (state.clone(), state.clone(), state.clone(), state.clone());
+    let (begin, end, exiting, loaded, abort) = (
+        state.clone(),
+        state.clone(),
+        state.clone(),
+        state.clone(),
+        state.clone(),
+    );
     registry.set_process_hooks(ProcessHooks {
         begin: Box::new(move |recorder| begin.begin_run(recorder)),
         end: Box::new(move |code, grace| end.end_process(code, grace)),
         exiting: Box::new(move || exiting.exiting()),
+        abort: Box::new(move |code| abort.begin_process_exit(code)),
         modules: Box::new(move |modules| {
             *loaded.modules.lock().expect("modules mutex") = modules;
         }),

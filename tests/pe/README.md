@@ -100,3 +100,18 @@ copying, load counts, synchronous translation, character versus virtual keys,
 and menu callbacks that disable an item or destroy the target window.
 `entry_accelerator_exit.c` reuses the fixture and exits from WM_INITMENUPOPUP
 to verify that the callback exit reaches the runtime.
+
+## Driving a GUI fixture from a test
+
+A fixture that shows windows waits for input, so a test plays the person at
+the display: it injects keys, clicks and window events through the headless
+display (`tequila_display_headless`) while the program runs. Use
+`run_hosted` in `crates/tequila-runtime/src/tests.rs`, not a hand-made
+thread: it runs the script on a thread beside the program, and if the script
+fails (a panic, a timeout waiting for a window) it stops the program at once
+with `Registry::abort`, so the failure is reported instead of the test
+hanging; and if the script finishes but the program does not, it stops the
+program after a grace period and fails saying so. It returns how the program
+ended, what the script returned, and the display, for what was left on it.
+A fixture can tell it is being driven by a word on its command line
+(`entry_dialog_keys` waits for the real menu when given `host`).

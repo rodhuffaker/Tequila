@@ -50,6 +50,9 @@ pub(crate) struct ProcessHooks<'a> {
     /// `Some(code)` once the process has begun to exit (`ExitProcess`, or
     /// the main thread finishing): guest calls must stop, not run.
     pub(crate) exiting: Box<dyn Fn() -> Option<u32> + Send + Sync + 'a>,
+    /// Something outside the process (another thread of the host) makes it
+    /// begin to exit with this code; see [`Registry::abort`].
+    pub(crate) abort: Box<dyn Fn(u32) + Send + Sync + 'a>,
     /// These are the process's modules (the executable first), loaded and
     /// about to run.
     pub(crate) modules: Box<dyn Fn(Vec<ModuleInfo>) + Send + Sync + 'a>,
@@ -134,6 +137,22 @@ impl<'a> Registry<'a> {
         self.hooks
             .as_ref()
             .map_or(0, |h| (h.end)(exit_code, self.join_grace))
+    }
+
+    /// Stops the process from outside, from another host thread: it begins
+    /// to exit with `exit_code`, every wait and sleep in it ends, and each of
+    /// its threads stops the next time it calls into Tequila, so the run
+    /// returns. What a harness does to a guest that is waiting for input that
+    /// is never going to come. A guest that computes without calling in
+    /// cannot be stopped this way. `false` if this registry has no process.
+    pub fn abort(&self, exit_code: u32) -> bool {
+        match &self.hooks {
+            Some(hooks) => {
+                (hooks.abort)(exit_code);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn process_hooks(&self) -> Option<Arc<ProcessHooks<'a>>> {
