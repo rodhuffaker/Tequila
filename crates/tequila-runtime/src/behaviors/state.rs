@@ -5,7 +5,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tequila_fs::{Namespace, WinCwd};
-use tequila_host::{Host, Stdio};
+use tequila_host::{DisplayHost, Host, Stdio};
 use tequila_memory::{HeapError, Heaps, VirtualSpace};
 use tequila_objects::{
     Dispatcher, File, HandleAttributes, HandleTable, KernelEvent, KernelLog, ObjectManager,
@@ -15,6 +15,7 @@ use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 use tequila_registry::Registry as WindowsRegistry;
 use tequila_window::WindowSystem;
 
+use super::paint::{GdiObjects, TopSurface};
 use crate::guest_thread::{self, MAIN_THREAD_ID, PROCESS_ID};
 use crate::registry::Telemetry;
 
@@ -111,6 +112,13 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// back in); when taken together with the dispatcher's lock, the
     /// dispatcher's is taken first.
     pub(crate) windows: Mutex<WindowSystem>,
+    /// Where top-level windows' pixels are shown.
+    pub(crate) display: Arc<dyn DisplayHost>,
+    /// Each top-level window's surface and the bitmap it is drawn into, by
+    /// window handle.
+    pub(crate) surfaces: Mutex<HashMap<u64, TopSurface>>,
+    /// Device contexts and brushes.
+    pub(crate) gdi: Mutex<GdiObjects>,
 }
 
 impl<'h, H: Host> ProcessState<'h, H> {
@@ -119,6 +127,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
         namespace: Namespace,
         command_line: String,
         environment: Vec<(String, String)>,
+        display: Arc<dyn DisplayHost>,
     ) -> Self {
         let space = Arc::new(VirtualSpace::new(host));
         let log = KernelLog::new();
@@ -179,7 +188,15 @@ impl<'h, H: Host> ProcessState<'h, H> {
                     .map(|(name, value)| (name.to_ascii_lowercase(), (name, value)))
                     .collect(),
             ),
-            windows: Mutex::new(WindowSystem::new()),
+            windows: Mutex::new({
+                let mut ws = WindowSystem::new();
+                let (w, h) = display.screen_size();
+                ws.set_screen(w, h);
+                ws
+            }),
+            display,
+            surfaces: Mutex::new(HashMap::new()),
+            gdi: Mutex::new(GdiObjects::default()),
         }
     }
 

@@ -22,14 +22,20 @@
 //! thread's queue.
 
 mod class;
+pub mod metrics;
 mod queue;
 mod window;
 
 pub use class::{Class, ClassKey};
-pub use queue::{Filter, Message, Next, Sent, WindowFilter};
-pub use window::{Rect, Window, WindowSpec};
+pub use metrics::CW_USEDEFAULT;
+pub use queue::{Filter, Message, Next, Sent, WindowFilter, PAINT_MESSAGE};
+pub use window::{Placement, Window, WindowSpec};
 
 use std::collections::HashMap;
+
+use tequila_gdi::Rect;
+
+use metrics::{WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE};
 
 use queue::Queue;
 
@@ -76,6 +82,11 @@ pub struct WindowSystem {
     order: Vec<u64>,
     next_hwnd: u64,
     queues: HashMap<u32, Queue>,
+    /// The screen's size, for default window sizes.
+    screen: (u32, u32),
+    /// How many top-level windows have taken a default position, for the
+    /// cascade.
+    cascade: u32,
     next_sent: u64,
     /// Answers to sent messages, by id: `None` while the sender waits,
     /// `Some(result)` once answered, gone once the sender has it (or gave
@@ -88,8 +99,18 @@ impl WindowSystem {
         Self {
             next_atom: FIRST_ATOM,
             next_hwnd: FIRST_HWND,
+            screen: (1024, 768),
             ..Self::default()
         }
+    }
+
+    /// The screen's size, as the display reports it.
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        self.screen = (width, height);
+    }
+
+    pub fn screen(&self) -> (u32, u32) {
+        self.screen
     }
 
     // ---- classes -------------------------------------------------------------
@@ -150,12 +171,26 @@ impl WindowSystem {
         }
         let hwnd = self.next_hwnd;
         self.next_hwnd += HWND_STEP;
+        let style = metrics::effective_style(spec.style);
+        let p = spec.placement;
+        if style & WS_CHILD == 0 && p.x == CW_USEDEFAULT {
+            self.cascade += 1;
+        }
+        let rect = metrics::place(
+            style,
+            p.x,
+            p.y,
+            p.width,
+            p.height,
+            self.screen,
+            self.cascade.saturating_sub(1),
+        );
         let window = Window {
             hwnd,
             class_atom,
             thread,
             parent: spec.parent,
-            style: spec.style,
+            style,
             ex_style: spec.ex_style,
             text: String::new(),
             wndproc,
@@ -164,7 +199,9 @@ impl WindowSystem {
             id: spec.id,
             instance: spec.instance,
             extra: vec![0; extra],
-            rect: spec.rect,
+            rect,
+            update: Rect::default(),
+            erase: false,
             destroying: false,
         };
         self.windows.insert(hwnd, window);
@@ -243,8 +280,181 @@ impl WindowSystem {
 
     /// The next message for `thread` that `filter` accepts, removed from
     /// the queue if `remove`; see [`Next`].
+    ///
+    /// Posted messages come first, then a pending quit, then `WM_PAINT` for
+    /// a window that needs painting. `WM_PAINT` is never queued: it is
+    /// made up whenever a window's update region is not empty, and stops
+    /// once the window is validated (by `BeginPaint`, typically).
     pub fn next(&mut self, thread: u32, filter: &Filter, remove: bool) -> Option<Next> {
-        self.queues.get_mut(&thread)?.next(filter, remove)
+        let queued = self.queues.get_mut(&thread)?.next(filter, remove);
+        queued.or_else(|| self.needs_paint(thread, filter).map(Next::Paint))
+    }
+
+    // ---- geometry ------------------------------------------------------------------
+
+    /// The client area in client coordinates: `(0, 0)` to its size.
+    pub fn client_rect(&self, hwnd: u64) -> Option<Rect> {
+        let w = self.window(hwnd)?;
+        let inset = metrics::insets(w.style, w.ex_style);
+        let width = (w.rect.width() - inset.left - inset.right).max(0);
+        let height = (w.rect.height() - inset.top - inset.bottom).max(0);
+        Some(Rect::sized(width, height))
+    }
+
+    /// Where the client area's top-left corner is in screen coordinates.
+    pub fn client_origin(&self, hwnd: u64) -> Option<(i32, i32)> {
+        let w = self.window(hwnd)?;
+        let inset = metrics::insets(w.style, w.ex_style);
+        let (px, py) = if w.parent == 0 {
+            (0, 0)
+        } else {
+            self.client_origin(w.parent)?
+        };
+        Some((px + w.rect.left + inset.left, py + w.rect.top + inset.top))
+    }
+
+    /// The window in screen coordinates, non-client area included.
+    pub fn window_rect(&self, hwnd: u64) -> Option<Rect> {
+        let w = self.window(hwnd)?;
+        let (px, py) = if w.parent == 0 {
+            (0, 0)
+        } else {
+            self.client_origin(w.parent)?
+        };
+        Some(w.rect.offset(px, py))
+    }
+
+    /// The top-level window `hwnd` is inside (itself, if it is one).
+    pub fn top_level(&self, hwnd: u64) -> Option<u64> {
+        let w = self.window(hwnd)?;
+        if w.parent == 0 {
+            Some(hwnd)
+        } else {
+            self.top_level(w.parent)
+        }
+    }
+
+    /// Where `hwnd`'s client area sits inside its top-level window's client
+    /// area: what its drawing is offset by on the top-level's surface.
+    pub fn offset_in_top_level(&self, hwnd: u64) -> Option<(i32, i32)> {
+        let top = self.top_level(hwnd)?;
+        let (x, y) = self.client_origin(hwnd)?;
+        let (tx, ty) = self.client_origin(top)?;
+        Some((x - tx, y - ty))
+    }
+
+    /// Every top-level window, in creation order.
+    pub fn top_levels(&self) -> Vec<u64> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|h| self.windows.get(h).is_some_and(|w| w.parent == 0))
+            .collect()
+    }
+
+    /// Whether `hwnd` and every window above it has `WS_VISIBLE`
+    /// (`IsWindowVisible`).
+    pub fn is_visible(&self, hwnd: u64) -> bool {
+        match self.window(hwnd) {
+            Some(w) if w.style & WS_VISIBLE != 0 => w.parent == 0 || self.is_visible(w.parent),
+            _ => false,
+        }
+    }
+
+    /// Sets or clears `WS_VISIBLE`; returns whether it was set. A window
+    /// that becomes visible needs painting all over, and so does every
+    /// visible window under it.
+    pub fn set_visible(&mut self, hwnd: u64, visible: bool) -> Option<bool> {
+        let w = self.window_mut(hwnd)?;
+        let was = w.style & WS_VISIBLE != 0;
+        if visible {
+            w.style |= WS_VISIBLE;
+        } else {
+            w.style &= !WS_VISIBLE;
+        }
+        if visible && !was {
+            self.invalidate_shown(hwnd);
+        }
+        Some(was)
+    }
+
+    /// Invalidates (with erasing) all of `hwnd` and the windows under it
+    /// that are visible: what showing a window does.
+    pub fn invalidate_shown(&mut self, hwnd: u64) {
+        for h in self.subtree(hwnd) {
+            if self.is_visible(h) {
+                self.invalidate(h, None, true, false);
+            }
+        }
+    }
+
+    // ---- painting ------------------------------------------------------------------
+
+    /// Adds `rect` (client coordinates; `None` for the whole client area) to
+    /// `hwnd`'s update region, and asks for erasing if `erase`. As
+    /// `InvalidateRect` does, the windows under it are invalidated too where
+    /// they overlap, unless it has `WS_CLIPCHILDREN` (or `children` is
+    /// false). Returns whether the window exists.
+    pub fn invalidate(
+        &mut self,
+        hwnd: u64,
+        rect: Option<Rect>,
+        erase: bool,
+        children: bool,
+    ) -> bool {
+        let Some(client) = self.client_rect(hwnd) else {
+            return false;
+        };
+        let r = rect.unwrap_or(client).intersect(&client);
+        let clip_children = self
+            .window(hwnd)
+            .is_some_and(|w| w.style & WS_CLIPCHILDREN != 0);
+        if !r.is_empty() {
+            let w = self.window_mut(hwnd).expect("checked");
+            w.update = w.update.union(&r);
+            w.erase |= erase;
+        }
+        if children && !clip_children && !r.is_empty() {
+            let (ox, oy) = self.client_origin(hwnd).expect("checked");
+            let kids: Vec<u64> = self
+                .order
+                .iter()
+                .copied()
+                .filter(|c| self.windows.get(c).is_some_and(|w| w.parent == hwnd))
+                .collect();
+            for kid in kids {
+                let (kx, ky) = self.client_origin(kid).expect("live child");
+                let in_kid = r.offset(ox - kx, oy - ky);
+                self.invalidate(kid, Some(in_kid), erase, true);
+            }
+        }
+        true
+    }
+
+    /// Removes `rect` (`None`: everything) from the update region. The
+    /// region is one rectangle, so a part that does not cover it all
+    /// leaves it as it is.
+    pub fn validate(&mut self, hwnd: u64, rect: Option<Rect>) -> bool {
+        let Some(w) = self.window_mut(hwnd) else {
+            return false;
+        };
+        if rect.is_none_or(|r| r.contains(&w.update)) {
+            w.update = Rect::default();
+            w.erase = false;
+        }
+        true
+    }
+
+    /// The first of `thread`'s windows that is visible and needs painting,
+    /// parents before children, and accepted by `filter`.
+    fn needs_paint(&self, thread: u32, filter: &Filter) -> Option<u64> {
+        self.order.iter().copied().find(|&h| {
+            let w = &self.windows[&h];
+            w.thread == thread
+                && !w.update.is_empty()
+                && self.is_visible(h)
+                && filter.accepts_paint(h)
+        })
     }
 
     // ---- sent messages ----------------------------------------------------------
@@ -333,6 +543,7 @@ impl WindowSystem {
         self.queues
             .get(&thread)
             .is_some_and(|q| q.has_input(only_new))
+            || self.needs_paint(thread, &Filter::ALL).is_some()
     }
 
     /// `thread` has looked at its queue: nothing in it is new any more.

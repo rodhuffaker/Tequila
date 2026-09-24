@@ -15,6 +15,8 @@ tequila-observe = { path = "../tequila-observe" }
 tequila-pe = { path = "../tequila-pe" }
 tequila-registry = { path = "../tequila-registry" }
 tequila-window = { path = "../tequila-window" }
+tequila-gdi = { path = "../tequila-gdi" }
+tequila-display-headless = { path = "../tequila-display-headless" }
 serde_json = "1"
 
 [dev-dependencies]

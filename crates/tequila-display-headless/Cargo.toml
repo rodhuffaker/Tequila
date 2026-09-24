@@ -1,0 +1,8 @@
+[package]
+name = "tequila-display-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tequila-host = { path = "../tequila-host" }

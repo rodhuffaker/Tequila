@@ -793,3 +793,39 @@ fn a_guest_sending_messages_between_threads_reports_no_failed_checks() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Painting (TQ22b/c), on the default headless display
+// ---------------------------------------------------------------------
+
+/// `entry_paint` self-checks, and the trace records every frame presented
+/// with its hash. The last frame's hash is pinned: it is exactly what the
+/// window shows (see the pixel-by-pixel test in tequila-runtime), so any
+/// change to it is a change in rendering.
+#[test]
+fn a_painting_guest_presents_the_same_frame_every_time() {
+    let output = run_path(&fixture("entry_paint.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let presents: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["behavior"] == "DISPLAY.PRESENT" && e["arguments"]["width"] == 200)
+        .collect();
+    assert_eq!(presents.len(), 3, "parent paint, child paint, GetDC");
+    assert_eq!(presents[2]["result"]["hash"], "e1847cf232d5c909");
+    for behavior in [
+        "PAINT.BEGIN",
+        "PAINT.END",
+        "GDI.FILL",
+        "DC.GET",
+        "DISPLAY.SURFACE.CREATE",
+    ] {
+        assert!(
+            events.iter().any(|e| e["behavior"] == behavior),
+            "no {behavior} in the trace"
+        );
+    }
+}

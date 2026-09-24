@@ -18,6 +18,7 @@ mod guest;
 mod handle;
 mod heap;
 mod memory;
+mod paint;
 mod process;
 mod registry;
 mod state;
@@ -29,7 +30,7 @@ mod window;
 use std::sync::Arc;
 
 use tequila_fs::Namespace;
-use tequila_host::Host;
+use tequila_host::{DisplayHost, Host};
 
 use crate::registry::{ProcessHooks, Registry};
 
@@ -52,6 +53,11 @@ pub use heap::{
     HEAP_ALLOCATE, HEAP_CREATE, HEAP_DESTROY, HEAP_FREE, HEAP_PROCESS, HEAP_REALLOCATE, HEAP_SIZE,
 };
 pub use memory::{MEMORY_ALLOCATE, MEMORY_FREE, MEMORY_PROTECT};
+pub use paint::{
+    DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_FILL, GDI_OBJECT_DELETE, GDI_STOCK_GET, PAINT_BEGIN,
+    PAINT_END, PAINT_INVALIDATE, PAINT_UPDATE, PAINT_VALIDATE, SYSTEM_COLOR_GET,
+    SYSTEM_METRICS_GET, WINDOW_RECT_ADJUST, WINDOW_RECT_GET,
+};
 pub use process::{ExitCode, COMMAND_LINE_GET, PROCESS_EXIT};
 pub use registry::{
     REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
@@ -115,11 +121,48 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
     command_line: String,
     environment: Vec<(String, String)>,
 ) -> Registry<'h> {
+    builtin_registry_with_options(
+        host,
+        ProcessOptions {
+            namespace,
+            command_line,
+            environment,
+            display: None,
+        },
+    )
+}
+
+/// Everything about a new process that is chosen from outside it.
+#[derive(Default)]
+pub struct ProcessOptions {
+    /// Which host directory each drive letter is.
+    pub namespace: Namespace,
+    /// What `GetCommandLineA`/`W` return.
+    pub command_line: String,
+    /// Its starting environment variables.
+    pub environment: Vec<(String, String)>,
+    /// Where its windows are shown. `None`: a fresh headless display of its
+    /// own (`tequila_display_headless`), so a process that makes windows
+    /// needs no screen.
+    pub display: Option<Arc<dyn DisplayHost>>,
+}
+
+/// The most general constructor: a registry over a fresh process made as
+/// `options` say. The other `builtin_registry*` functions are shorthands
+/// for it.
+pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
+    host: &'h H,
+    options: ProcessOptions,
+) -> Registry<'h> {
+    let display = options
+        .display
+        .unwrap_or_else(|| Arc::new(tequila_display_headless::HeadlessDisplay::new()));
     let state = Arc::new(state::ProcessState::new(
         host,
-        namespace,
-        command_line,
-        environment,
+        options.namespace,
+        options.command_line,
+        options.environment,
+        display,
     ));
     let mut registry = Registry::new();
     process::register(&mut registry, &state);
@@ -134,6 +177,7 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
     self::registry::register(&mut registry, &state);
     self::environment::register(&mut registry, &state);
     window::register(&mut registry, &state);
+    paint::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

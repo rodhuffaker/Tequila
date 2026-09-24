@@ -26,11 +26,12 @@ use tequila_abi::{Arg, ImportCall};
 use tequila_host::Host;
 use tequila_objects::{Poll, WaitOutcome, Waitable};
 use tequila_window::{
-    Class, ClassKey, Filter, Message, Next, Rect, Sent, WindowError, WindowFilter, WindowSpec,
+    Class, ClassKey, Filter, Message, Next, Placement, Sent, WindowError, WindowFilter, WindowSpec,
     WindowSystem,
 };
 
 use super::guest::{read_ansi, read_wide};
+use super::paint;
 use super::state::ProcessState;
 use super::sync::resolve_waitables;
 use super::win32::*;
@@ -80,7 +81,6 @@ const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 const GWLP_USERDATA: i32 = -21;
 
-const WS_VISIBLE: u32 = 0x1000_0000;
 const SW_HIDE: u32 = 0;
 const PM_REMOVE: u32 = 0x0001;
 const MWMO_WAITALL: u32 = 0x0001;
@@ -368,6 +368,23 @@ fn deliver<H: Host>(
     }
 }
 
+/// Sends `message` to `hwnd`, a window of this thread, in its own
+/// encoding, as `BeginPaint` sends `WM_ERASEBKGND` and `UpdateWindow`
+/// sends `WM_PAINT`. `Err` is a guest exit's code.
+pub(super) fn send_here<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: u64,
+) -> Result<u64, u64> {
+    let unicode = {
+        let ws = state.windows.lock().expect("windows mutex");
+        ws.window(hwnd).is_some_and(|w| w.unicode)
+    };
+    deliver(state, hwnd, message, wparam, lparam, unicode).map_err(|GuestExit(code)| code)
+}
+
 /// How a send to another thread's window waits for its answer.
 #[derive(Clone, Copy)]
 enum SendWait {
@@ -579,13 +596,31 @@ fn default_proc<H: Host>(
         }
         WM_GETTEXTLENGTH => Ok(window_text(state, hwnd).map_or(0, |t| text_units(&t, wide))),
         WM_CLOSE => destroy(state, hwnd).map(|_| 0),
+        paint::WM_PAINT => {
+            let send_erase = |h: u64, hdc: u64| send_here(state, h, paint::WM_ERASEBKGND, hdc, 0);
+            paint::default_paint(state, hwnd, &send_erase).map_err(GuestExit)?;
+            Ok(0)
+        }
+        paint::WM_ERASEBKGND => Ok(paint::erase_background(state, hwnd, wparam)),
         _ => Ok(0),
     }
 }
 
+/// Sets a window's text; a top-level window's surface shows it as its
+/// title.
 fn set_text<H: Host>(state: &State<'_, H>, hwnd: u64, text: String) -> bool {
-    let mut ws = state.windows.lock().expect("windows mutex");
-    ws.window_mut(hwnd).map(|w| w.text = text).is_some()
+    let top_level = {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        let Some(w) = ws.window_mut(hwnd) else {
+            return false;
+        };
+        w.text = text.clone();
+        w.parent == 0
+    };
+    if top_level {
+        paint::set_surface_title(state, hwnd, &text);
+    }
+    true
 }
 
 fn window_text<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<String> {
@@ -645,6 +680,7 @@ fn destroy<H: Host>(
             .lock()
             .expect("windows mutex")
             .remove_window(h);
+        paint::destroy_surface(state, h);
     }
     Ok(Ok(()))
 }
@@ -664,7 +700,7 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
         call.u64(2),
         call.u64(3) as u32,
     );
-    let rect = Rect {
+    let rect = Placement {
         x: call.u64(4) as i32,
         y: call.u64(5) as i32,
         width: call.u64(6) as i32,
@@ -689,7 +725,7 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
         class: class.key(),
         style,
         ex_style,
-        rect,
+        placement: rect,
         parent,
         id: menu,
         instance,
@@ -706,6 +742,9 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
         }
         Err(e) => return fail(state, call, 0, error_code(e)),
     };
+    if parent == 0 {
+        paint::create_surface(state, hwnd);
+    }
     let (proc, unicode) = {
         let ws = state.windows.lock().expect("windows mutex");
         let w = ws.window(hwnd).expect("just created");
@@ -729,10 +768,18 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
     cs.extend(instance.to_le_bytes());
     cs.extend(menu.to_le_bytes());
     cs.extend(parent.to_le_bytes());
-    cs.extend(rect.height.to_le_bytes());
-    cs.extend(rect.width.to_le_bytes());
-    cs.extend(rect.y.to_le_bytes());
-    cs.extend(rect.x.to_le_bytes());
+    // The position and size as placed, CW_USEDEFAULT resolved.
+    let placed = state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .window(hwnd)
+        .map(|w| w.rect)
+        .unwrap_or_default();
+    cs.extend(placed.height().to_le_bytes());
+    cs.extend(placed.width().to_le_bytes());
+    cs.extend(placed.top.to_le_bytes());
+    cs.extend(placed.left.to_le_bytes());
     cs.extend(style.to_le_bytes());
     cs.extend(0u32.to_le_bytes()); // padding
     cs.extend(name_arg.to_le_bytes());
@@ -759,6 +806,7 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
                 .lock()
                 .expect("windows mutex")
                 .remove_window(hwnd);
+            paint::destroy_surface(state, hwnd);
             return Ok(false);
         }
         // WM_NCCREATE's procedure may have replaced the window procedure.
@@ -767,6 +815,13 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             let _ = destroy(state, hwnd)?;
             return Ok(false);
         }
+        // Created visible: shown now, so it needs painting all over.
+        state.dispatcher.locked(|| {
+            let mut ws = state.windows.lock().expect("windows mutex");
+            if ws.is_visible(hwnd) {
+                ws.invalidate_shown(hwnd);
+            }
+        });
         Ok(state.windows.lock().expect("windows mutex").is_window(hwnd))
     })();
     match outcome {
@@ -809,6 +864,17 @@ fn quit_message<H: Host>(state: &State<'_, H>, code: i32) -> Message {
         hwnd: 0,
         message: WM_QUIT,
         wparam: code as i64 as u64,
+        lparam: 0,
+        time: state.tick_count() as u32,
+    }
+}
+
+/// `WM_PAINT` for `hwnd`: made up when asked for, never queued.
+fn paint_message<H: Host>(state: &State<'_, H>, hwnd: u64) -> Message {
+    Message {
+        hwnd,
+        message: paint::WM_PAINT,
+        wparam: 0,
         lparam: 0,
         time: state.tick_count() as u32,
     }
@@ -890,6 +956,7 @@ fn get_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
     let (message, result) = match next {
         Next::Message(m) => (m, 1),
         Next::Quit(code) => (quit_message(state, code), 0),
+        Next::Paint(hwnd) => (paint_message(state, hwnd), 1),
     };
     if !write_msg(state, msg_ptr, &message) {
         return fail(state, call, u64::MAX, ERROR_NOACCESS);
@@ -923,6 +990,7 @@ fn peek_message<H: Host>(state: &State<'_, H>, call: &mut ImportCall) {
         None => return call.set_return_u64(0),
         Some(Next::Message(m)) => m,
         Some(Next::Quit(code)) => quit_message(state, code),
+        Some(Next::Paint(hwnd)) => paint_message(state, hwnd),
     };
     if !write_msg(state, msg_ptr, &message) {
         return fail(state, call, 0, ERROR_NOACCESS);
@@ -1274,16 +1342,19 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let (hwnd, command) = (call.u64(0), call.u64(1) as u32);
-            let mut ws = s.windows.lock().expect("windows mutex");
-            let Some(w) = ws.window_mut(hwnd) else {
-                drop(ws);
+            let visible = command != SW_HIDE;
+            // Under the dispatcher lock: a shown window needs painting,
+            // which wakes its thread's GetMessage.
+            let change = s.dispatcher.locked(|| {
+                let mut ws = s.windows.lock().expect("windows mutex");
+                let was = ws.set_visible(hwnd, visible)?;
+                Some((was, ws.window(hwnd).is_some_and(|w| w.parent == 0)))
+            });
+            let Some((was_visible, top_level)) = change else {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             };
-            let was_visible = w.style & WS_VISIBLE != 0;
-            if command == SW_HIDE {
-                w.style &= !WS_VISIBLE;
-            } else {
-                w.style |= WS_VISIBLE;
+            if top_level {
+                paint::set_surface_visible(&s, hwnd, visible);
             }
             call.set_return_u64(u64::from(was_visible));
         },

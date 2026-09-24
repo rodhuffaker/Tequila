@@ -68,6 +68,7 @@ __declspec(dllimport) HWND __stdcall CreateWindowExA(DWORD ex, const char *cls, 
 __declspec(dllimport) BOOL __stdcall DestroyWindow(HWND hwnd);
 __declspec(dllimport) BOOL __stdcall IsWindow(HWND hwnd);
 __declspec(dllimport) BOOL __stdcall ShowWindow(HWND hwnd, int cmd);
+__declspec(dllimport) BOOL __stdcall UpdateWindow(HWND hwnd);
 __declspec(dllimport) LRESULT __stdcall DefWindowProcA(HWND, UINT, WPARAM, LPARAM);
 __declspec(dllimport) LRESULT __stdcall DefWindowProcW(HWND, UINT, WPARAM, LPARAM);
 __declspec(dllimport) LRESULT __stdcall SendMessageA(HWND, UINT, WPARAM, LPARAM);
@@ -221,6 +222,10 @@ unsigned entry(void) {
     check(!ShowWindow(hwnd, SW_SHOW) && ShowWindow(hwnd, SW_SHOW) &&
               (GetWindowLongPtrA(hwnd, -16) & WS_VISIBLE),
           11);
+    /* Shown, it needs painting: WM_PAINT would come before anything below
+     * finds an empty queue. UpdateWindow paints it now (DefWindowProc
+     * validates it). */
+    UpdateWindow(hwnd);
 
     /* Posted messages wait in the queue; PM_NOREMOVE leaves them there. */
     PostMessageA(hwnd, WM_USER + 2, 7, 8);

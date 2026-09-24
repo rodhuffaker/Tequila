@@ -357,3 +357,42 @@ at its queue, while a sent message stays new until it has run.
 
 `tests/pe/entry_window_threads.c` covers all of this with real threads.
 
+## Displays and Painting (implemented, TQ22b/c)
+
+The display is a host capability like memory and files. `tequila-host`'s
+`DisplayHost` trait is small on purpose: surfaces (create, resize, title,
+show, destroy) and presenting finished BGRA8 frames. What a Windows
+window *is* stays in `tequila-window`, and no window system's semantics
+leak upward. The first backend is `tequila-display-headless`. It is a
+supported backend, not a test double: it keeps every surface's last
+frame, so tests (and, later, comparisons with real Windows) read exactly
+what a program drew, with no desktop needed. A visible Linux backend
+comes next, behind the same trait.
+
+Tequila draws every pixel itself, in `tequila-gdi`'s software `Bitmap`.
+Every host therefore shows identical pixels for the same program, and a
+frame hash in the trace stands for exactly what was on screen. One
+surface is one top-level window's client area. The non-client area keeps
+Windows' geometry (so `GetWindowRect`/`GetClientRect`/`AdjustWindowRect`
+agree with Windows), but it is left to the host's own decorations.
+
+The paint cycle follows Windows:
+
+```text
+InvalidateRect / ShowWindow        (update region grows; "needs paint")
+        │
+GetMessage ─► WM_PAINT              (made up, never queued; after posted
+        │                            messages and WM_QUIT; parents first)
+        ▼
+BeginPaint ─► WM_ERASEBKGND ─► DefWindowProc fills hbrBackground
+        │     (validates; DC clipped to the update rectangle)
+drawing (FillRect, …) into the top-level window's Bitmap
+        │
+EndPaint ─► DisplayHost::present(frame)   + DISPLAY.PRESENT {hash}
+```
+
+A child window draws into its top-level window's bitmap, offset to its own
+client area and clipped by every client area above it.
+`tests/pe/entry_paint.c` exercises all of it, and the runtime's tests read
+its pixels back one by one through the headless display.
+

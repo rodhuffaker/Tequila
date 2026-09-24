@@ -1,10 +1,12 @@
+use tequila_gdi::Rect;
+
 use crate::ClassKey;
 
-/// A window's position and size as it was asked for, in the parent's
-/// coordinates (the screen's, for a top-level window). With no display,
-/// nothing adjusts it: `CW_USEDEFAULT` is kept as the value it is.
+/// A window's position and size as `CreateWindowEx` asked for them, in the
+/// parent's client coordinates (the screen's, for a top-level window).
+/// Any of them may be [`crate::CW_USEDEFAULT`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Rect {
+pub struct Placement {
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -18,7 +20,7 @@ pub struct WindowSpec<'a> {
     pub class: ClassKey<'a>,
     pub style: u32,
     pub ex_style: u32,
-    pub rect: Rect,
+    pub placement: Placement,
     pub parent: u64,
     /// The menu handle, or for a child window its identifier.
     pub id: u64,
@@ -44,7 +46,16 @@ pub struct Window {
     pub instance: u64,
     /// `cbWndExtra` bytes, zeroed at creation.
     pub extra: Vec<u8>,
+    /// The whole window, non-client area included: in screen coordinates
+    /// for a top-level window, in its parent's client coordinates for a
+    /// child (`GetWindowRect` converts to the screen's).
     pub rect: Rect,
+    /// The part of the client area that needs painting (client
+    /// coordinates), kept as one bounding rectangle rather than a true
+    /// region (see docs/BEHAVIOR_LEDGER.md). Empty when none does.
+    pub update: Rect,
+    /// Whether `BeginPaint` must erase the background first.
+    pub erase: bool,
     /// `DestroyWindow` has begun on it: its `WM_DESTROY` has been or is
     /// being sent, and destroying it again does nothing.
     pub destroying: bool,

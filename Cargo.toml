@@ -10,6 +10,8 @@ members = [
     "crates/tequila-fs",
     "crates/tequila-registry",
     "crates/tequila-window",
+    "crates/tequila-gdi",
+    "crates/tequila-display-headless",
     "crates/tequila-host",
     "crates/tequila-host-linux",
     "crates/tequila-observe",

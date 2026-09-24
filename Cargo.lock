@@ -115,12 +115,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tequila-display-headless"
+version = "0.1.0"
+dependencies = [
+ "tequila-host",
+]
+
+[[package]]
 name = "tequila-fs"
 version = "0.1.0"
 dependencies = [
  "tequila-host",
  "tequila-host-linux",
 ]
+
+[[package]]
+name = "tequila-gdi"
+version = "0.1.0"
 
 [[package]]
 name = "tequila-host"
@@ -185,7 +196,9 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tequila-abi",
+ "tequila-display-headless",
  "tequila-fs",
+ "tequila-gdi",
  "tequila-host",
  "tequila-host-linux",
  "tequila-loader",
@@ -200,6 +213,9 @@ dependencies = [
 [[package]]
 name = "tequila-window"
 version = "0.1.0"
+dependencies = [
+ "tequila-gdi",
+]
 
 [[package]]
 name = "unicode-ident"

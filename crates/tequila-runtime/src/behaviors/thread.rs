@@ -416,6 +416,9 @@ fn run_guest_thread<H: Host + Sync>(
             .expect("windows mutex")
             .thread_exited(id)
     });
+    for &hwnd in &destroyed {
+        super::paint::destroy_surface(&state, hwnd);
+    }
     if !destroyed.is_empty() {
         let windows: Vec<String> = destroyed.iter().map(|h| format!("{h:#x}")).collect();
         state.emit(

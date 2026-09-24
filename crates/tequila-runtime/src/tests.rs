@@ -34,6 +34,7 @@ const ENTRY_REGISTRY: &[u8] = include_bytes!("../../../tests/pe/entry_registry.e
 const ENTRY_ENVIRONMENT: &[u8] = include_bytes!("../../../tests/pe/entry_environment.exe");
 const ENTRY_WINDOW: &[u8] = include_bytes!("../../../tests/pe/entry_window.exe");
 const ENTRY_WINDOW_THREADS: &[u8] = include_bytes!("../../../tests/pe/entry_window_threads.exe");
+const ENTRY_PAINT: &[u8] = include_bytes!("../../../tests/pe/entry_paint.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -1296,4 +1297,92 @@ fn a_guest_sending_messages_between_threads_passes_its_own_checks() {
         "first failed guest check: {}",
         outcome.exit_code.wrapping_sub(1)
     );
+}
+
+// ---------------------------------------------------------------------
+// Painting (TQ22b/c), checked pixel by pixel through the headless display
+// ---------------------------------------------------------------------
+
+/// Runs `entry_paint` on a headless display of its own and returns the
+/// display, and the main window's surface (the first created).
+fn run_paint() -> (
+    std::sync::Arc<tequila_display_headless::HeadlessDisplay>,
+    tequila_display_headless::Surface,
+) {
+    let host = LinuxHostMemory::new();
+    let image = map(ENTRY_PAINT, &host);
+    let display = std::sync::Arc::new(tequila_display_headless::HeadlessDisplay::new());
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "first failed guest check: {}",
+        outcome.exit_code.wrapping_sub(1)
+    );
+    let (_, main) = display.surfaces().into_iter().next().expect("a surface");
+    (display, main)
+}
+
+#[test]
+fn a_painting_guest_leaves_exactly_the_pixels_it_drew() {
+    let _guard = serial();
+    let (display, main) = run_paint();
+    assert_eq!((main.width, main.height), (200, 100), "the client area");
+    assert_eq!(main.title, "Tequila paint");
+    assert!(main.visible);
+    assert_eq!(main.presents, 3, "parent paint, child paint, GetDC");
+
+    const WHITE: u32 = 0xFFFF_FFFF;
+    const RED: u32 = 0xFFFF_0000;
+    const GREEN: u32 = 0xFF00_FF00;
+    const BLACK: u32 = 0xFF00_0000;
+    const HIGHLIGHT: u32 = 0xFF00_78D7; // COLOR_HIGHLIGHT
+    let at = |x, y| main.pixel(x, y).expect("inside the frame");
+    assert_eq!(at(0, 0), WHITE, "erased with COLOR_WINDOW");
+    assert_eq!(
+        (at(10, 10), at(49, 29)),
+        (RED, RED),
+        "the red box, both corners"
+    );
+    assert_eq!(
+        (at(9, 10), at(50, 29), at(49, 30)),
+        (WHITE, WHITE, WHITE),
+        "and not past it"
+    );
+    assert_eq!(
+        (at(150, 0), at(199, 9)),
+        (GREEN, GREEN),
+        "drawn through GetDC"
+    );
+    assert_eq!(at(150, 10), WHITE);
+    assert_eq!(
+        (at(0, 90), at(9, 99)),
+        (BLACK, BLACK),
+        "the stock black brush"
+    );
+    // The child's client area is (101, 41) to (159, 89): its border (not
+    // drawn: non-client painting is not implemented) is left as the
+    // parent erased it.
+    assert_eq!((at(101, 41), at(158, 88)), (HIGHLIGHT, HIGHLIGHT));
+    assert_eq!((at(100, 40), at(159, 89)), (WHITE, WHITE));
+
+    // The hidden-then-shown popup got a surface of its own, erased white.
+    let surfaces = display.surfaces();
+    assert_eq!(surfaces.len(), 2);
+    assert_eq!(surfaces[1].1.pixel(5, 5), Some(WHITE));
+}
+
+#[test]
+fn painting_is_deterministic_run_to_run() {
+    let _guard = serial();
+    let (_, first) = run_paint();
+    let (_, second) = run_paint();
+    assert_eq!(first.frame, second.frame);
 }

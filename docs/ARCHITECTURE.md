@@ -60,6 +60,13 @@ capabilities (memory, threads, time, filesystem, networking, display,
 input, graphics, devices) are defined as actual requirements emerge, not
 designed exhaustively in advance.
 
+Displays follow the same rule, with one addition: Tequila renders every
+pixel itself (`tequila-gdi`), so a display host only shows finished
+frames. `tequila-host`'s `DisplayHost` trait has one backend per kind of
+display. `tequila-display-headless` is permanent and is what tests and
+comparisons use, and a Linux display backend sits alongside it. Windows'
+USER semantics (`tequila-window`) never depend on a host window system.
+
 ```text
 Tequila Runtime
       |
@@ -84,6 +91,8 @@ tequila/
 │   ├── tequila-fs
 │   ├── tequila-registry
 │   ├── tequila-window
+│   ├── tequila-gdi
+│   ├── tequila-display-headless
 │   ├── tequila-host
 │   ├── tequila-host-linux
 │   ├── tequila-observe

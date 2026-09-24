@@ -1,4 +1,5 @@
 use super::*;
+use tequila_gdi::Rect;
 
 fn class(name: &str) -> Class {
     Class {
@@ -14,7 +15,7 @@ fn spec(class: ClassKey<'_>, parent: u64) -> WindowSpec<'_> {
         class,
         style: 0,
         ex_style: 0,
-        rect: Rect::default(),
+        placement: Placement::default(),
         parent,
         id: 0,
         instance: 0,
@@ -271,4 +272,207 @@ fn a_waiting_sent_message_is_new_input_until_it_runs() {
     ws.take_sent(2).unwrap();
     ws.finish_sent(2, 0);
     assert!(!ws.has_input(2, true));
+}
+
+fn placed(
+    class: ClassKey<'_>,
+    style: u32,
+    parent: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> WindowSpec<'_> {
+    WindowSpec {
+        style,
+        placement: Placement {
+            x,
+            y,
+            width: w,
+            height: h,
+        },
+        ..spec(class, parent)
+    }
+}
+
+const OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+
+#[test]
+fn an_overlapped_window_has_a_caption_and_frame_around_its_client_area() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let h = ws
+        .create_window(
+            placed(ClassKey::Name("C"), OVERLAPPEDWINDOW, 0, 100, 50, 300, 200),
+            1,
+        )
+        .unwrap();
+    // Sizing frame 8 on every side, caption 23 on top.
+    assert_eq!(ws.client_rect(h), Some(Rect::new(0, 0, 284, 161)));
+    assert_eq!(ws.client_origin(h), Some((108, 81)));
+    assert_eq!(ws.window_rect(h), Some(Rect::new(100, 50, 400, 250)));
+    // Plain WS_OVERLAPPED still gets a caption, and with it WS_CAPTION's
+    // dialog frame: 3 on each side, 3 + 23 on top.
+    let bare = ws
+        .create_window(placed(ClassKey::Name("C"), 0, 0, 0, 0, 100, 100), 1)
+        .unwrap();
+    assert_eq!(ws.client_rect(bare), Some(Rect::new(0, 0, 94, 71)));
+}
+
+#[test]
+fn cw_usedefault_places_overlapped_windows_but_zeroes_children() {
+    let mut ws = WindowSystem::new();
+    ws.set_screen(800, 600);
+    ws.register_class(class("C")).unwrap();
+    let d = CW_USEDEFAULT;
+    let a = ws
+        .create_window(placed(ClassKey::Name("C"), 0, 0, d, 0, d, 0), 1)
+        .unwrap();
+    let b = ws
+        .create_window(placed(ClassKey::Name("C"), 0, 0, d, 0, d, 0), 1)
+        .unwrap();
+    assert_eq!(ws.window_rect(a), Some(Rect::new(26, 26, 626, 476)));
+    assert_eq!(ws.window_rect(b).unwrap().left, 52, "cascaded");
+    let child = ws
+        .create_window(
+            placed(ClassKey::Name("C"), metrics::WS_CHILD, a, d, 0, d, 0),
+            1,
+        )
+        .unwrap();
+    assert_eq!(ws.client_rect(child), Some(Rect::default()));
+}
+
+#[test]
+fn children_sit_inside_their_parents_client_area() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let top = ws
+        .create_window(
+            placed(ClassKey::Name("C"), OVERLAPPEDWINDOW, 0, 100, 50, 300, 200),
+            1,
+        )
+        .unwrap();
+    let child = ws
+        .create_window(
+            placed(
+                ClassKey::Name("C"),
+                metrics::WS_CHILD | metrics::WS_BORDER,
+                top,
+                10,
+                20,
+                50,
+                40,
+            ),
+            1,
+        )
+        .unwrap();
+    assert_eq!(ws.top_level(child), Some(top));
+    assert_eq!(
+        ws.offset_in_top_level(child),
+        Some((11, 21)),
+        "plus its 1-pixel border"
+    );
+    assert_eq!(ws.window_rect(child), Some(Rect::new(118, 101, 168, 141)));
+}
+
+#[test]
+fn only_visible_invalid_windows_get_wm_paint_and_only_after_posted_messages() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let h = ws
+        .create_window(
+            placed(ClassKey::Name("C"), metrics::WS_POPUP, 0, 0, 0, 10, 10),
+            1,
+        )
+        .unwrap();
+    ws.invalidate(h, None, true, true);
+    assert_eq!(ws.next(1, &Filter::ALL, true), None, "hidden: no WM_PAINT");
+    ws.set_visible(h, true);
+    ws.post(1, message(h, 0x400));
+    assert_eq!(
+        ws.next(1, &Filter::ALL, true),
+        Some(Next::Message(message(h, 0x400)))
+    );
+    assert_eq!(ws.next(1, &Filter::ALL, true), Some(Next::Paint(h)));
+    assert_eq!(
+        ws.next(1, &Filter::ALL, true),
+        Some(Next::Paint(h)),
+        "until validated"
+    );
+    let above_paint = Filter {
+        min: 0x10,
+        max: 0x20,
+        ..Filter::ALL
+    };
+    assert_eq!(
+        ws.next(1, &above_paint, true),
+        None,
+        "the range filter applies"
+    );
+    assert!(ws.window(h).unwrap().erase);
+    ws.validate(h, None);
+    assert_eq!(ws.next(1, &Filter::ALL, true), None);
+    assert!(!ws.has_input(1, false));
+}
+
+#[test]
+fn invalidating_a_parent_reaches_its_children_unless_it_clips_them() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let popup = metrics::WS_POPUP | metrics::WS_VISIBLE;
+    let child_style = metrics::WS_CHILD | metrics::WS_VISIBLE;
+    let top = ws
+        .create_window(placed(ClassKey::Name("C"), popup, 0, 0, 0, 100, 100), 1)
+        .unwrap();
+    let kid = ws
+        .create_window(
+            placed(ClassKey::Name("C"), child_style, top, 50, 50, 20, 20),
+            1,
+        )
+        .unwrap();
+    ws.invalidate(top, Some(Rect::new(0, 0, 55, 55)), false, true);
+    assert_eq!(ws.window(kid).unwrap().update, Rect::new(0, 0, 5, 5));
+    ws.validate(kid, None);
+    ws.window_mut(top).unwrap().style |= metrics::WS_CLIPCHILDREN;
+    ws.invalidate(top, None, false, true);
+    assert!(ws.window(kid).unwrap().update.is_empty());
+    // A partial validation that does not cover the (bounding) region keeps it.
+    ws.validate(top, Some(Rect::new(0, 0, 10, 10)));
+    assert_eq!(ws.window(top).unwrap().update, Rect::new(0, 0, 100, 100));
+}
+
+#[test]
+fn showing_a_window_invalidates_it_and_its_visible_children() {
+    let mut ws = WindowSystem::new();
+    ws.register_class(class("C")).unwrap();
+    let top = ws
+        .create_window(
+            placed(ClassKey::Name("C"), metrics::WS_POPUP, 0, 0, 0, 30, 30),
+            1,
+        )
+        .unwrap();
+    let kid = ws
+        .create_window(
+            placed(
+                ClassKey::Name("C"),
+                metrics::WS_CHILD | metrics::WS_VISIBLE,
+                top,
+                0,
+                0,
+                5,
+                5,
+            ),
+            1,
+        )
+        .unwrap();
+    assert!(!ws.is_visible(kid), "its parent is hidden");
+    assert_eq!(ws.set_visible(top, true), Some(false));
+    assert!(ws.is_visible(kid));
+    assert_eq!(ws.window(top).unwrap().update, Rect::new(0, 0, 30, 30));
+    assert_eq!(ws.window(kid).unwrap().update, Rect::new(0, 0, 5, 5));
+    assert_eq!(
+        ws.next(1, &Filter::ALL, false),
+        Some(Next::Paint(top)),
+        "parents first"
+    );
 }

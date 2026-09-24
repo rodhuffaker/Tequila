@@ -1,0 +1,107 @@
+//! Window geometry the way Windows computes it: the non-client area a style
+//! implies, and the default size and position `CW_USEDEFAULT` stands for.
+//! Values are Windows 10's at 96 DPI (INFERRED; see
+//! docs/BEHAVIOR_LEDGER.md).
+
+use tequila_gdi::Rect;
+
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+pub const WS_CAPTION: u32 = 0x00C0_0000;
+pub const WS_BORDER: u32 = 0x0080_0000;
+pub const WS_DLGFRAME: u32 = 0x0040_0000;
+pub const WS_THICKFRAME: u32 = 0x0004_0000;
+pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
+
+/// `CW_USEDEFAULT`, as the `int` `CreateWindowEx` receives.
+pub const CW_USEDEFAULT: i32 = i32::MIN;
+
+/// `SM_CYCAPTION`.
+pub const CAPTION_HEIGHT: i32 = 23;
+/// `SM_CXSIZEFRAME` + `SM_CXPADDEDBORDER`: a sizing border's width.
+pub const SIZE_FRAME: i32 = 8;
+/// `SM_CXFIXEDFRAME`: a dialog frame's width.
+pub const FIXED_FRAME: i32 = 3;
+/// `SM_CXBORDER`.
+pub const BORDER: i32 = 1;
+/// `SM_CXEDGE`: `WS_EX_CLIENTEDGE`'s sunken edge.
+pub const EDGE: i32 = 2;
+
+/// How far the client area is inset from the window's edges on each side
+/// (left, top, right, bottom), for a window of this style: what
+/// `AdjustWindowRectEx` adds.
+pub fn insets(style: u32, ex_style: u32) -> Rect {
+    let frame = if style & WS_THICKFRAME != 0 {
+        SIZE_FRAME
+    } else if style & WS_DLGFRAME != 0 {
+        FIXED_FRAME
+    } else if style & WS_BORDER != 0 {
+        BORDER
+    } else {
+        0
+    };
+    let edge = if ex_style & WS_EX_CLIENTEDGE != 0 {
+        EDGE
+    } else {
+        0
+    };
+    let caption = if style & WS_CAPTION == WS_CAPTION {
+        CAPTION_HEIGHT
+    } else {
+        0
+    };
+    let side = frame + edge;
+    Rect::new(side, side + caption, side, side)
+}
+
+/// The style a new window really gets: an overlapped window (neither
+/// child nor pop-up) always has a caption and clips its siblings, whatever
+/// was asked for (documented for `WS_OVERLAPPED`).
+pub fn effective_style(style: u32) -> u32 {
+    if style & (WS_CHILD | WS_POPUP) == 0 {
+        style | WS_CAPTION | WS_CLIPSIBLINGS
+    } else {
+        style
+    }
+}
+
+/// Where `CreateWindowEx` puts a window, `CW_USEDEFAULT` resolved.
+/// Documented: only an overlapped window takes a default; for a child or
+/// pop-up it means zero. The defaults themselves are Tequila's: overlapped
+/// windows cascade 26 pixels at a time from (26, 26), and are three
+/// quarters of the screen in each direction.
+pub fn place(
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    screen: (u32, u32),
+    cascade: u32,
+) -> Rect {
+    let overlapped = style & (WS_CHILD | WS_POPUP) == 0;
+    let (x, y) = if x != CW_USEDEFAULT {
+        (x, y)
+    } else if overlapped {
+        let step = 26 * (1 + (cascade % 8) as i32);
+        (step, step)
+    } else {
+        (0, 0)
+    };
+    let (width, height) = if width != CW_USEDEFAULT {
+        (width, height)
+    } else if overlapped {
+        ((screen.0 * 3 / 4) as i32, (screen.1 * 3 / 4) as i32)
+    } else {
+        (0, 0)
+    };
+    Rect::new(
+        x,
+        y,
+        x.saturating_add(width.max(0)),
+        y.saturating_add(height.max(0)),
+    )
+}

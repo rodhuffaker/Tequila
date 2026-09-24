@@ -1,0 +1,88 @@
+use crate::Rect;
+
+/// A BGRA8 pixel buffer: `width * height` pixels, each a little-endian
+/// `0xAARRGGBB`, rows packed top to bottom. The layout a display host's
+/// `Frame` takes as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bitmap {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+}
+
+impl Bitmap {
+    /// A new bitmap, every pixel `fill`.
+    pub fn new(width: u32, height: u32, fill: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![fill; width as usize * height as usize],
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn bounds(&self) -> Rect {
+        Rect::sized(self.width as i32, self.height as i32)
+    }
+
+    pub fn pixel(&self, x: i32, y: i32) -> Option<u32> {
+        self.bounds()
+            .contains(&Rect::new(x, y, x + 1, y + 1))
+            .then(|| self.pixels[y as usize * self.width as usize + x as usize])
+    }
+
+    /// Changes the size, keeping what overlaps and filling the rest with
+    /// `fill`.
+    pub fn resize(&mut self, width: u32, height: u32, fill: u32) {
+        let mut next = Bitmap::new(width, height, fill);
+        let keep = self.bounds().intersect(&next.bounds());
+        for y in keep.top..keep.bottom {
+            for x in keep.left..keep.right {
+                next.pixels[y as usize * width as usize + x as usize] =
+                    self.pixels[y as usize * self.width as usize + x as usize];
+            }
+        }
+        *self = next;
+    }
+
+    /// Sets every pixel of `rect` that is also inside `clip` (and the
+    /// bitmap) to `pixel`.
+    pub fn fill(&mut self, rect: &Rect, clip: &Rect, pixel: u32) {
+        let r = rect.intersect(clip).intersect(&self.bounds());
+        for y in r.top..r.bottom {
+            let row = y as usize * self.width as usize;
+            self.pixels[row + r.left as usize..row + r.right as usize].fill(pixel);
+        }
+    }
+
+    /// The pixels as bytes, B, G, R, A.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
+    }
+
+    /// A 64-bit FNV-1a hash of the size and every pixel: equal bitmaps,
+    /// equal hashes, on every host. What traces and comparisons record in
+    /// place of a whole frame.
+    pub fn hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        eat(&self.width.to_le_bytes());
+        eat(&self.height.to_le_bytes());
+        for p in &self.pixels {
+            eat(&p.to_le_bytes());
+        }
+        h
+    }
+}

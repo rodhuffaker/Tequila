@@ -5,15 +5,21 @@
 //! defined here (see TEQUILA_DEVELOPMENT_PLAN_v0.1.md, "Unsafe Rule" in
 //! Phase 4): reserving address space, changing its protection, discarding
 //! its contents, releasing it, and reading and writing it without faulting;
-//! and, in [`files`], opening, reading, writing and listing host files.
+//! in [`files`], opening, reading, writing and listing host files; and, in
+//! [`display`], showing windows' pixels.
 //! Concrete backends (`tequila-host-linux`, eventually a DivergentOS
-//! backend) implement [`HostMemory`] and [`HostFiles`]; nothing above this
-//! crate should depend on a specific host.
+//! backend) implement [`HostMemory`] and [`HostFiles`]; display hosts
+//! (`tequila-display-headless`, `tequila-display-linux`) implement
+//! [`DisplayHost`] separately, since which display a process uses is chosen
+//! independently of the rest of the host. Nothing above this crate should
+//! depend on a specific host.
 
+pub mod display;
 mod error;
 mod files;
 mod protection;
 
+pub use display::{DisplayError, DisplayHost, Frame, SurfaceId, SurfaceSpec};
 pub use error::HostError;
 pub use files::{
     EntryKind, FileError, FileErrorKind, FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,

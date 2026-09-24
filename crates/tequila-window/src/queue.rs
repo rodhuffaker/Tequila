@@ -39,6 +39,17 @@ impl Filter {
         max: 0,
     };
 
+    /// Whether `WM_PAINT` for `hwnd` passes.
+    pub(crate) fn accepts_paint(&self, hwnd: u64) -> bool {
+        self.accepts(&Message {
+            hwnd,
+            message: PAINT_MESSAGE,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+        })
+    }
+
     fn accepts(&self, m: &Message) -> bool {
         let window = match self.window {
             WindowFilter::Any => true,
@@ -58,7 +69,13 @@ pub enum Next {
     /// posted ahead of it. Quitting ignores the filter: `GetMessage`
     /// documents that it always retrieves `WM_QUIT`.
     Quit(i32),
+    /// This window needs painting: `WM_PAINT`.
+    Paint(u64),
 }
+
+/// `WM_PAINT`'s number, which a message filter's range applies to like any
+/// other.
+pub const PAINT_MESSAGE: u32 = 0x000F;
 
 /// A message sent to a window of another thread: it waits in that
 /// thread's queue until the thread next looks at its queue (`GetMessage`,
