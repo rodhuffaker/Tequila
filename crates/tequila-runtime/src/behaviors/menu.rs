@@ -29,6 +29,7 @@ const MIIM_SUBMENU: u32 = 0x4;
 const MIIM_STRING: u32 = 0x40;
 const MIIM_CHECKMARKS: u32 = 0x8;
 const MIIM_DATA: u32 = 0x20;
+const MIIM_BITMAP: u32 = 0x80;
 const MIIM_FTYPE: u32 = 0x100;
 
 // Parse before allocating handles, so a malformed tree leaves no partial menus.
@@ -340,7 +341,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                 else {
                     return fail(&s, call, 0, NOT_FOUND);
                 };
-                let mask = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                // MENUITEMINFO places fMask immediately after cbSize; fType
+                // follows it at offset 8.
+                let mask = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
                 if set {
                     let item = menus.item_mut(owner, index).unwrap();
                     if mask & MIIM_STATE != 0 {
@@ -365,6 +368,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                     if mask & MIIM_DATA != 0 {
                         item.item_data = u64::from_le_bytes(bytes[48..56].try_into().unwrap());
+                    }
+                    if mask & MIIM_BITMAP != 0 {
+                        item.item_bitmap = u64::from_le_bytes(bytes[72..80].try_into().unwrap());
                     }
                     if mask & MIIM_STRING != 0 {
                         let p = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
