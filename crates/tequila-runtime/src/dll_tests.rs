@@ -303,7 +303,7 @@ fn an_executable_offered_as_a_dll_is_refused() {
 }
 
 #[test]
-fn a_dll_with_tls_is_refused() {
+fn a_dll_whose_tls_directory_is_malformed_is_refused() {
     let _guard = serial();
     let log = Mutex::new(Vec::new());
     let mut with_tls = read("libbase.dll");
@@ -313,10 +313,7 @@ fn a_dll_with_tls_is_refused() {
     with_tls[tls_dir + 4..tls_dir + 8].copy_from_slice(&0x28u32.to_le_bytes());
     let modules = Modules::fixtures().replace("libbase.dll", with_tls);
     let err = run("app_chain.exe", &modules, &log, None).expect_err("refused");
-    assert!(
-        matches!(&err, RuntimeError::InvalidModule { reason, .. } if reason.contains("TLS")),
-        "{err}"
-    );
+    assert!(matches!(err, RuntimeError::MalformedTls), "{err}");
 }
 
 #[test]
