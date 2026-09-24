@@ -10,6 +10,7 @@ pub const MENU_ATTACH: &str = "MENU.ATTACH";
 pub const MENU_DRAW: &str = "MENU.DRAW";
 const BAR: i32 = 19;
 const ROW: i32 = 22;
+const MAX_VISIBLE_ROWS: usize = 8;
 #[derive(Default, Clone)]
 pub(super) struct Interaction {
     point: (i32, i32),
@@ -22,6 +23,7 @@ pub(super) struct Interaction {
 struct Level {
     menu: u64,
     selected: Option<usize>,
+    scroll: usize,
 }
 fn enabled(item: &MenuItem) -> bool {
     item.disabled == 0 && !item.separator
@@ -46,6 +48,7 @@ impl Interaction {
         self.levels = vec![Level {
             menu: root,
             selected: first(menus, root),
+            scroll: 0,
         }];
     }
     fn step(&mut self, menus: &Menus, delta: isize) {
@@ -67,6 +70,12 @@ impl Interaction {
         level.selected = (1..=count)
             .map(|n| (start + delta * n as isize).rem_euclid(count as isize) as usize)
             .find(|&i| enabled(&items[i]));
+        if let Some(selected) = level.selected {
+            if selected < level.scroll { level.scroll = selected; }
+            if selected >= level.scroll + MAX_VISIBLE_ROWS {
+                level.scroll = selected + 1 - MAX_VISIBLE_ROWS;
+            }
+        }
     }
     fn choose(&mut self, menus: &Menus, keyboard: bool) -> Option<u32> {
         let level = self.levels.last()?;
@@ -83,6 +92,7 @@ impl Interaction {
                 self.levels.push(Level {
                     menu,
                     selected: if keyboard { first(menus, menu) } else { None },
+                    scroll: 0,
                 });
             }
             None
@@ -351,13 +361,14 @@ fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
             }
             .max(0);
             let y = if depth == 1 { BAR } else { anchor.top };
-            for (index, item) in items.iter().take(4096).enumerate() {
+            let scroll = ui.levels[depth].scroll.min(items.len());
+            for (visible, (index, item)) in items.iter().enumerate().skip(scroll).take(MAX_VISIBLE_ROWS).enumerate() {
                 cells.push(Cell {
                     rect: Rect::new(
                         x,
-                        y + index as i32 * ROW,
+                        y + visible as i32 * ROW,
                         x + w,
-                        y + (index as i32 + 1) * ROW,
+                        y + (visible as i32 + 1) * ROW,
                     ),
                     item: item.clone(),
                     bar: false,
@@ -569,6 +580,17 @@ pub(super) fn host_event<H: Host>(
             command = selected;
             redraw = handled;
             handled
+        }
+        DisplayEvent::Wheel { delta } if !ui.levels.is_empty() => {
+            let menus = s.menus.lock().expect("menus mutex");
+            if let Some(level) = ui.levels.last_mut() {
+                let count = menus.get(level.menu).map_or(0, <[_]>::len);
+                let max_scroll = count.saturating_sub(MAX_VISIBLE_ROWS);
+                let amount = (i32::from(*delta) / 120).clamp(-8, 8);
+                level.scroll = (level.scroll as i32 - amount).clamp(0, max_scroll as i32) as usize;
+                redraw = amount != 0;
+            }
+            redraw
         }
         DisplayEvent::Focus { focused: false } => {
             redraw = !ui.levels.is_empty();
@@ -892,5 +914,31 @@ mod tests {
         );
         press(&mut ui, &m, root, Key::Letter('n'));
         assert_eq!(press(&mut ui, &m, root, Key::Letter('r')), Some(7));
+    }
+
+    #[test]
+    fn long_popup_scrolls_and_keeps_keyboard_selection_visible() {
+        let mut menus = Menus::default();
+        let root = menus.create();
+        let popup = menus.create();
+        for command in 0..20 {
+            assert!(menus.insert(
+                popup,
+                command as usize,
+                MenuItem { command: command + 1, text: format!("Item {command}"), ..Default::default() }
+            ));
+        }
+        assert!(menus.insert(root, 0, MenuItem { submenu: Some(popup), text: "Items".into(), ..Default::default() }));
+        let mut ui = Interaction::default();
+        ui.activate(&menus, root);
+        ui.open(&menus);
+        for _ in 0..15 { ui.step(&menus, 1); }
+        let level = ui.levels.last().unwrap();
+        assert_eq!(level.selected, Some(15));
+        assert_eq!(level.scroll, 8);
+        let cells = layout(&menus, root, &ui, 300);
+        let visible: Vec<usize> = cells.iter().filter(|c| c.depth == 1).map(|c| c.index).collect();
+        assert_eq!(visible, (8..16).collect::<Vec<_>>());
+        assert!(cells.iter().all(|c| c.rect.bottom <= BAR + ROW * MAX_VISIBLE_ROWS as i32));
     }
 }

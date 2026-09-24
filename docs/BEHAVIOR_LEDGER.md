@@ -400,11 +400,17 @@ popup pixels and a sequence of mouse, keyboard and mnemonic commands. Focused
 state tests cover direct bar commands, repeat/release behavior, edge placement,
 removed submenus, and escaped ampersands. No Windows oracle comparison yet.
 
+Popup menus are bounded to eight visible rows. Up/Down and Home/End keep the
+selected item in that window, and wheel input scrolls the active popup. A
+submenu's placement still follows its parent while its own rows scroll.
+This keeps large menus inside the host surface and avoids reading or drawing
+unbounded resource data during input.
+
 Limits: mnemonic duplicates choose the first enabled match; Unicode mnemonic
 case folding, accelerator tables, delayed submenu opening, mnemonic underlines,
 and a full Windows modal menu loop are not implemented.
-The open path is limited to 64 levels. Popups remain clipped to the host
-surface, with no vertical scrolling or off-surface popup windows.
+The open path is limited to 64 levels. Popups have no scrollbar chrome or
+off-surface popup windows, and scrolling is limited to the active popup.
 
 
 ### Menu notifications and accelerator tables
