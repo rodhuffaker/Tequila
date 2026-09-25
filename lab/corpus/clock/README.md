@@ -26,8 +26,9 @@ then the first (`resource::find`, with a unit test).
 
 ## Qualification
 
-A person ran it on the real X11 desktop: the clock showed, and after the
-language fix the menus read as English. No automated test runs it (the binary
+A person ran it on the real X11 desktop: the clock showed, after the
+language fix the menus read as English, and after fonts were sized (TQ65) and
+more GDI added (TQ66) it "looked fine". No automated test runs it (the binary
 is not in the repository).
 
 ## Not covered
