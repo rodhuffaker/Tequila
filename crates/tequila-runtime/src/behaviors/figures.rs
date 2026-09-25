@@ -10,7 +10,8 @@ use std::sync::Arc;
 use tequila_gdi::{pixel_of, sys_color, ArcKind, Bitmap, DibInfo, Rect, Rop};
 use tequila_host::Host;
 
-use super::paint::{brush_color, dc_of, draw, insert_object, pen_of, read_rect, snapshot, update_dc, write_rect, Object};
+use super::brushes::{dashes, draw_shape, fill_of, Fill};
+use super::paint::{brush_color, dc_of, draw, insert_object, pen_of, pen_style, read_rect, snapshot, update_dc, write_rect, Object};
 use super::state::ProcessState;
 use super::win32::*;
 use super::window::read_bytes;
@@ -308,7 +309,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
         });
     }
-    // BOOL GetCurrentPositionEx(HDC, POINT *); BOOL SetBrushOrgEx(HDC, x, y, POINT *)
+    // BOOL GetCurrentPositionEx(HDC, POINT *)
     let s = state.clone();
     registry.register(GDI_DC_QUERY, Evidence::Documented, GDI32, "GetCurrentPositionEx", 2, move |call| {
         let Some(dc) = dc_of(&s, call.u64(0)) else {
@@ -322,17 +323,6 @@ pub(super) fn register<'h, H: Host + Sync>(
         }
         call.set_return_u64(1);
     });
-    let s = state.clone();
-    registry.register(GDI_DC_QUERY, Evidence::Inferred, GDI32, "SetBrushOrgEx", 4, move |call| {
-        if dc_of(&s, call.u64(0)).is_none() {
-            return fail(&s, call, 0, ERROR_INVALID_HANDLE);
-        }
-        if call.u64(3) != 0 {
-            let _ = s.host.write(call.u64(3) as usize, &[0u8; 8]);
-        }
-        call.set_return_u64(1);
-    });
-
     // ---- figures --------------------------------------------------------------------
     // BOOL Polygon(HDC, const POINT *, int count); Polyline(HDC, const POINT *,
     // int); PolylineTo(HDC, const POINT *, DWORD): from the current position,
@@ -356,15 +346,24 @@ pub(super) fn register<'h, H: Host + Sync>(
             let last = points.last().copied();
             let shifted: Vec<(i32, i32)> = points.iter().map(|p| (p.0 + dc.origin.0, p.1 + dc.origin.1)).collect();
             let pen = pen_of(&s, &dc);
-            let brush = brush_color(&s, dc.brush).flatten().map(pixel_of);
-            draw(&s, &dc, |bm| match kind {
-                0 => bm.polygon(&shifted, &dc.clip, brush, pen, dc.poly_fill == 2),
-                _ => {
+            let f = fill_of(&s, &dc, dc.brush).unwrap_or(Fill::Nothing);
+            if kind == 0 {
+                draw_shape(&s, &dc, &f, pen, |bm, inside, pen| bm.polygon(&shifted, &dc.clip, inside, pen, dc.poly_fill == 2));
+            } else {
+                let dash = dashes(pen_style(&s, &dc));
+                draw(&s, &dc, |bm| {
                     if let Some((pixel, width)) = pen {
-                        bm.polyline(&shifted, false, &dc.clip, pixel, width);
+                        if dash.is_empty() {
+                            bm.polyline(&shifted, false, &dc.clip, pixel, width);
+                        } else {
+                            let mut phase = 0;
+                            for pair in shifted.windows(2) {
+                                bm.dashed_line(pair[0], pair[1], &dc.clip, pixel, width, dash, &mut phase);
+                            }
+                        }
                     }
-                }
-            });
+                });
+            }
             if kind == 2 {
                 if let Some(p) = last {
                     update_dc(&s, call.u64(0), |d| d.position = p);
@@ -392,12 +391,12 @@ pub(super) fn register<'h, H: Host + Sync>(
             return fail(&s, call, 0, ERROR_NOACCESS);
         };
         let pen = pen_of(&s, &dc);
-        let brush = brush_color(&s, dc.brush).flatten().map(pixel_of);
+        let f = fill_of(&s, &dc, dc.brush).unwrap_or(Fill::Nothing);
         let mut at = 0;
         for n in counts {
             let shifted: Vec<(i32, i32)> = all[at..at + n].iter().map(|p| (p.0 + dc.origin.0, p.1 + dc.origin.1)).collect();
             at += n;
-            draw(&s, &dc, |bm| bm.polygon(&shifted, &dc.clip, brush, pen, dc.poly_fill == 2));
+            draw_shape(&s, &dc, &f, pen, |bm, inside, pen| bm.polygon(&shifted, &dc.clip, inside, pen, dc.poly_fill == 2));
         }
         call.set_return_u64(1);
     });
@@ -411,8 +410,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         let v = |i| call.u64(i) as i32;
         let r = normalized(&Rect::new(v(1), v(2), v(3), v(4))).offset(dc.origin.0, dc.origin.1);
         let pen = pen_of(&s, &dc);
-        let brush = brush_color(&s, dc.brush).flatten().map(pixel_of);
-        draw(&s, &dc, |bm| bm.round_rect(&r, v(5).abs(), v(6).abs(), &dc.clip, brush, pen));
+        let f = fill_of(&s, &dc, dc.brush).unwrap_or(Fill::Nothing);
+        draw_shape(&s, &dc, &f, pen, |bm, inside, pen| bm.round_rect(&r, v(5).abs(), v(6).abs(), &dc.clip, inside, pen));
         call.set_return_u64(1);
     });
 
@@ -427,8 +426,8 @@ pub(super) fn register<'h, H: Host + Sync>(
             let r = normalized(&Rect::new(v(1), v(2), v(3), v(4))).offset(dc.origin.0, dc.origin.1);
             let (start, end) = ((v(5) + dc.origin.0, v(6) + dc.origin.1), (v(7) + dc.origin.0, v(8) + dc.origin.1));
             let pen = pen_of(&s, &dc);
-            let brush = brush_color(&s, dc.brush).flatten().map(pixel_of);
-            draw(&s, &dc, |bm| bm.arc(&r, start, end, kind, &dc.clip, brush, pen));
+            let f = fill_of(&s, &dc, dc.brush).unwrap_or(Fill::Nothing);
+            draw_shape(&s, &dc, &f, pen, |bm, inside, pen| bm.arc(&r, start, end, kind, &dc.clip, inside, pen));
             call.set_return_u64(1);
         });
     }

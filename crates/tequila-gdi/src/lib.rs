@@ -12,6 +12,7 @@
 //! and the Win32 calls are the ABI adapter's (`tequila-runtime`).
 
 mod bitmap;
+mod brush;
 mod dib;
 mod draw;
 mod font;
@@ -20,6 +21,7 @@ mod shapes;
 mod region;
 
 pub use bitmap::Bitmap;
+pub use brush::{hatch_image, HS_BDIAGONAL, HS_CROSS, HS_DIAGCROSS, HS_FDIAGONAL, HS_HORIZONTAL, HS_VERTICAL};
 pub use dib::DibInfo;
 pub use font::{layout, Font, Line, LayoutFlags, Metrics};
 pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};

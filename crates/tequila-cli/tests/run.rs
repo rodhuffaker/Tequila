@@ -1008,3 +1008,15 @@ fn a_guest_using_more_gdi_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_figures.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// Brush patterns and pen styles (TQ67)
+// ---------------------------------------------------------------------
+
+/// Hatch and pattern brushes tiled from the brush origin, under FillRect,
+/// Rectangle, Ellipse and PatBlt, and dashed and dotted pens.
+#[test]
+fn a_guest_using_brush_patterns_and_pen_styles_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_brushes.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

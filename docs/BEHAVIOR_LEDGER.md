@@ -1240,3 +1240,36 @@ mapping, `GetDIBits` with a color table, `DIB_PAL_COLORS`, palettes,
 (`CreateHatchBrush`, `CreatePatternBrush`), dashed and dotted pens, `SetROP2`
 modes on lines, `DrawIcon`, `DrawState`, `DrawFrameControl` types other than
 the ones above, and `GetBitmapBits`/`SetBitmapBits`.
+
+## Brush patterns and pen styles (TQ67)
+
+DOCUMENTED: `CreateHatchBrush` (`HS_HORIZONTAL` 0, `HS_VERTICAL` 1,
+`HS_FDIAGONAL` 2, `HS_BDIAGONAL` 3, `HS_CROSS` 4, `HS_DIAGCROSS` 5) draws its
+lines in the color given and, where the DC's background mode is `OPAQUE`, the
+gaps in the background color, and leaves them alone when it is `TRANSPARENT`;
+`CreatePatternBrush` copies the bitmap, so the brush outlives it;
+`CreateDIBPatternBrushPt`, `CreateBrushIndirect` (`BS_SOLID`, `BS_NULL`,
+`BS_HATCHED`, `BS_PATTERN`), `SetBrushOrgEx`/`GetBrushOrgEx` (a pattern starts
+at the brush origin, relative to the window's client area); `CreatePenIndirect`
+and `ExtCreatePen`; `GetObject` on a brush is a `LOGBRUSH` (`BS_HATCHED` with
+the style, or `BS_PATTERN`).
+
+INFERRED: a hatch is 8 pixels apart with its lines at x or y 4, the diagonals
+through (0,0) and (7,0); a pattern tiles every pixel of the bitmap, not only 8
+by 8; a brush is a pattern under `FillRect`, `Rectangle`, `Ellipse`,
+`Polygon`, `PolyPolygon`, `RoundRect`, `Pie`, `Chord`, `FillRgn`, `PaintRgn` and
+`PatBlt`, and elsewhere is its first non-transparent color; a pattern is
+painted through a mask of the shape's inside, so patterned drawing costs a
+bitmap's worth of work per shape; the dash patterns for a 1-pixel pen are
+`PS_DASH` 9 on 3 off, `PS_DOT` 3 and 3, `PS_DASHDOT` 9 3 3 3, `PS_DASHDOTDOT`
+9 3 3 3 3 3 (Windows' own lengths were not checked), the pattern restarting at
+each `LineTo` and carried along a `Polyline`; dashed pens apply to `LineTo`,
+`Polyline` and `PolylineTo` only: rectangles, ellipses, arcs and polygon edges
+draw solid; `PS_INSIDEFRAME` and `PS_USERSTYLE` are solid; a pen's width above 1
+makes each dash a square of that size.
+
+Open / not implemented: dashed edges on figures, `PS_USERSTYLE` dashes,
+geometric pens' ends and joins, brushes from `CreateDIBPatternBrush` (a global
+handle), `SelectClipPath`, a monochrome pattern bitmap taking the text and
+background colors, and `GetObject` returning the bitmap handle of a pattern
+brush.

@@ -146,6 +146,9 @@ pub(super) enum Object {
     /// A bitmap (`CreateCompatibleBitmap`); its pixels are in
     /// `GdiObjects::bitmaps`, since an object is a small copyable value.
     Bitmap,
+    /// A brush that tiles an image (hatch or pattern); the image is in
+    /// `GdiObjects::patterns`.
+    PatternBrush,
     /// A region (`CreateRectRgn` and the others); its pixels are in
     /// `GdiObjects::regions`.
     Region,
@@ -207,6 +210,8 @@ pub(super) struct Dc {
     pub(super) rop2: u32,
     pub(super) poly_fill: u32,
     pub(super) stretch_mode: u32,
+    /// `SetBrushOrgEx`: where a brush's pattern starts.
+    pub(super) brush_org: (i32, i32),
 }
 
 /// The process's GDI objects: device contexts, and the brushes and pens it
@@ -219,6 +224,8 @@ pub(crate) struct GdiObjects {
     pub(super) next_object: u64,
     /// The pixels of every bitmap object.
     pub(super) bitmaps: HashMap<u64, Bitmap>,
+    /// The image of every hatch and pattern brush.
+    pub(super) patterns: HashMap<u64, super::brushes::Pattern>,
     /// The DIB sections: bitmaps whose pixels the program also reaches as
     /// memory (see `figures::sync_in`).
     pub(super) dibs: HashMap<u64, super::figures::DibSection>,
@@ -238,6 +245,10 @@ type State<'h, H> = ProcessState<'h, H>;
 fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, result: u64, code: u32) {
     state.set_last_error(code);
     call.set_return_u64(result);
+}
+
+pub(super) fn read_bytes_pub<H: Host>(state: &State<'_, H>, ptr: u64, len: usize) -> Option<Vec<u8>> {
+    super::window::read_bytes(state, ptr, len)
 }
 
 pub(super) fn read_rect<H: Host>(state: &State<'_, H>, ptr: u64) -> Option<Rect> {
@@ -507,6 +518,7 @@ fn open_dc<H: Host>(
             rop2: 13,
             poly_fill: 1,
             stretch_mode: 1,
+            brush_org: (0, 0),
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
@@ -541,6 +553,7 @@ fn open_memory_dc<H: Host>(state: &State<'_, H>) -> u64 {
         rop2: 13,
         poly_fill: 1,
         stretch_mode: 1,
+        brush_org: (0, 0),
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
@@ -611,6 +624,11 @@ pub(super) fn brush_color<H: Host>(state: &State<'_, H>, brush: u64) -> Option<O
     }
     match object_of(state, brush)? {
         Object::Brush(color) => Some(color),
+        // Where only a solid color can be used, a pattern is its first color.
+        Object::PatternBrush => {
+            let pattern = state.gdi.lock().expect("gdi mutex").patterns.get(&brush).cloned()?;
+            Some(Some(super::brushes::representative(&pattern)))
+        }
         _ => None,
     }
 }
@@ -677,6 +695,14 @@ pub(super) fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap>
 /// The DC's pen, as a color and width to draw with; `None` for a pen that
 /// draws nothing. A pen deleted while selected draws as the default black
 /// pen.
+/// The `PS_*` style of the DC's pen.
+pub(super) fn pen_style<H: Host>(state: &State<'_, H>, dc: &Dc) -> u32 {
+    match object_of(state, dc.pen) {
+        Some(Object::Pen(p)) => p.style,
+        _ => PS_SOLID,
+    }
+}
+
 pub(super) fn pen_of<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<(u32, i32)> {
     match object_of(state, dc.pen) {
         Some(Object::Pen(p)) if p.style == PS_NULL => None,
@@ -1171,14 +1197,16 @@ pub(super) fn register<'h, H: Host + Sync>(
             let Some(rect) = read_rect(&s, rect_ptr) else {
                 return fail(&s, call, 0, ERROR_NOACCESS);
             };
-            match brush_color(&s, brush) {
-                None => fail(&s, call, 0, ERROR_INVALID_HANDLE),
-                Some(None) => call.set_return_u64(1), // a brush that paints nothing
-                Some(Some(color)) => {
-                    fill(&s, &dc, &rect, color);
-                    call.set_return_u64(1);
+            let Some(f) = super::brushes::fill_of(&s, &dc, brush) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let target = rect.offset(dc.origin.0, dc.origin.1);
+            super::brushes::draw_shape(&s, &dc, &f, None, |bm, inside, _| {
+                if let Some(pixel) = inside {
+                    bm.fill(&target, &dc.clip, pixel);
                 }
-            }
+            });
+            call.set_return_u64(1);
         },
     );
 
@@ -1234,6 +1262,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             gdi.bitmaps.remove(&handle);
             gdi.regions.remove(&handle);
+            gdi.patterns.remove(&handle);
             gdi.fonts.remove(&handle);
             gdi.dibs.remove(&handle);
             let removed = gdi.objects.remove(&handle).is_some();
@@ -1486,7 +1515,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let (style, width, color) =
                 (call.u64(0) as u32, call.u64(1) as i32, call.u64(2) as u32);
-            let style = if style == PS_NULL { PS_NULL } else { PS_SOLID };
+            let style = if (1..=PS_NULL).contains(&style) { style } else { PS_SOLID };
             let pen = Pen {
                 style,
                 width: width.max(1),
@@ -1519,7 +1548,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .map(|b| (b.width() as i32, b.height() as i32));
             let previous = update_dc(&s, hdc, |dc| {
                 let slot = match object {
-                    Object::Brush(_) => &mut dc.brush,
+                    Object::Brush(_) | Object::PatternBrush => &mut dc.brush,
                     Object::Pen(_) => &mut dc.pen,
                     Object::Font => &mut dc.font,
                     Object::Bitmap if dc.memory => {
@@ -1631,8 +1660,13 @@ pub(super) fn register<'h, H: Host + Sync>(
             if let Some((pixel, width)) = pen_of(&s, &dc) {
                 let (ox, oy) = dc.origin;
                 let (x0, y0) = dc.position;
+                let dash = super::brushes::dashes(pen_style(&s, &dc));
                 draw(&s, &dc, |bm| {
-                    bm.line(x0 + ox, y0 + oy, x + ox, y + oy, &dc.clip, pixel, width)
+                    if dash.is_empty() {
+                        bm.line(x0 + ox, y0 + oy, x + ox, y + oy, &dc.clip, pixel, width)
+                    } else {
+                        bm.dashed_line((x0 + ox, y0 + oy), (x + ox, y + oy), &dc.clip, pixel, width, dash, &mut 0)
+                    }
                 });
             }
             call.set_return_u64(1);
@@ -1662,24 +1696,24 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
             let pen = pen_of(&s, &dc);
-            let brush = brush_color(&s, dc.brush).flatten();
+            let f = super::brushes::fill_of(&s, &dc, dc.brush).unwrap_or(super::brushes::Fill::Nothing);
             let r = r.offset(dc.origin.0, dc.origin.1);
-            draw(&s, &dc, |bm| match pen {
+            super::brushes::draw_shape(&s, &dc, &f, pen, |bm, inside, pen| match pen {
                 None => {
-                    if let Some(color) = brush {
+                    if let Some(pixel) = inside {
                         let inner = Rect::new(r.left, r.top, r.right - 1, r.bottom - 1);
-                        bm.fill(&inner, &dc.clip, pixel_of(color));
+                        bm.fill(&inner, &dc.clip, pixel);
                     }
                 }
-                Some((pixel, width)) => {
-                    if let Some(color) = brush {
+                Some((edge_pixel, width)) => {
+                    if let Some(pixel) = inside {
                         let inner = Rect::new(
                             r.left + width,
                             r.top + width,
                             r.right - width,
                             r.bottom - width,
                         );
-                        bm.fill(&inner, &dc.clip, pixel_of(color));
+                        bm.fill(&inner, &dc.clip, pixel);
                     }
                     for edge in [
                         Rect::new(r.left, r.top, r.right, r.top + width),
@@ -1687,7 +1721,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                         Rect::new(r.left, r.top, r.left + width, r.bottom),
                         Rect::new(r.right - width, r.top, r.right, r.bottom),
                     ] {
-                        bm.fill(&edge, &dc.clip, pixel);
+                        bm.fill(&edge, &dc.clip, edge_pixel);
                     }
                 }
             });
@@ -1717,9 +1751,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
             let pen = pen_of(&s, &dc);
-            let brush = brush_color(&s, dc.brush).flatten().map(pixel_of);
+            let f = super::brushes::fill_of(&s, &dc, dc.brush).unwrap_or(super::brushes::Fill::Nothing);
             let r = r.offset(dc.origin.0, dc.origin.1);
-            draw(&s, &dc, |bm| bm.ellipse(&r, &dc.clip, brush, pen));
+            super::brushes::draw_shape(&s, &dc, &f, pen, |bm, inside, pen| bm.ellipse(&r, &dc.clip, inside, pen));
             call.set_return_u64(1);
         },
     );
@@ -1965,10 +1999,30 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some((source, from)) = source else {
                     return call.set_return_u64(1); // drawing from nothing: nothing is drawn
                 };
+                let target = Rect::new(x, y, x + w, y + h).offset(dest.origin.0, dest.origin.1);
+                // A brush with a pattern combines its own pixel at each place.
+                if let Some(super::brushes::Fill::Pattern { image, background }) =
+                    super::brushes::fill_of(&s, &dest, dest.brush)
+                {
+                    if !bitblt || !rop.uses_source() {
+                        let origin = (dest.origin.0 + dest.brush_org.0, dest.origin.1 + dest.brush_org.1);
+                        let (iw, ih) = (image.width() as i32, image.height() as i32);
+                        draw(&s, &dest, |bm| {
+                            for py in target.top.max(dest.clip.top)..target.bottom.min(dest.clip.bottom) {
+                                for px in target.left.max(dest.clip.left)..target.right.min(dest.clip.right) {
+                                    let p = image.pixel((px - origin.0).rem_euclid(iw), (py - origin.1).rem_euclid(ih)).unwrap_or(0);
+                                    let shown = if p >> 24 == 0 { background } else { Some(p) };
+                                    let dst = bm.pixel(px, py).unwrap_or(0);
+                                    bm.set_pixel(px, py, &dest.clip, rop.apply(dst, 0, shown.unwrap_or(dst)));
+                                }
+                            }
+                        });
+                        return call.set_return_u64(1);
+                    }
+                }
                 let pattern = brush_color(&s, dest.brush)
                     .flatten()
                     .map_or(0, pixel_of);
-                let target = Rect::new(x, y, x + w, y + h).offset(dest.origin.0, dest.origin.1);
                 draw(&s, &dest, |bm| bm.blit(&target, &dest.clip, &source, from, rop, pattern));
                 call.set_return_u64(1);
             },

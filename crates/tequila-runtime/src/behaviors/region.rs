@@ -424,14 +424,18 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
             let brush = if has_brush { call.u64(2) } else { dc.brush };
-            match brush_color(&s, brush) {
-                None => fail(&s, call, 0, ERROR_INVALID_HANDLE),
-                Some(None) => call.set_return_u64(1),
-                Some(Some(color)) => {
-                    fill_region(&s, &dc, &region, color);
-                    call.set_return_u64(1);
+            let Some(f) = super::brushes::fill_of(&s, &dc, brush) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let rects: Vec<Rect> = region.rects().iter().map(|r| r.offset(dc.origin.0, dc.origin.1)).collect();
+            super::brushes::draw_shape(&s, &dc, &f, None, |bm, inside, _| {
+                if let Some(pixel) = inside {
+                    for r in &rects {
+                        bm.fill(r, &dc.clip, pixel);
+                    }
                 }
-            }
+            });
+            call.set_return_u64(1);
         });
     }
     // BOOL FrameRgn(HDC, HRGN, HBRUSH, int width, int height): an outline of

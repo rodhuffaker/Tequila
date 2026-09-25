@@ -516,9 +516,14 @@ pub(super) fn register<'h, H: Host + Sync>(
         let s = state.clone();
         registry.register(OBJECT_GET, Evidence::Documented, GDI32, function, 3, move |call| {
             let (handle, cb, buffer) = (call.u64(0), call.u64(1) as i32, call.u64(2));
-            let (fonts, bitmap, object) = {
+            let (fonts, bitmap, object, pattern) = {
                 let gdi = s.gdi.lock().expect("gdi mutex");
-                (gdi.fonts.get(&handle).cloned(), gdi.bitmaps.get(&handle).map(|b| (b.width(), b.height())), gdi.objects.get(&handle).copied())
+                (
+                    gdi.fonts.get(&handle).cloned(),
+                    gdi.bitmaps.get(&handle).map(|b| (b.width(), b.height())),
+                    gdi.objects.get(&handle).copied(),
+                    gdi.patterns.get(&handle).cloned(),
+                )
             };
             let bytes: Vec<u8> = if let Some(f) = fonts {
                 let mut b = vec![0u8; if wide { 92 } else { 60 }];
@@ -538,6 +543,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                 b[12..16].copy_from_slice(&((w * 4) as i32).to_le_bytes()); // bmWidthBytes
                 b[16..18].copy_from_slice(&1u16.to_le_bytes()); // bmPlanes
                 b[18..20].copy_from_slice(&32u16.to_le_bytes()); // bmBitsPixel
+                b
+            } else if let Some(p) = pattern {
+                // LOGBRUSH: BS_HATCHED (2) with the style, or BS_PATTERN (3) with the bitmap's
+                // handle, which a brush made from a picture does not keep (0).
+                let mut b = vec![0u8; 16];
+                b[0..4].copy_from_slice(&(if p.hatch.is_some() { 2u32 } else { 3u32 }).to_le_bytes());
+                b[4..8].copy_from_slice(&super::brushes::representative(&p).to_le_bytes());
+                b[8..16].copy_from_slice(&u64::from(p.hatch.unwrap_or(0)).to_le_bytes());
                 b
             } else {
                 match object {

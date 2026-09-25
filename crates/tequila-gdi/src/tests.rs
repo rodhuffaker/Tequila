@@ -582,3 +582,68 @@ fn dib_rows_decode_and_encode_in_both_orders_and_in_pieces() {
     assert!(Bitmap::decode_dib(&down, &[], &bytes[..10]).is_none(), "short data");
     assert!(Bitmap::new(3, 2, 0).encode_dib_lines(&DibInfo::parse(&header(8, 2)).unwrap(), 0, 2).is_none(), "no palette encoding");
 }
+
+mod brushes {
+    use crate::{hatch_image, Bitmap, Rect, HS_BDIAGONAL, HS_CROSS, HS_FDIAGONAL, HS_HORIZONTAL};
+
+    const MARK: u32 = 0x0100_0000;
+
+    #[test]
+    fn hatches_are_eight_pixels_apart_with_a_transparent_background() {
+        let h = hatch_image(HS_HORIZONTAL, 0x00FF_0000).expect("a style");
+        assert_eq!((h.width(), h.height()), (8, 8));
+        assert_eq!(h.pixel(0, 4), Some(0xFFFF_0000));
+        assert_eq!(h.pixel(3, 4), Some(0xFFFF_0000));
+        assert_eq!(h.pixel(3, 3).map(|p| p >> 24), Some(0), "the rest is transparent");
+        let f = hatch_image(HS_FDIAGONAL, 0).unwrap();
+        assert!((0..8).all(|i| f.pixel(i, i) == Some(0xFF00_0000)), "a line down and to the right");
+        let b = hatch_image(HS_BDIAGONAL, 0).unwrap();
+        assert!((0..8).all(|i| b.pixel(7 - i, i) == Some(0xFF00_0000)), "and one up and to the right");
+        let c = hatch_image(HS_CROSS, 0).unwrap();
+        assert_eq!((c.pixel(4, 0), c.pixel(0, 4), c.pixel(0, 0).map(|p| p >> 24)), (Some(0xFF00_0000), Some(0xFF00_0000), Some(0)));
+        assert!(hatch_image(6, 0).is_none());
+    }
+
+    #[test]
+    fn a_pattern_tiles_from_its_origin_over_what_the_mask_marks() {
+        let mut tile = Bitmap::new(2, 2, 0);
+        tile.fill(&Rect::new(0, 0, 1, 1), &Rect::sized(2, 2), 0xFF11_1111);
+        tile.fill(&Rect::new(1, 1, 2, 2), &Rect::sized(2, 2), 0xFF22_2222);
+        let mut mask = Bitmap::new(6, 4, 0);
+        mask.fill(&Rect::new(1, 1, 5, 3), &Rect::sized(6, 4), MARK);
+        let mut bmp = Bitmap::new(6, 4, 0xFFAA_AAAA);
+        bmp.paint_pattern(&mask, MARK, &tile, (0, 0), Some(0xFF99_9999), &Rect::sized(6, 4));
+        assert_eq!(bmp.pixel(0, 0), Some(0xFFAA_AAAA), "outside the mask");
+        assert_eq!(bmp.pixel(2, 2), Some(0xFF11_1111), "(2,2) is the tile's (0,0)");
+        assert_eq!(bmp.pixel(3, 2), Some(0xFF99_9999), "a transparent pixel shows the background");
+        assert_eq!(bmp.pixel(3, 1), Some(0xFF22_2222), "(3,1) is the tile's (1,1)");
+        // Moving the origin moves the pattern; no background leaves the pixel alone.
+        let mut moved = Bitmap::new(6, 4, 0xFFAA_AAAA);
+        moved.paint_pattern(&mask, MARK, &tile, (1, 0), None, &Rect::sized(6, 4));
+        assert_eq!(moved.pixel(3, 2), Some(0xFF11_1111));
+        assert_eq!(moved.pixel(2, 2), Some(0xFFAA_AAAA), "no background: untouched");
+    }
+
+    #[test]
+    fn a_dashed_line_alternates_and_carries_its_pattern_across_segments() {
+        let clip = Rect::sized(40, 4);
+        let mut b = Bitmap::new(40, 4, 0);
+        let mut phase = 0;
+        // 3 on, 2 off.
+        b.dashed_line((0, 1), (10, 1), &clip, 0xFFFF_FFFF, 1, &[3, 2], &mut phase);
+        let row: String = (0..10).map(|x| if b.pixel(x, 1) == Some(0xFFFF_FFFF) { '#' } else { '.' }).collect();
+        assert_eq!(row, "###..###..");
+        assert_eq!(phase, 10);
+        // A second segment carries on where the pattern was.
+        let mut c = Bitmap::new(40, 4, 0);
+        let mut phase = 0;
+        c.dashed_line((0, 1), (4, 1), &clip, 0xFFFF_FFFF, 1, &[3, 2], &mut phase);
+        c.dashed_line((4, 1), (10, 1), &clip, 0xFFFF_FFFF, 1, &[3, 2], &mut phase);
+        let row: String = (0..10).map(|x| if c.pixel(x, 1) == Some(0xFFFF_FFFF) { '#' } else { '.' }).collect();
+        assert_eq!(row, "###..###..");
+        // No pattern is a solid line.
+        let mut d = Bitmap::new(40, 4, 0);
+        d.dashed_line((0, 1), (5, 1), &clip, 0xFFFF_FFFF, 1, &[], &mut 0);
+        assert!((0..5).all(|x| d.pixel(x, 1) == Some(0xFFFF_FFFF)));
+    }
+}

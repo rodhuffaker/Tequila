@@ -11,6 +11,7 @@
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
 mod accelerator;
+mod brushes;
 mod combobox;
 mod controls;
 mod crt;
@@ -75,6 +76,7 @@ pub use environment::{
 };
 pub use error::{ERROR_GET, ERROR_SET};
 pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
+pub use brushes::{BRUSH_CREATE, PEN_CREATE};
 pub use figures::{GDI_DC_QUERY, GDI_DIB, GDI_FIGURE, GDI_FRAME, RECT_ARITHMETIC};
 pub use file::{
     DIRECTORY_CREATE, DIRECTORY_CURRENT_GET, DIRECTORY_CURRENT_SET, DIRECTORY_REMOVE,
@@ -268,6 +270,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     seh::register(&mut registry, &state);
     region::register(&mut registry, &state);
     figures::register(&mut registry, &state);
+    brushes::register(&mut registry, &state);
     text::register(&mut registry, &state);
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
