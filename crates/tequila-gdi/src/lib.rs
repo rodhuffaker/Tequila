@@ -16,12 +16,15 @@ mod dib;
 mod draw;
 mod font;
 mod rect;
+mod shapes;
 mod region;
 
 pub use bitmap::Bitmap;
+pub use dib::DibInfo;
 pub use font::{layout, Font, Line, LayoutFlags, Metrics};
 pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use rect::Rect;
+pub use shapes::{arc_points, ArcKind};
 pub use region::{CombineMode, Region};
 
 /// A Windows `COLORREF` (`0x00BBGGRR`) as a BGRA8 pixel (`0xAARRGGBB`),

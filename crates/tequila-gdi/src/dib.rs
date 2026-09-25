@@ -1,64 +1,171 @@
 //! Device-independent bitmaps: the `BITMAPINFOHEADER`-and-bits form a
-//! bitmap resource or `.bmp` file (past its file header) is stored in.
+//! bitmap resource, a `.bmp` file (past its file header), `SetDIBits` and
+//! `CreateDIBSection` store bitmaps in.
 
 use crate::Bitmap;
 
 /// The largest side accepted, so a hostile header cannot ask for gigabytes.
 const MAX_SIDE: u32 = 16_384;
 
-impl Bitmap {
-    /// Decodes a packed DIB: a `BITMAPINFOHEADER` (40 bytes; the older
-    /// 12-byte core header is not understood), a color table for 1, 4 and 8
-    /// bits per pixel, then the rows, each padded to 4 bytes, bottom row
-    /// first unless the height is negative. 1, 4, 8, 24 and 32 bits per
-    /// pixel, uncompressed (`BI_RGB`) only; anything else is `None`. Every
-    /// pixel comes out opaque.
-    pub fn from_dib(data: &[u8]) -> Option<Bitmap> {
+/// What a `BITMAPINFOHEADER` says of the bits that follow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DibInfo {
+    /// The header's own size (40, or more for the versions with masks).
+    pub header_size: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Rows run top to bottom (a negative height in the header) instead of
+    /// bottom to top.
+    pub top_down: bool,
+    pub bits: u32,
+    /// 0 (`BI_RGB`) and 3 (`BI_BITFIELDS`, taken as the usual masks) only.
+    pub compression: u32,
+    /// The colors in the table that follows (0: all `1 << bits` for 8 or fewer).
+    pub colors_used: u32,
+}
+
+impl DibInfo {
+    /// Parses a header: 40 bytes or more (the older 12-byte core header is not
+    /// understood), 1, 4, 8, 16, 24 or 32 bits per pixel, uncompressed.
+    pub fn parse(data: &[u8]) -> Option<DibInfo> {
         let u32_at = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
-        let header = u32_at(0)? as usize;
-        if header < 40 {
+        let header_size = u32_at(0)?;
+        if header_size < 40 {
             return None;
         }
         let width = u32_at(4)? as i32;
         let raw_height = u32_at(8)? as i32;
-        let bits = u16::from_le_bytes(data.get(14..16)?.try_into().ok()?) as u32;
+        let bits = u32::from(u16::from_le_bytes(data.get(14..16)?.try_into().ok()?));
         let compression = u32_at(16)?;
-        let used = u32_at(32)? as usize;
-        if compression != 0 || width <= 0 || raw_height == 0 || !matches!(bits, 1 | 4 | 8 | 24 | 32) {
+        if !matches!(compression, 0 | 3) || width <= 0 || raw_height == 0 || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
             return None;
         }
         let (width, height) = (width as u32, raw_height.unsigned_abs());
         if width > MAX_SIDE || height > MAX_SIDE {
             return None;
         }
-        let colors = if bits <= 8 {
-            if used == 0 { 1usize << bits } else { used.min(1usize << bits) }
-        } else {
-            0
-        };
-        let table_at = header;
-        let mut palette = Vec::with_capacity(colors);
-        for i in 0..colors {
-            let entry = data.get(table_at + i * 4..table_at + i * 4 + 4)?;
-            palette.push(0xFF00_0000 | u32::from_le_bytes([entry[0], entry[1], entry[2], 0]));
+        Some(DibInfo {
+            header_size,
+            width,
+            height,
+            top_down: raw_height < 0,
+            bits,
+            compression,
+            colors_used: u32_at(32)?,
+        })
+    }
+
+    /// How many colors the table after the header has.
+    pub fn palette_len(&self) -> usize {
+        if self.bits > 8 {
+            return usize::from(self.colors_used > 0) * self.colors_used as usize;
         }
-        let bits_at = table_at + colors * 4;
-        let stride = ((width as usize * bits as usize).div_ceil(32)) * 4;
-        let mut pixels = vec![0u32; width as usize * height as usize];
-        for row in 0..height as usize {
-            let source_row = if raw_height > 0 { height as usize - 1 - row } else { row };
-            let line = data.get(bits_at + source_row * stride..bits_at + (source_row + 1) * stride)?;
-            for x in 0..width as usize {
-                let pixel = match bits {
-                    1 => palette.get(usize::from(line[x / 8] >> (7 - x % 8) & 1))?,
-                    4 => palette.get(usize::from(if x % 2 == 0 { line[x / 2] >> 4 } else { line[x / 2] & 15 }))?,
-                    8 => palette.get(usize::from(line[x]))?,
-                    24 => &(0xFF00_0000 | u32::from_le_bytes([line[x * 3], line[x * 3 + 1], line[x * 3 + 2], 0])),
-                    _ => &(0xFF00_0000 | u32::from_le_bytes([line[x * 4], line[x * 4 + 1], line[x * 4 + 2], 0])),
+        let all = 1usize << self.bits;
+        if self.colors_used == 0 { all } else { (self.colors_used as usize).min(all) }
+    }
+
+    /// Where the color table starts, and where the bits start, from the
+    /// start of the header. `BI_BITFIELDS` puts three masks between them.
+    pub fn palette_offset(&self) -> usize {
+        self.header_size as usize + if self.compression == 3 && self.header_size == 40 { 12 } else { 0 }
+    }
+
+    pub fn bits_offset(&self) -> usize {
+        self.palette_offset() + self.palette_len() * 4
+    }
+
+    /// Bytes in one row, padded to 4.
+    pub fn stride(&self) -> usize {
+        (self.width as usize * self.bits as usize).div_ceil(32) * 4
+    }
+
+    /// The colors of the table, `0xAARRGGBB`, from `data` (the table's bytes:
+    /// blue, green, red, reserved for each).
+    pub fn palette(&self, data: &[u8]) -> Vec<u32> {
+        data.chunks_exact(4)
+            .take(self.palette_len())
+            .map(|e| 0xFF00_0000 | u32::from_le_bytes([e[0], e[1], e[2], 0]))
+            .collect()
+    }
+}
+
+impl Bitmap {
+    /// Decodes a packed DIB: a `BITMAPINFOHEADER`, a color table for 8 bits
+    /// or fewer, then the rows. `None` if the header is not one
+    /// [`DibInfo::parse`] takes or the data is short. Every pixel comes out
+    /// opaque.
+    pub fn from_dib(data: &[u8]) -> Option<Bitmap> {
+        let info = DibInfo::parse(data)?;
+        let palette = info.palette(data.get(info.palette_offset()..)?);
+        if palette.len() < info.palette_len() {
+            return None;
+        }
+        Bitmap::decode_dib(&info, &palette, data.get(info.bits_offset()..)?)
+    }
+
+    /// The rows in `bits` as a bitmap of `info`'s size, through `palette`
+    /// where the depth needs one. `None` if `bits` is too short for them.
+    pub fn decode_dib(info: &DibInfo, palette: &[u32], bits: &[u8]) -> Option<Bitmap> {
+        Bitmap::decode_dib_lines(info, palette, bits, 0, info.height)
+    }
+
+    /// Like [`Bitmap::decode_dib`] for `lines` scan lines from `first` (in the
+    /// order the DIB stores them: from the bottom, unless it is top-down),
+    /// which are returned as a bitmap `lines` high, its top row the scan
+    /// line that is highest in the picture.
+    pub fn decode_dib_lines(info: &DibInfo, palette: &[u32], bits: &[u8], first: u32, lines: u32) -> Option<Bitmap> {
+        let stride = info.stride();
+        if first.checked_add(lines)? > info.height {
+            return None;
+        }
+        let (width, w) = (info.width as usize, info.width);
+        let mut pixels = vec![0u32; width * lines as usize];
+        for i in 0..lines as usize {
+            // Scan line `first + i` of the file, and where it lands: with
+            // the rows stored bottom-up, later scan lines are higher.
+            let scan = first as usize + i;
+            let row = if info.top_down { i } else { lines as usize - 1 - i };
+            let line = bits.get(scan * stride..(scan + 1) * stride)?;
+            for x in 0..width {
+                pixels[row * width + x] = match info.bits {
+                    1 => *palette.get(usize::from(line[x / 8] >> (7 - x % 8) & 1))?,
+                    4 => *palette.get(usize::from(if x % 2 == 0 { line[x / 2] >> 4 } else { line[x / 2] & 15 }))?,
+                    8 => *palette.get(usize::from(line[x]))?,
+                    // 5-5-5, the usual 16-bit form.
+                    16 => {
+                        let v = u32::from(u16::from_le_bytes([line[x * 2], line[x * 2 + 1]]));
+                        let expand = |c: u32| (c << 3) | (c >> 2);
+                        0xFF00_0000 | (expand((v >> 10) & 31) << 16) | (expand((v >> 5) & 31) << 8) | expand(v & 31)
+                    }
+                    24 => 0xFF00_0000 | u32::from_le_bytes([line[x * 3], line[x * 3 + 1], line[x * 3 + 2], 0]),
+                    _ => 0xFF00_0000 | u32::from_le_bytes([line[x * 4], line[x * 4 + 1], line[x * 4 + 2], 0]),
                 };
-                pixels[row * width as usize + x] = *pixel;
             }
         }
-        Some(Bitmap::from_pixels(width, height, pixels))
+        Some(Bitmap::from_pixels(w, lines, pixels))
+    }
+
+    /// The rows of this bitmap as a DIB of `info`'s shape (24 or 32 bits per
+    /// pixel), `lines` scan lines from `first`, each padded to 4 bytes.
+    pub fn encode_dib_lines(&self, info: &DibInfo, first: u32, lines: u32) -> Option<Vec<u8>> {
+        if !matches!(info.bits, 24 | 32) || first.checked_add(lines)? > info.height {
+            return None;
+        }
+        let stride = info.stride();
+        let mut out = vec![0u8; stride * lines as usize];
+        for i in 0..lines as usize {
+            let scan = first as usize + i;
+            // The bitmap row this scan line is.
+            let y = if info.top_down { scan } else { info.height as usize - 1 - scan };
+            for x in 0..info.width as usize {
+                let p = self.pixel(x as i32, y as i32).unwrap_or(0).to_le_bytes();
+                let at = i * stride + x * (info.bits as usize / 8);
+                out[at..at + 3].copy_from_slice(&p[..3]);
+                if info.bits == 32 {
+                    out[at + 3] = 0;
+                }
+            }
+        }
+        Some(out)
     }
 }

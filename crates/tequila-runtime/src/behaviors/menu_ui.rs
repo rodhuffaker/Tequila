@@ -12,7 +12,7 @@ const BAR: i32 = 19;
 const ROW: i32 = 22;
 const MAX_VISIBLE_ROWS: usize = 8;
 #[derive(Default, Clone)]
-pub(super) struct Interaction {
+pub(crate) struct Interaction {
     point: (i32, i32),
     popup_origin: (i32, i32),
     levels: Vec<Level>,

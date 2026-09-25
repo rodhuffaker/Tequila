@@ -996,3 +996,15 @@ fn a_guest_using_fonts_and_text_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_text.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
+
+// ---------------------------------------------------------------------
+// More GDI (TQ66)
+// ---------------------------------------------------------------------
+
+/// RECT arithmetic, a DC's modes, polygons, rounded rectangles and arcs,
+/// InvertRect/FrameRect/DrawEdge, and bitmaps to and from memory.
+#[test]
+fn a_guest_using_more_gdi_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_figures.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}

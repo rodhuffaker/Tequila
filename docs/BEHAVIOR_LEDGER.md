@@ -1196,3 +1196,47 @@ proportional widths; `ExtTextOut`'s `dx` spacing and `ETO_GLYPH_INDEX`;
 `DT_END_ELLIPSIS`; `DT_EDITCONTROL`, `DT_RTLREADING`; rotated text
 (escapement); other mapping modes; `AddFontResource`; `CreateFont`'s
 precision and quality arguments (ignored).
+
+## More GDI: figures, frames, RECTs and bitmaps in memory (TQ66)
+
+DOCUMENTED: `SetRect`, `SetRectEmpty`, `CopyRect`, `InflateRect`, `OffsetRect`,
+`IsRectEmpty`, `EqualRect`, `PtInRect` (right and bottom are outside; the
+`POINT` is passed by value), `UnionRect` (an empty rectangle adds nothing) and
+`SubtractRect` (the first unchanged unless the result is still a rectangle);
+`GetBkColor`, `GetTextColor`, `GetBkMode`, `GetROP2` (default `R2_COPYPEN`),
+`GetPolyFillMode` (default `ALTERNATE`), `GetStretchBltMode` (default
+`BLACKONWHITE`) and their `Set` functions returning the previous value;
+`Polygon` fills with the brush and outlines with the pen (`WINDING` by
+`SetPolyFillMode`), `Polyline` draws through its last point, `PolylineTo`
+starts at and moves the current position, `PolyPolygon`, `RoundRect`, and
+`Arc`, `Pie` and `Chord` go counterclockwise from the ray through the start
+point to the ray through the end point (the same points make the whole
+ellipse); `InvertRect`, `FrameRect` (one pixel), `DrawFocusRect` (dotted, by
+inverting: drawing it twice removes it), `DrawEdge` with `BF_ADJUST` shrinking
+the rectangle; `StretchBlt` (a negative width or height on one side and not
+the other mirrors), `StretchDIBits`, `SetDIBitsToDevice`, `GetDIBits` (with a
+NULL buffer the header is filled in), `SetDIBits`, `CreateDIBitmap`
+(`CBM_INIT`), `CreateBitmap`, `CreateDIBSection` (the pointer is the pixels).
+
+INFERRED: `SetROP2` is remembered and not applied to drawing; `SetBrushOrgEx`
+is accepted and ignored; stretching picks the nearest source pixel whatever
+`SetStretchBltMode` says (no halftone); a stretch whose destination width is
+negative covers the pixels to the left of `x`; the 3-D edge colors are the
+system colors (`COLOR_BTNHIGHLIGHT`, `COLOR_3DLIGHT`, `COLOR_BTNSHADOW`,
+`COLOR_3DDKSHADOW`) in the classic arrangement, the middle `COLOR_BTNFACE`;
+`DrawFrameControl` draws push buttons, check boxes, radio buttons, the scroll
+bar arrows and the caption close, minimize and maximize buttons in Tequila's
+own shapes; a pixel of an arc is on the ellipse through the centers of the
+pixels along its edge; a DIB section is 24 or 32 bits, its memory is on the
+process heap and is never freed, and it is loaded into the bitmap before any
+GDI call reads or draws on it and stored back after (so a program that writes
+its memory and then calls GDI sees its writes, and one that calls GDI and then
+reads its memory sees the result); `GetDIBits` returns 24 or 32-bit rows only.
+
+Open / not implemented: `CreateDIBSection` with 1 to 16 bits per pixel or a file
+mapping, `GetDIBits` with a color table, `DIB_PAL_COLORS`, palettes,
+`PlgBlt`, `MaskBlt`, `TransparentBlt`, `AlphaBlend`, `GradientFill`,
+`PolyBezier`, `ArcTo`, `AngleArc`, `FloodFill`, `ExtFloodFill`, brush patterns
+(`CreateHatchBrush`, `CreatePatternBrush`), dashed and dotted pens, `SetROP2`
+modes on lines, `DrawIcon`, `DrawState`, `DrawFrameControl` types other than
+the ones above, and `GetBitmapBits`/`SetBitmapBits`.

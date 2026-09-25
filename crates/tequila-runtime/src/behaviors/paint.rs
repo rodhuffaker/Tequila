@@ -202,6 +202,11 @@ pub(super) struct Dc {
     pub(super) has_region: bool,
     /// `SetTextAlign`'s flags.
     pub(super) text_align: u32,
+    /// `SetROP2`, `SetPolyFillMode` and `SetStretchBltMode`: kept for the
+    /// `Get` functions (`SetROP2` is not applied to drawing).
+    pub(super) rop2: u32,
+    pub(super) poly_fill: u32,
+    pub(super) stretch_mode: u32,
 }
 
 /// The process's GDI objects: device contexts, and the brushes and pens it
@@ -214,6 +219,9 @@ pub(crate) struct GdiObjects {
     pub(super) next_object: u64,
     /// The pixels of every bitmap object.
     pub(super) bitmaps: HashMap<u64, Bitmap>,
+    /// The DIB sections: bitmaps whose pixels the program also reaches as
+    /// memory (see `figures::sync_in`).
+    pub(super) dibs: HashMap<u64, super::figures::DibSection>,
     /// The description of every font object created (the stock fonts are the
     /// built-in face).
     pub(super) fonts: HashMap<u64, tequila_gdi::Font>,
@@ -496,6 +504,9 @@ fn open_dc<H: Host>(
             id: 0,
             has_region: false,
             text_align: 0,
+            rop2: 13,
+            poly_fill: 1,
+            stretch_mode: 1,
         }
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
@@ -527,6 +538,9 @@ fn open_memory_dc<H: Host>(state: &State<'_, H>) -> u64 {
         id: 0,
         has_region: false,
         text_align: 0,
+        rop2: 13,
+        poly_fill: 1,
+        stretch_mode: 1,
     };
     let mut gdi = state.gdi.lock().expect("gdi mutex");
     let handle = FIRST_DC + gdi.next_dc * HANDLE_STEP;
@@ -629,8 +643,12 @@ pub(super) fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut B
     };
     if dc.memory {
         let mut gdi = state.gdi.lock().expect("gdi mutex");
+        let dib = gdi.dibs.get(&dc.bitmap).cloned();
         if let Some(bitmap) = gdi.bitmaps.get_mut(&dc.bitmap) {
+            // A DIB section's pixels are also the program's memory.
+            super::figures::sync_in(state, dib.as_ref(), bitmap);
             run(bitmap);
+            super::figures::sync_out(state, dib.as_ref(), bitmap);
         }
         return;
     }
@@ -643,7 +661,10 @@ pub(super) fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut B
 /// A copy of what the DC draws on, for reading from (a `BitBlt`'s source).
 pub(super) fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap> {
     if dc.memory {
-        return state.gdi.lock().expect("gdi mutex").bitmaps.get(&dc.bitmap).cloned();
+        let gdi = state.gdi.lock().expect("gdi mutex");
+        let mut copy = gdi.bitmaps.get(&dc.bitmap).cloned()?;
+        super::figures::sync_in(state, gdi.dibs.get(&dc.bitmap), &mut copy);
+        return Some(copy);
     }
     state
         .surfaces
@@ -1214,6 +1235,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             gdi.bitmaps.remove(&handle);
             gdi.regions.remove(&handle);
             gdi.fonts.remove(&handle);
+            gdi.dibs.remove(&handle);
             let removed = gdi.objects.remove(&handle).is_some();
             drop(gdi);
             let stock = (FIRST_STOCK..FIRST_SYS_BRUSH + HANDLE_STEP * 31).contains(&handle);

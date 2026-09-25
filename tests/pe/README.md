@@ -19,6 +19,7 @@ with `tools/build-pe-fixtures.sh`.
 | `entry_setjmp` | `_setjmp`/`longjmp` from any depth, `longjmp`'s value (1 for 0) |
 | `entry_regions` | region constructors, `CombineRgn` and the tests on a region, clip regions on a memory DC, `SaveDC`/`RestoreDC`, `FillRgn`, `FrameRgn` |
 | `entry_text` | `CreateFont`, `GetTextMetrics`, extents, `GetObject`, `TextOut` with alignment, `DrawText` layout and mnemonics, `GetDeviceCaps`, `MulDiv` |
+| `entry_figures` | RECT arithmetic, DC modes, `Polygon`/`Polyline`/`RoundRect`/`Arc`/`Pie`/`Chord`, `InvertRect`, `FrameRect`, `DrawFocusRect`, `DrawEdge`, `StretchBlt`, `StretchDIBits`, `SetDIBits`/`GetDIBits`, `CreateDIBitmap`, `CreateDIBSection` |
 | `entry_const` | entry point runs and its 32-bit return value is preserved |
 | `entry_reloc` | absolute addresses in `.data` are correct only if base relocations were applied |
 | `entry_stack` | the guest stack is the size the header asks for, aligned, and writable end to end |

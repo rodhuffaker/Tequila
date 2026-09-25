@@ -19,7 +19,7 @@ struct Entry {
     command: u16,
 }
 #[derive(Default)]
-pub(super) struct Tables {
+pub(crate) struct Tables {
     next: u64,
     tables: HashMap<u64, Vec<Entry>>,
     loaded: HashMap<(u64, u32), (u64, u32)>,

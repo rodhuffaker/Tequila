@@ -20,6 +20,7 @@ mod listbox;
 mod environment;
 mod error;
 mod event;
+mod figures;
 mod file;
 mod guest;
 mod handle;
@@ -74,6 +75,7 @@ pub use environment::{
 };
 pub use error::{ERROR_GET, ERROR_SET};
 pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
+pub use figures::{GDI_DC_QUERY, GDI_DIB, GDI_FIGURE, GDI_FRAME, RECT_ARITHMETIC};
 pub use file::{
     DIRECTORY_CREATE, DIRECTORY_CURRENT_GET, DIRECTORY_CURRENT_SET, DIRECTORY_REMOVE,
     FILE_ATTRIBUTES_GET, FILE_CREATE, FILE_DELETE, FILE_FLUSH, FILE_READ, FILE_SEEK, FILE_SET_END,
@@ -134,6 +136,26 @@ pub use window::{
     WINDOW_PROC_CALL, WINDOW_PROC_DEFAULT, WINDOW_QUERY, WINDOW_SHOW, WINDOW_TEXT_GET,
     WINDOW_TEXT_SET,
 };
+
+/// `count` `POINT`s at a guest address.
+pub(super) fn region_points<H: Host>(
+    s: &state::ProcessState<'_, H>,
+    ptr: u64,
+    count: usize,
+) -> Option<Vec<(i32, i32)>> {
+    let bytes = window::read_bytes(s, ptr, count * 8)?;
+    Some(
+        bytes
+            .chunks_exact(8)
+            .map(|c| {
+                (
+                    i32::from_le_bytes(c[0..4].try_into().expect("4 bytes")),
+                    i32::from_le_bytes(c[4..8].try_into().expect("4 bytes")),
+                )
+            })
+            .collect(),
+    )
+}
 
 /// A registry holding every behavior Tequila implements so far, over a
 /// fresh process's state: its own address space, heaps, last-error value,
@@ -245,6 +267,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     library::register(&mut registry, &state);
     seh::register(&mut registry, &state);
     region::register(&mut registry, &state);
+    figures::register(&mut registry, &state);
     text::register(&mut registry, &state);
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);

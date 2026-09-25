@@ -435,3 +435,150 @@ mod fonts {
         assert_eq!(layout(&f, "abcdefghijklmnop", 80, ell)[0].text, "abcdefg...");
     }
 }
+
+mod shapes {
+    use crate::{arc_points, ArcKind, Bitmap, Rect, Rop};
+
+    const INK: u32 = 0xFFFF_FFFF;
+    const PAPER: u32 = 0xFF00_0000;
+
+    fn canvas(w: u32, h: u32) -> (Bitmap, Rect) {
+        (Bitmap::new(w, h, PAPER), Rect::sized(w as i32, h as i32))
+    }
+
+    fn lit(b: &Bitmap) -> usize {
+        (0..b.height() as i32).flat_map(|y| (0..b.width() as i32).map(move |x| (x, y))).filter(|&(x, y)| b.pixel(x, y) == Some(INK)).count()
+    }
+
+    #[test]
+    fn a_filled_polygon_and_its_outline_are_drawn() {
+        let (mut b, clip) = canvas(20, 20);
+        b.polygon(&[(2, 2), (16, 2), (2, 16)], &clip, Some(INK), None, false);
+        assert_eq!(b.pixel(4, 4), Some(INK));
+        assert_eq!(b.pixel(15, 15), Some(PAPER), "outside the triangle");
+        let (mut o, clip) = canvas(20, 20);
+        o.polygon(&[(2, 2), (16, 2), (2, 16)], &clip, None, Some((INK, 1)), false);
+        assert_eq!(o.pixel(8, 2), Some(INK), "the top edge");
+        assert_eq!(o.pixel(4, 4), Some(PAPER), "not filled");
+        assert_eq!(o.pixel(2, 10), Some(INK), "the left edge, closing back to the first point");
+    }
+
+    #[test]
+    fn a_polyline_includes_its_last_point_and_can_close() {
+        let (mut b, clip) = canvas(12, 12);
+        b.polyline(&[(1, 1), (8, 1), (8, 8)], false, &clip, INK, 1);
+        assert_eq!(b.pixel(8, 8), Some(INK));
+        assert_eq!(b.pixel(1, 8), Some(PAPER), "not closed");
+        let (mut c, clip) = canvas(12, 12);
+        c.polyline(&[(1, 1), (8, 1), (8, 8)], true, &clip, INK, 1);
+        assert_eq!(c.pixel(4, 4), Some(INK), "the closing diagonal");
+    }
+
+    #[test]
+    fn a_rounded_rectangle_has_its_corners_cut_and_a_ring_of_its_own() {
+        let (mut b, clip) = canvas(24, 20);
+        b.round_rect(&Rect::new(1, 1, 21, 17), 8, 8, &clip, Some(INK), None);
+        assert_eq!(b.pixel(1, 1), Some(PAPER), "the corner is rounded off");
+        assert_eq!(b.pixel(10, 8), Some(INK));
+        assert_eq!(b.pixel(10, 1), Some(INK), "the top edge's middle");
+        let (mut o, clip) = canvas(24, 20);
+        o.round_rect(&Rect::new(1, 1, 21, 17), 8, 8, &clip, None, Some((INK, 1)));
+        assert_eq!(o.pixel(10, 1), Some(INK));
+        assert_eq!(o.pixel(10, 8), Some(PAPER), "hollow");
+    }
+
+    #[test]
+    fn arcs_run_counterclockwise_between_the_rays_and_a_full_ellipse_when_they_meet() {
+        let rect = Rect::new(0, 0, 20, 20);
+        // From the right (3 o'clock) to the top (12 o'clock): the upper right quarter.
+        let q = arc_points(&rect, (20, 10), (10, 0));
+        assert_eq!(q.first(), Some(&(19, 10)), "the rightmost pixel of the ellipse");
+        assert_eq!(q.last(), Some(&(10, 0)));
+        assert!(q.iter().all(|&(x, y)| x >= 10 && y <= 10), "in the upper right: {q:?}");
+        // The same two points make a whole ellipse: points in every quadrant.
+        let all = arc_points(&rect, (20, 10), (20, 10));
+        assert!(all.iter().any(|&(x, y)| x < 10 && y > 10) && all.iter().any(|&(x, y)| x > 10 && y < 10));
+        assert!(arc_points(&Rect::new(0, 0, 0, 5), (0, 0), (1, 1)).is_empty());
+        // Drawn: a quarter arc is a curve, a pie of it is filled.
+        let (mut a, clip) = canvas(24, 24);
+        a.arc(&Rect::new(2, 2, 22, 22), (22, 12), (12, 2), ArcKind::Arc, &clip, None, Some((INK, 1)));
+        assert_eq!(a.pixel(21, 12), Some(INK));
+        assert_eq!(a.pixel(12, 12), Some(PAPER), "the middle is not touched by an arc");
+        assert_eq!(a.pixel(5, 18), Some(PAPER), "and the other side is not drawn");
+        let (mut p, clip) = canvas(24, 24);
+        p.arc(&Rect::new(2, 2, 22, 22), (22, 12), (12, 2), ArcKind::Pie, &clip, Some(INK), Some((INK, 1)));
+        assert_eq!(p.pixel(16, 8), Some(INK), "the pie's inside");
+        assert_eq!(p.pixel(6, 16), Some(PAPER));
+        let (mut c, clip) = canvas(24, 24);
+        c.arc(&Rect::new(2, 2, 22, 22), (22, 12), (12, 2), ArcKind::Chord, &clip, Some(INK), None);
+        assert!(lit(&c) > 0 && lit(&c) < lit(&p), "a chord has less inside than a pie");
+    }
+
+    #[test]
+    fn stretching_picks_the_nearest_pixel_and_mirrors_on_opposite_signs() {
+        let mut src = Bitmap::new(2, 2, PAPER);
+        src.fill(&Rect::new(0, 0, 1, 1), &Rect::sized(2, 2), 0xFF11_1111);
+        src.fill(&Rect::new(1, 0, 2, 1), &Rect::sized(2, 2), 0xFF22_2222);
+        src.fill(&Rect::new(0, 1, 1, 2), &Rect::sized(2, 2), 0xFF33_3333);
+        src.fill(&Rect::new(1, 1, 2, 2), &Rect::sized(2, 2), 0xFF44_4444);
+        let (mut b, clip) = canvas(8, 8);
+        // Doubled to 4 by 4: each pixel becomes a 2 by 2 block.
+        b.stretch_blit((0, 0, 4, 4), &clip, &src, (0, 0, 2, 2), Rop::SrcCopy, 0);
+        assert_eq!((b.pixel(0, 0), b.pixel(1, 1)), (Some(0xFF11_1111), Some(0xFF11_1111)));
+        assert_eq!((b.pixel(2, 0), b.pixel(3, 1)), (Some(0xFF22_2222), Some(0xFF22_2222)));
+        assert_eq!((b.pixel(0, 2), b.pixel(3, 3)), (Some(0xFF33_3333), Some(0xFF44_4444)));
+        assert_eq!(b.pixel(4, 4), Some(PAPER), "nothing beyond the destination");
+        // Mirrored left to right (a negative source width).
+        let (mut m, clip) = canvas(8, 8);
+        m.stretch_blit((0, 0, 2, 2), &clip, &src, (2, 0, -2, 2), Rop::SrcCopy, 0);
+        assert_eq!((m.pixel(0, 0), m.pixel(1, 0)), (Some(0xFF22_2222), Some(0xFF11_1111)));
+        // Shrunk: four pixels to one takes the middle of them.
+        let (mut s, clip) = canvas(8, 8);
+        s.stretch_blit((0, 0, 1, 1), &clip, &src, (0, 0, 2, 2), Rop::SrcCopy, 0);
+        assert!(s.pixel(0, 0).is_some_and(|p| p != PAPER));
+        // A raster operation applies: SRCINVERT twice restores.
+        let (mut x, clip) = canvas(4, 4);
+        x.stretch_blit((0, 0, 4, 4), &clip, &src, (0, 0, 2, 2), Rop::SrcInvert, 0);
+        x.stretch_blit((0, 0, 4, 4), &clip, &src, (0, 0, 2, 2), Rop::SrcInvert, 0);
+        assert_eq!(x.pixel(1, 1), Some(PAPER));
+    }
+}
+
+#[test]
+fn dib_rows_decode_and_encode_in_both_orders_and_in_pieces() {
+    use crate::DibInfo;
+    let header = |bits: u16, height: i32| {
+        let mut h = Vec::new();
+        h.extend(40u32.to_le_bytes());
+        h.extend(3i32.to_le_bytes());
+        h.extend(height.to_le_bytes());
+        h.extend(1u16.to_le_bytes());
+        h.extend(bits.to_le_bytes());
+        h.extend([0u8; 24]);
+        h
+    };
+    let info = DibInfo::parse(&header(24, 2)).expect("a header");
+    assert_eq!((info.width, info.height, info.bits, info.top_down), (3, 2, 24, false));
+    assert_eq!(info.stride(), 12, "three 3-byte pixels, padded to 4");
+    assert_eq!((info.palette_len(), info.bits_offset()), (0, 40));
+    assert!(DibInfo::parse(&header(24, -2)).unwrap().top_down);
+    assert_eq!(DibInfo::parse(&header(8, 2)).unwrap().palette_len(), 256);
+    assert!(DibInfo::parse(&header(7, 2)).is_none() && DibInfo::parse(&[0u8; 10]).is_none());
+    // A 2 by 3 bitmap, encoded bottom-up and read back, whole and in two pieces.
+    let mut bmp = Bitmap::new(3, 2, 0);
+    for (i, c) in [0xFF10_2030u32, 0xFF40_5060, 0xFF70_8090, 0xFFA0_B0C0, 0xFFD0_E0F0, 0xFF01_0203].iter().enumerate() {
+        bmp.fill(&Rect::new(i as i32 % 3, i as i32 / 3, i as i32 % 3 + 1, i as i32 / 3 + 1), &Rect::sized(3, 2), *c);
+    }
+    let bytes = bmp.encode_dib_lines(&info, 0, 2).expect("encoded");
+    assert_eq!(&bytes[..3], &[0xC0, 0xB0, 0xA0], "the first scan line is the bottom row: BGR of 0xA0B0C0");
+    assert_eq!(Bitmap::decode_dib(&info, &[], &bytes), Some(bmp.clone()));
+    let top = Bitmap::decode_dib_lines(&info, &[], &bytes, 1, 1).unwrap();
+    assert_eq!(top.pixel(0, 0), bmp.pixel(0, 0), "scan line 1 is the top row");
+    // Top-down is the other way round, and 32 bits works the same.
+    let down = DibInfo::parse(&header(32, -2)).unwrap();
+    let bytes = bmp.encode_dib_lines(&down, 0, 2).unwrap();
+    assert_eq!(&bytes[..4], &[0x30, 0x20, 0x10, 0], "the first scan line is the top row");
+    assert_eq!(Bitmap::decode_dib(&down, &[], &bytes), Some(bmp));
+    assert!(Bitmap::decode_dib(&down, &[], &bytes[..10]).is_none(), "short data");
+    assert!(Bitmap::new(3, 2, 0).encode_dib_lines(&DibInfo::parse(&header(8, 2)).unwrap(), 0, 2).is_none(), "no palette encoding");
+}
