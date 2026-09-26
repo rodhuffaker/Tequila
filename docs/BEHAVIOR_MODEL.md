@@ -1029,3 +1029,32 @@ diagnostic — nothing has demonstrated a need to generalize that yet.
 indirection itself; a plain `extern` would need runtime pseudo-relocation
 support this freestanding build has no room for), checking their documented
 starting values and that a write is visible on a later read.
+
+## The classic `__iob_func` (implemented, TQ72)
+
+Found immediately after data imports, still bringing up that same normally
+linked MinGW C++ program: its own compiled CRT startup object calls
+`__iob_func` internally, regardless of what a user's `#include <stdio.h>`
+would macro-expand to on this toolchain (which prefers the newer
+`__acrt_iob_func`, already implemented). `__iob_func` is the older,
+pre-UCRT accessor, and it means something structurally different: instead
+of one call per stream, it returns only the *base* of an array, and the
+caller computes each stream's own address itself, as
+`base + index * sizeof(FILE)` — using whatever `struct _iobuf` layout its
+own compiled code was built against. Confirmed against this project's own
+MinGW-w64 headers, with `_Static_assert(offsetof(FILE, ...))`/`sizeof`
+compiled and checked directly rather than assumed: 48 bytes, 8-byte
+aligned, on this non-`_UCRT`, `_WIN64` target.
+
+`behaviors/crt.rs` gives `__iob_func` its own cell of that real size (three
+slots), separate from `__acrt_iob_func`'s own Tequila-invented 16-byte
+stride — the two are structurally incompatible, and a real program's
+different compiled objects might reach either one, so both must work at
+once, not be unified into one shared layout. `fwrite` now recognizes a
+stream address computed against either base; `stdin` (index 0) is not a
+writable target through either, matching the existing precedent for
+`__acrt_iob_func`'s own base.
+
+`tests/pe/entry_crt_iob.c` computes `stdout`/`stderr` from `__iob_func`'s
+base exactly as compiled guest code does, and the CLI test checks the bytes
+`fwrite` sends through them reach the real host stdout and stderr.

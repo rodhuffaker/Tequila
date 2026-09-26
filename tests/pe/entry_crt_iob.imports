@@ -1,0 +1,3 @@
+msvcrt.dll iat=0x00003040
+  __iob_func hint=84
+  fwrite hint=973

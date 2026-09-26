@@ -46,6 +46,14 @@ struct Crt {
     argv_cell: [u64; 2],
     envp: [u64; 2],
     iob: u64,
+    /// `__iob_func`'s own base, a real `struct _iobuf _iob[3]` (the classic,
+    /// non-UCRT `_WIN64` layout: `char *_ptr; int _cnt; char *_base; int
+    /// _flag, _file, _charbuf, _bufsiz; char *_tmpfname;`, 48 bytes, 8-byte
+    /// aligned). Its caller computes each stream's address itself as
+    /// `base + index * sizeof(FILE)`, unlike `__acrt_iob_func`'s own
+    /// Tequila-invented 16-byte stride above, so this needs its own real
+    /// size, not a shared cell.
+    iob_legacy: u64,
     /// `rand`'s state (the MSVC linear congruential generator).
     seed: u32,
     /// Strings handed out by `getenv`, by name, so a pointer stays valid.
@@ -560,17 +568,41 @@ pub(super) fn register<'h, H: Host + Sync>(
             let index = call.u64(0) as u32 as u64;
             call.set_return_u64(if index < 3 { crt.iob + index * 16 } else { 0 });
         });
+        // FILE *__iob_func(void): the classic, pre-UCRT form. Unlike
+        // `__acrt_iob_func` above, the *caller* computes each stream's
+        // address itself, as `base + index * sizeof(FILE)`, using the real
+        // `struct _iobuf` layout its own compiled code was built against
+        // (confirmed against this project's own mingw-w64 headers with
+        // `_Static_assert(offsetof(...))`/`sizeof`: 48 bytes, 8-byte
+        // aligned, on this non-`_UCRT`, `_WIN64` target) — so this needs
+        // its own real-sized cell, not `__acrt_iob_func`'s own
+        // Tequila-invented 16-byte stride.
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(CRT_STREAM, Evidence::Documented, DLLS, "__iob_func", 0, move |call| {
+            let mut crt = crt_state.lock().expect("crt mutex");
+            if crt.iob_legacy == 0 {
+                crt.iob_legacy = alloc(&s, &[0u8; 3 * 48]).unwrap_or(0);
+            }
+            call.set_return_u64(crt.iob_legacy);
+        });
         let (s, crt_state) = (state.clone(), crt.clone());
         // size_t fwrite(buffer, size, count, FILE *): to stdout or stderr
-        // only; another stream writes nothing and returns 0.
+        // only (through either accessor's own stream addresses); another
+        // stream writes nothing and returns 0.
         registry.register(CRT_STREAM, Evidence::Documented, DLLS, "fwrite", 4, move |call| {
             let (size, count) = (call.u64(1) as usize, call.u64(2) as usize);
             let stream = call.u64(3);
-            let iob = crt_state.lock().expect("crt mutex").iob;
+            let crt = crt_state.lock().expect("crt mutex");
+            let (iob, iob_legacy) = (crt.iob, crt.iob_legacy);
+            drop(crt);
             let which = match stream.checked_sub(iob) {
                 Some(16) if iob != 0 => Stdio::Out,
                 Some(32) if iob != 0 => Stdio::Err,
-                _ => return call.set_return_u64(0),
+                _ => match stream.checked_sub(iob_legacy) {
+                    Some(48) if iob_legacy != 0 => Stdio::Out,
+                    Some(96) if iob_legacy != 0 => Stdio::Err,
+                    _ => return call.set_return_u64(0),
+                },
             };
             let Some(bytes) = size.checked_mul(count).and_then(|n| bytes_at(&s, call.u64(0), n))
             else {

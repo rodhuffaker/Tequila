@@ -580,6 +580,19 @@ fn a_guest_using_imported_data_symbols_reports_no_failed_checks() {
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
 
+/// `__iob_func`, the classic pre-UCRT accessor for the standard streams
+/// (found the same way as `_onexit` and kin): the caller computes each
+/// stream's address itself from the base this returns, using the real
+/// `struct _iobuf` layout, and `fwrite` through it reaches the real host
+/// stdout and stderr.
+#[test]
+fn a_guest_using_the_classic_iob_func_writes_to_real_stdout_and_stderr() {
+    let output = run_path(&fixture("entry_crt_iob.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "out\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "err\n");
+}
+
 /// A thread that never calls into Tequila cannot be stopped. The process
 /// must still end with the main thread's value, without a crash from
 /// unmapping what that thread is executing.
