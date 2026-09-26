@@ -13,11 +13,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tequila_host::{Host, Stdio};
+use tequila_objects::{KernelMutex, WaitOutcome, Waitable};
 
 use super::guest::{read_ansi, read_wide};
 use super::state::ProcessState;
 use super::strings;
 use crate::evidence::Evidence;
+use crate::guest_thread;
 use crate::registry::Registry;
 
 pub const CRT_STARTUP: &str = "CRT.STARTUP";
@@ -35,6 +37,9 @@ const MAX_CHARS: usize = 1 << 20;
 const MAX_BYTES: usize = 64 << 20;
 /// How many `va_list` slots a format may consume.
 const MAX_VA_ARGS: usize = 64;
+/// `EOF`, as `fputc`/`fputs`'s own return value, sign-extended the way an
+/// `int` return travels through a 64-bit register.
+const EOF: u64 = -1i64 as u64;
 
 /// What the C runtime keeps between calls.
 #[derive(Default)]
@@ -69,6 +74,19 @@ struct Crt {
     /// program that calls `signal` only to install then immediately
     /// query/replace a handler, never expecting it to run, can observe.
     signal_handlers: HashMap<i32, u64>,
+    /// `_lock`/`_unlock`'s locks, by the (undocumented, MinGW-internal)
+    /// small integer index the CRT itself picks for each purpose (the heap,
+    /// the environment, `getenv`'s strings, ...): Tequila does not need to
+    /// know what an index means, only that entering and leaving with the
+    /// same one synchronizes correctly, so each is an ordinary
+    /// `KernelMutex`, created the first time its index is named. Real
+    /// `_lock`/`_unlock` use a critical section internally, which is
+    /// recursive, so this is too.
+    locks: HashMap<i32, Arc<KernelMutex>>,
+    /// `_errno`'s cell for each thread that has asked for one, by thread id,
+    /// allocated the first time it does. Nothing in this codebase sets
+    /// errno itself yet, so every cell starts, and stays, zero.
+    errno_cells: HashMap<u32, u64>,
 }
 
 /// Runs every function `_onexit` registered, last first, reentrantly on the
@@ -155,6 +173,57 @@ fn c_string<H: Host>(s: &State<'_, H>, ptr: u64) -> Option<Vec<u8>> {
 
 fn sign(o: std::cmp::Ordering) -> u64 {
     o as i32 as i64 as u64
+}
+
+/// Which of the two standard streams `stream` means, checking both
+/// accessors' own addressing schemes (`__acrt_iob_func`'s 16-byte stride,
+/// `__iob_func`'s real 48-byte one); `None` for `stdin` or anything else,
+/// matching the precedent `fwrite` already established.
+fn stdio_of(crt: &Crt, stream: u64) -> Option<Stdio> {
+    match stream.checked_sub(crt.iob) {
+        Some(16) if crt.iob != 0 => Some(Stdio::Out),
+        Some(32) if crt.iob != 0 => Some(Stdio::Err),
+        _ => match stream.checked_sub(crt.iob_legacy) {
+            Some(48) if crt.iob_legacy != 0 => Some(Stdio::Out),
+            Some(96) if crt.iob_legacy != 0 => Some(Stdio::Err),
+            _ => None,
+        },
+    }
+}
+
+/// Formats `fmt_ptr`'s string with whatever `next` produces (a `va_list`
+/// pointer's slots for `vfprintf`, or direct argument slots for `fprintf`)
+/// and writes it to `stream`; `-1` if `stream` is not one of the two
+/// standard streams or the format string cannot be read, otherwise the
+/// number of bytes written, the same contract `_vsnprintf` documents.
+fn write_formatted<H: Host>(
+    s: &State<'_, H>,
+    crt: &Mutex<Crt>,
+    stream: u64,
+    fmt_ptr: u64,
+    next: &mut dyn FnMut() -> u64,
+) -> i64 {
+    let Some(which) = stdio_of(&crt.lock().expect("crt mutex"), stream) else {
+        return -1;
+    };
+    let Some(fmt) = c_string(s, fmt_ptr) else {
+        return -1;
+    };
+    let fmt: Vec<char> = fmt.into_iter().map(char::from).collect();
+    let mut string_at = |ptr: u64, wide: bool| {
+        if wide {
+            read_wide(s.host, ptr as usize, MAX_CHARS).unwrap_or_default()
+        } else {
+            read_ansi(s.host, ptr as usize, MAX_CHARS).unwrap_or_default()
+        }
+    };
+    let text = strings::format(&fmt, false, true, next, &mut string_at);
+    let bytes = super::window::encode(&text, false);
+    if s.host.stdio(which).write(0, &bytes).is_ok() {
+        bytes.len() as i64
+    } else {
+        -1
+    }
 }
 
 pub(super) fn register<'h, H: Host + Sync>(
@@ -336,6 +405,52 @@ pub(super) fn register<'h, H: Host + Sync>(
             let mut crt = crt.lock().expect("crt mutex");
             let previous = crt.signal_handlers.insert(sig, handler).unwrap_or(0);
             call.set_return_u64(previous);
+        });
+    }
+
+    // void _lock(int locknum); void _unlock(int locknum): the CRT's own
+    // internal locks (see `Crt::locks`'s own doc comment), each an ordinary
+    // `KernelMutex`, entered through the same dispatcher every other wait in
+    // this codebase shares.
+    {
+        let (s, crt_lock_state) = (state.clone(), crt.clone());
+        registry.register(CRT_STARTUP, Evidence::Inferred, DLLS, "_lock", 1, move |call| {
+            let locknum = call.u64(0) as i32;
+            let lock = crt_lock_state
+                .lock()
+                .expect("crt mutex")
+                .locks
+                .entry(locknum)
+                .or_insert_with(|| Arc::new(KernelMutex::new(s.dispatcher.clone(), None)))
+                .clone();
+            let waitable: &dyn Waitable = &*lock;
+            let outcome = s.dispatcher.wait(&[waitable], false, None, guest_thread::current_id());
+            if outcome == WaitOutcome::Shutdown {
+                call.request_exit(u64::from(s.exiting().unwrap_or(0)));
+            }
+        });
+        let crt = crt.clone();
+        registry.register(CRT_STARTUP, Evidence::Inferred, DLLS, "_unlock", 1, move |call| {
+            let locknum = call.u64(0) as i32;
+            let lock = crt.lock().expect("crt mutex").locks.get(&locknum).cloned();
+            if let Some(lock) = lock {
+                let _ = lock.release(guest_thread::current_id());
+            }
+        });
+    }
+
+    // int *_errno(void): a per-thread cell (see `Crt::errno_cells`'s own doc
+    // comment), allocated the first time each thread asks.
+    {
+        let (s, crt) = (state.clone(), crt.clone());
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, "_errno", 0, move |call| {
+            let id = guest_thread::current_id();
+            let mut crt = crt.lock().expect("crt mutex");
+            let cell = *crt
+                .errno_cells
+                .entry(id)
+                .or_insert_with(|| alloc(&s, &0i32.to_le_bytes()).unwrap_or(0));
+            call.set_return_u64(cell);
         });
     }
 
@@ -592,17 +707,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         registry.register(CRT_STREAM, Evidence::Documented, DLLS, "fwrite", 4, move |call| {
             let (size, count) = (call.u64(1) as usize, call.u64(2) as usize);
             let stream = call.u64(3);
-            let crt = crt_state.lock().expect("crt mutex");
-            let (iob, iob_legacy) = (crt.iob, crt.iob_legacy);
-            drop(crt);
-            let which = match stream.checked_sub(iob) {
-                Some(16) if iob != 0 => Stdio::Out,
-                Some(32) if iob != 0 => Stdio::Err,
-                _ => match stream.checked_sub(iob_legacy) {
-                    Some(48) if iob_legacy != 0 => Stdio::Out,
-                    Some(96) if iob_legacy != 0 => Stdio::Err,
-                    _ => return call.set_return_u64(0),
-                },
+            let Some(which) = stdio_of(&crt_state.lock().expect("crt mutex"), stream) else {
+                return call.set_return_u64(0);
             };
             let Some(bytes) = size.checked_mul(count).and_then(|n| bytes_at(&s, call.u64(0), n))
             else {
@@ -611,6 +717,59 @@ pub(super) fn register<'h, H: Host + Sync>(
             let written = s.host.stdio(which).write(0, &bytes).is_ok();
             call.set_return_u64(if written { count as u64 } else { 0 });
         });
+
+        // int fputc(int c, FILE *stream): the character written, or EOF.
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(CRT_STREAM, Evidence::Documented, DLLS, "fputc", 2, move |call| {
+            let (c, stream) = (call.u64(0) as u8, call.u64(1));
+            let Some(which) = stdio_of(&crt_state.lock().expect("crt mutex"), stream) else {
+                return call.set_return_u64(EOF);
+            };
+            let ok = s.host.stdio(which).write(0, &[c]).is_ok();
+            call.set_return_u64(if ok { u64::from(c) } else { EOF });
+        });
+
+        // int fputs(const char *s, FILE *stream): the characters, not the
+        // terminator; a non-negative value on success (0, since nothing a
+        // caller can observe distinguishes a larger one), EOF on failure.
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(CRT_STREAM, Evidence::Documented, DLLS, "fputs", 2, move |call| {
+            let stream = call.u64(1);
+            let Some(which) = stdio_of(&crt_state.lock().expect("crt mutex"), stream) else {
+                return call.set_return_u64(EOF);
+            };
+            let Some(bytes) = c_string(&s, call.u64(0)) else {
+                return call.set_return_u64(EOF);
+            };
+            let ok = s.host.stdio(which).write(0, &bytes).is_ok();
+            call.set_return_u64(if ok { 0 } else { EOF });
+        });
+
+        // int vfprintf(FILE *stream, const char *format, va_list arglist)
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(CRT_FORMAT, Evidence::Documented, DLLS, "vfprintf", 3, move |call| {
+            let (stream, fmt_ptr, list) = (call.u64(0), call.u64(1), call.u64(2));
+            let mut slot = 0usize;
+            let mut next = || {
+                let mut word = [0u8; 8];
+                let ok =
+                    slot < MAX_VA_ARGS && s.host.read((list as usize) + slot * 8, &mut word).is_ok();
+                slot += 1;
+                if ok { u64::from_le_bytes(word) } else { 0 }
+            };
+            let result = write_formatted(&s, &crt_state, stream, fmt_ptr, &mut next);
+            call.set_return_u64(result as u64);
+        });
+
+        // `fprintf` (the raw vararg form, as opposed to `vfprintf`'s
+        // caller-built `va_list`) is deliberately not implemented: see the
+        // note on `ImportCall::slot` (`tequila-abi/src/import.rs`) and
+        // `docs/BEHAVIOR_LEDGER.md`'s own entry for why a genuinely
+        // variadic Windows import cannot safely declare an arity larger
+        // than what every real call site is guaranteed to provide, and
+        // nothing has demonstrated a need for it: a compiled program's own
+        // `printf`/`fprintf` calls already reach Tequila through `vfprintf`,
+        // which builds a real `va_list` itself.
     }
 
     // ---- time, random numbers, environment -----------------------------------

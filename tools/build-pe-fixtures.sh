@@ -35,7 +35,7 @@ for src in "$root"/tests/pe/entry_*.c; do
         entry_msgbox | entry_winbars) extra=(-lkernel32 -luser32) ;;
         entry_paint | entry_draw | entry_regions | entry_text | entry_figures | entry_brushes) extra=(-lkernel32 -luser32 -lgdi32) ;;
         # Unwinding needs the .pdata/.xdata the other fixtures leave out.
-        entry_setjmp | entry_crt_exit | entry_crt_data | entry_crt_iob) extra=(-lmsvcrt -lkernel32) ;;
+        entry_setjmp | entry_crt_exit | entry_crt_data | entry_crt_iob | entry_crt_stream) extra=(-lmsvcrt -lkernel32) ;;
         entry_unwind | entry_seh*) extra=(-lkernel32); cflags=(-fasynchronous-unwind-tables) ;;
     esac
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \

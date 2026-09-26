@@ -1,0 +1,8 @@
+msvcrt.dll iat=0x00006068
+  __iob_func hint=84
+  _errno hint=188
+  _lock hint=387
+  _unlock hint=714
+  fputc hint=955
+  fputs hint=956
+  vfprintf hint=1120

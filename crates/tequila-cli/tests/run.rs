@@ -593,6 +593,17 @@ fn a_guest_using_the_classic_iob_func_writes_to_real_stdout_and_stderr() {
     assert_eq!(String::from_utf8_lossy(&output.stderr), "err\n");
 }
 
+/// `fputc`, `fputs`, `vfprintf`, `_lock`/`_unlock` and `_errno` (TQ73):
+/// found in that order continuing to bring up the same normally linked
+/// MinGW C++ program.
+#[test]
+fn a_guest_using_more_crt_stream_and_lock_functions_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_crt_stream.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "abc\n7-x\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "e9\n");
+}
+
 /// A thread that never calls into Tequila cannot be stopped. The process
 /// must still end with the main thread's value, without a crash from
 /// unmapping what that thread is executing.
