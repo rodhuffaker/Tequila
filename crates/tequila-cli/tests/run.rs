@@ -559,6 +559,16 @@ fn a_guest_using_critical_sections_reports_no_failed_checks() {
     }
 }
 
+/// `_onexit`, `_cexit` and `signal` (found while bringing up a normally
+/// linked C++ program's CRT startup): the `_onexit` chain runs in reverse of
+/// registration when `_cexit` runs it, exactly once, and `signal` is
+/// accepted and remembered without ever being invoked.
+#[test]
+fn a_guest_using_onexit_cexit_and_signal_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_crt_exit.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}
+
 /// A thread that never calls into Tequila cannot be stopped. The process
 /// must still end with the main thread's value, without a crash from
 /// unmapping what that thread is executing.

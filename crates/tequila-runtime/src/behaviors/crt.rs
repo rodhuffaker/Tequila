@@ -50,6 +50,30 @@ struct Crt {
     seed: u32,
     /// Strings handed out by `getenv`, by name, so a pointer stays valid.
     env_strings: HashMap<String, u64>,
+    /// `_onexit`'s registered functions, in registration order (called in
+    /// reverse: last registered, first run).
+    onexit: Vec<u64>,
+    /// `signal`'s registered handler for each signal number asked about, so
+    /// a later call reports back what an earlier one set. Never actually
+    /// invoked: nothing delivers a C signal to guest code (a hardware fault
+    /// or `RaiseException` becomes a Windows exception instead; see
+    /// `behaviors/seh.rs`), so this is bookkeeping only, matching what a
+    /// program that calls `signal` only to install then immediately
+    /// query/replace a handler, never expecting it to run, can observe.
+    signal_handlers: HashMap<i32, u64>,
+}
+
+/// Runs every function `_onexit` registered, last first, reentrantly on the
+/// guest's own stack (`window.rs`'s `call_guest` pattern), and forgets them:
+/// both `exit` and `_cexit`/`_c_exit` call this, and a program may reach
+/// either or both, but the chain must still run exactly once. `Err`
+/// propagates a handler's own request to exit the process outward.
+fn run_atexit_chain(crt: &Mutex<Crt>) -> Result<(), u64> {
+    let handlers = std::mem::take(&mut crt.lock().expect("crt mutex").onexit);
+    for f in handlers.into_iter().rev() {
+        super::window::call_guest(f, &[])?;
+    }
+    Ok(())
 }
 
 /// Splits a command line as the C runtime does: white space separates
@@ -149,10 +173,34 @@ pub(super) fn register<'h, H: Host + Sync>(
         "_controlfp_s",
         "_configthreadlocale",
         "_set_invalid_parameter_handler",
-        "_cexit",
-        "_c_exit",
     ] {
         registry.register(CRT_STARTUP, Evidence::Inferred, DLLS, function, 4, move |call| {
+            call.set_return_u64(0);
+        });
+    }
+
+    // _onexit_t _onexit(_onexit_t function): always succeeds, registering
+    // it to run (in reverse) when `exit`/`_cexit` next run the chain.
+    {
+        let crt = crt.clone();
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, "_onexit", 1, move |call| {
+            let function = call.u64(0);
+            crt.lock().expect("crt mutex").onexit.push(function);
+            call.set_return_u64(function);
+        });
+    }
+
+    // void _cexit(void); void _c_exit(void): the C runtime's own cleanup
+    // (documented: the same tasks as `_exit`, but does not itself terminate
+    // the process), which is where a MinGW program's `_onexit` chain is
+    // actually run, from `mainCRTStartup` after `main` returns and before it
+    // calls `ExitProcess` itself.
+    for function in ["_cexit", "_c_exit"] {
+        let crt = crt.clone();
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, function, 0, move |call| {
+            if let Err(exited) = run_atexit_chain(&crt) {
+                return call.request_exit(exited);
+            }
             call.set_return_u64(0);
         });
     }
@@ -209,8 +257,23 @@ pub(super) fn register<'h, H: Host + Sync>(
         });
     }
 
-    // void exit(int); void _exit(int)
-    for function in ["exit", "_exit", "quick_exit"] {
+    // void exit(int): documented to run the `_onexit`/atexit chain (once;
+    // `_cexit` may already have) before terminating.
+    {
+        let (s, crt) = (state.clone(), crt.clone());
+        registry.register(CRT_STARTUP, Evidence::Documented, DLLS, "exit", 1, move |call| {
+            let code = call.u64(0) as u32;
+            if let Err(exited) = run_atexit_chain(&crt) {
+                return call.request_exit(exited);
+            }
+            s.begin_process_exit(code);
+            call.request_exit(u64::from(code));
+        });
+    }
+    // void _exit(int); void quick_exit(int): documented to terminate without
+    // running the `_onexit`/atexit chain (`quick_exit`'s own separate
+    // `at_quick_exit` list is not implemented: nothing has registered one).
+    for function in ["_exit", "quick_exit"] {
         let s = state.clone();
         registry.register(CRT_STARTUP, Evidence::Documented, DLLS, function, 1, move |call| {
             let code = call.u64(0) as u32;
@@ -224,6 +287,19 @@ pub(super) fn register<'h, H: Host + Sync>(
         registry.register(CRT_STARTUP, Evidence::Documented, DLLS, "abort", 0, move |call| {
             s.begin_process_exit(3);
             call.request_exit(3);
+        });
+    }
+
+    // void (*signal(int sig, void (*func)(int)))(int): accepted and
+    // remembered so a later call reports back what an earlier one set, but
+    // never invoked (see `Crt::signal_handlers`'s own doc comment).
+    {
+        let crt = crt.clone();
+        registry.register(CRT_STARTUP, Evidence::Inferred, DLLS, "signal", 2, move |call| {
+            let (sig, handler) = (call.u64(0) as i32, call.u64(1));
+            let mut crt = crt.lock().expect("crt mutex");
+            let previous = crt.signal_handlers.insert(sig, handler).unwrap_or(0);
+            call.set_return_u64(previous);
         });
     }
 

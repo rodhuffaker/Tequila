@@ -1,0 +1,4 @@
+msvcrt.dll iat=0x00003048
+  _cexit hint=137
+  _onexit hint=553
+  signal hint=1061

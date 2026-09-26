@@ -960,3 +960,29 @@ correctly sees it held and later free, and a genuinely contended
 `EnterCriticalSection` that blocks a second thread until the owner leaves and
 then wakes it — proving the dispatcher integration actually blocks and wakes
 rather than busy-spinning or racing.
+
+## `_onexit`, `_cexit` and `signal` (implemented)
+
+Found immediately after critical sections, still scoping C++ exceptions: a
+normally linked (not freestanding) MinGW `g++` program's `mainCRTStartup`
+calls `_cexit()` after `main` returns and before it calls `ExitProcess`
+itself, to run whatever `_onexit` registered — a different, later place than
+this project's own `exit`/`_exit` behaviors (TQ57) ever needed to look.
+
+`_onexit(function)` always succeeds, appending to
+`Crt::onexit`; `_cexit`/`_c_exit` and `exit` both run that chain, last
+registered first, through `run_atexit_chain` (`behaviors/crt.rs`), reentrantly
+on the guest's own stack via the same `call_guest` `window.rs` already uses
+for a window procedure — draining the list makes running it from both
+`_cexit` and `exit` for one program safe, since the second call finds nothing
+left to run. `_exit` and `quick_exit` deliberately do not run it, matching
+their own documented difference from `exit`.
+
+`signal` is accepted and its handler remembered per signal number, so a
+later call reports back what an earlier one set, but it is never actually
+invoked: nothing delivers a C signal to guest code (a hardware fault or
+`RaiseException` becomes a Windows exception instead, `behaviors/seh.rs`).
+
+`tests/pe/entry_crt_exit.c` checks `_onexit`'s reverse-of-registration order
+through `_cexit`, that a second `_cexit` runs nothing more, and `signal`'s
+previous-handler return value without ever calling the handler back.
