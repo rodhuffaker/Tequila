@@ -96,12 +96,40 @@ Wine's Minesweeper and clock (see `lab/corpus/README.md`). What carries them:
 Known gaps, so the next session does not rediscover them: there is one
 typeface (stretched to the size a font asks for); SEH works for C
 (`__try`/`__except`, `RaiseException`, hardware faults) and `setjmp`/`longjmp`,
-stack overflow and calls through null pointers, but C++ exceptions have never
-been run; no PEB `ProcessParameters` or `Ldr`; floating point is missing from
-`printf`; delay-load imports are bound when the image loads; a `LoadLibrary`
-of an application DLL nothing imports (TQ68) attaches it with no TLS, even
-if it has a TLS directory. `docs/BEHAVIOR_LEDGER.md` says, behavior by
-behavior, what is documented, inferred or open.
+stack overflow and calls through null pointers, but C++ exceptions still do
+not (see below); no PEB `ProcessParameters` or `Ldr`; floating point is
+missing from `printf`; delay-load imports are bound when the image loads; a
+`LoadLibrary` of an application DLL nothing imports (TQ68) attaches it with
+no TLS, even if it has a TLS directory. `docs/BEHAVIOR_LEDGER.md` says,
+behavior by behavior, what is documented, inferred or open.
+
+### C++ exceptions: CRT prerequisites done, the actual throw/catch still fails
+
+Scoping this surfaced a chain of real, previously-unexercised gaps, all
+found and closed by running a normally linked (not freestanding) MinGW
+`g++` throw/catch test program under Tequila and following each failure in
+turn: critical sections (TQ69), the `_onexit`/`_cexit`/`signal` CRT hooks
+(TQ70), imported *data* symbols — the first import Tequila ever bound to a
+plain address rather than a generated stub (TQ71), the classic pre-UCRT
+`__iob_func` (TQ72), and more stream functions plus the CRT's own internal
+locks and `_errno` (TQ73). Confirmed along the way: MinGW's C++ exceptions
+on this target use GCC's own Itanium-derived ABI riding on the same SEH
+unwind-info mechanism C already uses (`__gxx_personality_seh0`, `__cxa_throw`,
+`_Unwind_Resume` are statically linked into the image, not Windows imports),
+and TQ61's SEH dispatch (`behaviors/seh.rs`) is written generically enough
+to call whatever personality routine a frame's `UNWIND_INFO` names, with no
+assumption that it is `__C_specific_handler` specifically.
+
+Despite that, the test program's `throw` still ends the process with an
+*unhandled* exception (`0xc0000005`-style report, code `0x21474343` — GCC's
+own magic number for its exception mechanism) instead of reaching the
+`catch` block that should catch it. This is a real bug or gap in how
+Tequila's exception dispatch actually walks frames and invokes a
+non-`__C_specific_handler` personality routine, not a missing import — the
+next session should start by reproducing this (a minimal MinGW `g++`
+throw/catch/destructor program, `-static -static-libgcc -static-libstdc++`,
+run with `--trace`) and tracing exactly where dispatch diverges from what
+`__gxx_personality_seh0` needs, before assuming the fix is small.
 
 ## Repository Layout
 
