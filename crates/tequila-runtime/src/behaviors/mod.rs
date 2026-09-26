@@ -14,6 +14,7 @@ mod accelerator;
 mod brushes;
 mod combobox;
 mod controls;
+mod critsec;
 mod crt;
 mod dialog;
 mod library;
@@ -266,6 +267,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     file::register(&mut registry, &state);
     thread::register(&mut registry, &state);
     sync::register(&mut registry, &state);
+    critsec::register(&mut registry, &state);
     self::registry::register(&mut registry, &state);
     self::environment::register(&mut registry, &state);
     window::register(&mut registry, &state);

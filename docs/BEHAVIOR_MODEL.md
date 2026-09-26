@@ -920,3 +920,43 @@ one still-open piece of this gap.
 DLL, and it loads `libplug.dll`, resolves and calls an export, and checks
 that its `DllMain` saw a NULL `lpvReserved`, entirely through
 `LoadLibraryA`/`GetProcAddress` at run time.
+
+## Critical sections (implemented, TQ69)
+
+Found while scoping C++ exceptions as the next piece of work: a normally
+linked (not freestanding) MinGW `g++` program, the first to reach this far,
+ran all the way through PE loading, CRT startup and global C++ static
+initializers — further than any prior test — before stopping on
+`InitializeCriticalSection`, which nothing implemented. The MinGW C runtime
+uses critical sections for its own internal locking (`malloc`, locale data)
+whatever language a program is written in, which is exactly why every prior
+fixture (hand-rolled, freestanding, no CRT) never exercised this.
+
+A critical section is Windows' unnamed, process-local, recursive lock: no
+`HANDLE`, identified only by the guest address of the `CRITICAL_SECTION`
+structure the guest allocated for itself. `behaviors/critsec.rs` keeps
+nothing of that structure's own layout (`DebugInfo`/`LockCount`/
+`RecursionCount`/`OwningThread`/`LockSemaphore`/`SpinCount`); the address is
+only ever a key into `ProcessState::critical_sections`, created the first
+time any of the five functions names it.
+
+The lock itself is an ordinary `tequila_objects::KernelMutex` — the same
+recursive, thread-owned lock behind a kernel `Mutex` object
+(`behaviors/sync.rs`) — so `EnterCriticalSection` is that mutex's own wait,
+through the one dispatcher every wait in this codebase already shares, and
+is woken by it exactly like any other wait when the process shuts down.
+`TryEnterCriticalSection` polls and acquires under the dispatcher's lock
+without blocking; `LeaveCriticalSection` releases one level of ownership.
+Reusing `KernelMutex` brings one simplification along with it, recorded in
+`docs/BEHAVIOR_LEDGER.md`: a thread that exits while still holding a
+critical section releases it (as an abandoned mutex would) rather than
+leaving every other waiter deadlocked forever, which is what real Windows
+does for that specific misuse.
+
+`tests/pe/entry_critsec.c` checks recursive ownership by the same thread (a
+second, non-blocking entry succeeds; the lock is still held after only one
+of the two leaves), that a second real thread's `TryEnterCriticalSection`
+correctly sees it held and later free, and a genuinely contended
+`EnterCriticalSection` that blocks a second thread until the owner leaves and
+then wakes it — proving the dispatcher integration actually blocks and wakes
+rather than busy-spinning or racing.

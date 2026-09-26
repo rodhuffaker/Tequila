@@ -8,8 +8,8 @@ use tequila_fs::{Namespace, WinCwd};
 use tequila_host::{DisplayHost, Host, Stdio};
 use tequila_memory::{HeapError, Heaps, VirtualSpace};
 use tequila_objects::{
-    Dispatcher, File, HandleAttributes, HandleTable, KernelEvent, KernelLog, ObjectManager,
-    ObjectRef, Process, Pseudo, Resolved, Thread,
+    Dispatcher, File, HandleAttributes, HandleTable, KernelEvent, KernelLog, KernelMutex,
+    ObjectManager, ObjectRef, Process, Pseudo, Resolved, Thread,
 };
 use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 use tequila_registry::Registry as WindowsRegistry;
@@ -153,6 +153,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// above is what every behavior queries; this only keeps the mapping
     /// alive and, through it, patched IATs valid.
     pub(crate) dynamic_modules: Mutex<Vec<Loaded<'h, H>>>,
+    /// Every critical section a guest has initialized, by the guest address
+    /// of its `CRITICAL_SECTION` structure (TQ69): Tequila keeps none of
+    /// that structure's own layout, only this table. See `behaviors/critsec.rs`.
+    pub(crate) critical_sections: Mutex<std::collections::HashMap<u64, Arc<KernelMutex>>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
     pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
     /// The shape each window was given with `SetWindowRgn`.
@@ -269,6 +273,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             modules: Mutex::new(Vec::new()),
             provider,
             dynamic_modules: Mutex::new(Vec::new()),
+            critical_sections: Mutex::new(HashMap::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),
             tls_modules: Mutex::new(Vec::new()),
             seh: Mutex::new(Seh::default()),

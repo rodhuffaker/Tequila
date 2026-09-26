@@ -1,0 +1,157 @@
+//! Critical sections (TQ69): `InitializeCriticalSection`, `EnterCriticalSection`,
+//! `TryEnterCriticalSection`, `LeaveCriticalSection`, `DeleteCriticalSection`.
+//!
+//! A critical section is Windows' unnamed, process-local, recursive lock: it
+//! has no `HANDLE` and is identified only by the guest address of the
+//! `CRITICAL_SECTION` structure the guest itself allocated (typically a
+//! global or a heap block). Tequila does not reproduce that structure's own
+//! layout (`DebugInfo`/`LockCount`/`RecursionCount`/`OwningThread`/
+//! `LockSemaphore`/`SpinCount`) since no ordinary program reads those
+//! fields; the address is only ever used as a key into
+//! `ProcessState::critical_sections`.
+//!
+//! The lock itself reuses `tequila_objects::KernelMutex`, the same recursive,
+//! thread-owned lock a kernel `Mutex` object uses (`behaviors/sync.rs`):
+//! owned by one thread at a time, a recursion count, released at zero. A
+//! blocking `EnterCriticalSection` goes through the dispatcher the same way
+//! any other wait does, so it is woken like every other wait when the
+//! process shuts down. See `docs/BEHAVIOR_LEDGER.md` for the one
+//! simplification reusing `KernelMutex` brings with it: a thread that exits
+//! while still holding a critical section releases it (as an abandoned
+//! kernel mutex would) rather than leaving every other waiter deadlocked
+//! forever, which is what real Windows does for this specific misuse.
+
+use std::sync::Arc;
+
+use tequila_host::Host;
+use tequila_objects::{KernelMutex, Poll, WaitOutcome, Waitable};
+
+use super::state::ProcessState;
+use crate::evidence::Evidence;
+use crate::guest_thread;
+use crate::registry::Registry;
+
+pub const CRITSEC_INIT: &str = "CRITSEC.INIT";
+pub const CRITSEC_ENTER: &str = "CRITSEC.ENTER";
+pub const CRITSEC_TRY_ENTER: &str = "CRITSEC.TRY_ENTER";
+pub const CRITSEC_LEAVE: &str = "CRITSEC.LEAVE";
+pub const CRITSEC_DELETE: &str = "CRITSEC.DELETE";
+
+const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
+
+/// The critical section at `address`, creating it the first time any
+/// function here names it. Windows only ever expects `Initialize` to be the
+/// first call, but nothing observable distinguishes that from creating it
+/// lazily, and every other function here assumes the guest already
+/// initialized it (as Windows does; using one that was never initialized is
+/// undefined there too).
+fn get_or_create<H: Host>(s: &ProcessState<'_, H>, address: u64) -> Arc<KernelMutex> {
+    s.critical_sections
+        .lock()
+        .expect("critical sections mutex")
+        .entry(address)
+        .or_insert_with(|| Arc::new(KernelMutex::new(s.dispatcher.clone(), None)))
+        .clone()
+}
+
+pub(super) fn register<'h, H: Host + Sync>(
+    registry: &mut Registry<'h>,
+    state: &Arc<ProcessState<'h, H>>,
+) {
+    // void InitializeCriticalSection(LPCRITICAL_SECTION lpCriticalSection)
+    let s = state.clone();
+    registry.register(
+        CRITSEC_INIT,
+        Evidence::Documented,
+        DLLS,
+        "InitializeCriticalSection",
+        1,
+        move |call| {
+            get_or_create(&s, call.u64(0));
+        },
+    );
+
+    // void EnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection):
+    // documented to never fail on modern Windows, blocking until the calling
+    // thread owns it (immediately, recursively, if it already does).
+    let s = state.clone();
+    registry.register(
+        CRITSEC_ENTER,
+        Evidence::Documented,
+        DLLS,
+        "EnterCriticalSection",
+        1,
+        move |call| {
+            let section = get_or_create(&s, call.u64(0));
+            let waitable: &dyn Waitable = &*section;
+            let outcome = s.dispatcher.wait(&[waitable], false, None, guest_thread::current_id());
+            if outcome == WaitOutcome::Shutdown {
+                call.request_exit(u64::from(s.exiting().unwrap_or(0)));
+            }
+        },
+    );
+
+    // BOOL TryEnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection):
+    // the non-blocking form, nonzero (and owning it) if unowned or already
+    // owned by the calling thread, zero (unchanged) if another thread owns
+    // it.
+    let s = state.clone();
+    registry.register(
+        CRITSEC_TRY_ENTER,
+        Evidence::Documented,
+        DLLS,
+        "TryEnterCriticalSection",
+        1,
+        move |call| {
+            let section = get_or_create(&s, call.u64(0));
+            let tid = guest_thread::current_id();
+            let acquired = s.dispatcher.locked(|| {
+                if section.poll(tid) == Poll::NotSignaled {
+                    false
+                } else {
+                    section.acquire(tid);
+                    true
+                }
+            });
+            call.set_return_u64(u64::from(acquired));
+        },
+    );
+
+    // void LeaveCriticalSection(LPCRITICAL_SECTION lpCriticalSection):
+    // releases one level of ownership; only actually unlocks at zero.
+    let s = state.clone();
+    registry.register(
+        CRITSEC_LEAVE,
+        Evidence::Documented,
+        DLLS,
+        "LeaveCriticalSection",
+        1,
+        move |call| {
+            let section = s
+                .critical_sections
+                .lock()
+                .expect("critical sections mutex")
+                .get(&call.u64(0))
+                .cloned();
+            if let Some(section) = section {
+                let _ = section.release(guest_thread::current_id());
+            }
+        },
+    );
+
+    // void DeleteCriticalSection(LPCRITICAL_SECTION lpCriticalSection)
+    let s = state.clone();
+    registry.register(
+        CRITSEC_DELETE,
+        Evidence::Documented,
+        DLLS,
+        "DeleteCriticalSection",
+        1,
+        move |call| {
+            s.critical_sections
+                .lock()
+                .expect("critical sections mutex")
+                .remove(&call.u64(0));
+        },
+    );
+}

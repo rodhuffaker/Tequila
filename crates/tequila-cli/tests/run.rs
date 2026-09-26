@@ -546,6 +546,19 @@ fn the_threads_guest_passes_in_repeated_fresh_processes() {
     }
 }
 
+/// Critical sections (TQ69): recursive ownership, another thread seeing one
+/// held or free, and a genuinely contended `EnterCriticalSection` blocking
+/// until the owner leaves. Repeated for the same reason as the threads guest
+/// above: real contention across fresh processes catches an intermittent race.
+#[test]
+fn a_guest_using_critical_sections_reports_no_failed_checks() {
+    for run in 0..6 {
+        let output = run_path(&fixture("entry_critsec.exe"), &[]);
+        assert_eq!(exit_code(&output), 0, "run {run}: {}", stderr(&output));
+        assert!(output.stderr.is_empty(), "run {run}: {}", stderr(&output));
+    }
+}
+
 /// A thread that never calls into Tequila cannot be stopped. The process
 /// must still end with the main thread's value, without a crash from
 /// unmapping what that thread is executing.

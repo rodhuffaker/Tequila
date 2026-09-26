@@ -1,0 +1,13 @@
+KERNEL32.dll iat=0x00003090
+  CloseHandle hint=141
+  CreateThread hint=250
+  DeleteCriticalSection hint=281
+  EnterCriticalSection hint=317
+  ExitProcess hint=364
+  GetStdHandle hint=744
+  InitializeCriticalSection hint=890
+  LeaveCriticalSection hint=982
+  Sleep hint=1407
+  TryEnterCriticalSection hint=1449
+  WaitForSingleObject hint=1500
+  WriteFile hint=1564
