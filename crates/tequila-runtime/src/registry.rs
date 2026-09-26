@@ -8,15 +8,34 @@ use tequila_observe::FlightRecorder;
 
 use crate::evidence::Evidence;
 
-/// The host side of one Windows import: the Tequila behavior it means, how
-/// many arguments the Windows function takes, and the adapter that
-/// translates the Win64 call into that behavior.
+/// The host side of one Windows import: the Tequila behavior it means, and
+/// either how it is called (a function: how many arguments the Windows
+/// function takes, and the adapter that translates the Win64 call into that
+/// behavior) or, for the rarer case of an imported *variable* (`msvcrt.dll`
+/// exports a handful, such as `_fmode`), the one address that stands for it
+/// for the life of the process.
 #[derive(Clone)]
 pub(crate) struct Binding<'a> {
     pub(crate) behavior: &'static str,
     pub(crate) evidence: Evidence,
-    pub(crate) arity: usize,
-    pub(crate) adapter: Arc<dyn Fn(&mut ImportCall) + Send + Sync + 'a>,
+    pub(crate) kind: BindingKind<'a>,
+}
+
+#[derive(Clone)]
+pub(crate) enum BindingKind<'a> {
+    Function {
+        /// How many arguments the Windows function takes.
+        arity: usize,
+        /// Reads them from the `ImportCall`, performs the behavior, and
+        /// sets the result.
+        adapter: Arc<dyn Fn(&mut ImportCall) + Send + Sync + 'a>,
+    },
+    /// A plain data address: an IAT slot for this import is patched with
+    /// `address` directly, never a generated stub. Nothing calls this, so
+    /// there is no arity, no adapter, and no event recorded for touching it
+    /// (unlike a function import, whose every call is an event); the
+    /// behavior it names is only for `docs/BEHAVIOR_LEDGER.md`'s own use.
+    Data { address: u64 },
 }
 
 /// Maps Windows ABI symbols to Tequila behaviors.
@@ -199,17 +218,51 @@ impl<'a> Registry<'a> {
             let binding = Binding {
                 behavior,
                 evidence,
-                arity,
-                adapter: adapter.clone(),
+                kind: BindingKind::Function { arity, adapter: adapter.clone() },
             };
-            if let Some(existing) = self.bindings.insert(key.clone(), binding) {
-                panic!(
-                    "{}!{} is already bound to {}; cannot also bind it to {behavior}",
-                    key.0, key.1, existing.behavior
-                );
-            }
+            self.insert(key, binding);
         }
         self
+    }
+
+    /// Binds `name` (case-sensitive, as in the import table), imported from
+    /// any of `dlls`, to `behavior` as a plain *data* address rather than a
+    /// callable function: an IAT slot for it is patched with `address`
+    /// directly, and nothing is ever generated to call. `address` must
+    /// remain valid, and mean whatever a program reading or writing through
+    /// it expects, for the life of the process (typically a cell the caller
+    /// allocated once on the process heap when it built the registry).
+    ///
+    /// # Panics
+    /// If a symbol is registered twice, the same as [`Self::register`].
+    pub fn register_data(
+        &mut self,
+        behavior: &'static str,
+        evidence: Evidence,
+        dlls: &[&str],
+        name: &str,
+        address: u64,
+    ) -> &mut Self {
+        for dll in dlls {
+            let key = (normalize_dll(dll), name.to_string());
+            let binding = Binding {
+                behavior,
+                evidence,
+                kind: BindingKind::Data { address },
+            };
+            self.insert(key, binding);
+        }
+        self
+    }
+
+    fn insert(&mut self, key: (String, String), binding: Binding<'a>) {
+        let behavior = binding.behavior;
+        if let Some(existing) = self.bindings.insert(key.clone(), binding) {
+            panic!(
+                "{}!{} is already bound to {}; cannot also bind it to {behavior}",
+                key.0, key.1, existing.behavior
+            );
+        }
     }
 
     /// Installs a source of [`Telemetry`], called after every behavior runs

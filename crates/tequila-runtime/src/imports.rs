@@ -11,7 +11,7 @@ use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 use crate::error::RuntimeError;
 use crate::evidence::Evidence;
 use crate::guest_thread;
-use crate::registry::{normalize_dll, ProcessHooks, Registry, TelemetrySource};
+use crate::registry::{normalize_dll, BindingKind, ProcessHooks, Registry, TelemetrySource};
 
 const MODULE: &str = "tequila-runtime";
 const MAIN_THREAD: u64 = 1;
@@ -162,8 +162,10 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
             }
         }
 
-        // Pass 2: one entry per distinct system symbol.
+        // Pass 2: one entry per distinct system symbol; a data import gets
+        // its address directly, never an entry.
         let mut symbol_index: HashMap<(String, String), usize> = HashMap::new();
+        let mut data_addresses: HashMap<(String, String), u64> = HashMap::new();
         let mut entries: Vec<Box<ImportEntry<'a>>> = Vec::new();
         let mut unresolved_names: Vec<String> = Vec::new();
         let mut unresolved_symbols: std::collections::HashSet<(String, String)> =
@@ -174,7 +176,7 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                 Target::Guest(_) => linked += 1,
                 Target::Host { dll, function } => {
                     let key = (dll.clone(), function.clone());
-                    if symbol_index.contains_key(&key) {
+                    if symbol_index.contains_key(&key) || data_addresses.contains_key(&key) {
                         continue;
                     }
                     let binding = if function.starts_with('#') {
@@ -182,63 +184,80 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                     } else {
                         registry.lookup(dll, function)
                     };
-                    let entry = match binding {
-                        Some(binding) => resolved_entry(
-                            Resolution {
-                                behavior: binding.behavior,
-                                evidence: binding.evidence,
-                                symbol: format!("{dll}!{function}"),
-                            },
-                            binding.arity,
-                            binding.adapter.clone(),
-                            recorder,
-                            shared.clone(),
-                            registry.telemetry_source(),
-                            registry.process_hooks(),
-                        ),
+                    match binding {
+                        Some(binding) => match &binding.kind {
+                            BindingKind::Data { address } => {
+                                data_addresses.insert(key, *address);
+                            }
+                            BindingKind::Function { arity, adapter } => {
+                                let entry = resolved_entry(
+                                    Resolution {
+                                        behavior: binding.behavior,
+                                        evidence: binding.evidence,
+                                        symbol: format!("{dll}!{function}"),
+                                    },
+                                    *arity,
+                                    adapter.clone(),
+                                    recorder,
+                                    shared.clone(),
+                                    registry.telemetry_source(),
+                                    registry.process_hooks(),
+                                );
+                                symbol_index.insert(key, entries.len());
+                                entries.push(Box::new(entry));
+                            }
+                        },
                         None => {
                             unresolved_names.push(format!("{dll}!{function}"));
                             unresolved_symbols.insert(key.clone());
-                            unresolved_entry(
+                            let entry = unresolved_entry(
                                 dll.clone(),
                                 function.clone(),
                                 recorder,
                                 shared.clone(),
                                 registry.process_hooks(),
-                            )
+                            );
+                            symbol_index.insert(key, entries.len());
+                            entries.push(Box::new(entry));
                         }
-                    };
-                    symbol_index.insert(key, entries.len());
-                    entries.push(Box::new(entry));
+                    }
                 }
             }
         }
 
-        // A stub for every other symbol some behavior implements too, so
-        // `GetProcAddress` can hand out an address for any of them.
+        // A stub (or a data address) for every other symbol some behavior
+        // implements too, so `GetProcAddress` can hand out an address for
+        // any of them.
         let mut wanted: Vec<(String, String)> = registry
             .symbols()
-            .filter(|key| !symbol_index.contains_key(*key))
+            .filter(|key| !symbol_index.contains_key(*key) && !data_addresses.contains_key(*key))
             .cloned()
             .collect();
         wanted.sort();
         for key in wanted {
             let binding = registry.lookup(&key.0, &key.1).expect("listed by the registry");
-            let entry = resolved_entry(
-                Resolution {
-                    behavior: binding.behavior,
-                    evidence: binding.evidence,
-                    symbol: format!("{}!{}", key.0, key.1),
-                },
-                binding.arity,
-                binding.adapter.clone(),
-                recorder,
-                shared.clone(),
-                registry.telemetry_source(),
-                registry.process_hooks(),
-            );
-            symbol_index.insert(key, entries.len());
-            entries.push(Box::new(entry));
+            match &binding.kind {
+                BindingKind::Data { address } => {
+                    data_addresses.insert(key, *address);
+                }
+                BindingKind::Function { arity, adapter } => {
+                    let entry = resolved_entry(
+                        Resolution {
+                            behavior: binding.behavior,
+                            evidence: binding.evidence,
+                            symbol: format!("{}!{}", key.0, key.1),
+                        },
+                        *arity,
+                        adapter.clone(),
+                        recorder,
+                        shared.clone(),
+                        registry.telemetry_source(),
+                        registry.process_hooks(),
+                    );
+                    symbol_index.insert(key, entries.len());
+                    entries.push(Box::new(entry));
+                }
+            }
         }
 
         // One executable region for every stub.
@@ -255,13 +274,19 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
             Some(region)
         };
 
-        // Pass 3: patch the IATs.
+        // Pass 3: patch the IATs. A data import's slot gets its address
+        // directly; everything else gets its stub's.
         for slot in &slots {
             let address = match &slot.target {
                 Target::Guest(address) => *address as u64,
                 Target::Host { dll, function } => {
-                    let i = symbol_index[&(dll.clone(), function.clone())];
-                    (stubs.as_ref().expect("stubs exist").base() + i * STUB_SIZE) as u64
+                    let key = (dll.clone(), function.clone());
+                    if let Some(&address) = data_addresses.get(&key) {
+                        address
+                    } else {
+                        let i = symbol_index[&key];
+                        (stubs.as_ref().expect("stubs exist").base() + i * STUB_SIZE) as u64
+                    }
                 }
             };
             views[slot.view].image.write_u64(slot.iat_rva, address)?;
@@ -296,7 +321,11 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
             );
         }
 
-        let symbols = match &stubs {
+        // `GetProcAddress`, and a dynamically-loaded module's own import
+        // binding (`behaviors/library.rs`, TQ68), find either kind of
+        // symbol through this one table; a data address is never
+        // "unresolved" (it exists only when a real binding was found).
+        let mut symbols: HashMap<(String, String), u64> = match &stubs {
             Some(region) => symbol_index
                 .iter()
                 .filter(|(key, _)| !unresolved_symbols.contains(*key))
@@ -304,6 +333,7 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                 .collect(),
             None => HashMap::new(),
         };
+        symbols.extend(data_addresses.iter().map(|(key, &address)| (key.clone(), address)));
         Ok(Self {
             _stubs: stubs,
             _entries: entries,

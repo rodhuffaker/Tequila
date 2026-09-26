@@ -158,6 +158,34 @@ pub(super) fn register<'h, H: Host + Sync>(
         ..Default::default()
     }));
 
+    // ---- imported data (TQ71) -------------------------------------------------
+    // `__initenv`, `_fmode` and `_commode` are plain variables `msvcrt.dll`
+    // exports, not functions (confirmed against this project's own MinGW
+    // toolchain: `nm` on its import library shows them as `I` — imported
+    // data — rather than `T` — code; the modern MinGW headers instead call
+    // an accessor function, `__p__fmode()` and kin, for these same
+    // variables, but a normally linked program's own CRT startup object
+    // still references the raw variables directly). Each gets one cell,
+    // allocated once here on the process heap, whose *address* an IAT slot
+    // for it is bound to directly (`Registry::register_data`) rather than a
+    // generated stub: nothing ever calls these, only reads or writes
+    // through them.
+    //
+    // `mainCRTStartup` overwrites `__initenv` itself before anything reads
+    // it, so its starting value does not matter; `_fmode` (the default file
+    // translation mode new streams open with) and `_commode` (whether a
+    // stream commits to disk on flush) start at Windows' own documented
+    // defaults, `_O_TEXT` (`0x4000`) and `0` (do not commit).
+    if let (Some(initenv), Some(fmode), Some(commode)) = (
+        alloc(state, &0u64.to_le_bytes()),
+        alloc(state, &0x4000u32.to_le_bytes()),
+        alloc(state, &0u32.to_le_bytes()),
+    ) {
+        registry.register_data(CRT_STARTUP, Evidence::Documented, DLLS, "__initenv", initenv);
+        registry.register_data(CRT_STARTUP, Evidence::Documented, DLLS, "_fmode", fmode);
+        registry.register_data(CRT_STARTUP, Evidence::Documented, DLLS, "_commode", commode);
+    }
+
     // ---- startup -------------------------------------------------------------
     // The hooks a C runtime's startup code calls before `main`. Nothing is
     // needed of most: the program is already running with its command line

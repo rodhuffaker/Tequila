@@ -569,6 +569,17 @@ fn a_guest_using_onexit_cexit_and_signal_reports_no_failed_checks() {
     assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
 }
 
+/// `__initenv`, `_fmode` and `_commode` (TQ71): `msvcrt.dll` exports these as
+/// plain variables, not functions, so an import of one is bound to a data
+/// address directly, never a stub; a program reading and writing through one
+/// sees a real, working memory cell rather than crashing on a stub's own
+/// machine code.
+#[test]
+fn a_guest_using_imported_data_symbols_reports_no_failed_checks() {
+    let output = run_path(&fixture("entry_crt_data.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+}
+
 /// A thread that never calls into Tequila cannot be stopped. The process
 /// must still end with the main thread's value, without a crash from
 /// unmapping what that thread is executing.

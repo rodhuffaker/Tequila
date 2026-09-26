@@ -1,0 +1,4 @@
+msvcrt.dll iat=0x00002048
+  __initenv hint=83
+  _commode hint=149
+  _fmode hint=219

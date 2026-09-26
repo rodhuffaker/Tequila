@@ -986,3 +986,46 @@ invoked: nothing delivers a C signal to guest code (a hardware fault or
 `tests/pe/entry_crt_exit.c` checks `_onexit`'s reverse-of-registration order
 through `_cexit`, that a second `_cexit` runs nothing more, and `signal`'s
 previous-handler return value without ever calling the handler back.
+
+## Imported data symbols: `__initenv`, `_fmode`, `_commode` (implemented, TQ71)
+
+Still bringing up a normally linked MinGW C++ program's CRT startup: the
+next thing it did was crash with a genuine access violation writing through
+`__initenv`. Every import Tequila had ever bound, in the whole codebase
+until now, was a callable function, resolved to a generated stub; disassembly
+showed `mainCRTStartup` instead reading an IAT slot's own *content* as a
+pointer and writing through it — `__initenv` is a plain variable
+`msvcrt.dll` exports, not a function, and the stub address sitting in that
+slot was exactly the wrong kind of value to dereference as data. Confirmed
+against this project's own MinGW toolchain (`nm` on its import library:
+`__initenv`, `_fmode` and `_commode` are `I`, imported data, while `_errno`,
+similarly named, is `T`, a real function) rather than assumed from naming
+alone.
+
+`Registry::Binding` (`registry.rs`) is now `behavior`, `evidence`, and a
+`BindingKind` of either `Function` (an arity and an adapter, as every binding
+was before) or `Data` (one address, valid for the life of the process).
+`Registry::register_data` binds the second kind; `imports.rs`'s three
+binding passes branch on it, and a data import's IAT slot is patched with
+that address directly — no stub, no executable memory generated for it at
+all. The one table `GetProcAddress` and a dynamically-loaded module's own
+import binding (`behaviors/library.rs`, TQ68) already shared for every
+system function's stub address now carries data addresses alongside them,
+so both find either kind exactly the same way.
+
+`behaviors/crt.rs` allocates one cell each for `__initenv`, `_fmode` and
+`_commode` on the process heap when the registry is built, and binds them as
+data. `_fmode` and `_commode` start at Windows' own documented defaults
+(`_O_TEXT`, `0x4000`, and "do not commit", `0`); `__initenv` starts at zero,
+since `mainCRTStartup` overwrites it itself before anything reads it.
+
+Open / not implemented: a data import nothing has registered still gets the
+existing function-shaped "unresolved" stub, which a program dereferencing it
+as data (rather than calling it) will crash against oddly, not with a clean
+diagnostic — nothing has demonstrated a need to generalize that yet.
+
+`tests/pe/entry_crt_data.c` reads and writes `__initenv`, `_fmode` and
+`_commode` directly (`__declspec(dllimport)`, so the compiler emits the
+indirection itself; a plain `extern` would need runtime pseudo-relocation
+support this freestanding build has no room for), checking their documented
+starting values and that a write is visible on a later read.
