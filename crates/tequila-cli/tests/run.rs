@@ -604,6 +604,17 @@ fn a_guest_using_more_crt_stream_and_lock_functions_reports_no_failed_checks() {
     assert_eq!(String::from_utf8_lossy(&output.stderr), "e9\n");
 }
 
+/// A C++ `throw` in a normally linked MinGW program reaches its `catch`,
+/// running the destructor of the object in between (TQ74): `RtlUnwindEx`
+/// must resume the target frame from the context the personality routine
+/// left, which is where GCC puts the landing pad's selector.
+#[test]
+fn a_cpp_exception_is_caught_after_running_destructors() {
+    let output = run_path(&fixture("cxx_throw.exe"), &[]);
+    assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "dtor\ncaught 42\ndone\n");
+}
+
 /// A thread that never calls into Tequila cannot be stopped. The process
 /// must still end with the main thread's value, without a crash from
 /// unmapping what that thread is executing.

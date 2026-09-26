@@ -53,6 +53,13 @@ for src in "$root"/tests/pe/entry_*.c; do
     echo "built tests/pe/$name.exe ($(wc -c < "$root/tests/pe/$name.exe") bytes)"
 done
 
+# ---- A normally linked C++ program (tests/pe/cxx_throw.cpp) ---------------
+# Not freestanding: the real MinGW C++ runtime, statically linked, so a
+# throw runs GCC's own personality routine through Tequila's SEH dispatch.
+"${cc%gcc}g++" -O0 -s -static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp \
+    "$root/tests/pe/cxx_throw.cpp" -o "$root/tests/pe/cxx_throw.exe"
+echo "built tests/pe/cxx_throw.exe ($(wc -c < "$root/tests/pe/cxx_throw.exe") bytes)"
+
 # ---- Application DLL fixtures (tests/pe/dll) ------------------------------
 # A small dependency graph: app_chain -> libmid -> libbase; app_fwd -> libfwd
 # (forwarders) -> libbase; app_ordinal -> libbase by ordinal; app_bad ->

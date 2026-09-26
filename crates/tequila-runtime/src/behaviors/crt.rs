@@ -745,6 +745,17 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(if ok { 0 } else { EOF });
         });
 
+        // int puts(const char *s): the string and a newline, to stdout.
+        let s = state.clone();
+        registry.register(CRT_STREAM, Evidence::Documented, DLLS, "puts", 1, move |call| {
+            let Some(mut bytes) = c_string(&s, call.u64(0)) else {
+                return call.set_return_u64(EOF);
+            };
+            bytes.push(b'\n');
+            let ok = s.host.stdio(Stdio::Out).write(0, &bytes).is_ok();
+            call.set_return_u64(if ok { 0 } else { EOF });
+        });
+
         // int vfprintf(FILE *stream, const char *format, va_list arglist)
         let (s, crt_state) = (state.clone(), crt.clone());
         registry.register(CRT_FORMAT, Evidence::Documented, DLLS, "vfprintf", 3, move |call| {

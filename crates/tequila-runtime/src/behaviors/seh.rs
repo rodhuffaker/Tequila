@@ -519,6 +519,11 @@ fn unwind_ex<H: Host>(
             Step::Leaf(next) => walk = next,
             Step::Frame { found, next, unwound } => {
                 let is_target = target_frame != 0 && unwound.establisher_frame == target_frame;
+                // The context a handler ran with; it may change it (GCC's
+                // personality routine leaves the exception's selector in
+                // `RDX` for the landing pad), and a resume at the target
+                // continues from what it left, as Windows does.
+                let mut handled_context = None;
                 if let Some(h) = unwound.handler.filter(|h| h.kind.unwind || h.kind.exception) {
                     if is_target {
                         flags |= EXCEPTION_TARGET_UNWIND;
@@ -542,10 +547,11 @@ fn unwind_ex<H: Host>(
                     ) {
                         return call.request_exit(code);
                     }
+                    handled_context = Some(context_from_bytes(&frame_context.0));
                 }
                 if is_target {
                     // Continue in the target frame, at the target address.
-                    let mut resumed = walk.clone();
+                    let mut resumed = handled_context.unwrap_or_else(|| walk.clone());
                     resumed.rip = target_ip;
                     resumed.gpr[0] = return_value;
                     let mut bytes = [0u8; CONTEXT_SIZE];
