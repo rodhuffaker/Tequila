@@ -329,6 +329,46 @@ fn trace_shows_module_load_and_init_before_the_entry_call() {
     assert!(at("PROCESS.EXIT") < at("MODULE.DETACH"));
 }
 
+// ---------------------------------------------------------------------
+// LoadLibrary of an application DLL nothing imports, at run time (TQ68)
+// ---------------------------------------------------------------------
+
+/// `app_dynamic`'s import table names no DLL of its own: `libplug.dll` is
+/// found, mapped, bound and attached entirely through its own
+/// `LoadLibraryA`/`GetProcAddress` calls.
+#[test]
+fn an_executable_loads_a_dll_nothing_imports_at_run_time() {
+    let output = run_path(&dll_fixture("app_dynamic.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn a_dynamically_loaded_dll_is_missing_from_the_install_directory() {
+    let dir = install(&[("app_dynamic.exe", "app_dynamic.exe")]);
+    let output = run_path(&dir.join("app_dynamic.exe"), &[]);
+    // libplug.dll is not there: LoadLibraryA fails and the guest exits 1.
+    assert_eq!(exit_code(&output), 1, "{}", stderr(&output));
+}
+
+#[test]
+fn the_dynamically_loaded_dll_attaches_with_a_null_reserved_before_the_entry_call() {
+    let output = run_path(&dll_fixture("app_dynamic.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let at = |name: &str| events.iter().position(|e| e["behavior"] == name).unwrap();
+    // Unlike a statically-loaded DLL (attached before the entry point ever
+    // runs), this one is mapped and attached from inside the entry point's
+    // own LoadLibraryA call, so it comes after ENTRY.CALL, not before it.
+    assert!(at("ENTRY.CALL") < at("MODULE.LOAD"));
+    assert!(at("MODULE.LOAD") < at("MODULE.INIT"));
+    let module_load = events.iter().find(|e| e["behavior"] == "MODULE.LOAD").unwrap();
+    assert_eq!(module_load["arguments"]["module"], "libplug.dll");
+}
+
 /// `entry_memory` exits with a bitmask of failed self-checks. The shell
 /// exit status keeps only 8 bits, so a failure in a high bit would look
 /// like success there; the untruncated value is the argument the trace

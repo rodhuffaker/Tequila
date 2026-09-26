@@ -1,0 +1,4 @@
+KERNEL32.dll iat=0x00003048
+  ExitProcess hint=364
+  GetProcAddress hint=708
+  LoadLibraryA hint=986

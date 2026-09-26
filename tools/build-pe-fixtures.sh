@@ -72,6 +72,7 @@ build_dll libmid "$dll/libbase.dll" -lkernel32
 build_dll libfwd "$dll/libfwd.def"
 build_dll libbad "$dll/libbase.dll" -lkernel32
 build_dll libpure
+build_dll libplug
 
 build_app() {  # build_app name [extra args...]
     local name="$1"; shift
@@ -98,6 +99,9 @@ build_app app_fwd "$dll/libfwd.dll"
 build_app app_bad "$dll/libbad.dll"
 build_app app_pure "$dll/libpure.dll" -lkernel32
 build_app app_cycle "$dll/libcyca.dll"
+# app_dynamic's import table names no DLL of its own: libplug.dll is loaded
+# only by its own LoadLibraryA call, at run time.
+build_app app_dynamic -lkernel32
 # Ordinal-only import library for libbase's base_add (@2).
 "$dlltool" -d "$dll/ordinal.def" -l "$dll/libbase_ordinal.a"
 build_app app_ordinal "$dll/libbase_ordinal.a"

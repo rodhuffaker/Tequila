@@ -875,3 +875,48 @@ unwind is a jump that abandons the frames below it, and `tequila-abi` drops the
 calls it abandoned), and `HostFaults` (`tequila-host`, `tequila-host-linux`)
 turns a signal in guest code into a `FaultFrame` on the guest stack and a call
 to an entry the runtime supplied.
+
+## LoadLibrary of a DLL nothing imports (implemented, TQ68)
+
+The static loader (`entry.rs`) maps everything an image imports, transitively,
+once, before the entry point ever runs; every behavior that answers
+`LoadLibrary`, `GetModuleHandle` and `GetProcAddress` (TQ59) only ever
+searched what that walk had already found. A plugin-style DLL a program
+discovers and loads by name at run time, that nothing's import table ever
+names, could not be loaded at all. `behaviors/library.rs`'s `load_dynamic`
+closes that gap: asked for a name that is neither an already-known module nor
+a system DLL, it asks the same `ModuleProvider` the static loader itself used
+(now kept on `ProcessState`, alongside a table that keeps every dynamically
+mapped image alive for the rest of the process, since nothing is ever
+unmapped underneath a running guest), maps it and, recursively, everything it
+depends on, binds every new import (an application module's export, followed
+through forwarders, or a Windows system symbol reached through the very stub
+table `GetProcAddress` already hands out addresses from), and calls each new
+module's `DllMain(DLL_PROCESS_ATTACH)` in dependency order before the batch is
+published to `ProcessState::modules`, where every other behavior finds it
+exactly as it would a statically-loaded module.
+
+Two rules keep it correct. First, `DllMain` is called reentrantly, on the
+calling guest thread's own stack, through `tequila_abi::call`'s zero
+stack-top ("stay put") rather than `call_on_stack`'s fresh one: this handler
+is itself already running as a nested import call on that stack (the same
+`window.rs`/`call_guest` pattern a `SendMessage` call already uses to call
+back into a `WndProc`), and resetting `rsp` to a "fresh" stack that is
+already in use would stomp the live frame underneath it. Second, `lpvReserved`
+is NULL for every call this loader makes, attach and detach alike — Windows'
+own documented difference between a `LoadLibrary` load and one reached
+through an import table or process start, which is why `entry.rs` passes a
+non-null placeholder for that case and this does not.
+
+A `DllMain` returning `FALSE`, or asking to exit the process, unwinds or
+propagates exactly as the static loader's own attach loop does, and an import
+this run-time load cannot resolve fails the whole call — a narrower
+guarantee than the static loader's "runs as far as what it calls exists",
+recorded as a simplification in `docs/BEHAVIOR_LEDGER.md` rather than left
+implicit. TLS remains unattached for a module loaded this way, the ledger's
+one still-open piece of this gap.
+
+`tests/pe/dll/app_dynamic.exe` is the exhibit: its own import table names no
+DLL, and it loads `libplug.dll`, resolves and calls an export, and checks
+that its `DllMain` saw a NULL `lpvReserved`, entirely through
+`LoadLibraryA`/`GetProcAddress` at run time.

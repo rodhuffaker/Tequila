@@ -997,7 +997,7 @@ Open / not implemented: real regions (`CombineRgn`, `PtInRegion`,
 metrics, `GetTextMetrics` for other fonts), `ShellAboutW`, locale-specific
 formats, `EnumDateFormats`.
 
-## LoadLibrary and GetProcAddress (TQ59)
+## LoadLibrary and GetProcAddress (TQ59, TQ68)
 
 DOCUMENTED: `LoadLibrary` returns the module's handle, and the same one for
 every spelling of its name (a path, any case, the extension optional);
@@ -1013,14 +1013,35 @@ exactly as implemented as an import is; a function nothing implements is not
 found (a real Windows has more, so a program that finds it there gets NULL
 here and must cope); system ordinals are not understood; `FreeLibrary` only
 checks the handle (everything stays loaded); an application DLL's export is
-found by name or ordinal, and a forwarded one is not followed;
-`LoadLibraryEx`'s flags are ignored; a DLL that is not already one of the
-program's imports and is not a system DLL cannot be loaded at run time (the
-loader maps only what an image imports).
+found by name or ordinal, and a forwarded one is not followed (in
+`GetProcAddress`; a run-time load's own binding does follow them, see below);
+`LoadLibraryEx`'s flags are ignored.
 
-Open / not implemented: loading an application DLL by `LoadLibrary` that
-nothing imports; `GetModuleFileName`; `GetModuleHandleEx`; `DllMain` for a
-library loaded this way; forwarders in `GetProcAddress`.
+An application DLL that is not already loaded and is not a system DLL is now
+(TQ68) asked of the same provider the static loader itself used
+(`ProcessState::provider`, `behaviors/library.rs`'s `load_dynamic`): found,
+it and everything it depends on are mapped, their imports bound (application
+imports following forwarders, system imports through the same stub table
+`GetProcAddress` uses) and `DllMain(DLL_PROCESS_ATTACH)` called for each, in
+dependency order, with `lpvReserved` NULL — Windows' own documented
+difference between a `LoadLibrary` load and one reached through an import
+table (`entry.rs` passes a non-null placeholder for that case). Two
+simplifications: an import a run-time load cannot resolve (an application
+module that does not export what is asked, or a system symbol with no
+behavior implementing it) fails the whole `LoadLibrary` call at once, rather
+than deferring to the first call through it the way the static loader does
+(there is no per-call stub machinery to manufacture one for on demand here);
+and a `DllMain` that returns `FALSE` mid-batch unwinds only what this call
+attached, sending `DLL_PROCESS_DETACH` in reverse order, with `lpvReserved`
+also NULL (INFERRED: not process termination, so not the non-NULL Windows
+documents for that case). A load that fails this way publishes nothing: the
+process's module list and every other behavior see it exactly as it was
+before the call.
+
+Open / not implemented: `GetModuleFileName`; `GetModuleHandleEx`; a
+run-time-loaded module's `DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH` and TLS
+directory (see TQ60, below — same open gap); forwarders in `GetProcAddress`
+itself (only a run-time load's own binding follows them).
 
 ## Thread-local storage from the PE TLS directory (TQ60)
 
@@ -1044,9 +1065,11 @@ when the thread ends.
 
 Open / not implemented: a DLL's `DLL_THREAD_ATTACH` (its `DllMain` is not
 called for new threads, only its TLS callbacks); TLS of a library loaded by
-`LoadLibrary` at run time (there are none); `TlsAlloc` slots living in the
-TEB's `TlsSlots`; the alignment `Characteristics` asks for; the
-`.CRT$XLx` callback arrays (only the directory's pointer is used).
+`LoadLibrary` at run time (TQ68 gave that a `DllMain` call, but still no TLS:
+its directory, if it has one, is neither collected nor attached, so no
+thread gets a copy); `TlsAlloc` slots living in the TEB's `TlsSlots`; the
+alignment `Characteristics` asks for; the `.CRT$XLx` callback arrays (only
+the directory's pointer is used).
 
 ## Stack unwinding and structured exception handling (TQ61)
 

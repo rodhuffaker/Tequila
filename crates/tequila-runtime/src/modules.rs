@@ -82,7 +82,7 @@ pub(crate) struct ModuleSet<'h, H: HostMemory> {
 /// The modules an image needs loaded before it can run: everything it
 /// imports from, and for a DLL also every module one of its exports
 /// forwards to (an importer of a forwarded export ends up calling there).
-fn dependencies<H: HostMemory>(image: &MappedImage<'_, H>) -> Vec<String> {
+pub(crate) fn dependencies<H: HostMemory>(image: &MappedImage<'_, H>) -> Vec<String> {
     let mut names: Vec<String> = image
         .imports()
         .iter()
@@ -179,7 +179,7 @@ impl<'h, H: HostMemory> ModuleSet<'h, H> {
 }
 
 /// Refuses a provided module the runtime cannot correctly run.
-fn check_loadable<H: HostMemory>(
+pub(crate) fn check_loadable<H: HostMemory>(
     name: &str,
     image: &MappedImage<'_, H>,
 ) -> Result<(), RuntimeError> {

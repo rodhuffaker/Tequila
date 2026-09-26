@@ -18,6 +18,7 @@ use tequila_window::WindowSystem;
 use super::paint::{GdiObjects, TopSurface};
 use super::place::HostEvents;
 use crate::guest_thread::{self, MAIN_THREAD_ID, PROCESS_ID};
+use crate::modules::{Loaded, ModuleProvider};
 use crate::registry::Telemetry;
 
 /// `PROCESS_ALL_ACCESS` / `THREAD_ALL_ACCESS` (Windows Vista and later):
@@ -140,6 +141,18 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// The process's modules, the executable first: what `GetModuleHandle`
     /// and resource lookups search.
     pub(crate) modules: Mutex<Vec<crate::registry::ModuleInfo>>,
+    /// Where an application DLL `LoadLibrary` cannot already find among
+    /// `modules` comes from, when it is asked to load one at run time
+    /// (TQ68). The static loader (`entry.rs`) has already mapped what the
+    /// image imports before any of this runs; this is only consulted for a
+    /// name nothing so far has heard of.
+    pub(crate) provider: Arc<dyn ModuleProvider + Send + Sync>,
+    /// Every module `LoadLibrary` mapped at run time, kept mapped for the
+    /// life of the process like every other module (`FreeLibrary` does not
+    /// unmap anything; see `library.rs`). Never read directly: `modules`
+    /// above is what every behavior queries; this only keeps the mapping
+    /// alive and, through it, patched IATs valid.
+    pub(crate) dynamic_modules: Mutex<Vec<Loaded<'h, H>>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
     pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
     /// The shape each window was given with `SetWindowRgn`.
@@ -169,6 +182,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
         command_line: String,
         environment: Vec<(String, String)>,
         display: Arc<dyn DisplayHost>,
+        provider: Arc<dyn ModuleProvider + Send + Sync>,
     ) -> Self {
         let space = Arc::new(VirtualSpace::new(host));
         let log = KernelLog::new();
@@ -253,6 +267,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             host_events,
             cursor: Mutex::new(super::query::FIRST_CURSOR),
             modules: Mutex::new(Vec::new()),
+            provider,
+            dynamic_modules: Mutex::new(Vec::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),
             tls_modules: Mutex::new(Vec::new()),
             seh: Mutex::new(Seh::default()),
@@ -431,6 +447,33 @@ impl<'h, H: Host> ProcessState<'h, H> {
         let mut b = [0u8; 4];
         self.host.read(address as usize, &mut b).ok()?;
         Some(u32::from_le_bytes(b))
+    }
+
+    /// The run's flight recorder, if one is attached, for code that needs
+    /// its own reference rather than only [`Self::emit`]'s convenience.
+    pub(crate) fn recorder(&self) -> Option<FlightRecorder> {
+        self.recorder.lock().expect("recorder mutex").clone()
+    }
+
+    /// Publishes `new` modules (already patched and attached) to every
+    /// behavior that reads `modules`, and, if hardware faults become
+    /// exceptions in this process, extends the ranges they are delivered
+    /// for to cover them too (mirroring the same extension the process
+    /// hooks make for the modules loaded before the entry point runs; see
+    /// `behaviors/mod.rs`'s `modules` hook).
+    pub(crate) fn append_modules(&self, new: Vec<crate::registry::ModuleInfo>) {
+        let mut modules = self.modules.lock().expect("modules mutex");
+        modules.extend(new);
+        if let Some(&entry) = self
+            .symbols
+            .lock()
+            .expect("symbols mutex")
+            .get(&(super::seh::FAULT_DLL.to_string(), super::seh::FAULT_FUNCTION.to_string()))
+        {
+            let ranges: Vec<(u64, u64)> =
+                modules.iter().map(|m| (m.base, m.base + m.size as u64)).collect();
+            self.host.deliver_faults(&ranges, entry);
+        }
     }
 
     // ---- the thread environment block ---------------------------------------

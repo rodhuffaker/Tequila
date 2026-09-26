@@ -56,6 +56,7 @@ use tequila_fs::Namespace;
 use tequila_host::{DisplayHost, Host};
 
 use crate::guest_thread;
+use crate::modules::{ModuleProvider, NoModules};
 use crate::registry::{ProcessHooks, Registry};
 
 pub use accelerator::{
@@ -209,6 +210,7 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
             command_line,
             environment,
             display: None,
+            provider: None,
         },
     )
 }
@@ -226,6 +228,13 @@ pub struct ProcessOptions {
     /// own (`tequila_display_headless`), so a process that makes windows
     /// needs no screen.
     pub display: Option<Arc<dyn DisplayHost>>,
+    /// Where an application DLL comes from when `LoadLibrary` is asked for
+    /// one at run time that nothing has loaded yet (TQ68): the same
+    /// provider a caller of [`run_image`](crate::run_image) gives it for
+    /// the modules the main image imports, so both ends of one process
+    /// agree on where its DLLs live. `None`: no application DLL can ever be
+    /// loaded by name, only Windows' own system symbols.
+    pub provider: Option<Arc<dyn ModuleProvider + Send + Sync>>,
 }
 
 /// The most general constructor: a registry over a fresh process made as
@@ -238,12 +247,14 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     let display = options
         .display
         .unwrap_or_else(|| Arc::new(tequila_display_headless::HeadlessDisplay::new()));
+    let provider = options.provider.unwrap_or_else(|| Arc::new(NoModules));
     let state = Arc::new(state::ProcessState::new(
         host,
         options.namespace,
         options.command_line,
         options.environment,
         display,
+        provider,
     ));
     let mut registry = Registry::new();
     process::register(&mut registry, &state);

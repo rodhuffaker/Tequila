@@ -219,6 +219,10 @@ pub fn run(args: &[String]) -> i32 {
             command_line,
             environment,
             display,
+            // The same directory `run_image` itself asks for the main
+            // image's own application DLLs, so a `LoadLibrary` of one
+            // nothing imports finds it too.
+            provider: Some(Arc::new(DirectoryModules::new(dir))),
         },
         &recorder,
         options.trace,

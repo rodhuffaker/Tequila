@@ -467,7 +467,7 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
 }
 
 /// An image's `.pdata` as the unwinder's own type.
-fn functions_of<H: HostMemory>(image: &MappedImage<'_, H>) -> Vec<tequila_unwind::RuntimeFunction> {
+pub(crate) fn functions_of<H: HostMemory>(image: &MappedImage<'_, H>) -> Vec<tequila_unwind::RuntimeFunction> {
     image
         .exception_table()
         .0

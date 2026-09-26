@@ -27,6 +27,8 @@ pub const ERROR_ALREADY_EXISTS: u32 = 183;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_NOACCESS: u32 = 998;
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193;
+pub const ERROR_DLL_INIT_FAILED: u32 = 1114;
 
 pub const PAGE_NOACCESS: u32 = 0x01;
 pub const PAGE_READONLY: u32 = 0x02;
