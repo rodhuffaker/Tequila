@@ -138,7 +138,8 @@ tequila/
 │   ├── CONSTITUTION.md
 │   ├── ARCHITECTURE.md
 │   ├── BEHAVIOR_MODEL.md
-│   └── DCD.md
+│   ├── DCD.md
+│   └── WINDOWS_CONTRACT_DATABASE.md (proposed, not started)
 │
 └── tools/
 ```
