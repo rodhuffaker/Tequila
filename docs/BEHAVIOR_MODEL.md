@@ -1076,7 +1076,7 @@ sets errno itself yet, so every cell starts, and stays, zero), and
 reading its arguments from a caller-built `va_list` in guest memory, then
 writes the result to whichever standard stream `stdio_of` recognizes).
 
-`fprintf` (the raw vararg form) remains unimplemented. The earlier
+`fprintf` (the raw vararg form) was added in TQ76. The earlier
 investigation exposed eager reads of unused stack arguments in `wsprintf`;
 the checked variadic argument path described below resolves that risk.
 
@@ -1101,3 +1101,14 @@ limits remain unchanged.
 and stack arguments, and A/W calls with unused stack arguments behind an
 inaccessible page, both with and without tracing. Its alternate stack has
 1 MiB below the boundary because Rust import handlers run on it too.
+
+## Direct `fprintf` (TQ76)
+
+The checked variadic reader also serves `fprintf`, completing the direct
+CRT call that was previously blocked by eager stack reads. Its import
+arity is two, and it reuses `write_formatted` and `stdio_of`. The formatting
+helper accepts fallible argument reads and finishes formatting before any
+stream write, so unreadable arguments fail with a negative return and no
+partial output. `vfprintf` uses the same path with checked address addition.
+The existing format subset, argument cap, and standard-stream restriction
+still apply. See the TQ76 ledger entry for evidence and remaining gaps.

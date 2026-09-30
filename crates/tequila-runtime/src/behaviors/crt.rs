@@ -194,14 +194,14 @@ fn stdio_of(crt: &Crt, stream: u64) -> Option<Stdio> {
 /// Formats `fmt_ptr`'s string with whatever `next` produces (a `va_list`
 /// pointer's slots for `vfprintf`, or direct argument slots for `fprintf`)
 /// and writes it to `stream`; `-1` if `stream` is not one of the two
-/// standard streams or the format string cannot be read, otherwise the
-/// number of bytes written, the same contract `_vsnprintf` documents.
+/// standard streams or the format/arguments cannot be read, otherwise the
+/// number of bytes written. Formatting completes before any stream write.
 fn write_formatted<H: Host>(
     s: &State<'_, H>,
     crt: &Mutex<Crt>,
     stream: u64,
     fmt_ptr: u64,
-    next: &mut dyn FnMut() -> u64,
+    next: &mut dyn FnMut() -> Option<u64>,
 ) -> i64 {
     let Some(which) = stdio_of(&crt.lock().expect("crt mutex"), stream) else {
         return -1;
@@ -217,7 +217,15 @@ fn write_formatted<H: Host>(
             read_ansi(s.host, ptr as usize, MAX_CHARS).unwrap_or_default()
         }
     };
-    let text = strings::format(&fmt, false, true, next, &mut string_at);
+    let mut unreadable = false;
+    let mut checked_next = || next().unwrap_or_else(|| {
+        unreadable = true;
+        0
+    });
+    let text = strings::format(&fmt, false, true, &mut checked_next, &mut string_at);
+    if unreadable {
+        return -1;
+    }
     let bytes = super::window::encode(&text, false);
     if s.host.stdio(which).write(0, &bytes).is_ok() {
         bytes.len() as i64
@@ -1050,30 +1058,48 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let (stream, fmt_ptr, list) = (call.u64(0), call.u64(1), call.u64(2));
                 let mut slot = 0usize;
                 let mut next = || {
-                    let mut word = [0u8; 8];
-                    let ok = slot < MAX_VA_ARGS
-                        && s.host.read((list as usize) + slot * 8, &mut word).is_ok();
-                    slot += 1;
-                    if ok {
-                        u64::from_le_bytes(word)
-                    } else {
-                        0
+                    if slot >= MAX_VA_ARGS {
+                        return None;
                     }
+                    let address = (list as usize).checked_add(slot.checked_mul(8)?)?;
+                    slot += 1;
+                    let mut word = [0u8; 8];
+                    s.host.read(address, &mut word).ok()?;
+                    Some(u64::from_le_bytes(word))
                 };
                 let result = write_formatted(&s, &crt_state, stream, fmt_ptr, &mut next);
                 call.set_return_u64(result as u64);
             },
         );
 
-        // `fprintf` (the raw vararg form, as opposed to `vfprintf`'s
-        // caller-built `va_list`) is deliberately not implemented: see the
-        // note on `ImportCall::slot` (`tequila-abi/src/import.rs`) and
-        // `docs/BEHAVIOR_LEDGER.md`'s own entry for why a genuinely
-        // variadic Windows import cannot safely declare an arity larger
-        // than what every real call site is guaranteed to provide, and
-        // nothing has demonstrated a need for it: a compiled program's own
-        // `printf`/`fprintf` calls already reach Tequila through `vfprintf`,
-        // which builds a real `va_list` itself.
+        // Only fixed arguments belong in the import arity: telemetry must
+        // never inspect unused variadic slots.
+        let (s, crt_state) = (state.clone(), crt.clone());
+        registry.register(
+            CRT_FORMAT,
+            Evidence::Documented,
+            DLLS,
+            "fprintf",
+            2,
+            move |call| {
+                let (stream, fmt_ptr) = (call.u64(0), call.u64(1));
+                let mut index = 2;
+                let mut next = || {
+                    if index >= 2 + MAX_VA_ARGS {
+                        return None;
+                    }
+                    let current = index;
+                    index += 1;
+                    call.variadic_u64(current, |address| {
+                        let mut word = [0u8; 8];
+                        s.host.read(address, &mut word).ok()?;
+                        Some(u64::from_le_bytes(word))
+                    })
+                };
+                let result = write_formatted(&s, &crt_state, stream, fmt_ptr, &mut next);
+                call.set_return_u64(result as u64);
+            },
+        );
     }
 
     // ---- time, random numbers, environment -----------------------------------

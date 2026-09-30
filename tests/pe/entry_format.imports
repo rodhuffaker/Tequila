@@ -1,10 +1,14 @@
-KERNEL32.dll iat=0x00003090
+KERNEL32.dll iat=0x000060c0
   ExitProcess hint=364
   VirtualAlloc hint=1483
   VirtualFree hint=1486
   VirtualProtect hint=1489
   lstrcmpA hint=1596
   lstrcmpW hint=1597
-USER32.dll iat=0x000030c8
+msvcrt.dll iat=0x000060f8
+  __iob_func hint=84
+  fprintf hint=953
+  vfprintf hint=1120
+USER32.dll iat=0x00006118
   wsprintfA hint=958
   wsprintfW hint=959

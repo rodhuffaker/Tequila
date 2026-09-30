@@ -6,9 +6,8 @@
  * runtime's own internal locks, recursive on the same thread like a
  * critical section; `_errno` is a per-thread cell. `fprintf` (the raw
  * vararg form, as opposed to `vfprintf`'s caller-built `va_list`) is
- * deliberately not implemented or exercised here: see
- * `docs/BEHAVIOR_LEDGER.md`. Returns 0 if every internal check passes, else
- * 1 + the line of the first that failed. */
+ * exercised separately by `entry_format.c` (TQ76). Returns 0 if every
+ * internal check passes, else 1 + the line of the first that failed. */
 typedef unsigned long long size_t64;
 typedef void FILE;
 typedef char *va_list;

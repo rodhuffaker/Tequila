@@ -1243,5 +1243,8 @@ fn variadic_formatting_reads_only_requested_arguments() {
     for args in [&[][..], &["--trace"][..]] {
         let output = run_path(&fixture("entry_format.exe"), args);
         assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "1 two 3 4\nguarded%\n");
+        let errors = stderr(&output);
+        assert!(errors.starts_with("err:0007\n") || errors.contains("\nerr:0007\n"), "{errors}");
     }
 }
