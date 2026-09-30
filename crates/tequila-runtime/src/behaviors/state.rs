@@ -508,18 +508,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
         self.recorder.lock().expect("recorder mutex").clone()
     }
 
-    /// Publishes `new` modules (already patched and attached) to every
-    /// behavior that reads `modules`, and, if hardware faults become
-    /// exceptions in this process, extends the ranges they are delivered
-    /// for to cover them too (mirroring the same extension the process
-    /// hooks make for the modules loaded before the entry point runs; see
-    /// `behaviors/mod.rs`'s `modules` hook). Also extends the PEB loader
-    /// list (TQ80) with an entry for each new module, so a manual PEB walk
-    /// finds a run-time-loaded DLL exactly as `GetModuleHandle` does: once
-    /// this call returns, both agree, and neither sees the new module
-    /// while its own or a same-batch sibling's `DllMain` is still running
-    /// (`library.rs`'s `load_dynamic` publishes only after that batch's
-    /// `DLL_PROCESS_ATTACH` calls have all returned).
+    /// Publishes patched modules before their attach callbacks and updates
+    /// the fault ranges and PEB loader lists alongside module lookup.
     pub(crate) fn append_modules(&self, new: Vec<crate::registry::ModuleInfo>) {
         let mut modules = self.modules.lock().expect("modules mutex");
         modules.extend(new);
@@ -534,6 +524,23 @@ impl<'h, H: Host> ProcessState<'h, H> {
             self.host.deliver_faults(&ranges, entry);
         }
         self.sync_ldr(&modules);
+    }
+
+    /// Removes a failed dynamic batch without disturbing modules published
+    /// by nested loads or the loader-entry addresses of surviving modules.
+    pub(crate) fn remove_modules(&self, bases: &[u64]) {
+        {
+            let mut modules = self.modules.lock().expect("modules mutex");
+            let mut ldr = self.ldr.lock().expect("ldr mutex");
+            let mut index = 0;
+            ldr.entries.retain(|_| {
+                let keep = !bases.contains(&modules[index].base);
+                index += 1;
+                keep
+            });
+            modules.retain(|m| !bases.contains(&m.base));
+        }
+        self.append_modules(Vec::new());
     }
 
     /// Replaces the process's whole module list: a fresh set right after

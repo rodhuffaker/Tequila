@@ -81,6 +81,8 @@ build_dll libfwd "$dll/libfwd.def"
 build_dll libbad "$dll/libbase.dll" -lkernel32
 build_dll libpure
 build_dll libplug
+build_dll libvisible "$dll/libplug.dll" -lkernel32 '-DSELF_NAME="libvisible.dll"'
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/libvisible.c" "$dll/libplug.dll" -lkernel32 '-DSELF_NAME="librefuse.dll"' -DFAIL_ATTACH -o "$dll/librefuse.dll"
 
 build_app() {  # build_app name [extra args...]
     local name="$1"; shift
@@ -117,3 +119,5 @@ rm -f "$dll/libbase_ordinal.a"
 
 build_app app_module_names "$dll/libbase.dll" -lkernel32
 build_app app_ldr "$dll/libbase.dll" -lkernel32
+
+build_app app_visible -lkernel32

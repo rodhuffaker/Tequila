@@ -1374,3 +1374,17 @@ fn peb_loader_list_names_static_and_dynamic_modules() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn dynamic_attach_sees_modules_and_failed_batches_are_removed() {
+    let dir = install(&[
+        ("app_visible.exe", "app_visible.exe"),
+        ("libvisible.dll", "libvisible.dll"),
+        ("librefuse.dll", "librefuse.dll"),
+        ("libplug.dll", "libplug.dll"),
+        ("libpure.dll", "libpure.dll"),
+    ]);
+    let output = run_path(&dir.join("app_visible.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}

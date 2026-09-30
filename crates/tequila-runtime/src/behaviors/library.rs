@@ -416,15 +416,10 @@ fn detach<H: Host + Sync>(s: &State<'_, H>, batch: &DynBatch<'_, H>, attached: &
     }
 }
 
-/// Loads `requested` at run time: maps it and its dependencies, binds every
-/// new import, attaches each new module in dependency order, and, on
-/// success, publishes them to `ProcessState::modules` so every other
-/// behavior (`GetProcAddress`, `GetModuleHandle`, resources, `FreeLibrary`)
-/// finds them exactly as it would a statically-loaded module. On any
-/// failure nothing is published: a `LoadLibrary` that fails leaves the
-/// process exactly as it was, apart from whatever it already mapped and
-/// unwound (matching Windows, which does the same host-visible mapping and
-/// unmapping around a refused load).
+/// Maps and binds the entire batch, then publishes it before running any
+/// attach callback. Failed initialization detaches initialized modules while
+/// they remain visible, then removes only this batch (preserving modules
+/// loaded by nested callbacks) before its images are released.
 fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcome {
     let mut batch = DynBatch {
         order: Vec::new(),
@@ -439,32 +434,6 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
     }
     if bind_batch(s, &batch).is_err() {
         return LoadOutcome::Unresolved;
-    }
-
-    let mut attached: Vec<usize> = Vec::new();
-    for &i in &batch.init_order {
-        let module = &batch.order[i];
-        if module.image.entry_point_rva() == 0 {
-            continue; // no DllMain
-        }
-        match call_dll_main(
-            s,
-            &module.name,
-            module.image.entry_point(),
-            module.image.base() as u64,
-            DLL_PROCESS_ATTACH,
-            DYNAMIC_RESERVED,
-        ) {
-            Err(code) => {
-                detach(s, &batch, &attached);
-                return LoadOutcome::Exited(code);
-            }
-            Ok(0) => {
-                detach(s, &batch, &attached);
-                return LoadOutcome::InitFailed;
-            }
-            Ok(_) => attached.push(i),
-        }
     }
 
     let requested_base = batch.order[batch.index[requested]].image.base() as u64;
@@ -483,7 +452,36 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
             function_table_rva: m.image.exception_table().1,
         })
         .collect();
+    let bases: Vec<u64> = infos.iter().map(|m| m.base).collect();
     s.append_modules(infos);
+    let mut attached: Vec<usize> = Vec::new();
+    for &i in &batch.init_order {
+        let module = &batch.order[i];
+        if module.image.entry_point_rva() == 0 {
+            continue; // no DllMain
+        }
+        match call_dll_main(
+            s,
+            &module.name,
+            module.image.entry_point(),
+            module.image.base() as u64,
+            DLL_PROCESS_ATTACH,
+            DYNAMIC_RESERVED,
+        ) {
+            Err(code) => {
+                detach(s, &batch, &attached);
+                s.remove_modules(&bases);
+                return LoadOutcome::Exited(code);
+            }
+            Ok(0) => {
+                detach(s, &batch, &attached);
+                s.remove_modules(&bases);
+                return LoadOutcome::InitFailed;
+            }
+            Ok(_) => attached.push(i),
+        }
+    }
+
     s.dynamic_modules
         .lock()
         .expect("dynamic modules mutex")

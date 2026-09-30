@@ -1179,8 +1179,7 @@ terminated/truncated-buffer behavior; see TQ79 in the ledger for limits.
 
 `ProcessState` now keeps a small loader-list state alongside `modules`: the
 address of a `PEB_LDR_DATA` once the PEB is built, and each module's
-`LDR_DATA_TABLE_ENTRY` address, aligned by index with `modules`. `sync_ldr`
-is the only thing that touches it: it allocates an entry for each module
+`LDR_DATA_TABLE_ENTRY` address, aligned by index with `modules`. `sync_ldr` maintains the links: it allocates an entry for each module
 `modules` has grown by since the last call, then relinks all three
 `LIST_ENTRY` module lists (`InLoadOrder`/`InMemoryOrder`/
 `InInitializationOrder`) from scratch over the current, full set of entries.
@@ -1189,14 +1188,17 @@ neighbors a real insert touches, is simpler and produces the identical
 result; only a module already published keeps its own entry's address,
 since a manual PEB walk elsewhere in the guest may already hold it.
 
-`ProcessState::set_modules` and `append_modules` are the loader list's only
-two writers, matching `modules`' own: `set_modules` replaces the whole
+`ProcessState::set_modules`, `append_modules` and `remove_modules` keep
+the loader list aligned with module metadata: `set_modules` replaces the whole
 module set (the static loader's initial publish, and the empty set at
 process end) and folds in what used to be the `behaviors/mod.rs` `modules`
 hook's own body (the executable's path, and extending hardware-fault
 delivery ranges) so both paths keep the fault-range and loader-list logic in
 one place; `append_modules` is `library.rs`'s existing dynamic-`LoadLibrary`
-publish point, unchanged in when it runs. `peb()` builds the `PEB_LDR_DATA`
+publish point, now before attach callbacks (TQ81). `remove_modules` removes
+only a failed batch, retains the entries of surviving modules in their
+original order, then relinks the lists and updates fault ranges. Successful
+nested loads survive this removal. `peb()` builds the `PEB_LDR_DATA`
 header itself (`Length`, `Initialized`, zero otherwise) right after
 allocating the parameter block, points `PEB.Ldr` at it, and calls
 `sync_ldr` once against whatever `modules` already holds — by then, for the

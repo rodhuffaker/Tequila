@@ -1042,11 +1042,10 @@ than deferring to the first call through it the way the static loader does
 and a `DllMain` that returns `FALSE` mid-batch unwinds only what this call
 attached, sending `DLL_PROCESS_DETACH` in reverse order, with `lpvReserved`
 also NULL (INFERRED: not process termination, so not the non-NULL Windows
-documents for that case). A load that fails this way publishes nothing: the
-process's module list and every other behavior see it exactly as it was
-before the call.
+documents for that case). TQ81 publishes the batch before attach callbacks
+and removes it after unwind on failure, preserving successful nested loads.
 
-Open / not implemented: `GetModuleFileName`; `GetModuleHandleEx`; a
+Open / not implemented: `GetModuleHandleEx`; a
 run-time-loaded module's `DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH` and TLS
 directory (see TQ60, below — same open gap); forwarders in `GetProcAddress`
 itself (only a run-time load's own binding follows them).
@@ -1374,8 +1373,7 @@ filename's casing; unnamed/in-memory providers may omit it. Static and
 dynamic load records retain the path. No extra host search paths or fake
 system DLL files are introduced. The parameter fixture checks Unicode and
 buffer boundaries; `app_module_names` checks both loader paths and reopens
-the returned DLL filenames. Visibility during dynamic DllMain is addressed
-by the following loader-list milestone.
+the returned DLL filenames. Visibility during dynamic DllMain is addressed by TQ81 below.
 
 ## The PEB loader list (TQ80)
 
@@ -1412,14 +1410,9 @@ list is rebuilt fresh whenever the process's module set is replaced wholesale
 Tequila-specific policy and simplifications: Tequila does not track load
 order, memory order and initialization order separately, so all three lists
 are given the same order — the executable, then application DLLs, in
-`modules`'s own order — where real Windows' three lists can differ. A module
-dynamically loaded with `LoadLibrary` (TQ68) is published to the loader list
-at the same point it is published to `GetModuleHandle`: after every module
-in that call's batch has already run `DllMain(DLL_PROCESS_ATTACH)`. A
-manual PEB walk from a dynamically-loading module's own `DllMain`, or from a
-same-batch sibling's, therefore does not find it either — the same,
-already-documented (TQ79) limitation `GetModuleHandle` has there, not a new
-one. Windows' own system DLLs (`kernel32.dll` and the rest) are not real
+`modules`'s own order — where real Windows' three lists can differ. TQ81 moves publication of a dynamic batch before its attach callbacks, so
+module lookup and PEB walks see all mapped members during initialization.
+Windows' own system DLLs (`kernel32.dll` and the rest) are not real
 modules to Tequila and have no loader-list entry, matching
 `GetModuleFileName`'s existing behavior for their handles.
 
@@ -1434,7 +1427,34 @@ every entry's `DllBase`/`SizeOfImage`/`EntryPoint`/`BaseDllName` against
 Open / not implemented: `Flags`, `LoadCount`/`ObsoleteLoadCount`,
 `TlsIndex`, `HashLinks`, `TimeDateStamp` and every other
 `LDR_DATA_TABLE_ENTRY` field beyond those above; `PEB_LDR_DATA`'s
-`SsHandle`, `EntryInProgress`, `ShutdownInProgress` and `ShutdownThreadId`;
-and making a dynamically-loaded module (and its batch siblings) visible to
-its own `DllMain`'s PEB walk, which needs the same fix as
-`GetModuleHandle`'s equivalent gap.
+`SsHandle`, `EntryInProgress`, `ShutdownInProgress` and `ShutdownThreadId`.
+Dynamic attach visibility is now implemented by TQ81 below.
+
+
+## Dynamic module visibility during initialization (TQ81)
+
+After mapping and binding a dynamic batch, Tequila publishes every member
+before calling any `DllMain(DLL_PROCESS_ATTACH)`. `GetModuleHandle`,
+`GetModuleFileName`, `GetProcAddress`, resources and PEB walks therefore
+use the same module metadata during initialization as after it. Fault
+ranges also cover the batch before guest initialization executes.
+
+If initialization fails or requests process exit, already-initialized
+members receive detach callbacks while the batch remains visible; only
+then are its module records, loader-list links and fault ranges removed,
+before the mapped images are released. Removal preserves surviving loader
+entry addresses, including those of successful nested loads. This is
+Tequila's rollback policy; it does not implement Windows loader locks or
+reference counts. Microsoft documents the module handle passed to DllMain
+and failure returning NULL from LoadLibrary in its
+[DllMain contract](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain).
+Exact PEB publication timing remains inferred, without a Windows oracle run.
+Microsoft advises against LoadLibrary inside DllMain; the fixture's nested
+loads stress Tequila's reentrancy and rollback policy, not a recommended
+Windows application pattern or a claim of observed Windows behavior.
+
+`app_visible` loads a DLL with a dependency, checks self/dependency lookup,
+self filename and export lookup and PEB membership inside the callback,
+then verifies success. A refused variant is loaded twice to check removal
+and well-formed loader links, while a successful nested load survives both
+failures. Existing TLS, unload and module-order limitations remain open.
