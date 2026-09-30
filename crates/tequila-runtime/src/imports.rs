@@ -437,10 +437,14 @@ fn resolved_entry<'a>(
         symbol,
     } = resolution;
     ImportEntry::new(arity, move |call| {
-        // Once the process is exiting, no guest call runs: the thread that
-        // made it is stopped instead (best effort: a thread that never
-        // calls Tequila cannot be reached).
-        if let Some(code) = hooks.as_ref().and_then(|h| (h.exiting)()) {
+        // Once the process is exiting, stop ordinary guest calls. Only the
+        // runner's scoped final notifications may keep making imports.
+        // A thread that never calls Tequila still cannot be reached.
+        if let Some(code) = hooks
+            .as_ref()
+            .and_then(|h| (h.exiting)())
+            .filter(|_| !guest_thread::shutdown_notifications())
+        {
             call.request_exit(u64::from(code));
             return;
         }
@@ -513,7 +517,11 @@ fn unresolved_entry<'a>(
 ) -> ImportEntry<'a> {
     // Arity is unknown, so no argument is read.
     ImportEntry::new(0, move |call| {
-        if let Some(code) = hooks.as_ref().and_then(|h| (h.exiting)()) {
+        if let Some(code) = hooks
+            .as_ref()
+            .and_then(|h| (h.exiting)())
+            .filter(|_| !guest_thread::shutdown_notifications())
+        {
             call.request_exit(u64::from(code));
             return;
         }

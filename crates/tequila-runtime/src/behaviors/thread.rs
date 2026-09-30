@@ -143,7 +143,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                 } else if s.dispatcher.sleep(Duration::from_millis(u64::from(ms))) {
                     return; // SleepEx returns 0 (not interrupted); Sleep has no result
                 }
-                if let Some(code) = s.exiting() {
+                if let Some(code) = s
+                    .exiting()
+                    .filter(|_| !guest_thread::shutdown_notifications())
+                {
                     call.request_exit(u64::from(code));
                 }
             },
@@ -252,6 +255,9 @@ fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, result: u64
 }
 
 fn create_thread<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>, call: &mut ImportCall) {
+    if state.exiting().is_some() {
+        return fail(state, call, 0, ERROR_ACCESS_DENIED);
+    }
     let (attributes, stack_size) = (call.u64(0) as usize, call.u64(1));
     let (start, parameter) = (call.u64(2), call.u64(3));
     let (flags, id_out) = (call.u64(4) as u32, call.u64(5) as usize);
@@ -393,15 +399,9 @@ fn run_guest_thread<H: Host + Sync>(
 
     // A thread created suspended waits here; one that finds the process
     // already ending never starts.
-    let code = if thread.wait_until_running() && state.exiting().is_none() {
-        let loader = state.loader_gate.enter();
-        let tls = state.tls_modules.lock().expect("tls mutex").clone();
-        // Safety: the modules are mapped and bound; the stack is this
-        // thread's own.
+    let code = if teb.is_some() && thread.wait_until_running() && state.exiting().is_none() {
         let ended =
-            unsafe { crate::tls::call_callbacks(stack.top(), &tls, crate::tls::DLL_THREAD_ATTACH) }
-                .unwrap_or(true);
-        drop(loader);
+            super::library::notify(&state, stack.top(), crate::tls::DLL_THREAD_ATTACH).is_err();
         if ended {
             0
         } else {
@@ -414,14 +414,10 @@ fn run_guest_thread<H: Host + Sync>(
                     Ok(returned) => returned.as_u32(),
                     Err(_) => 0,
                 };
-            // Serialize the fresh snapshot and callbacks with unloading.
-            let _loader = state.loader_gate.enter();
-            // Include DLLs loaded after this thread started.
-            let tls = state.tls_modules.lock().expect("tls mutex").clone();
-            // Safety: as above.
-            let _ = unsafe {
-                crate::tls::call_callbacks(stack.top(), &tls, crate::tls::DLL_THREAD_DETACH)
-            };
+            // Process shutdown suppresses thread detach, as on Windows.
+            if state.exiting().is_none() {
+                let _ = super::library::notify(&state, stack.top(), crate::tls::DLL_THREAD_DETACH);
+            }
             code
         }
     } else {

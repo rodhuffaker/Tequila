@@ -1489,3 +1489,105 @@ fn free_library_releases_references_dependencies_cycles_and_tls() {
         ]
     );
 }
+
+#[test]
+fn dll_notifications_cover_thread_exit_and_process_shutdown() {
+    let dir = install(&[
+        ("app_notify.exe", "app_notify.exe"),
+        ("libnotify_dep.dll", "libnotify_dep.dll"),
+        ("libnotify_static.dll", "libnotify_static.dll"),
+        ("libnotify_dyn.dll", "libnotify_dyn.dll"),
+        ("libnotify_temp.dll", "libnotify_temp.dll"),
+    ]);
+    for mode in ["return", "exit", "shutdown"] {
+        let path = dir.join("app_notify.exe");
+        let output = tequila(&["run", "--trace", path.to_str().unwrap(), "--", mode]);
+        assert_eq!(exit_code(&output), 42, "{mode}: {}", stderr(&output));
+        let events: Vec<serde_json::Value> = stderr(&output)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let returned = events
+            .iter()
+            .position(|e| e["behavior"] == "ENTRY.RETURN")
+            .unwrap();
+        let final_detach: Vec<_> = events[returned + 1..]
+            .iter()
+            .filter(|e| e["behavior"] == "MODULE.DETACH")
+            .map(|e| {
+                assert_eq!(e["arguments"]["reserved"], 1);
+                e["arguments"]["module"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            final_detach,
+            [
+                "libnotify_dyn.dll",
+                "libnotify_static.dll",
+                "libnotify_dep.dll"
+            ]
+        );
+        // An imported call after Sleep in every DllMain and TLS final
+        // callback proves shutdown does not cut execution off at an import.
+        let markers: Vec<_> = events[returned + 1..]
+            .iter()
+            .filter(|e| e["arguments"]["symbol"] == "kernel32.dll!SetLastError")
+            .map(|e| e["arguments"]["arguments"][0].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                "0x1773", "0x1b5b", "0x1f43", "0x232b", "0x1772", "0x1b5a", "0x1f42", "0x232a",
+                "0x1771", "0x1b59", "0x1f41", "0x2329"
+            ]
+        );
+        let attach: Vec<_> = events
+            .iter()
+            .filter(|e| e["behavior"] == "MODULE.THREAD_ATTACH")
+            .map(|e| e["arguments"]["module"].as_str().unwrap())
+            .collect();
+        let mut expected_attach = vec![
+            "libnotify_dep.dll",
+            "libnotify_static.dll",
+            "libnotify_dep.dll",
+            "libnotify_static.dll",
+            "libnotify_dyn.dll",
+        ];
+        if mode == "shutdown" {
+            expected_attach.extend([
+                "libnotify_dep.dll",
+                "libnotify_static.dll",
+                "libnotify_dyn.dll",
+            ]);
+        }
+        assert_eq!(attach, expected_attach);
+        let detach: Vec<_> = events
+            .iter()
+            .filter(|e| e["behavior"] == "MODULE.THREAD_DETACH")
+            .map(|e| e["arguments"]["module"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            detach,
+            [
+                "libnotify_dyn.dll",
+                "libnotify_static.dll",
+                "libnotify_dep.dll",
+                "libnotify_dyn.dll",
+                "libnotify_static.dll",
+                "libnotify_dep.dll"
+            ]
+        );
+        let last_thread_end = events
+            .iter()
+            .rposition(|e| e["behavior"] == "THREAD.END")
+            .unwrap();
+        let first_final_detach = events
+            .iter()
+            .enumerate()
+            .skip(returned + 1)
+            .find(|(_, e)| e["behavior"] == "MODULE.DETACH")
+            .unwrap()
+            .0;
+        assert!(last_thread_end < first_final_detach);
+    }
+}

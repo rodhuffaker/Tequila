@@ -1048,8 +1048,8 @@ documents for that case). TQ81 publishes the batch before attach callbacks
 and removes it after unwind on failure, preserving successful nested loads.
 
 Open / not implemented: `GetModuleHandleEx`; a
-run-time-loaded module's `DllMain` thread notifications (TLS callbacks and
-storage are now supported by TQ83 below).
+startup module unloads and FreeLibraryAndExitThread. TQ85 below completes
+DllMain thread notifications and dynamic process-termination detach.
 
 ## Thread-local storage from the PE TLS directory (TQ60)
 
@@ -1071,9 +1071,8 @@ module runs once, after the main thread returns and before the DLLs'
 over 16 MiB per thread, refuses the image (`MalformedTls`); copies are freed
 when the thread ends.
 
-Open / not implemented: a DLL's `DLL_THREAD_ATTACH` (its `DllMain` is not
-called for new threads, only its TLS callbacks); `TlsAlloc` slots living in
-the TEB's `TlsSlots`; the
+Open / not implemented: `TlsAlloc` slots living in the TEB's `TlsSlots`;
+TQ85 adds DllMain thread notifications; the
 alignment `Characteristics` asks for; the `.CRT$XLx` callback arrays (only
 the directory's pointer is used).
 
@@ -1512,9 +1511,9 @@ within 64 callback entries. Dynamic TLS validation or allocation failure
 returns 193 (ERROR_BAD_EXE_FORMAT); this error mapping is Tequila policy.
 Allocation, update, thread creation and cleanup share the TLS-record lock,
 which is released before calling guest code. TQ84 adds a reentrant gate
-for dynamic load/unload and thread TLS notifications; full Windows startup
-and shutdown loader-lock semantics, alignment characteristics and DllMain
-thread notifications remain unimplemented. Exact callback ordering and
+for dynamic load/unload and thread TLS notifications. TQ85 adds DllMain
+thread notifications and joined-thread shutdown; full startup loader-lock
+semantics and alignment characteristics remain unimplemented. Exact callback ordering and
 rollback policy have not been checked against a Windows oracle.
 Microsoft's [DLL TLS example](https://learn.microsoft.com/en-us/windows/desktop/Dlls/using-thread-local-storage-in-a-dynamic-link-library)
 discusses manual TlsAlloc storage and the lack of attach notifications for
@@ -1565,9 +1564,8 @@ behavior handles remain pinned; FreeLibrary accepts their known handles
 without unloading. A borrowed dependency handle with no direct references
 cannot remove retention by its importers. Exact graph accounting, cycle
 order, TLS detach ordering and last-error behavior have not been measured
-against Windows. Full startup/shutdown loader locking, dynamic DllMain
-process-termination and thread notifications, and FreeLibraryAndExitThread
-remain open. Nested successful loads relying on a batch that subsequently
+against Windows. TQ85 adds thread and process-termination notifications. Full startup loader
+locking and FreeLibraryAndExitThread remain open. Nested successful loads relying on a batch that subsequently
 fails initialization are not qualified. This milestone covers explicit
 FreeLibrary unloading, not those outstanding lifecycle behaviors.
 
@@ -1579,3 +1577,60 @@ handle rejection, fresh reloads, circular dependencies, forwarder target
 retention, pinned startup/system modules, and independent references from
 two guest threads. The trace asserts each expected dynamic unload occurs
 once and in the expected order.
+
+
+## DLL thread and process-termination notifications (TQ85)
+
+DOCUMENTED: DLL_THREAD_ATTACH runs on newly created threads, and a clean
+thread exit delivers DLL_THREAD_DETACH to currently loaded DLLs, including
+those loaded after that thread began. Loading a DLL does not retroactively
+attach existing threads. Process termination delivers DLL_PROCESS_DETACH
+with non-NULL reserved after other threads stop, without delivering thread
+detach to threads stopped by shutdown. Return values are ignored outside
+process attach. Microsoft's
+[DllMain contract](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain)
+describes these notifications and reserved arguments.
+
+Tequila records completed initialization order for both static and dynamic
+DLLs. Thread attach visits initialized DLLs in that order, with each TLS
+callback before DllMain. Clean thread return and ExitThread visit current
+DLLs in reverse order, DllMain then TLS callbacks. The executable's TLS
+callbacks precede DLL thread attach and follow DLL thread detach; it has
+no DllMain. Dynamic process termination visits initialized dynamic DLLs in
+reverse order, then the runner detaches startup DLLs in reverse order,
+followed by executable TLS. Static callback-only DLLs are initialized and
+notified even with zero entry-point RVA. Freed or failed dynamic batches
+are absent from the initialized sequence and cannot be notified again.
+
+Shutdown now joins other threads before final DLL/TLS notifications. A
+thread-local scoped exception to import shutdown allows only the callback
+thread to complete imports; other threads continue stopping at import
+boundaries. DLL and TLS process-detach reserved arguments are non-NULL at
+termination and remain NULL for explicit FreeLibrary. Normal thread
+notifications hold the reentrant loader gate and do not hold state mutexes
+across guest code. MODULE.THREAD_ATTACH/RETURN and
+MODULE.THREAD_DETACH/RETURN describe DLL calls, while MODULE.TLS.CALL/RETURN
+record TLS notifications; reserved values appear in lifecycle telemetry.
+
+Tequila policies/limits: callback ordering has not been observed on Windows.
+The startup runner performs final notifications on its main host/guest
+thread, including when another guest thread initiated exit. If a guest
+thread cannot stop, notifications are skipped and mappings retained so no
+callback races abandoned code or a held loader gate. Startup-wide loader
+locking, abrupt TerminateThread/TerminateProcess, DisableThreadLibraryCalls,
+and FreeLibraryAndExitThread remain open. Recursive FreeLibrary during a
+thread notification returns FALSE/6 to protect callback snapshots. Shutdown
+callbacks cannot LoadLibrary (NULL/126), FreeLibrary (FALSE/6), or create a
+thread (NULL/5); this prevents new loader/thread work during teardown. Waits
+still use the already-shutdown dispatcher. These are explicit Tequila
+policies, not claims of measured Windows failure behavior.
+
+`app_notify` and four variants of `libnotify` check a startup dependency
+chain, a dynamic DLL loaded after an existing thread starts, an explicitly
+freed DLL, normal thread return, ExitThread, main-thread return, ExitProcess,
+and shutdown of a blocked worker. The fixture checks TLS-before-DllMain
+attach, intact per-thread storage through detach, ignored FALSE returns,
+no retroactive attach, and guarded recursive unloading. The trace checks
+module order, lack of forced-thread detach, non-NULL final reserved values,
+completion of multiple imported calls in every final DLL and TLS callback,
+and that every worker ends before final detach begins.

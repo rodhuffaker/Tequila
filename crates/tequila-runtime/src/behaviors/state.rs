@@ -182,6 +182,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) provider: Arc<dyn ModuleProvider + Send + Sync>,
     /// Owning mappings for successful dynamic loads; released after detach.
     pub(crate) dynamic_modules: Mutex<Vec<Loaded<'h, H>>>,
+    pub(crate) initialized_modules: Mutex<Vec<u64>>,
     pub(crate) module_lifetimes: Mutex<super::library::Lifetimes>,
     pub(crate) loader_gate: super::library::LoaderGate,
     /// Every critical section a guest has initialized, by the guest address
@@ -320,6 +321,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             modules: Mutex::new(Vec::new()),
             provider,
             dynamic_modules: Mutex::new(Vec::new()),
+            initialized_modules: Mutex::new(Vec::new()),
             module_lifetimes: Mutex::new(super::library::Lifetimes::default()),
             loader_gate: super::library::LoaderGate::default(),
             critical_sections: Mutex::new(HashMap::new()),
@@ -529,6 +531,16 @@ impl<'h, H: Host> ProcessState<'h, H> {
         self.sync_ldr(&modules);
     }
 
+    pub(crate) fn module_initialized(&self, base: u64) {
+        let mut order = self
+            .initialized_modules
+            .lock()
+            .expect("initialized modules mutex");
+        if !order.contains(&base) {
+            order.push(base);
+        }
+    }
+
     /// Removes an unloaded or failed batch without disturbing modules published
     /// by nested loads or the loader-entry addresses of surviving modules.
     pub(crate) fn remove_modules(&self, bases: &[u64]) {
@@ -547,6 +559,10 @@ impl<'h, H: Host> ProcessState<'h, H> {
             });
             modules.retain(|m| !bases.contains(&m.base));
         }
+        self.initialized_modules
+            .lock()
+            .expect("initialized modules mutex")
+            .retain(|base| !bases.contains(base));
         self.append_modules(Vec::new());
         // Unlink before freeing loader records and their counted strings.
         if let Ok(heap) = self.heaps.process_heap() {
@@ -970,6 +986,10 @@ impl<'h, H: Host> ProcessState<'h, H> {
             .module_lifetimes
             .lock()
             .expect("module lifetimes mutex") = super::library::Lifetimes::default();
+        self.initialized_modules
+            .lock()
+            .expect("initialized modules mutex")
+            .clear();
         self.dynamic_modules
             .lock()
             .expect("dynamic modules mutex")

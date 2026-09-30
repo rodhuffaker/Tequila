@@ -24,6 +24,8 @@ thread_local! {
     /// The event of the import call this thread is inside right now, so a
     /// behavior that starts something (a thread) can name the call as its
     /// cause.
+    static DLL_NOTIFICATIONS: Cell<bool> = const { Cell::new(false) };
+    static SHUTDOWN_NOTIFICATIONS: Cell<bool> = const { Cell::new(false) };
     static CALL: Cell<Option<EventId>> = const { Cell::new(None) };
 }
 
@@ -93,4 +95,32 @@ pub(crate) fn set_gs_base(teb: usize) -> bool {
         );
     }
     result == 0
+}
+
+/// Only the shutdown thread may keep making imports during final callbacks.
+pub(crate) fn shutdown_notifications() -> bool {
+    SHUTDOWN_NOTIFICATIONS.get()
+}
+pub(crate) struct ShutdownNotifications(bool);
+pub(crate) fn allow_shutdown_notifications() -> ShutdownNotifications {
+    ShutdownNotifications(SHUTDOWN_NOTIFICATIONS.replace(true))
+}
+impl Drop for ShutdownNotifications {
+    fn drop(&mut self) {
+        SHUTDOWN_NOTIFICATIONS.set(self.0);
+    }
+}
+
+/// Protects a notification snapshot from same-thread recursive unloading.
+pub(crate) fn in_dll_notifications() -> bool {
+    DLL_NOTIFICATIONS.get()
+}
+pub(crate) struct DllNotifications(bool);
+pub(crate) fn enter_dll_notifications() -> DllNotifications {
+    DllNotifications(DLL_NOTIFICATIONS.replace(true))
+}
+impl Drop for DllNotifications {
+    fn drop(&mut self) {
+        DLL_NOTIFICATIONS.set(self.0);
+    }
 }

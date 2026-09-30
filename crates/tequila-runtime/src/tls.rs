@@ -142,10 +142,11 @@ pub(crate) fn collect_from<H: HostMemory>(
 /// # Safety
 /// The modules' code must be mapped and bound, and `stack_top` must be a
 /// private stack as [`call_on_stack`] requires.
-pub(crate) unsafe fn call_callbacks(
+pub(crate) unsafe fn call_callbacks_reserved(
     stack_top: usize,
     modules: &[TlsModule],
     reason: u64,
+    reserved: u64,
 ) -> Result<bool, RuntimeError> {
     for module in modules {
         for &callback in &module.callbacks {
@@ -154,7 +155,7 @@ pub(crate) unsafe fn call_callbacks(
                 call_on_stack(
                     stack_top,
                     callback as usize,
-                    &[Arg::Int(module.base), Arg::Int(reason), Arg::Int(0)],
+                    &[Arg::Int(module.base), Arg::Int(reason), Arg::Int(reserved)],
                 )
             }?;
             if returned.exited() {

@@ -211,7 +211,14 @@ fn run_process<'a, H: HostMemory>(
             .collect();
         // Safety: the modules are mapped and bound, and `stack` is a private
         // stack with a guard page below.
-        unsafe { crate::tls::call_callbacks(stack.top(), &chosen, reason) }
+        unsafe {
+            crate::tls::call_callbacks_reserved(
+                stack.top(),
+                &chosen,
+                reason,
+                u64::from(reason == crate::tls::DLL_PROCESS_DETACH),
+            )
+        }
     };
     let stack_event = record(
         recorder,
@@ -243,15 +250,19 @@ fn run_process<'a, H: HostMemory>(
     let mut failed: Option<&str> = None;
     for &i in &set.init_order {
         let module = &set.modules[i];
-        if module.image.entry_point_rva() == 0 {
-            continue; // no DllMain
-        }
         if callbacks(
             Some(module.image.base() as u64),
             crate::tls::DLL_PROCESS_ATTACH,
         )? {
             ended = Some(registry_exit_code(registry, 0));
             break;
+        }
+        if module.image.entry_point_rva() == 0 {
+            if let Some(hooks) = registry.process_hooks() {
+                (hooks.module_initialized)(module.image.base() as u64);
+            }
+            attached.push(module);
+            continue;
         }
         // `lpvReserved` for attach is non-NULL for a DLL loaded through an
         // import table (documented), which every module here is. Windows
@@ -274,6 +285,9 @@ fn run_process<'a, H: HostMemory>(
             break;
         }
         attached.push(module);
+        if let Some(hooks) = registry.process_hooks() {
+            (hooks.module_initialized)(module.image.base() as u64);
+        }
     }
 
     let mut result = ended.map(|code| (code, true));
@@ -284,7 +298,6 @@ fn run_process<'a, H: HostMemory>(
             result = Some(call_entry(image, stack, stack_event, recorder, imports)?);
         }
     }
-    let _ = callbacks(None, crate::tls::DLL_PROCESS_DETACH)?;
 
     // The main thread is done, so the process is ending: every other thread
     // is woken and joined (or abandoned) before the DLLs are told, as
@@ -294,10 +307,25 @@ fn run_process<'a, H: HostMemory>(
     // thread's own return value.
     let result = result.map(|(code, exited)| (registry_exit_code(registry, code), exited));
 
-    // DLL_PROCESS_DETACH, dependents first. `lpvReserved` is non-null when
-    // the process is terminating, as it is here.
-    for module in attached.iter().rev() {
-        call_dll_main(stack, module, DLL_PROCESS_DETACH, 1, recorder, imports)?;
+    // Final notifications run only after every other thread has stopped.
+    // An abandoned thread may hold the loader gate or still execute guest
+    // code, so retain mappings and skip notifications on that path.
+    if abandoned == 0 {
+        let _shutdown = crate::guest_thread::allow_shutdown_notifications();
+        if let Some(hooks) = registry.process_hooks() {
+            let _ = (hooks.dll_notifications)(stack.top(), crate::tls::DLL_PROCESS_DETACH);
+        }
+        // Dynamic DLLs initialized later detach before the startup DLLs.
+        for module in attached.iter().rev() {
+            if module.image.entry_point_rva() != 0 {
+                call_dll_main(stack, module, DLL_PROCESS_DETACH, 1, recorder, imports)?;
+            }
+            let _ = callbacks(
+                Some(module.image.base() as u64),
+                crate::tls::DLL_PROCESS_DETACH,
+            )?;
+        }
+        let _ = callbacks(Some(image.base() as u64), crate::tls::DLL_PROCESS_DETACH)?;
     }
 
     if let Some(dll) = failed {
@@ -400,6 +428,7 @@ fn call_dll_main<H: HostMemory>(
             "module": module.name,
             "entry": format!("{entry:#x}"),
             "reason": reason_name,
+            "reserved": reserved,
         }),
     );
     imports.set_parent(call_event);

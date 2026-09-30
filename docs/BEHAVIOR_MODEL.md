@@ -1280,4 +1280,30 @@ can reenter. It protects dynamic load/unload, direct symbol and filename
 lookup, and TLS thread callback snapshots/invocation. Individual state
 mutexes are released before executing guest code. Guest start routines run
 outside the gate. Startup modules and system behavior handles are pinned;
-full process-termination and DllMain thread notifications are future work.
+TQ85 adds process-termination and DllMain thread notifications.
+
+
+## DLL lifecycle notifications (TQ85)
+
+The startup loader's module_initialized hook and the dynamic loader both
+append successfully initialized module bases to ProcessState's common
+initialization sequence. Removal prunes that sequence; a fresh run clears
+it. Static DLLs with no entry point still run TLS callbacks and enter the
+sequence. notify snapshots that sequence, module metadata and TLS under the
+loader gate, then calls TLS/DllMain in attach or reverse detach order on the
+calling thread's private stack. DLL return values are ignored except for
+process attach, and no state mutex remains locked while callbacks execute.
+
+Guest threads call notify before their start routine and on clean return
+or ExitThread. Shutdown stops them without thread detach. Once end_process
+has joined all workers, a ShutdownNotifications guard permits final imports
+on the runner thread only. Dynamic DLLs detach first; startup DLLs and the
+executable's TLS follow. An abandoned worker prevents the final callback
+pass, preserving mappings and avoiding acquisition of a gate it may hold.
+
+Thread notification snapshots are protected from reentrant FreeLibrary by
+a scoped per-thread flag; other threads serialize at LoaderGate. Final
+callbacks can inspect module metadata and use cleanup behaviors, while
+load/unload and thread creation are refused during shutdown. The import
+shutdown exception is restored by Drop and does not alter the process's
+chosen exit code or resume other guest threads.

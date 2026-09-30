@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
-use tequila_abi::{call as abi_call, Arg};
+use tequila_abi::{call as abi_call, call_on_stack, Arg};
 use tequila_host::{Host, HostMemory};
 use tequila_loader::{map_image, ExportKey, ExportTarget, MappedImage};
 use tequila_observe::EventBuilder;
@@ -451,19 +451,42 @@ fn call_dll_main<H: Host + Sync>(
     reason: u64,
     reserved: u64,
 ) -> Result<u32, u64> {
-    let (call_name, return_name, reason_name) = if reason == DLL_PROCESS_ATTACH {
-        ("MODULE.INIT", "MODULE.INIT.RETURN", "DLL_PROCESS_ATTACH")
-    } else {
-        (
+    call_dll_main_on(s, name, entry, base, reason, reserved, 0)
+}
+
+/// stack_top is zero only when nesting inside a live guest import. Otherwise
+/// it names the private guest stack, between calls to its start/entry routine.
+fn call_dll_main_on<H: Host + Sync>(
+    s: &State<'_, H>,
+    name: &str,
+    entry: usize,
+    base: u64,
+    reason: u64,
+    reserved: u64,
+    stack_top: usize,
+) -> Result<u32, u64> {
+    let (call_name, return_name, reason_name) = match reason {
+        1 => ("MODULE.INIT", "MODULE.INIT.RETURN", "DLL_PROCESS_ATTACH"),
+        2 => (
+            "MODULE.THREAD_ATTACH",
+            "MODULE.THREAD_ATTACH.RETURN",
+            "DLL_THREAD_ATTACH",
+        ),
+        3 => (
+            "MODULE.THREAD_DETACH",
+            "MODULE.THREAD_DETACH.RETURN",
+            "DLL_THREAD_DETACH",
+        ),
+        _ => (
             "MODULE.DETACH",
             "MODULE.DETACH.RETURN",
             "DLL_PROCESS_DETACH",
-        )
+        ),
     };
     let call_event = s.emit(
         call_name,
-        guest_thread::call_event(),
-        serde_json::json!({ "module": name, "entry": format!("{entry:#x}"), "reason": reason_name }),
+        guest_thread::call_event().or(guest_thread::parent()),
+        serde_json::json!({ "module": name, "entry": format!("{entry:#x}"), "reason": reason_name, "reserved": reserved }),
         serde_json::json!(null),
     );
 
@@ -472,7 +495,13 @@ fn call_dll_main<H: Host + Sync>(
     let args = [Arg::Int(base), Arg::Int(reason), Arg::Int(reserved)];
     // Safety: forwarded from this function's own contract, and `args` holds
     // exactly the three arguments `DllMain` takes.
-    let result = unsafe { abi_call(entry, &args) };
+    let result = unsafe {
+        if stack_top == 0 {
+            abi_call(entry, &args)
+        } else {
+            call_on_stack(stack_top, entry, &args)
+        }
+    };
     guest_thread::set_parent(outer);
 
     let outcome = match result {
@@ -675,6 +704,7 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
                 .expect("published module")
                 .initializing = false;
             lifetimes.init_order.push(base);
+            s.module_initialized(base);
         }
         lifetimes.retain(requested_base);
     }
@@ -684,6 +714,114 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
         .extend(batch.order);
     record_reference(s, requested_base, "load");
     LoadOutcome::Loaded(requested_base)
+}
+
+/// Thread notifications cover initialized DLLs; final process notifications
+/// cover dynamic DLLs (the entry runner owns the static detach pass).
+/// All calls run on a private stack between guest routines, under the gate.
+pub(crate) fn notify<H: Host + Sync>(
+    s: &State<'_, H>,
+    stack_top: usize,
+    reason: u64,
+) -> Result<(), u64> {
+    let _loader = s.loader_gate.enter();
+    let _notifications = guest_thread::enter_dll_notifications();
+    if reason != DLL_PROCESS_DETACH {
+        if let Some(code) = s.exiting() {
+            return Err(u64::from(code));
+        }
+    }
+    let modules = s.modules.lock().expect("modules mutex").clone();
+    let tls = s.tls_modules.lock().expect("tls mutex").clone();
+    let mut order = s
+        .initialized_modules
+        .lock()
+        .expect("initialized modules mutex")
+        .clone();
+    if reason == DLL_PROCESS_DETACH {
+        let lifetimes = s.module_lifetimes.lock().expect("module lifetimes mutex");
+        order.retain(|base| lifetimes.nodes.contains_key(base));
+    }
+    if reason != crate::tls::DLL_THREAD_ATTACH {
+        order.reverse();
+    }
+    let reserved = u64::from(reason == DLL_PROCESS_DETACH);
+    let call_tls_on = |module: &crate::tls::TlsModule| -> Result<(), u64> {
+        let event = s.emit("MODULE.TLS.CALL", guest_thread::call_event().or(guest_thread::parent()),
+            serde_json::json!({ "base": format!("{:#x}", module.base), "reason": reason, "reserved": reserved, "callbacks": module.callbacks.len() }), serde_json::json!(null));
+        let outer = guest_thread::parent();
+        guest_thread::set_parent(event.or(outer));
+        // Safety: collect validated callbacks; the gate prevents unloading
+        // these mapped, bound modules and stack_top is this thread's private stack.
+        let result = unsafe {
+            crate::tls::call_callbacks_reserved(
+                stack_top,
+                std::slice::from_ref(module),
+                reason,
+                reserved,
+            )
+        };
+        guest_thread::set_parent(outer);
+        s.emit(
+            "MODULE.TLS.RETURN",
+            event,
+            serde_json::json!(null),
+            serde_json::json!({ "exited": !matches!(result, Ok(false)) }),
+        );
+        match result {
+            Ok(false) => Ok(()),
+            _ => Err(s.exiting().map(u64::from).unwrap_or(0)),
+        }
+    };
+    // The executable has callbacks but no DllMain. Preserve executable TLS
+    // thread notifications separately from the initialized DLL sequence.
+    let executable_tls = modules
+        .first()
+        .and_then(|exe| tls.iter().find(|m| m.base == exe.base));
+    if reason == crate::tls::DLL_THREAD_ATTACH {
+        if let Some(module) = executable_tls {
+            call_tls_on(module)?;
+        }
+    }
+    for base in order {
+        let Some(module) = modules.iter().find(|m| m.base == base) else {
+            continue;
+        };
+        let module_tls = tls.iter().find(|m| m.base == base);
+        if reason == crate::tls::DLL_THREAD_ATTACH {
+            if let Some(tls) = module_tls {
+                call_tls_on(tls)?;
+            }
+        }
+        if module.entry_point != 0 {
+            let result = call_dll_main_on(
+                s,
+                &module.name,
+                module.entry_point as usize,
+                base,
+                reason,
+                reserved,
+                stack_top,
+            );
+            if reason != DLL_PROCESS_DETACH {
+                result?;
+            }
+        }
+        if reason != crate::tls::DLL_THREAD_ATTACH {
+            if let Some(tls) = module_tls {
+                let result = call_tls_on(tls);
+                if reason != DLL_PROCESS_DETACH {
+                    result?;
+                }
+            }
+        }
+    }
+    if reason == crate::tls::DLL_THREAD_DETACH {
+        if let Some(module) = executable_tls {
+            call_tls_on(module)?;
+        }
+    }
+    Ok(())
 }
 
 fn record_reference<H: Host + Sync>(s: &State<'_, H>, base: u64, operation: &str) {
@@ -824,6 +962,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
                 };
                 let _loader = s.loader_gate.enter();
+                if s.exiting().is_some() {
+                    return fail(&s, call, 0, ERROR_MOD_NOT_FOUND);
+                }
                 let name = module_name(&path);
                 let app = s
                     .modules
@@ -867,6 +1008,9 @@ pub(super) fn register<'h, H: Host + Sync>(
         1,
         move |call| {
             let _loader = s.loader_gate.enter();
+            if s.exiting().is_some() || guest_thread::in_dll_notifications() {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
             let handle = call.u64(0);
             let known = system_dll_of(&s, handle).is_some()
                 || s.modules

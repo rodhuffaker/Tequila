@@ -84,6 +84,8 @@ pub(crate) struct ProcessHooks<'a> {
     /// The process's TLS templates, indices assigned, before any thread
     /// (the main one included) gets its block.
     pub(crate) tls: Box<dyn Fn(Vec<crate::tls::TlsModule>) + Send + Sync + 'a>,
+    pub(crate) module_initialized: Box<dyn Fn(u64) + Send + Sync + 'a>,
+    pub(crate) dll_notifications: Box<dyn Fn(usize, u64) -> Result<(), u64> + Send + Sync + 'a>,
     /// Current templates, including successful dynamic loads.
     pub(crate) tls_snapshot: Box<dyn Fn() -> Vec<crate::tls::TlsModule> + Send + Sync + 'a>,
     pub(crate) symbols:

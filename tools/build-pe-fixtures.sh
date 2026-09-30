@@ -135,3 +135,10 @@ build_app app_dyntls -lkernel32
 "$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/liblife.c" "$dll/liblife_dep.dll" -lkernel32 -DLIFE_ID=1 '-DSELF_NAME="liblife_a.dll"' -o "$dll/liblife_a.dll"
 "$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/liblife.c" "$dll/liblife_dep.dll" -lkernel32 -DLIFE_ID=2 '-DSELF_NAME="liblife_b.dll"' -o "$dll/liblife_b.dll"
 build_app app_lifetime "$dll/libpure.dll" -lkernel32
+
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/libnotify.c" -lkernel32 -DLEAF -DNOTIFY_ID=1 '-DSELF_NAME="libnotify_dep.dll"' -o "$dll/libnotify_dep.dll"
+for kind in static dyn temp; do
+    case "$kind" in static) notify_id=2;; dyn) notify_id=3;; temp) notify_id=4;; esac
+    "$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/libnotify.c" "$dll/libnotify_dep.dll" -lkernel32 "-DNOTIFY_ID=$notify_id" "-DSELF_NAME=\"libnotify_$kind.dll\"" -o "$dll/libnotify_$kind.dll"
+done
+build_app app_notify "$dll/libnotify_static.dll" -lkernel32
