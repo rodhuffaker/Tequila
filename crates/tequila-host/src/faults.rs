@@ -36,9 +36,19 @@ impl FaultKind {
     pub fn from_u32(v: u32) -> Option<Self> {
         use FaultKind::*;
         [
-            AccessViolation, IntegerDivideByZero, IntegerOverflow, FloatDivideByZero,
-            FloatInvalidOperation, FloatOverflow, FloatUnderflow, FloatInexact,
-            IllegalInstruction, Breakpoint, DataMisaligned, SingleStep, StackOverflow,
+            AccessViolation,
+            IntegerDivideByZero,
+            IntegerOverflow,
+            FloatDivideByZero,
+            FloatInvalidOperation,
+            FloatOverflow,
+            FloatUnderflow,
+            FloatInexact,
+            IllegalInstruction,
+            Breakpoint,
+            DataMisaligned,
+            SingleStep,
+            StackOverflow,
         ]
         .into_iter()
         .find(|k| *k as u32 == v)

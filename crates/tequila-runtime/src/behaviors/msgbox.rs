@@ -91,11 +91,19 @@ fn task_windows<H: Host>(state: &ProcessState<'_, H>) -> Vec<u64> {
 pub(super) fn buttons(kind: u32) -> Vec<(u32, &'static str)> {
     match kind & MB_TYPE_MASK {
         1 => vec![(IDOK, "OK"), (IDCANCEL, "Cancel")],
-        2 => vec![(IDABORT, "&Abort"), (IDRETRY, "&Retry"), (IDIGNORE, "&Ignore")],
+        2 => vec![
+            (IDABORT, "&Abort"),
+            (IDRETRY, "&Retry"),
+            (IDIGNORE, "&Ignore"),
+        ],
         3 => vec![(IDYES, "&Yes"), (IDNO, "&No"), (IDCANCEL, "Cancel")],
         4 => vec![(IDYES, "&Yes"), (IDNO, "&No")],
         5 => vec![(IDRETRY, "&Retry"), (IDCANCEL, "Cancel")],
-        6 => vec![(IDCANCEL, "Cancel"), (IDTRYAGAIN, "&Try Again"), (IDCONTINUE, "&Continue")],
+        6 => vec![
+            (IDCANCEL, "Cancel"),
+            (IDTRYAGAIN, "&Try Again"),
+            (IDCONTINUE, "&Continue"),
+        ],
         _ => vec![(IDOK, "OK")],
     }
 }
@@ -147,9 +155,13 @@ pub(super) fn layout(text: &str, icon: bool, n: usize) -> Layout {
         width,
         height: button_y + BUTTON_H + MARGIN,
         icon: icon.then(|| Rect::sized(ICON, ICON).offset(MARGIN, MARGIN)),
-        text: Rect::sized(even(text_w), even(text_h)).offset(even(MARGIN + picture_w), even(text_y)),
+        text: Rect::sized(even(text_w), even(text_h))
+            .offset(even(MARGIN + picture_w), even(text_y)),
         buttons: (0..n)
-            .map(|i| Rect::sized(BUTTON_W, BUTTON_H).offset(first + i * (BUTTON_W + BUTTON_GAP), button_y))
+            .map(|i| {
+                Rect::sized(BUTTON_W, BUTTON_H)
+                    .offset(first + i * (BUTTON_W + BUTTON_GAP), button_y)
+            })
             .collect(),
         lines: lines.len(),
     }
@@ -177,7 +189,13 @@ pub(super) fn template(text: &str, caption: &str, kind: u32) -> Template {
     };
     let mut items = Vec::new();
     if let (Some(rect), Some(id)) = (&plan.icon, icon) {
-        items.push(item(WS_CHILD | WS_VISIBLE | SS_ICON, rect, ICON_ID, STATIC_ATOM, NameOrId::Id(id)));
+        items.push(item(
+            WS_CHILD | WS_VISIBLE | SS_ICON,
+            rect,
+            ICON_ID,
+            STATIC_ATOM,
+            NameOrId::Id(id),
+        ));
     }
     items.push(item(
         WS_CHILD | WS_VISIBLE | SS_NOPREFIX,
@@ -192,7 +210,13 @@ pub(super) fn template(text: &str, caption: &str, kind: u32) -> Template {
             | WS_TABSTOP
             | if i == default { BS_DEFPUSHBUTTON } else { 0 }
             | if i == 0 { WS_GROUP } else { 0 };
-        items.push(item(style, rect, *id, BUTTON_ATOM, NameOrId::Name((*caption).to_string())));
+        items.push(item(
+            style,
+            rect,
+            *id,
+            BUTTON_ATOM,
+            NameOrId::Name((*caption).to_string()),
+        ));
     }
     Template {
         style: WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER,
@@ -249,7 +273,10 @@ pub(super) fn dlgproc<H: Host>(
                 let ws = state.windows.lock().expect("windows mutex");
                 ws.children(hwnd)
                     .into_iter()
-                    .filter(|h| ws.window(*h).is_some_and(|w| w.class_atom == super::controls::BUTTON_ATOM))
+                    .filter(|h| {
+                        ws.window(*h)
+                            .is_some_and(|w| w.class_atom == super::controls::BUTTON_ATOM)
+                    })
                     .filter_map(|h| ws.window(h).map(|w| (w.id as u32, "")))
                     .collect()
             };
@@ -287,7 +314,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                 if owner != 0 && !s.windows.lock().expect("windows mutex").is_window(owner) {
                     return fail(&s, call, 0, 1400);
                 }
-                let text = if text_ptr == 0 { String::new() } else { read_text(&s, wide, text_ptr).unwrap_or_default() };
+                let text = if text_ptr == 0 {
+                    String::new()
+                } else {
+                    read_text(&s, wide, text_ptr).unwrap_or_default()
+                };
                 // No caption is "Error" (documented).
                 let caption = if caption_ptr == 0 {
                     "Error".to_string()
@@ -339,7 +370,12 @@ mod tests {
 
     #[test]
     fn each_type_has_its_buttons() {
-        let ids = |kind| buttons(kind).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        let ids = |kind| {
+            buttons(kind)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(0), [IDOK]);
         assert_eq!(ids(1), [IDOK, IDCANCEL]);
         assert_eq!(ids(2), [IDABORT, IDRETRY, IDIGNORE]);
@@ -347,7 +383,11 @@ mod tests {
         assert_eq!(ids(4), [IDYES, IDNO]);
         assert_eq!(ids(5), [IDRETRY, IDCANCEL]);
         assert_eq!(ids(6), [IDCANCEL, IDTRYAGAIN, IDCONTINUE]);
-        assert_eq!(ids(0x40 | 4), [IDYES, IDNO], "the icon is not part of the type");
+        assert_eq!(
+            ids(0x40 | 4),
+            [IDYES, IDNO],
+            "the icon is not part of the type"
+        );
         assert_eq!(icon_of(0x10), Some(32513));
         assert_eq!(icon_of(0), None);
     }
@@ -355,8 +395,15 @@ mod tests {
     #[test]
     fn a_short_message_is_as_wide_as_its_picture_and_text_need() {
         let l = layout("Saved.", true, 1);
-        assert_eq!(l.width, 12 + 32 + 12 + 6 * 8 + 12, "margins, icon, gap and six characters");
-        assert!(l.width > BUTTON_W + 2 * MARGIN, "wider than the one button needs");
+        assert_eq!(
+            l.width,
+            12 + 32 + 12 + 6 * 8 + 12,
+            "margins, icon, gap and six characters"
+        );
+        assert!(
+            l.width > BUTTON_W + 2 * MARGIN,
+            "wider than the one button needs"
+        );
         assert_eq!(l.lines, 1);
         assert_eq!(l.icon, Some(Rect::new(12, 12, 44, 44)));
         // The text sits beside the icon, centered on it.
@@ -370,7 +417,8 @@ mod tests {
 
     #[test]
     fn a_long_message_wraps_and_the_box_grows_to_fit() {
-        let text = "This is a rather long sentence that cannot possibly fit on one line of the box.";
+        let text =
+            "This is a rather long sentence that cannot possibly fit on one line of the box.";
         let l = layout(text, false, 3);
         assert!(l.lines >= 2);
         assert!(l.text.width() <= MAX_COLUMNS as i32 * 8);
@@ -398,9 +446,17 @@ mod tests {
     #[test]
     fn the_close_box_needs_a_cancel_or_only_an_ok() {
         assert_eq!(outcome(IDYES, &buttons(4)), Some(IDYES));
-        assert_eq!(outcome(IDCANCEL, &buttons(4)), None, "yes/no cannot be closed");
+        assert_eq!(
+            outcome(IDCANCEL, &buttons(4)),
+            None,
+            "yes/no cannot be closed"
+        );
         assert_eq!(outcome(IDCANCEL, &buttons(3)), Some(IDCANCEL));
-        assert_eq!(outcome(IDCANCEL, &buttons(0)), Some(IDOK), "OK-only means OK");
+        assert_eq!(
+            outcome(IDCANCEL, &buttons(0)),
+            Some(IDOK),
+            "OK-only means OK"
+        );
         assert_eq!(outcome(IDCANCEL, &buttons(1)), Some(IDCANCEL));
     }
 }

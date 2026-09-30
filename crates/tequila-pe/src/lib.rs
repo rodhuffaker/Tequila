@@ -27,7 +27,9 @@ pub use image::PeImage;
 pub use imports::{ImportedFunction, ImportedModule};
 pub use optional::{DataDirectory, DataDirectoryIndex, OptionalHeader64, PE32_PLUS_MAGIC};
 pub use relocations::{Relocation, RelocationType};
-pub use resources::{ResourceDataEntry, ResourceDirectory, ResourceEntry, ResourceId, ResourceNode};
+pub use resources::{
+    ResourceDataEntry, ResourceDirectory, ResourceEntry, ResourceId, ResourceNode,
+};
 pub use sections::{SectionHeader, SectionTable};
 pub use tls::TlsDirectory;
 

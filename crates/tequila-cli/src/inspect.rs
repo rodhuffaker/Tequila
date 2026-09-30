@@ -35,7 +35,10 @@ fn print_resource_tree(dir: &ResourceDirectory, depth: usize) {
                 print_resource_tree(sub, depth + 1);
             }
             ResourceNode::Data(data) => {
-                println!("{indent}- {id}: rva={:#x} size={}", data.data_rva, data.size);
+                println!(
+                    "{indent}- {id}: rva={:#x} size={}",
+                    data.data_rva, data.size
+                );
             }
         }
     }
@@ -61,13 +64,31 @@ pub fn run(path: &str) -> i32 {
     };
 
     println!("{path}");
-    println!("  machine:            {}", machine_name(image.coff_header.machine));
-    println!("  sections:           {}", image.coff_header.number_of_sections);
+    println!(
+        "  machine:            {}",
+        machine_name(image.coff_header.machine)
+    );
+    println!(
+        "  sections:           {}",
+        image.coff_header.number_of_sections
+    );
     println!("  is DLL:             {}", image.coff_header.is_dll());
-    println!("  subsystem:          {}", subsystem_name(image.optional_header.subsystem));
-    println!("  image base:         {:#x}", image.optional_header.image_base);
-    println!("  entry point RVA:    {:#x}", image.optional_header.address_of_entry_point);
-    println!("  size of image:      {:#x}", image.optional_header.size_of_image);
+    println!(
+        "  subsystem:          {}",
+        subsystem_name(image.optional_header.subsystem)
+    );
+    println!(
+        "  image base:         {:#x}",
+        image.optional_header.image_base
+    );
+    println!(
+        "  entry point RVA:    {:#x}",
+        image.optional_header.address_of_entry_point
+    );
+    println!(
+        "  size of image:      {:#x}",
+        image.optional_header.size_of_image
+    );
 
     println!("  sections:");
     for section in &image.sections.0 {

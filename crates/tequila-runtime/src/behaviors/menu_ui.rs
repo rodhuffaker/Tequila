@@ -184,9 +184,11 @@ impl Interaction {
         // `WM_MENUCHAR`, as Windows does for a key the menu does not want.
         if let (true, true, Key::Letter(c)) = (self.levels.is_empty(), alt, key) {
             let wanted = c.to_ascii_lowercase();
-            let bar_has = menus
-                .get(root)
-                .is_some_and(|items| items.iter().any(|i| enabled(i) && mnemonic(&i.text) == Some(wanted)));
+            let bar_has = menus.get(root).is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|i| enabled(i) && mnemonic(&i.text) == Some(wanted))
+            });
             if !bar_has {
                 self.menu_char = Some((root, c as u16));
                 return (false, None);
@@ -329,21 +331,37 @@ pub(super) fn track<H: Host>(
             .map(|items| {
                 items
                     .iter()
-                    .map(|i| label(&i.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 44)
+                    .map(|i| {
+                        label(&i.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH
+                            + 44
+                    })
                     .max()
                     .unwrap_or(80)
                     .max(80)
             })
             .unwrap_or(80);
-        let rows = menus.get(menu).map_or(0, |items| items.len()).min(MAX_VISIBLE_ROWS) as i32;
+        let rows = menus
+            .get(menu)
+            .map_or(0, |items| items.len())
+            .min(MAX_VISIBLE_ROWS) as i32;
         (width, rows * ROW)
     };
     let mut x = x - origin.0;
     let mut y = y - origin.1;
-    if flags & 0x0008 != 0 { x -= width; } // TPM_RIGHTALIGN
-    else if flags & 0x0004 != 0 { x -= width / 2; } // TPM_CENTERALIGN
-    if flags & 0x0020 != 0 { y -= height; } // TPM_BOTTOMALIGN
-    else if flags & 0x0010 != 0 { y -= height / 2; } // TPM_VCENTERALIGN
+    if flags & 0x0008 != 0 {
+        x -= width;
+    }
+    // TPM_RIGHTALIGN
+    else if flags & 0x0004 != 0 {
+        x -= width / 2;
+    } // TPM_CENTERALIGN
+    if flags & 0x0020 != 0 {
+        y -= height;
+    }
+    // TPM_BOTTOMALIGN
+    else if flags & 0x0010 != 0 {
+        y -= height / 2;
+    } // TPM_VCENTERALIGN
     s.tracked_menus
         .lock()
         .expect("tracked menus mutex")
@@ -426,17 +444,52 @@ fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
     if let Some(items) = menus.get(root) {
         for (index, item) in items.iter().enumerate() {
             if ui.popup {
-                let w = items.iter().map(|i| label(&i.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 44).max().unwrap_or(80).max(80).min(width.max(0));
+                let w = items
+                    .iter()
+                    .map(|i| {
+                        label(&i.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH
+                            + 44
+                    })
+                    .max()
+                    .unwrap_or(80)
+                    .max(80)
+                    .min(width.max(0));
                 let scroll = ui.levels.first().map_or(0, |l| l.scroll.min(items.len()));
-                if index < scroll || index >= scroll + MAX_VISIBLE_ROWS { continue; }
+                if index < scroll || index >= scroll + MAX_VISIBLE_ROWS {
+                    continue;
+                }
                 let visible = index - scroll;
-                cells.push(Cell { rect: Rect::new(x, ui.popup_origin.1 + visible as i32 * ROW, x + w, ui.popup_origin.1 + (visible as i32 + 1) * ROW), item: item.clone(), bar: false, depth: 0, index });
-                if index + 1 >= scroll + MAX_VISIBLE_ROWS { break; }
+                cells.push(Cell {
+                    rect: Rect::new(
+                        x,
+                        ui.popup_origin.1 + visible as i32 * ROW,
+                        x + w,
+                        ui.popup_origin.1 + (visible as i32 + 1) * ROW,
+                    ),
+                    item: item.clone(),
+                    bar: false,
+                    depth: 0,
+                    index,
+                });
+                if index + 1 >= scroll + MAX_VISIBLE_ROWS {
+                    break;
+                }
             } else {
-                let w = (label(&item.text).chars().count().min(1000) as i32 * tequila_gdi::GLYPH_WIDTH + 20).max(24);
-                cells.push(Cell { rect: Rect::new(x, 0, x + w, BAR), item: item.clone(), bar: true, depth: 0, index });
+                let w = (label(&item.text).chars().count().min(1000) as i32
+                    * tequila_gdi::GLYPH_WIDTH
+                    + 20)
+                    .max(24);
+                cells.push(Cell {
+                    rect: Rect::new(x, 0, x + w, BAR),
+                    item: item.clone(),
+                    bar: true,
+                    depth: 0,
+                    index,
+                });
                 x += w;
-                if x >= width { break; }
+                if x >= width {
+                    break;
+                }
             }
         }
     }
@@ -476,7 +529,11 @@ fn layout(menus: &Menus, root: u64, ui: &Interaction, width: i32) -> Vec<Cell> {
                 width - w
             }
             .max(0);
-            let y = if depth == 1 && !ui.popup { BAR } else { anchor.top };
+            let y = if depth == 1 && !ui.popup {
+                BAR
+            } else {
+                anchor.top
+            };
             let scroll = ui.levels[depth].scroll.min(items.len());
             for (visible, (index, item)) in items
                 .iter()
@@ -651,7 +708,11 @@ pub(super) fn host_event<H: Host>(
                 }
             }
             redraw = active;
-            if ui.popup { active } else { *y < BAR || active }
+            if ui.popup {
+                active
+            } else {
+                *y < BAR || active
+            }
         }
         DisplayEvent::PointerButton {
             button: PointerButton::Left,
@@ -794,8 +855,7 @@ pub(super) fn host_event<H: Host>(
     }
     let selected_command = command;
     if let Some(command) = selected_command {
-        if s
-            .tracked_menus
+        if s.tracked_menus
             .lock()
             .expect("tracked menus mutex")
             .contains_key(&hwnd)

@@ -17,17 +17,19 @@ mod dib;
 mod draw;
 mod font;
 mod rect;
-mod shapes;
 mod region;
+mod shapes;
 
 pub use bitmap::Bitmap;
-pub use brush::{hatch_image, HS_BDIAGONAL, HS_CROSS, HS_DIAGCROSS, HS_FDIAGONAL, HS_HORIZONTAL, HS_VERTICAL};
+pub use brush::{
+    hatch_image, HS_BDIAGONAL, HS_CROSS, HS_DIAGCROSS, HS_FDIAGONAL, HS_HORIZONTAL, HS_VERTICAL,
+};
 pub use dib::DibInfo;
-pub use font::{layout, Font, Line, LayoutFlags, Metrics};
 pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
+pub use font::{layout, Font, LayoutFlags, Line, Metrics};
 pub use rect::Rect;
-pub use shapes::{arc_points, ArcKind};
 pub use region::{CombineMode, Region};
+pub use shapes::{arc_points, ArcKind};
 
 /// A Windows `COLORREF` (`0x00BBGGRR`) as a BGRA8 pixel (`0xAARRGGBB`),
 /// opaque.

@@ -37,7 +37,11 @@ impl DibInfo {
         let raw_height = u32_at(8)? as i32;
         let bits = u32::from(u16::from_le_bytes(data.get(14..16)?.try_into().ok()?));
         let compression = u32_at(16)?;
-        if !matches!(compression, 0 | 3) || width <= 0 || raw_height == 0 || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
+        if !matches!(compression, 0 | 3)
+            || width <= 0
+            || raw_height == 0
+            || !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32)
+        {
             return None;
         }
         let (width, height) = (width as u32, raw_height.unsigned_abs());
@@ -61,13 +65,22 @@ impl DibInfo {
             return usize::from(self.colors_used > 0) * self.colors_used as usize;
         }
         let all = 1usize << self.bits;
-        if self.colors_used == 0 { all } else { (self.colors_used as usize).min(all) }
+        if self.colors_used == 0 {
+            all
+        } else {
+            (self.colors_used as usize).min(all)
+        }
     }
 
     /// Where the color table starts, and where the bits start, from the
     /// start of the header. `BI_BITFIELDS` puts three masks between them.
     pub fn palette_offset(&self) -> usize {
-        self.header_size as usize + if self.compression == 3 && self.header_size == 40 { 12 } else { 0 }
+        self.header_size as usize
+            + if self.compression == 3 && self.header_size == 40 {
+                12
+            } else {
+                0
+            }
     }
 
     pub fn bits_offset(&self) -> usize {
@@ -113,7 +126,13 @@ impl Bitmap {
     /// order the DIB stores them: from the bottom, unless it is top-down),
     /// which are returned as a bitmap `lines` high, its top row the scan
     /// line that is highest in the picture.
-    pub fn decode_dib_lines(info: &DibInfo, palette: &[u32], bits: &[u8], first: u32, lines: u32) -> Option<Bitmap> {
+    pub fn decode_dib_lines(
+        info: &DibInfo,
+        palette: &[u32],
+        bits: &[u8],
+        first: u32,
+        lines: u32,
+    ) -> Option<Bitmap> {
         let stride = info.stride();
         if first.checked_add(lines)? > info.height {
             return None;
@@ -124,21 +143,38 @@ impl Bitmap {
             // Scan line `first + i` of the file, and where it lands: with
             // the rows stored bottom-up, later scan lines are higher.
             let scan = first as usize + i;
-            let row = if info.top_down { i } else { lines as usize - 1 - i };
+            let row = if info.top_down {
+                i
+            } else {
+                lines as usize - 1 - i
+            };
             let line = bits.get(scan * stride..(scan + 1) * stride)?;
             for x in 0..width {
                 pixels[row * width + x] = match info.bits {
                     1 => *palette.get(usize::from(line[x / 8] >> (7 - x % 8) & 1))?,
-                    4 => *palette.get(usize::from(if x % 2 == 0 { line[x / 2] >> 4 } else { line[x / 2] & 15 }))?,
+                    4 => *palette.get(usize::from(if x % 2 == 0 {
+                        line[x / 2] >> 4
+                    } else {
+                        line[x / 2] & 15
+                    }))?,
                     8 => *palette.get(usize::from(line[x]))?,
                     // 5-5-5, the usual 16-bit form.
                     16 => {
                         let v = u32::from(u16::from_le_bytes([line[x * 2], line[x * 2 + 1]]));
                         let expand = |c: u32| (c << 3) | (c >> 2);
-                        0xFF00_0000 | (expand((v >> 10) & 31) << 16) | (expand((v >> 5) & 31) << 8) | expand(v & 31)
+                        0xFF00_0000
+                            | (expand((v >> 10) & 31) << 16)
+                            | (expand((v >> 5) & 31) << 8)
+                            | expand(v & 31)
                     }
-                    24 => 0xFF00_0000 | u32::from_le_bytes([line[x * 3], line[x * 3 + 1], line[x * 3 + 2], 0]),
-                    _ => 0xFF00_0000 | u32::from_le_bytes([line[x * 4], line[x * 4 + 1], line[x * 4 + 2], 0]),
+                    24 => {
+                        0xFF00_0000
+                            | u32::from_le_bytes([line[x * 3], line[x * 3 + 1], line[x * 3 + 2], 0])
+                    }
+                    _ => {
+                        0xFF00_0000
+                            | u32::from_le_bytes([line[x * 4], line[x * 4 + 1], line[x * 4 + 2], 0])
+                    }
                 };
             }
         }
@@ -156,7 +192,11 @@ impl Bitmap {
         for i in 0..lines as usize {
             let scan = first as usize + i;
             // The bitmap row this scan line is.
-            let y = if info.top_down { scan } else { info.height as usize - 1 - scan };
+            let y = if info.top_down {
+                scan
+            } else {
+                info.height as usize - 1 - scan
+            };
             for x in 0..info.width as usize {
                 let p = self.pixel(x as i32, y as i32).unwrap_or(0).to_le_bytes();
                 let at = i * stride + x * (info.bits as usize / 8);

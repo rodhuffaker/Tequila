@@ -65,7 +65,11 @@ impl OptionalHeader64 {
     /// `size_of_optional_header` is the COFF-header-declared size; it bounds
     /// how many data directory entries we're allowed to read even if the
     /// declared `NumberOfRvaAndSizes` claims more.
-    pub fn parse(data: &[u8], offset: usize, size_of_optional_header: u16) -> Result<Self, PeError> {
+    pub fn parse(
+        data: &[u8],
+        offset: usize,
+        size_of_optional_header: u16,
+    ) -> Result<Self, PeError> {
         let magic = read_u16(data, offset, "optional header magic")?;
         if magic == PE32_MAGIC {
             return Err(PeError::UnsupportedOptionalHeaderMagic(magic));
@@ -98,7 +102,10 @@ impl OptionalHeader64 {
             let dir_offset = offset + fixed_part_size + i * 8;
             let virtual_address = read_u32(data, dir_offset, "data directory RVA")?;
             let size = read_u32(data, dir_offset + 4, "data directory size")?;
-            data_directories.push(DataDirectory { virtual_address, size });
+            data_directories.push(DataDirectory {
+                virtual_address,
+                size,
+            });
         }
 
         Ok(Self {

@@ -48,9 +48,16 @@ pub struct ResourceDirectory {
 /// `section_base` is the file offset of the start of the resource section
 /// (i.e. of `dir.virtual_address`); every offset inside the resource
 /// directory tree is relative to it, not to RVA 0.
-fn parse_directory(data: &[u8], section_base: u32, rel_offset: u32, depth: u32) -> Result<ResourceDirectory, PeError> {
+fn parse_directory(
+    data: &[u8],
+    section_base: u32,
+    rel_offset: u32,
+    depth: u32,
+) -> Result<ResourceDirectory, PeError> {
     if depth > MAX_DEPTH {
-        return Err(PeError::Malformed("resource directory tree exceeds maximum depth"));
+        return Err(PeError::Malformed(
+            "resource directory tree exceeds maximum depth",
+        ));
     }
 
     let abs = section_base as usize + rel_offset as usize;
@@ -64,15 +71,25 @@ fn parse_directory(data: &[u8], section_base: u32, rel_offset: u32, depth: u32) 
 
     let mut entries = Vec::with_capacity(total_entries as usize);
     for i in 0..total_entries {
-        let entry_offset = abs + DIRECTORY_HEADER_SIZE as usize + i as usize * DIRECTORY_ENTRY_SIZE as usize;
+        let entry_offset =
+            abs + DIRECTORY_HEADER_SIZE as usize + i as usize * DIRECTORY_ENTRY_SIZE as usize;
         let name_field = read_u32(data, entry_offset as usize, "resource entry Name/Id")?;
-        let offset_field = read_u32(data, entry_offset as usize + 4, "resource entry OffsetToData")?;
+        let offset_field = read_u32(
+            data,
+            entry_offset as usize + 4,
+            "resource entry OffsetToData",
+        )?;
 
         let id = if name_field & NAME_FLAG != 0 {
             let string_rel = name_field & 0x7fff_ffff;
             let string_abs = section_base as usize + string_rel as usize;
             let len = read_u16(data, string_abs, "resource name length")? as usize;
-            ResourceId::Name(read_utf16_fixed(data, string_abs + 2, len, "resource name")?)
+            ResourceId::Name(read_utf16_fixed(
+                data,
+                string_abs + 2,
+                len,
+                "resource name",
+            )?)
         } else {
             ResourceId::Id(name_field)
         };
@@ -101,7 +118,13 @@ fn parse_directory(data: &[u8], section_base: u32, rel_offset: u32, depth: u32) 
     })
 }
 
-pub fn parse_resources(data: &[u8], sections: &SectionTable, dir: DataDirectory) -> Result<ResourceDirectory, PeError> {
-    let section_base = sections.rva_to_offset(dir.virtual_address).ok_or(PeError::Malformed("resource directory"))?;
+pub fn parse_resources(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+) -> Result<ResourceDirectory, PeError> {
+    let section_base = sections
+        .rva_to_offset(dir.virtual_address)
+        .ok_or(PeError::Malformed("resource directory"))?;
     parse_directory(data, section_base, 0, 0)
 }

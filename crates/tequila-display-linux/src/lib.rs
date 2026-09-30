@@ -77,7 +77,15 @@ fn logical(physical: u32, scale: u32) -> u32 {
 /// `width` by `height` buffer of physical pixels (`0x00RRGGBB`), each pixel
 /// of the frame as a `scale` by `scale` square. What the frame does not
 /// cover, or what does not fit, is left as it is.
-fn scale_into(out: &mut [u32], width: usize, height: usize, frame: &[u8], fw: usize, fh: usize, scale: usize) {
+fn scale_into(
+    out: &mut [u32],
+    width: usize,
+    height: usize,
+    frame: &[u8],
+    fw: usize,
+    fh: usize,
+    scale: usize,
+) {
     let scale = scale.max(1);
     let (cols, rows) = ((fw * scale).min(width), (fh * scale).min(height));
     for y in 0..rows {
@@ -271,7 +279,10 @@ impl App {
                 physical(spec.width.max(1), guess),
                 physical(spec.height.max(1), guess),
             ))
-            .with_position(PhysicalPosition::new(spec.x * guess as i32, spec.y * guess as i32))
+            .with_position(PhysicalPosition::new(
+                spec.x * guess as i32,
+                spec.y * guess as i32,
+            ))
             .with_visible(spec.visible);
         let Ok(window) = event_loop.create_window(attributes) else {
             return; // no window: this surface's commands will find nothing
@@ -343,7 +354,12 @@ impl ApplicationHandler<Command> for App {
             // The screen as the program sees it: in logical pixels.
             let scale = monitor.as_ref().map_or(1, |m| scale_for(m.scale_factor()));
             let screen = monitor
-                .map(|m| (logical(m.size().width, scale), logical(m.size().height, scale)))
+                .map(|m| {
+                    (
+                        logical(m.size().width, scale),
+                        logical(m.size().height, scale),
+                    )
+                })
                 .unwrap_or((1024, 768));
             let _ = ready.send(Ok((proxy, screen)));
         }
@@ -368,7 +384,8 @@ impl ApplicationHandler<Command> for App {
             Command::Move(id, x, y) => {
                 if let Some(s) = self.windows.get(&id) {
                     let k = s.scale as i32;
-                    s.window.set_outer_position(PhysicalPosition::new(x * k, y * k));
+                    s.window
+                        .set_outer_position(PhysicalPosition::new(x * k, y * k));
                 }
             }
             Command::Title(id, title) => {
@@ -491,8 +508,10 @@ impl ApplicationHandler<Command> for App {
                 let now = s.window.inner_size();
                 let (w, h) = (logical(now.width, s.scale), logical(now.height, s.scale));
                 s.scale = scale_for(scale_factor);
-                let _ = inner_size_writer
-                    .request_inner_size(PhysicalSize::new(physical(w, s.scale), physical(h, s.scale)));
+                let _ = inner_size_writer.request_inner_size(PhysicalSize::new(
+                    physical(w, s.scale),
+                    physical(h, s.scale),
+                ));
                 s.window.request_redraw();
             }
             _ => {}
@@ -633,7 +652,11 @@ mod tests {
     #[test]
     fn sizes_convert_both_ways_without_ever_being_empty() {
         assert_eq!((physical(240, 2), physical(260, 2)), (480, 520));
-        assert_eq!((logical(480, 2), logical(521, 2)), (240, 260), "a partial pixel is dropped");
+        assert_eq!(
+            (logical(480, 2), logical(521, 2)),
+            (240, 260),
+            "a partial pixel is dropped"
+        );
         assert_eq!(logical(1, 2), 1, "a window is never reported as empty");
         assert_eq!(logical(10, 0), 10, "a scale of 0 is treated as 1");
     }
@@ -669,9 +692,16 @@ mod tests {
         // A 5 by 3 buffer is wider than the frame's 4 columns and shorter than its 4 rows.
         let mut out = vec![0xDEAD; 5 * 3];
         scale_into(&mut out, 5, 3, &frame(), 2, 2, 2);
-        assert_eq!(&out[..4], &[0x0030_2010, 0x0030_2010, 0x0031_2111, 0x0031_2111]);
+        assert_eq!(
+            &out[..4],
+            &[0x0030_2010, 0x0030_2010, 0x0031_2111, 0x0031_2111]
+        );
         assert_eq!(out[4], 0xDEAD, "past the frame's last column");
-        assert_eq!(out[2 * 5], 0x0032_2212, "the third row is the second frame row");
+        assert_eq!(
+            out[2 * 5],
+            0x0032_2212,
+            "the third row is the second frame row"
+        );
         // Scale 1 is a plain copy.
         let mut same = vec![0; 4];
         scale_into(&mut same, 2, 2, &frame(), 2, 2, 1);

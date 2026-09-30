@@ -18,7 +18,10 @@ pub enum ArcKind {
 /// counterclockwise as drawn (Windows' default arc direction). The same two
 /// points make the whole ellipse.
 pub fn arc_points(rect: &Rect, start: (i32, i32), end: (i32, i32)) -> Vec<(i32, i32)> {
-    let (a, b) = (f64::from(rect.width()) / 2.0, f64::from(rect.height()) / 2.0);
+    let (a, b) = (
+        f64::from(rect.width()) / 2.0,
+        f64::from(rect.height()) / 2.0,
+    );
     if a <= 0.0 || b <= 0.0 {
         return Vec::new();
     }
@@ -40,7 +43,10 @@ pub fn arc_points(rect: &Rect, start: (i32, i32), end: (i32, i32)) -> Vec<(i32, 
             // (half a pixel in from the rectangle's edge on every side).
             let (ra, rb) = (a - 0.5, b - 0.5);
             let r = ra * rb / ((rb * c).powi(2) + (ra * s).powi(2)).sqrt();
-            ((cx + r * c - 0.5).round() as i32, (cy - r * s - 0.5).round() as i32)
+            (
+                (cx + r * c - 0.5).round() as i32,
+                (cy - r * s - 0.5).round() as i32,
+            )
         })
         .collect()
 }
@@ -48,9 +54,18 @@ pub fn arc_points(rect: &Rect, start: (i32, i32), end: (i32, i32)) -> Vec<(i32, 
 impl Bitmap {
     /// Lines through `points` in order (`Polyline`), closed back to the first
     /// if `close`; the last point is drawn.
-    pub fn polyline(&mut self, points: &[(i32, i32)], close: bool, clip: &Rect, pixel: u32, width: i32) {
+    pub fn polyline(
+        &mut self,
+        points: &[(i32, i32)],
+        close: bool,
+        clip: &Rect,
+        pixel: u32,
+        width: i32,
+    ) {
         for pair in points.windows(2) {
-            self.line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, clip, pixel, width);
+            self.line(
+                pair[0].0, pair[0].1, pair[1].0, pair[1].1, clip, pixel, width,
+            );
         }
         if close && points.len() > 2 {
             let (last, first) = (points[points.len() - 1], points[0]);
@@ -96,7 +111,13 @@ impl Bitmap {
         let ring = outline.map(|(pixel, w)| {
             let w = w.max(1);
             let inner = Rect::new(rect.left + w, rect.top + w, rect.right - w, rect.bottom - w);
-            (pixel, shape.combine(&Region::rounded(&inner, (ew - 2 * w).max(0), (eh - 2 * w).max(0)), crate::CombineMode::Diff))
+            (
+                pixel,
+                shape.combine(
+                    &Region::rounded(&inner, (ew - 2 * w).max(0), (eh - 2 * w).max(0)),
+                    crate::CombineMode::Diff,
+                ),
+            )
         });
         if let Some(color) = fill {
             for r in shape.rects() {
@@ -161,7 +182,9 @@ impl Bitmap {
         }
         let (aw, ah, asw, ash) = (dw.abs(), dh.abs(), sw.abs(), sh.abs());
         let (left, top) = (dx.min(dx + dw), dy.min(dy + dh));
-        let visible = Rect::new(left, top, left + aw, top + ah).intersect(clip).intersect(&self.bounds());
+        let visible = Rect::new(left, top, left + aw, top + ah)
+            .intersect(clip)
+            .intersect(&self.bounds());
         let (flip_x, flip_y) = ((dw < 0) != (sw < 0), (dh < 0) != (sh < 0));
         let (src_left, src_top) = (sx.min(sx + sw), sy.min(sy + sh));
         for y in visible.top..visible.bottom {

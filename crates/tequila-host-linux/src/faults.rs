@@ -19,7 +19,13 @@ use crate::LinuxHost;
 
 const MAX_RANGES: usize = 128;
 /// The signals taken, and where their previous handlers are kept.
-const SIGNALS: [libc::c_int; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL, libc::SIGTRAP];
+const SIGNALS: [libc::c_int; 5] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGILL,
+    libc::SIGTRAP,
+];
 const ALT_STACK_BYTES: usize = 64 * 1024;
 /// Stack left untouched below the guest's `RSP` (Win64 has no red zone, but
 /// an unwinder may look a little below).
@@ -41,7 +47,8 @@ static ENTRY: AtomicU64 = AtomicU64::new(0);
 static ZERO_FD: AtomicI32 = AtomicI32::new(-1);
 static INSTALL: Once = Once::new();
 
-static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 5] = [const { std::mem::MaybeUninit::zeroed() }; 5];
+static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 5] =
+    [const { std::mem::MaybeUninit::zeroed() }; 5];
 
 thread_local! {
     /// The lowest usable address of this thread's guest stack (0: unknown).
@@ -55,7 +62,11 @@ impl Drop for AltStack {
         ALT_STACK.with(|s| {
             let p = s.replace(std::ptr::null_mut());
             if !p.is_null() {
-                let disable = libc::stack_t { ss_sp: std::ptr::null_mut(), ss_flags: libc::SS_DISABLE, ss_size: 0 };
+                let disable = libc::stack_t {
+                    ss_sp: std::ptr::null_mut(),
+                    ss_flags: libc::SS_DISABLE,
+                    ss_size: 0,
+                };
                 // Safety: disabling this thread's alternate stack, then
                 // releasing the memory that was its stack.
                 unsafe {
@@ -81,7 +92,12 @@ fn in_guest_code(rip: u64) -> bool {
 ///
 /// # Safety
 /// Called from the signal handler with its own arguments.
-unsafe fn chain(index: usize, sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+unsafe fn chain(
+    index: usize,
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    ctx: *mut libc::c_void,
+) {
     // Safety: PREVIOUS[index] was filled before the handler was installed and
     // is not written again.
     let previous = unsafe { (*std::ptr::addr_of!(PREVIOUS))[index].assume_init_ref() };
@@ -102,12 +118,31 @@ unsafe fn chain(index: usize, sig: libc::c_int, info: *mut libc::siginfo_t, ctx:
 
 /// The hardware's number of each general register, as `ucontext` names it.
 const GREGS: [libc::c_int; 16] = [
-    libc::REG_RAX, libc::REG_RCX, libc::REG_RDX, libc::REG_RBX, libc::REG_RSP, libc::REG_RBP,
-    libc::REG_RSI, libc::REG_RDI, libc::REG_R8, libc::REG_R9, libc::REG_R10, libc::REG_R11,
-    libc::REG_R12, libc::REG_R13, libc::REG_R14, libc::REG_R15,
+    libc::REG_RAX,
+    libc::REG_RCX,
+    libc::REG_RDX,
+    libc::REG_RBX,
+    libc::REG_RSP,
+    libc::REG_RBP,
+    libc::REG_RSI,
+    libc::REG_RDI,
+    libc::REG_R8,
+    libc::REG_R9,
+    libc::REG_R10,
+    libc::REG_R11,
+    libc::REG_R12,
+    libc::REG_R13,
+    libc::REG_R14,
+    libc::REG_R15,
 ];
 
-fn classify(sig: libc::c_int, code: libc::c_int, rip: u64, address: u64, error: u64) -> (FaultKind, u32, u64) {
+fn classify(
+    sig: libc::c_int,
+    code: libc::c_int,
+    rip: u64,
+    address: u64,
+    error: u64,
+) -> (FaultKind, u32, u64) {
     match sig {
         libc::SIGSEGV => {
             let access = if address == rip {
@@ -226,7 +261,10 @@ fn install() {
     INSTALL.call_once(|| {
         // Safety: opening a device and installing signal handlers, once.
         unsafe {
-            ZERO_FD.store(libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC), Ordering::Relaxed);
+            ZERO_FD.store(
+                libc::open(c"/dev/zero".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC),
+                Ordering::Relaxed,
+            );
             for (i, sig) in SIGNALS.iter().enumerate() {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = on_fault as *const () as usize;
@@ -280,7 +318,11 @@ impl HostFaults for LinuxHost {
                 if p == libc::MAP_FAILED {
                     return;
                 }
-                let stack = libc::stack_t { ss_sp: p, ss_flags: 0, ss_size: ALT_STACK_BYTES };
+                let stack = libc::stack_t {
+                    ss_sp: p,
+                    ss_flags: 0,
+                    ss_size: ALT_STACK_BYTES,
+                };
                 if libc::sigaltstack(&stack, std::ptr::null_mut()) != 0 {
                     libc::munmap(p, ALT_STACK_BYTES);
                     return;

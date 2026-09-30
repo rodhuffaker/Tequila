@@ -16,8 +16,14 @@ pub struct TlsDirectory {
     pub characteristics: u32,
 }
 
-pub fn parse_tls(data: &[u8], sections: &SectionTable, dir: DataDirectory) -> Result<TlsDirectory, PeError> {
-    let offset = sections.rva_to_offset(dir.virtual_address).ok_or(PeError::Malformed("TLS directory"))?;
+pub fn parse_tls(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+) -> Result<TlsDirectory, PeError> {
+    let offset = sections
+        .rva_to_offset(dir.virtual_address)
+        .ok_or(PeError::Malformed("TLS directory"))?;
     Ok(TlsDirectory {
         start_address_of_raw_data: read_u64(data, offset as usize, "TLS StartAddressOfRawData")?,
         end_address_of_raw_data: read_u64(data, offset as usize + 8, "TLS EndAddressOfRawData")?,

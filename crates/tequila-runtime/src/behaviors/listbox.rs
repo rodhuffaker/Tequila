@@ -165,7 +165,13 @@ impl List {
     /// and the caret along with the items after it.
     pub(super) fn insert(&mut self, index: usize, text: String) -> usize {
         let index = index.min(self.items.len());
-        self.items.insert(index, Item { text, ..Item::default() });
+        self.items.insert(
+            index,
+            Item {
+                text,
+                ..Item::default()
+            },
+        );
         if let Some(sel) = &mut self.sel {
             if *sel >= index {
                 *sel += 1;
@@ -226,7 +232,8 @@ impl List {
 
 fn client_size<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> (i32, i32) {
     let ws = state.windows.lock().expect("windows mutex");
-    ws.client_rect(hwnd).map_or((0, 0), |r| (r.width(), r.height()))
+    ws.client_rect(hwnd)
+        .map_or((0, 0), |r| (r.width(), r.height()))
 }
 
 /// Keeps the list's scroll bar, which is its window's own, in step with the
@@ -281,7 +288,11 @@ pub(super) fn listbox_proc<H: Host>(
 fn combo_owner<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
     let ws = state.windows.lock().expect("windows mutex");
     let owner = ws.window(hwnd)?.owner;
-    (owner != 0 && ws.window(owner).is_some_and(|o| o.class_atom == COMBOBOX_ATOM)).then_some(owner)
+    (owner != 0
+        && ws
+            .window(owner)
+            .is_some_and(|o| o.class_atom == COMBOBOX_ATOM))
+    .then_some(owner)
 }
 
 fn multi(style: u32) -> bool {
@@ -374,9 +385,8 @@ fn listbox_inner<H: Host>(
     let size = client_size(state, hwnd);
     let sorted = style & LBS_SORT != 0;
     // Runs `f` on the list; `f` changes it and answers.
-    let edit = |f: &mut dyn FnMut(&mut List) -> u64| -> u64 {
-        with(state, hwnd, |c| f(&mut c.list))
-    };
+    let edit =
+        |f: &mut dyn FnMut(&mut List) -> u64| -> u64 { with(state, hwnd, |c| f(&mut c.list)) };
     let repaint = || paint::invalidate(state, hwnd);
     match message {
         WM_PAINT => {
@@ -398,7 +408,12 @@ fn listbox_inner<H: Host>(
             let wants = style & WS_VSCROLL != 0;
             with(state, hwnd, |c| c.list.wants_bar = wants);
             if wants {
-                if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
+                if let Some(w) = state
+                    .windows
+                    .lock()
+                    .expect("windows mutex")
+                    .window_mut(hwnd)
+                {
                     w.style &= !WS_VSCROLL;
                 }
             }
@@ -426,7 +441,11 @@ fn listbox_inner<H: Host>(
         }
         LB_ADDSTRING | LB_INSERTSTRING => {
             let text = text_of(state, &i, lparam);
-            let at = if message == LB_ADDSTRING { None } else { index_of(wparam, usize::MAX) };
+            let at = if message == LB_ADDSTRING {
+                None
+            } else {
+                index_of(wparam, usize::MAX)
+            };
             let index = edit(&mut |l| {
                 let index = match at {
                     Some(at) if !sorted => l.insert(at, text.clone()),
@@ -508,7 +527,11 @@ fn listbox_inner<H: Host>(
         }
         LB_GETCURSEL => Ok(edit(&mut |l| {
             if multi(style) {
-                if l.items.is_empty() { LB_ERR } else { l.caret as u64 }
+                if l.items.is_empty() {
+                    LB_ERR
+                } else {
+                    l.caret as u64
+                }
             } else {
                 result_of(l.sel)
             }
@@ -607,7 +630,11 @@ fn listbox_inner<H: Host>(
                 .into_iter()
                 .flat_map(i32::to_le_bytes)
                 .collect();
-            Ok(if state.host.write(lparam as usize, &rect).is_ok() { 0 } else { LB_ERR })
+            Ok(if state.host.write(lparam as usize, &rect).is_ok() {
+                0
+            } else {
+                LB_ERR
+            })
         }
         LB_SETCARETINDEX => {
             let done = edit(&mut |l| match index_of(wparam, l.items.len()) {
@@ -633,12 +660,16 @@ fn listbox_inner<H: Host>(
         LB_GETITEMHEIGHT => Ok(edit(&mut |l| l.item_height() as u64)),
         LB_INITSTORAGE => Ok(wparam.max(1)),
         LB_ITEMFROMPOINT => {
-            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let (x, y) = (
+                i32::from(lparam as u16 as i16),
+                i32::from((lparam >> 16) as u16 as i16),
+            );
             let outside = x < 0 || y < 0 || x >= size.0 || y >= size.1;
             let index = edit(&mut |l| {
                 let at = item_at(l, y).unwrap_or(0);
                 // Past the last item is outside too.
-                let past = (l.top as i64 + i64::from(y.div_euclid(l.item_height()))) >= l.items.len() as i64;
+                let past = (l.top as i64 + i64::from(y.div_euclid(l.item_height())))
+                    >= l.items.len() as i64;
                 (at as u64 & 0xFFFF) | (u64::from(outside || past) << 16)
             });
             Ok(index)
@@ -647,7 +678,10 @@ fn listbox_inner<H: Host>(
             if !enabled(state, hwnd) {
                 return Ok(0);
             }
-            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let (x, y) = (
+                i32::from(lparam as u16 as i16),
+                i32::from((lparam >> 16) as u16 as i16),
+            );
             // A drop-down list has the mouse while it is dropped: a click
             // outside it closes it, and it does not take the focus.
             let dropdown = combo_owner(state, hwnd);
@@ -682,7 +716,10 @@ fn listbox_inner<H: Host>(
             Ok(0)
         }
         input::WM_MOUSEMOVE => {
-            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let (x, y) = (
+                i32::from(lparam as u16 as i16),
+                i32::from((lparam >> 16) as u16 as i16),
+            );
             // A drop-down list highlights what the mouse is over, silently.
             if combo_owner(state, hwnd).is_some() {
                 let list = with(state, hwnd, |c| c.list.clone());
@@ -706,7 +743,11 @@ fn listbox_inner<H: Host>(
                     return Ok(0);
                 };
                 let changed = with(state, hwnd, |c| {
-                    let flags = if style & LBS_EXTENDEDSEL != 0 { input::MK_SHIFT } else { 0 };
+                    let flags = if style & LBS_EXTENDEDSEL != 0 {
+                        input::MK_SHIFT
+                    } else {
+                        0
+                    };
                     let changed = choose(&mut c.list, style, index, flags);
                     c.list.ensure_visible(index, size.1);
                     changed
@@ -722,11 +763,15 @@ fn listbox_inner<H: Host>(
         // tells its combo box to take what was chosen.
         input::WM_LBUTTONUP if combo_owner(state, hwnd).is_some() => {
             let owner = combo_owner(state, hwnd).expect("checked");
-            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let (x, y) = (
+                i32::from(lparam as u16 as i16),
+                i32::from((lparam >> 16) as u16 as i16),
+            );
             let tracking = with(state, hwnd, |c| std::mem::take(&mut c.tracking));
             repaint();
             if tracking && x >= 0 && x < size.0 && y >= 0 && y < size.1 {
-                send_here(state, owner, super::combobox::INTERNAL_COMMIT, 0, 0).map_err(GuestExit)?;
+                send_here(state, owner, super::combobox::INTERNAL_COMMIT, 0, 0)
+                    .map_err(GuestExit)?;
             }
             Ok(0)
         }
@@ -757,7 +802,11 @@ fn listbox_inner<H: Host>(
             let page = list.visible(size.1).saturating_sub(1).max(1);
             // Keys move from the selection (from the caret in a list that
             // takes several); with nothing selected they choose the first.
-            let from = if multi(style) { Some(list.caret) } else { list.sel };
+            let from = if multi(style) {
+                Some(list.caret)
+            } else {
+                list.sel
+            };
             let target = match wparam {
                 VK_UP => Some(from.map_or(0, |at| at.saturating_sub(1))),
                 VK_DOWN => Some(from.map_or(0, |at| (at + 1).min(last))),
@@ -785,7 +834,11 @@ fn listbox_inner<H: Host>(
                         .input
                         .is_down(input::VK_SHIFT);
                     with(state, hwnd, |c| {
-                        let flags = if shift && style & LBS_EXTENDEDSEL != 0 { input::MK_SHIFT } else { 0 };
+                        let flags = if shift && style & LBS_EXTENDEDSEL != 0 {
+                            input::MK_SHIFT
+                        } else {
+                            0
+                        };
                         let changed = choose(&mut c.list, style, at, flags);
                         c.list.ensure_visible(at, size.1);
                         changed
@@ -809,7 +862,11 @@ fn listbox_inner<H: Host>(
                 return Ok(0);
             };
             let changed = with(state, hwnd, |c| {
-                let start = if multi(style) { Some(c.list.caret) } else { c.list.sel };
+                let start = if multi(style) {
+                    Some(c.list.caret)
+                } else {
+                    c.list.sel
+                };
                 let found = c.list.find(start, &ch.to_string(), false)?;
                 let changed = choose(&mut c.list, style, found, 0);
                 c.list.ensure_visible(found, size.1);
@@ -825,7 +882,12 @@ fn listbox_inner<H: Host>(
             let focused = message == WM_SETFOCUS;
             with(state, hwnd, |c| c.focused = focused);
             repaint();
-            tell(state, hwnd, style, if focused { LBN_SETFOCUS } else { LBN_KILLFOCUS })?;
+            tell(
+                state,
+                hwnd,
+                style,
+                if focused { LBN_SETFOCUS } else { LBN_KILLFOCUS },
+            )?;
             Ok(0)
         }
         _ => other(state, hwnd, message, wparam, lparam),
@@ -835,7 +897,10 @@ fn listbox_inner<H: Host>(
 /// The list's messages that carry a string a caller of the other encoding
 /// must have converted (see `deliver`).
 pub(super) fn takes_string(message: u32) -> bool {
-    matches!(message, LB_ADDSTRING | LB_INSERTSTRING | LB_FINDSTRING | LB_FINDSTRINGEXACT | LB_SELECTSTRING)
+    matches!(
+        message,
+        LB_ADDSTRING | LB_INSERTSTRING | LB_FINDSTRING | LB_FINDSTRINGEXACT | LB_SELECTSTRING
+    )
 }
 
 /// For a message that writes an item's text into a buffer whose size is not
@@ -861,21 +926,45 @@ fn paint_list<H: Host>(
     let list = &control.list;
     let text_width = size.0;
     let height = list.item_height();
-    c.fill(&Rect::new(0, 0, size.0, size.1), color(if disabled { COLOR_BTNFACE } else { COLOR_WINDOW }));
+    c.fill(
+        &Rect::new(0, 0, size.0, size.1),
+        color(if disabled {
+            COLOR_BTNFACE
+        } else {
+            COLOR_WINDOW
+        }),
+    );
     let visible = list.visible(size.1) + 1;
     for (row, index) in (list.top..list.items.len()).take(visible).enumerate() {
         let item = &list.items[index];
         let y = row as i32 * height;
-        let selected = if multi(style) { item.selected } else { list.sel == Some(index) };
+        let selected = if multi(style) {
+            item.selected
+        } else {
+            list.sel == Some(index)
+        };
         let (fg, bg) = if selected {
             (color(COLOR_HIGHLIGHTTEXT), Some(color(COLOR_HIGHLIGHT)))
         } else {
-            (color(if disabled { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT }), None)
+            (
+                color(if disabled {
+                    COLOR_GRAYTEXT
+                } else {
+                    COLOR_WINDOWTEXT
+                }),
+                None,
+            )
         };
         if let Some(bg) = bg {
             c.fill(&Rect::new(0, y, text_width, y + height), bg);
         }
-        c.text(TEXT_MARGIN, y + (height - GLYPH_HEIGHT) / 2, &item.text, fg, None);
+        c.text(
+            TEXT_MARGIN,
+            y + (height - GLYPH_HEIGHT) / 2,
+            &item.text,
+            fg,
+            None,
+        );
         if control.focused && index == list.caret {
             focus_rect(c, &Rect::new(0, y, text_width, y + height));
         }
@@ -904,7 +993,11 @@ mod tests {
         for t in ["pear", "Apple", "fig", "apple"] {
             l.add(t.to_string(), true);
         }
-        assert_eq!(texts(&l), ["Apple", "apple", "fig", "pear"], "equal items keep arrival order");
+        assert_eq!(
+            texts(&l),
+            ["Apple", "apple", "fig", "pear"],
+            "equal items keep arrival order"
+        );
         assert_eq!(l.add("banana".into(), true), 2);
     }
 
@@ -926,7 +1019,11 @@ mod tests {
     fn finding_wraps_and_matches_prefixes_or_whole_items() {
         let l = list(&["Apple", "apricot", "Banana", "cherry"]);
         assert_eq!(l.find(None, "ap", false), Some(0));
-        assert_eq!(l.find(Some(0), "ap", false), Some(1), "after the start item");
+        assert_eq!(
+            l.find(Some(0), "ap", false),
+            Some(1),
+            "after the start item"
+        );
         assert_eq!(l.find(Some(1), "ap", false), Some(0), "and round again");
         assert_eq!(l.find(None, "banana", true), Some(2));
         assert_eq!(l.find(None, "ban", true), None);
@@ -956,18 +1053,29 @@ mod tests {
         assert!(choose(&mut multi, LBS_MULTIPLESEL, 0, 0));
         assert!(choose(&mut multi, LBS_MULTIPLESEL, 2, 0));
         assert_eq!(multi.selected_count(), 2);
-        assert!(choose(&mut multi, LBS_MULTIPLESEL, 0, 0), "a second click unchooses");
+        assert!(
+            choose(&mut multi, LBS_MULTIPLESEL, 0, 0),
+            "a second click unchooses"
+        );
         assert_eq!(multi.selected_count(), 1);
 
         let mut ext = list(&["a", "b", "c", "d"]);
         choose(&mut ext, LBS_EXTENDEDSEL, 1, 0);
         choose(&mut ext, LBS_EXTENDEDSEL, 3, input::MK_SHIFT);
         let chosen: Vec<bool> = ext.items.iter().map(|i| i.selected).collect();
-        assert_eq!(chosen, [false, true, true, true], "shift extends from the anchor");
+        assert_eq!(
+            chosen,
+            [false, true, true, true],
+            "shift extends from the anchor"
+        );
         choose(&mut ext, LBS_EXTENDEDSEL, 0, MK_CONTROL);
         assert_eq!(ext.selected_count(), 4, "control adds one");
         choose(&mut ext, LBS_EXTENDEDSEL, 2, 0);
-        assert_eq!(ext.selected_count(), 1, "a plain click leaves only that one");
+        assert_eq!(
+            ext.selected_count(),
+            1,
+            "a plain click leaves only that one"
+        );
     }
 
     #[test]
@@ -976,7 +1084,11 @@ mod tests {
         l.top = 1;
         assert_eq!(item_at(&l, 0), Some(1));
         assert_eq!(item_at(&l, ITEM_HEIGHT), Some(2));
-        assert_eq!(item_at(&l, 5 * ITEM_HEIGHT), Some(2), "past the end: the last");
+        assert_eq!(
+            item_at(&l, 5 * ITEM_HEIGHT),
+            Some(2),
+            "past the end: the last"
+        );
         assert_eq!(item_at(&l, -50), Some(0), "above: the first");
         assert_eq!(item_at(&List::default(), 3), None);
         assert_eq!(index_of(u64::MAX, 3), None);

@@ -24,7 +24,11 @@ impl Bitmap {
     /// top (`0xAARRGGBB`). `pixels` must have exactly that many.
     pub fn from_pixels(width: u32, height: u32, pixels: Vec<u32>) -> Self {
         assert_eq!(pixels.len(), width as usize * height as usize);
-        Self { width, height, pixels }
+        Self {
+            width,
+            height,
+            pixels,
+        }
     }
 
     /// Copies the pixels of `rect` (clipped to the bitmap) from `other`,

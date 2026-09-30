@@ -136,8 +136,12 @@ pub(super) fn menu_resource<H: Host>(
     }
     .ok_or(126u32)?;
     let data = resource::find(module, &tequila_pe::ResourceId::Id(4), name, 0)?;
-    let bytes = read_bytes(state, module.base + u64::from(data.data_rva), data.size as usize)
-        .ok_or(998u32)?;
+    let bytes = read_bytes(
+        state,
+        module.base + u64::from(data.data_rva),
+        data.size as usize,
+    )
+    .ok_or(998u32)?;
     let items = parse(&bytes)?;
     Ok(materialize(
         &mut state.menus.lock().expect("menus mutex"),
@@ -365,8 +369,12 @@ pub(super) fn register<'h, H: Host + Sync>(
             move |call| {
                 const MFT_RADIOCHECK: u32 = 0x200;
                 let mut menus = s.menus.lock().expect("menus mutex");
-                let (menu, first, last, check) =
-                    (call.u64(0), call.u64(1) as u32, call.u64(2) as u32, call.u64(3) as u32);
+                let (menu, first, last, check) = (
+                    call.u64(0),
+                    call.u64(1) as u32,
+                    call.u64(2) as u32,
+                    call.u64(3) as u32,
+                );
                 let by_position = call.u64(4) as u32 & POSITION != 0;
                 let Some(len) = menus.get(menu).map(<[_]>::len) else {
                     return fail(&s, call, 0, BAD_MENU);
@@ -374,8 +382,16 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let mut found = false;
                 for index in 0..len {
                     let item = &menus.get(menu).unwrap()[index];
-                    let key = if by_position { index as u32 } else { item.command };
-                    let counted = if by_position { true } else { item.submenu.is_none() };
+                    let key = if by_position {
+                        index as u32
+                    } else {
+                        item.command
+                    };
+                    let counted = if by_position {
+                        true
+                    } else {
+                        item.submenu.is_none()
+                    };
                     if !counted || key < first || key > last {
                         continue;
                     }
@@ -587,7 +603,8 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 let x = call.u64(2) as i32;
                 let y = call.u64(3) as i32;
-                if !super::menu_ui::begin_tracking(&s, hwnd, call.u64(0), call.u64(1) as u32, x, y) {
+                if !super::menu_ui::begin_tracking(&s, hwnd, call.u64(0), call.u64(1) as u32, x, y)
+                {
                     return fail(&s, call, 0, BAD_MENU);
                 }
                 let flags = call.u64(1) as u32;

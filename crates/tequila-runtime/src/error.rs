@@ -69,7 +69,10 @@ impl fmt::Display for RuntimeError {
                 write!(f, "guest called {dll}!{function}, which is not implemented")
             }
             RuntimeError::MalformedTls => {
-                write!(f, "image has a TLS directory that names memory outside the image")
+                write!(
+                    f,
+                    "image has a TLS directory that names memory outside the image"
+                )
             }
             RuntimeError::EntryPointNotExecutable { rva } => {
                 write!(

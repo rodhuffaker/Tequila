@@ -135,7 +135,11 @@ pub(super) enum Part {
 /// Splits `length` pixels of a `thickness`-wide bar into arrows, track and
 /// thumb, with the thumb at `pos`.
 pub(super) fn geometry(width: i32, height: i32, vertical: bool, bar: &Bar, pos: i32) -> Geometry {
-    let (length, thickness) = if vertical { (height, width) } else { (width, height) };
+    let (length, thickness) = if vertical {
+        (height, width)
+    } else {
+        (width, height)
+    };
     let arrow = thickness.min(length / 2).max(0);
     let track_len = (length - 2 * arrow).max(0);
     // Lays a segment out along the bar's length and across its thickness.
@@ -252,8 +256,15 @@ pub(super) fn paint_bar(
         }
         r
     };
-    let ink = color(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT });
-    for (rect, part, forward) in [(&g.arrow_a, Part::ArrowA, false), (&g.arrow_b, Part::ArrowB, true)] {
+    let ink = color(if disabled {
+        COLOR_GRAYTEXT
+    } else {
+        COLOR_BTNTEXT
+    });
+    for (rect, part, forward) in [
+        (&g.arrow_a, Part::ArrowA, false),
+        (&g.arrow_b, Part::ArrowB, true),
+    ] {
         let r = button(rect, held == part);
         // A small triangle pointing along the bar.
         let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
@@ -348,7 +359,11 @@ fn tell_parent<H: Host>(
     if i.parent == 0 {
         return Ok(());
     }
-    let message = if i.style & SBS_VERT != 0 { WM_VSCROLL } else { WM_HSCROLL };
+    let message = if i.style & SBS_VERT != 0 {
+        WM_VSCROLL
+    } else {
+        WM_HSCROLL
+    };
     let wparam = code | (u64::from(pos as u16) << 16);
     send_notice(state, i.parent, message, wparam, hwnd)
         .map(|_| ())
@@ -369,7 +384,8 @@ pub(super) fn scrollbar_proc<H: Host>(
     let vertical = i.style & SBS_VERT != 0;
     let size = {
         let ws = state.windows.lock().expect("windows mutex");
-        ws.client_rect(hwnd).map_or((0, 0), |r| (r.width(), r.height()))
+        ws.client_rect(hwnd)
+            .map_or((0, 0), |r| (r.width(), r.height()))
     };
     let pos_of = |x: i32, y: i32| if vertical { y } else { x };
     match message {
@@ -379,7 +395,16 @@ pub(super) fn scrollbar_proc<H: Host>(
             let thumb_pos = control.drag.map_or(bar.pos, |d| d.pos);
             let disabled = !enabled(state, hwnd);
             paint::paint_native(state, hwnd, |c| {
-                paint_bar(c, (0, 0), size, vertical, &bar, thumb_pos, control.held, disabled);
+                paint_bar(
+                    c,
+                    (0, 0),
+                    size,
+                    vertical,
+                    &bar,
+                    thumb_pos,
+                    control.held,
+                    disabled,
+                );
             });
             Ok(0)
         }
@@ -401,7 +426,8 @@ pub(super) fn scrollbar_proc<H: Host>(
                 }
                 _ => {
                     set_bar(state, hwnd, which, bar);
-                    let pos = apply_info(state, hwnd, which, lparam).map_or(bar.pos, |(pos, _)| pos);
+                    let pos =
+                        apply_info(state, hwnd, which, lparam).map_or(bar.pos, |(pos, _)| pos);
                     if wparam != 0 {
                         paint::invalidate(state, hwnd);
                     }
@@ -412,7 +438,11 @@ pub(super) fn scrollbar_proc<H: Host>(
             if redraw {
                 paint::invalidate(state, hwnd);
             }
-            Ok(if message == SBM_SETPOS { before as u32 as u64 } else { 0 })
+            Ok(if message == SBM_SETPOS {
+                before as u32 as u64
+            } else {
+                0
+            })
         }
         SBM_GETPOS => Ok(bar_of(state, hwnd, SB_CTL as usize).pos as u32 as u64),
         SBM_GETRANGE => {
@@ -427,7 +457,10 @@ pub(super) fn scrollbar_proc<H: Host>(
         SBM_GETSCROLLINFO => Ok(u64::from(write_info(state, hwnd, SB_CTL as usize, lparam))),
         SBM_ENABLE_ARROWS => Ok(1),
         input::WM_LBUTTONDOWN => {
-            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let (x, y) = (
+                i32::from(lparam as u16 as i16),
+                i32::from((lparam >> 16) as u16 as i16),
+            );
             let bar = bar_of(state, hwnd, SB_CTL as usize);
             let g = geometry(size.0, size.1, vertical, &bar, bar.pos);
             let part = g.hit(x, y);
@@ -436,7 +469,11 @@ pub(super) fn scrollbar_proc<H: Host>(
             }
             input::set_capture(state, hwnd).map_err(GuestExit)?;
             with(state, hwnd, |c| {
-                c.held = if matches!(part, Part::ArrowA | Part::ArrowB) { part } else { Part::None };
+                c.held = if matches!(part, Part::ArrowA | Part::ArrowB) {
+                    part
+                } else {
+                    Part::None
+                };
                 c.drag = (part == Part::Thumb).then(|| Drag {
                     grab: pos_of(x, y) - g.thumb_start(),
                     pos: bar.pos,
@@ -456,7 +493,10 @@ pub(super) fn scrollbar_proc<H: Host>(
             let Some(drag) = with(state, hwnd, |c| c.drag) else {
                 return Ok(0);
             };
-            let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+            let (x, y) = (
+                i32::from(lparam as u16 as i16),
+                i32::from((lparam >> 16) as u16 as i16),
+            );
             let bar = bar_of(state, hwnd, SB_CTL as usize);
             let g = geometry(size.0, size.1, vertical, &bar, bar.pos);
             let pos = g.pos_at(&bar, pos_of(x, y) - drag.grab);
@@ -502,7 +542,12 @@ pub(super) fn scrollbar_proc<H: Host>(
             }
             Ok(0)
         }
-        input::WM_KEYUP if matches!(wparam, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_HOME | VK_END) => {
+        input::WM_KEYUP
+            if matches!(
+                wparam,
+                VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
+            ) =>
+        {
             tell_parent(state, hwnd, SB_ENDSCROLL, 0)?;
             Ok(0)
         }
@@ -556,7 +601,12 @@ pub(super) fn register<'h, H: Host + Sync>(
                         paint::invalidate(&s, hwnd);
                     }
                     // A window's own bar is shown, hidden and redrawn to match.
-                    if let Err(code) = super::winbars::update(&s, hwnd, which as u32, mask & SIF_DISABLENOSCROLL != 0) {
+                    if let Err(code) = super::winbars::update(
+                        &s,
+                        hwnd,
+                        which as u32,
+                        mask & SIF_DISABLENOSCROLL != 0,
+                    ) {
                         return call.request_exit(code);
                     }
                     call.set_return_u64(pos as u32 as u64);
@@ -679,14 +729,23 @@ mod tests {
     use super::*;
 
     fn bar(min: i32, max: i32, page: u32, pos: i32) -> Bar {
-        Bar { min, max, page, pos }
+        Bar {
+            min,
+            max,
+            page,
+            pos,
+        }
     }
 
     #[test]
     fn the_largest_position_leaves_room_for_the_page() {
         assert_eq!(bar(0, 99, 10, 0).max_pos(), 90);
         assert_eq!(bar(0, 99, 0, 0).max_pos(), 99);
-        assert_eq!(bar(0, 5, 20, 0).max_pos(), 0, "a page bigger than the range");
+        assert_eq!(
+            bar(0, 5, 20, 0).max_pos(),
+            0,
+            "a page bigger than the range"
+        );
         assert_eq!(bar(0, 99, 10, 0).clamp(500), 90);
         assert_eq!(bar(10, 99, 10, 0).clamp(-5), 10);
         assert!(bar(0, 99, 10, 0).scrollable() && !bar(0, 5, 20, 0).scrollable());
@@ -702,7 +761,11 @@ mod tests {
         // The page is a tenth of the range: a tenth of the 84-pixel track.
         assert_eq!(g.thumb, Some(Rect::new(0, 16, 16, 16 + 16)));
         let last = geometry(16, 116, true, &b, 90);
-        assert_eq!(last.thumb.map(|t| t.bottom), Some(100), "the thumb ends at the track's end");
+        assert_eq!(
+            last.thumb.map(|t| t.bottom),
+            Some(100),
+            "the thumb ends at the track's end"
+        );
         let flat = geometry(16, 116, true, &bar(0, 5, 20, 0), 0);
         assert_eq!(flat.thumb, None, "nothing to scroll: no thumb");
     }

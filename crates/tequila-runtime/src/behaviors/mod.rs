@@ -17,8 +17,6 @@ mod controls;
 mod critsec;
 mod crt;
 mod dialog;
-mod library;
-mod listbox;
 mod environment;
 mod error;
 mod event;
@@ -28,6 +26,8 @@ mod guest;
 mod handle;
 mod heap;
 mod input;
+mod library;
+mod listbox;
 mod memory;
 mod menu;
 mod menu_ui;
@@ -48,8 +48,8 @@ mod text;
 mod thread;
 mod time;
 mod win32;
-mod window;
 mod winbars;
+mod window;
 
 use std::sync::Arc;
 
@@ -64,10 +64,9 @@ pub use accelerator::{
     ACCELERATOR_COPY, ACCELERATOR_CREATE, ACCELERATOR_DESTROY, ACCELERATOR_LOAD,
     ACCELERATOR_TRANSLATE,
 };
+pub use brushes::{BRUSH_CREATE, PEN_CREATE};
 pub use controls::CONTROL_BUTTON_CHECK;
 pub use crt::{CRT_FORMAT, CRT_MATH, CRT_MEMORY, CRT_MISC, CRT_STARTUP, CRT_STREAM, CRT_STRING};
-pub use scrollbar::SCROLL_INFO;
-pub use winbars::SCROLL_SHOW;
 pub use dialog::{
     DIALOG_BOX, DIALOG_CREATE, DIALOG_END, DIALOG_ITEM, DIALOG_MESSAGE, DIALOG_NAVIGATE,
     DIALOG_PROC_DEFAULT, DIALOG_UNITS,
@@ -78,7 +77,6 @@ pub use environment::{
 };
 pub use error::{ERROR_GET, ERROR_SET};
 pub use event::{EVENT_CREATE, EVENT_OPEN, EVENT_RESET, EVENT_SET};
-pub use brushes::{BRUSH_CREATE, PEN_CREATE};
 pub use figures::{GDI_DC_QUERY, GDI_DIB, GDI_FIGURE, GDI_FRAME, RECT_ARITHMETIC};
 pub use file::{
     DIRECTORY_CREATE, DIRECTORY_CURRENT_GET, DIRECTORY_CURRENT_SET, DIRECTORY_REMOVE,
@@ -104,10 +102,10 @@ pub use menu::{
 pub use menu_ui::{MENU_ATTACH, MENU_DRAW};
 pub use msgbox::MESSAGE_BOX;
 pub use paint::{
-    GDI_BITMAP, GDI_BLIT, DC_GET, DC_RELEASE, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE, GDI_OBJECT_DELETE,
-    GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET, GDI_TEXT, PAINT_BEGIN,
-    PAINT_END, PAINT_INVALIDATE, PAINT_UPDATE, PAINT_VALIDATE, SYSTEM_COLOR_GET,
-    SYSTEM_METRICS_GET, WINDOW_RECT_ADJUST, WINDOW_RECT_GET,
+    DC_GET, DC_RELEASE, GDI_BITMAP, GDI_BLIT, GDI_BRUSH_CREATE, GDI_DC_STATE, GDI_FILL, GDI_LINE,
+    GDI_OBJECT_DELETE, GDI_OBJECT_SELECT, GDI_PEN_CREATE, GDI_PIXEL, GDI_SHAPE, GDI_STOCK_GET,
+    GDI_TEXT, PAINT_BEGIN, PAINT_END, PAINT_INVALIDATE, PAINT_UPDATE, PAINT_VALIDATE,
+    SYSTEM_COLOR_GET, SYSTEM_METRICS_GET, WINDOW_RECT_ADJUST, WINDOW_RECT_GET,
 };
 pub use place::WINDOW_PLACE;
 pub use process::{ExitCode, COMMAND_LINE_GET, PROCESS_EXIT};
@@ -115,24 +113,31 @@ pub use query::{
     CURSOR_SET, RESOURCE_SYSTEM_LOAD, SOUND_BEEP, WINDOW_CLASS_GET, WINDOW_CLASS_SET,
     WINDOW_CONTROL, WINDOW_ENUM, WINDOW_FIND, WINDOW_TREE,
 };
-pub use region::{CLIP_SET, DC_STATE_SAVE, REGION_COMBINE, REGION_CREATE, REGION_DRAW, REGION_QUERY};
+pub use region::{
+    CLIP_SET, DC_STATE_SAVE, REGION_COMBINE, REGION_CREATE, REGION_DRAW, REGION_QUERY,
+};
 pub use registry::{
     REGISTRY_KEY_CLOSE, REGISTRY_KEY_CREATE, REGISTRY_KEY_DELETE, REGISTRY_KEY_OPEN,
     REGISTRY_VALUE_DELETE, REGISTRY_VALUE_GET, REGISTRY_VALUE_SET,
 };
 pub use resource::{MODULE_GET, RESOURCE_FIND, RESOURCE_LOAD, RESOURCE_STRING_LOAD};
-pub use seh::{JUMP_LONG, JUMP_SET, EXCEPTION_FAULT, EXCEPTION_HANDLER_C, EXCEPTION_HANDLER_SET, EXCEPTION_RAISE, EXCEPTION_UNWIND, CONTEXT_CAPTURE, CONTEXT_RESTORE, UNWIND_FUNCTION_FIND, UNWIND_STEP};
+pub use scrollbar::SCROLL_INFO;
+pub use seh::{
+    CONTEXT_CAPTURE, CONTEXT_RESTORE, EXCEPTION_FAULT, EXCEPTION_HANDLER_C, EXCEPTION_HANDLER_SET,
+    EXCEPTION_RAISE, EXCEPTION_UNWIND, JUMP_LONG, JUMP_SET, UNWIND_FUNCTION_FIND, UNWIND_STEP,
+};
 pub use strings::{STRING_COMPARE, STRING_COPY, STRING_FORMAT, STRING_LENGTH};
 pub use sync::{
     MUTEX_CREATE, MUTEX_OPEN, MUTEX_RELEASE, SEMAPHORE_CREATE, SEMAPHORE_OPEN, SEMAPHORE_RELEASE,
     SYNC_WAIT, SYNC_WAIT_MULTIPLE,
 };
-pub use time::{TIME_FORMAT, TIME_GET};
 pub use text::{DEVICE_CAPS_GET, FONT_CREATE, MATH_MULDIV, OBJECT_GET, TEXT_DRAW, TEXT_MEASURE};
 pub use thread::{
     THREAD_CREATE, THREAD_EXIT, THREAD_EXIT_CODE, THREAD_RESUME, THREAD_SLEEP, THREAD_YIELD,
     TIME_TICKS, TLS_ALLOC, TLS_FREE, TLS_GET, TLS_SET,
 };
+pub use time::{TIME_FORMAT, TIME_GET};
+pub use winbars::SCROLL_SHOW;
 pub use window::{
     MESSAGE_DISPATCH, MESSAGE_GET, MESSAGE_PEEK, MESSAGE_POST, MESSAGE_QUIT, MESSAGE_REPLY,
     MESSAGE_SEND, MESSAGE_TRANSLATE, MESSAGE_WAIT, TIMER_KILL, TIMER_SET, WINDOW_CLASS_REGISTER,
@@ -334,8 +339,10 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
                 .expect("symbols mutex")
                 .get(&(seh::FAULT_DLL.to_string(), seh::FAULT_FUNCTION.to_string()))
             {
-                let ranges: Vec<(u64, u64)> =
-                    modules.iter().map(|m| (m.base, m.base + m.size as u64)).collect();
+                let ranges: Vec<(u64, u64)> = modules
+                    .iter()
+                    .map(|m| (m.base, m.base + m.size as u64))
+                    .collect();
                 loaded.host.deliver_faults(&ranges, entry);
             }
             *loaded.modules.lock().expect("modules mutex") = modules;

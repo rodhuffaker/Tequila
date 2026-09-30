@@ -404,7 +404,13 @@ pub fn map_image<'h, H: HostMemory>(
         .data_directory(DataDirectoryIndex::Exception)
         .map_or(0, |d| d.virtual_address);
     let tls = image.tls_directory()?.map(|t| {
-        let moved = |a: u64| if a == 0 { 0 } else { a.wrapping_add(delta as u64) };
+        let moved = |a: u64| {
+            if a == 0 {
+                0
+            } else {
+                a.wrapping_add(delta as u64)
+            }
+        };
         TlsInfo {
             raw_start: moved(t.start_address_of_raw_data),
             raw_end: moved(t.end_address_of_raw_data),

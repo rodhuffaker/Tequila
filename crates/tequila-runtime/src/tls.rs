@@ -57,9 +57,8 @@ pub(crate) fn collect<H: HostMemory>(
     let mut modules = Vec::new();
     for image in images.iter().copied() {
         let Some(t) = image.tls() else { continue };
-        let inside = |a: u64| {
-            (image.base() as u64..(image.base() + image.size()) as u64).contains(&a)
-        };
+        let inside =
+            |a: u64| (image.base() as u64..(image.base() + image.size()) as u64).contains(&a);
         let sound = t.raw_start <= t.raw_end
             && t.raw_end - t.raw_start + u64::from(t.zero_fill) <= MAX_TLS_BYTES
             && inside(t.raw_start)

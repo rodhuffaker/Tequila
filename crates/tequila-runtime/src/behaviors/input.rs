@@ -614,7 +614,11 @@ pub(super) fn register<'h, H: Host + Sync>(
         "IsWindowEnabled",
         1,
         move |call| {
-            let enabled = s.windows.lock().expect("windows mutex").is_enabled(call.u64(0));
+            let enabled = s
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .is_enabled(call.u64(0));
             call.set_return_u64(u64::from(enabled));
         },
     );

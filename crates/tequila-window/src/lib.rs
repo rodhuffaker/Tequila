@@ -157,7 +157,11 @@ impl WindowSystem {
     /// Registers one of the system's own classes (the dialog class, say)
     /// under its fixed atom, from the range below the one applications'
     /// classes get.
-    pub fn register_system_class(&mut self, mut class: Class, atom: u16) -> Result<u16, WindowError> {
+    pub fn register_system_class(
+        &mut self,
+        mut class: Class,
+        atom: u16,
+    ) -> Result<u16, WindowError> {
         if self.find_class(&ClassKey::Name(&class.name)).is_some()
             || self.find_class(&ClassKey::Atom(atom)).is_some()
         {

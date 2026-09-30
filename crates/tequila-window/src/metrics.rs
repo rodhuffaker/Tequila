@@ -66,8 +66,16 @@ pub fn insets(style: u32, ex_style: u32) -> Rect {
     let side = frame + edge;
     // A scroll bar takes room from the client area, on the right for a
     // vertical one and at the bottom for a horizontal one.
-    let vertical = if style & WS_VSCROLL != 0 { SCROLL_BAR } else { 0 };
-    let horizontal = if style & WS_HSCROLL != 0 { SCROLL_BAR } else { 0 };
+    let vertical = if style & WS_VSCROLL != 0 {
+        SCROLL_BAR
+    } else {
+        0
+    };
+    let horizontal = if style & WS_HSCROLL != 0 {
+        SCROLL_BAR
+    } else {
+        0
+    };
     Rect::new(side, side + caption, side + vertical, side + horizontal)
 }
 

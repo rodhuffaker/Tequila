@@ -9,7 +9,8 @@
 use std::collections::HashMap;
 
 use crate::{
-    DataDirectory, DataDirectoryIndex, Machine, PE32_PLUS_MAGIC, PeError, PeImage, RelocationType, ResourceId, ResourceNode,
+    DataDirectory, DataDirectoryIndex, Machine, PeError, PeImage, RelocationType, ResourceId,
+    ResourceNode, PE32_PLUS_MAGIC,
 };
 
 struct Writer {
@@ -133,8 +134,18 @@ fn build_pe(sections: &[SectionSpec], data_directories: &HashMap<usize, DataDire
     w.u32(0); // SizeOfCode
     w.u32(0); // SizeOfInitializedData
     w.u32(0); // SizeOfUninitializedData
-    w.u32(sections.first().map(|s| s.virtual_address).unwrap_or(0x1000)); // AddressOfEntryPoint
-    w.u32(sections.first().map(|s| s.virtual_address).unwrap_or(0x1000)); // BaseOfCode
+    w.u32(
+        sections
+            .first()
+            .map(|s| s.virtual_address)
+            .unwrap_or(0x1000),
+    ); // AddressOfEntryPoint
+    w.u32(
+        sections
+            .first()
+            .map(|s| s.virtual_address)
+            .unwrap_or(0x1000),
+    ); // BaseOfCode
     w.u64(0x1_4000_0000); // ImageBase
     w.u32(SECTION_ALIGNMENT);
     w.u32(FILE_ALIGNMENT);
@@ -157,7 +168,10 @@ fn build_pe(sections: &[SectionSpec], data_directories: &HashMap<usize, DataDire
     w.u32(0); // LoaderFlags
     w.u32(NUM_DIRS);
     for i in 0..NUM_DIRS {
-        let dir = data_directories.get(&(i as usize)).copied().unwrap_or_default();
+        let dir = data_directories
+            .get(&(i as usize))
+            .copied()
+            .unwrap_or_default();
         w.u32(dir.virtual_address);
         w.u32(dir.size);
     }
@@ -186,7 +200,12 @@ fn build_pe(sections: &[SectionSpec], data_directories: &HashMap<usize, DataDire
     }
 
     for (i, s) in sections.iter().enumerate() {
-        assert_eq!(w.pos(), section_file_infos[i].0, "section {} landed at unexpected file offset", s.name);
+        assert_eq!(
+            w.pos(),
+            section_file_infos[i].0,
+            "section {} landed at unexpected file offset",
+            s.name
+        );
         w.bytes(&s.data);
         while w.pos() < section_file_infos[i].0 + section_file_infos[i].1 {
             w.u8(0);
@@ -227,21 +246,30 @@ fn parses_minimal_headers_and_sections() {
 
 #[test]
 fn rejects_empty_input() {
-    assert!(matches!(PeImage::parse(&[]), Err(PeError::Truncated { .. })));
+    assert!(matches!(
+        PeImage::parse(&[]),
+        Err(PeError::Truncated { .. })
+    ));
 }
 
 #[test]
 fn rejects_bad_dos_magic() {
     let mut data = minimal_pe();
     data[0] = b'X';
-    assert!(matches!(PeImage::parse(&data), Err(PeError::BadDosMagic(_))));
+    assert!(matches!(
+        PeImage::parse(&data),
+        Err(PeError::BadDosMagic(_))
+    ));
 }
 
 #[test]
 fn rejects_truncated_dos_header() {
     let data = minimal_pe();
     let truncated = &data[..40];
-    assert!(matches!(PeImage::parse(truncated), Err(PeError::Truncated { .. })));
+    assert!(matches!(
+        PeImage::parse(truncated),
+        Err(PeError::Truncated { .. })
+    ));
 }
 
 #[test]
@@ -249,14 +277,20 @@ fn rejects_e_lfanew_past_end_of_file() {
     let mut data = minimal_pe();
     let far_offset = data.len() as u32 * 4;
     data[0x3c..0x40].copy_from_slice(&far_offset.to_le_bytes());
-    assert!(matches!(PeImage::parse(&data), Err(PeError::Truncated { .. })));
+    assert!(matches!(
+        PeImage::parse(&data),
+        Err(PeError::Truncated { .. })
+    ));
 }
 
 #[test]
 fn rejects_bad_pe_signature() {
     let mut data = minimal_pe();
     data[0x40] = b'X';
-    assert!(matches!(PeImage::parse(&data), Err(PeError::BadPeSignature(_))));
+    assert!(matches!(
+        PeImage::parse(&data),
+        Err(PeError::BadPeSignature(_))
+    ));
 }
 
 #[test]
@@ -265,7 +299,10 @@ fn rejects_pe32_optional_header() {
     // Optional header magic lives right after the 20-byte COFF header.
     let magic_offset = 0x40 + 4 + 20;
     data[magic_offset..magic_offset + 2].copy_from_slice(&0x10bu16.to_le_bytes());
-    assert!(matches!(PeImage::parse(&data), Err(PeError::UnsupportedOptionalHeaderMagic(0x10b))));
+    assert!(matches!(
+        PeImage::parse(&data),
+        Err(PeError::UnsupportedOptionalHeaderMagic(0x10b))
+    ));
 }
 
 #[test]
@@ -273,7 +310,10 @@ fn rejects_file_truncated_mid_section_table() {
     let data = minimal_pe();
     // Cut off partway through the (single) section header.
     let truncated = &data[..0x40 + 4 + 20 + (112 + 16 * 8) + 10];
-    assert!(matches!(PeImage::parse(truncated), Err(PeError::Truncated { .. })));
+    assert!(matches!(
+        PeImage::parse(truncated),
+        Err(PeError::Truncated { .. })
+    ));
 }
 
 fn build_import_export_fixture() -> Vec<u8> {
@@ -352,14 +392,20 @@ fn build_import_export_fixture() -> Vec<u8> {
     let import_dir_size = 40u32;
 
     let mut dirs = HashMap::new();
-    dirs.insert(DataDirectoryIndex::Import as usize, DataDirectory {
-        virtual_address: rdata_rva + descriptor_pos,
-        size: import_dir_size,
-    });
-    dirs.insert(DataDirectoryIndex::Export as usize, DataDirectory {
-        virtual_address: export_dir_rva,
-        size: export_size,
-    });
+    dirs.insert(
+        DataDirectoryIndex::Import as usize,
+        DataDirectory {
+            virtual_address: rdata_rva + descriptor_pos,
+            size: import_dir_size,
+        },
+    );
+    dirs.insert(
+        DataDirectoryIndex::Export as usize,
+        DataDirectory {
+            virtual_address: export_dir_rva,
+            size: export_size,
+        },
+    );
 
     let sections = [
         SectionSpec {
@@ -409,10 +455,13 @@ fn parses_base_relocations_and_skips_absolute_padding() {
     w.u16(0); // ABSOLUTE padding, must be skipped
 
     let mut dirs = HashMap::new();
-    dirs.insert(DataDirectoryIndex::BaseReloc as usize, DataDirectory {
-        virtual_address: reloc_rva,
-        size: w.pos(),
-    });
+    dirs.insert(
+        DataDirectoryIndex::BaseReloc as usize,
+        DataDirectory {
+            virtual_address: reloc_rva,
+            size: w.pos(),
+        },
+    );
 
     let sections = [SectionSpec {
         name: ".reloc",
@@ -443,10 +492,13 @@ fn parses_tls_directory() {
     w.u32(0x30_0000);
 
     let mut dirs = HashMap::new();
-    dirs.insert(DataDirectoryIndex::Tls as usize, DataDirectory {
-        virtual_address: tls_rva,
-        size: w.pos(),
-    });
+    dirs.insert(
+        DataDirectoryIndex::Tls as usize,
+        DataDirectory {
+            virtual_address: tls_rva,
+            size: w.pos(),
+        },
+    );
 
     let sections = [SectionSpec {
         name: ".tls",
@@ -457,7 +509,10 @@ fn parses_tls_directory() {
     let data = build_pe(&sections, &dirs);
     let image = PeImage::parse(&data).expect("fixture should parse");
 
-    let tls = image.tls_directory().expect("TLS directory should parse").expect("TLS directory should be present");
+    let tls = image
+        .tls_directory()
+        .expect("TLS directory should parse")
+        .expect("TLS directory should be present");
     assert_eq!(tls.start_address_of_raw_data, 0x1_4000_2000);
     assert_eq!(tls.address_of_index, 0x1_4000_3000);
 }
@@ -471,10 +526,13 @@ fn parses_exception_table() {
     w.u32(0x6000);
 
     let mut dirs = HashMap::new();
-    dirs.insert(DataDirectoryIndex::Exception as usize, DataDirectory {
-        virtual_address: pdata_rva,
-        size: w.pos(),
-    });
+    dirs.insert(
+        DataDirectoryIndex::Exception as usize,
+        DataDirectory {
+            virtual_address: pdata_rva,
+            size: w.pos(),
+        },
+    );
 
     let sections = [SectionSpec {
         name: ".pdata",
@@ -485,7 +543,9 @@ fn parses_exception_table() {
     let data = build_pe(&sections, &dirs);
     let image = PeImage::parse(&data).expect("fixture should parse");
 
-    let entries = image.exception_table().expect("exception table should parse");
+    let entries = image
+        .exception_table()
+        .expect("exception table should parse");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].begin_address, 0x1000);
     assert_eq!(entries[0].end_address, 0x1010);
@@ -529,10 +589,13 @@ fn parses_two_level_resource_tree() {
     w.patch_u32(sub_offset_field, data_entry_pos);
 
     let mut dirs = HashMap::new();
-    dirs.insert(DataDirectoryIndex::Resource as usize, DataDirectory {
-        virtual_address: rsrc_rva,
-        size: w.pos(),
-    });
+    dirs.insert(
+        DataDirectoryIndex::Resource as usize,
+        DataDirectory {
+            virtual_address: rsrc_rva,
+            size: w.pos(),
+        },
+    );
 
     let sections = [SectionSpec {
         name: ".rsrc",
@@ -543,7 +606,10 @@ fn parses_two_level_resource_tree() {
     let data = build_pe(&sections, &dirs);
     let image = PeImage::parse(&data).expect("fixture should parse");
 
-    let root = image.resources().expect("resources should parse").expect("resource directory should be present");
+    let root = image
+        .resources()
+        .expect("resources should parse")
+        .expect("resource directory should be present");
     assert_eq!(root.entries.len(), 1);
     assert_eq!(root.entries[0].id, ResourceId::Id(6));
     let ResourceNode::Directory(sub) = &root.entries[0].node else {
@@ -663,9 +729,19 @@ fn imports_record_where_each_function_lands_in_the_iat() {
 
     let alpha = &modules[0];
     assert_eq!(alpha.name, "ALPHA.dll");
-    let names: Vec<_> = alpha.functions.iter().map(|f| (f.name.as_deref(), f.ordinal)).collect();
-    assert_eq!(names, [(Some("Alpha"), None), (None, Some(7)), (Some("Beta"), None)]);
-    assert_eq!(alpha.functions[1].hint, None, "an ordinal import has no hint");
+    let names: Vec<_> = alpha
+        .functions
+        .iter()
+        .map(|f| (f.name.as_deref(), f.ordinal))
+        .collect();
+    assert_eq!(
+        names,
+        [(Some("Alpha"), None), (None, Some(7)), (Some("Beta"), None)]
+    );
+    assert_eq!(
+        alpha.functions[1].hint, None,
+        "an ordinal import has no hint"
+    );
     let alpha_iat = alpha.iat_rva;
     assert!(alpha_iat >= rdata_rva);
     let slots: Vec<u32> = alpha.functions.iter().map(|f| f.iat_rva).collect();
@@ -676,7 +752,11 @@ fn imports_record_where_each_function_lands_in_the_iat() {
     assert_eq!(gamma.functions.len(), 1);
     assert_eq!(gamma.functions[0].name.as_deref(), Some("Gamma"));
     assert_eq!(gamma.functions[0].iat_rva, gamma.iat_rva);
-    assert_eq!(gamma.iat_rva, alpha_iat + 4 * 8, "GAMMA's IAT follows ALPHA's (3 slots + null)");
+    assert_eq!(
+        gamma.iat_rva,
+        alpha_iat + 4 * 8,
+        "GAMMA's IAT follows ALPHA's (3 slots + null)"
+    );
 }
 
 /// The parser must agree with binutils' `objdump -p` on a real MinGW-linked
@@ -743,7 +823,12 @@ fn import_name_pointing_outside_the_image_is_malformed() {
     // The first descriptor's Name field is 12 bytes into it; the
     // descriptors start at the beginning of .rdata's raw data.
     let image = PeImage::parse(&data).unwrap();
-    let rdata = image.sections.0.iter().find(|s| s.name() == ".rdata").unwrap();
+    let rdata = image
+        .sections
+        .0
+        .iter()
+        .find(|s| s.name() == ".rdata")
+        .unwrap();
     assert_eq!(rdata.virtual_address, rdata_rva);
     let name_field = rdata.pointer_to_raw_data as usize + 12;
     data[name_field..name_field + 4].copy_from_slice(&0x00ff_0000u32.to_le_bytes());

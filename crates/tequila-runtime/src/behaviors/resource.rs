@@ -20,7 +20,11 @@ const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 const USER_LANGUAGE: u16 = 0x0409;
 const PRIMARY_ENGLISH: u32 = 0x09;
 
-pub(super) fn read_text_pub<H: Host>(s: &ProcessState<'_, H>, wide: bool, ptr: u64) -> Option<String> {
+pub(super) fn read_text_pub<H: Host>(
+    s: &ProcessState<'_, H>,
+    wide: bool,
+    ptr: u64,
+) -> Option<String> {
     read_text(s, wide, ptr)
 }
 
@@ -55,7 +59,12 @@ pub(super) fn find<'a>(
     let tree = m.resources.as_ref().ok_or(1812u32)?;
     let kind = directory(tree, kind).ok_or(1813u32)?;
     let names = directory(kind, name).ok_or(1814u32)?;
-    let with = |lang: u16| names.entries.iter().find(|e| e.id == ResourceId::Id(lang.into()));
+    let with = |lang: u16| {
+        names
+            .entries
+            .iter()
+            .find(|e| e.id == ResourceId::Id(lang.into()))
+    };
     // A request for a language gets that language. A request for "any" (0,
     // what LoadString, LoadMenu and the rest ask for) gets what the user's
     // language would: Tequila's user speaks US English, so English, then the
@@ -65,9 +74,10 @@ pub(super) fn find<'a>(
         with(USER_LANGUAGE)
             .or_else(|| with(0))
             .or_else(|| {
-                names.entries.iter().find(|e| {
-                    matches!(e.id, ResourceId::Id(l) if l & 0x3ff == PRIMARY_ENGLISH)
-                })
+                names
+                    .entries
+                    .iter()
+                    .find(|e| matches!(e.id, ResourceId::Id(l) if l & 0x3ff == PRIMARY_ENGLISH))
             })
             .or_else(|| names.entries.first())
     } else {
@@ -239,7 +249,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 match found {
                     Some(m) => call.set_return_u64(m.base),
-                    None => match name.as_deref().and_then(|n| super::library::system_handle(&s, n)) {
+                    None => match name
+                        .as_deref()
+                        .and_then(|n| super::library::system_handle(&s, n))
+                    {
                         Some(handle) => call.set_return_u64(handle),
                         None => fail(&s, call, 0, 126),
                     },
@@ -432,16 +445,27 @@ mod tests {
         // Languages listed Arabic (1), German (0x407), neutral (0), US English (0x409).
         let entry = |lang: u32, rva: u32| ResourceEntry {
             id: ResourceId::Id(lang),
-            node: ResourceNode::Data(ResourceDataEntry { data_rva: rva, size: 4, code_page: 0 }),
+            node: ResourceNode::Data(ResourceDataEntry {
+                data_rva: rva,
+                size: 4,
+                code_page: 0,
+            }),
         };
         let names = |entries| ResourceDirectory {
-            characteristics: 0, time_date_stamp: 0, major_version: 0, minor_version: 0, entries,
+            characteristics: 0,
+            time_date_stamp: 0,
+            major_version: 0,
+            minor_version: 0,
+            entries,
         };
         let module = |langs: Vec<ResourceEntry>| ModuleInfo {
             name: String::new(),
             base: 0x10000,
             size: 4096,
-            resources: Some(tree(4, ResourceNode::Directory(tree(1, ResourceNode::Directory(names(langs)))))),
+            resources: Some(tree(
+                4,
+                ResourceNode::Directory(tree(1, ResourceNode::Directory(names(langs)))),
+            )),
             exports: Vec::new(),
             functions: Vec::new(),
             function_table_rva: 0,
@@ -449,11 +473,25 @@ mod tests {
         let chosen = |m: &ModuleInfo, language| {
             find(m, &ResourceId::Id(4), &ResourceId::Id(1), language).map(|d| d.data_rva)
         };
-        let all = module(vec![entry(1, 10), entry(0x407, 20), entry(0, 30), entry(0x409, 40)]);
+        let all = module(vec![
+            entry(1, 10),
+            entry(0x407, 20),
+            entry(0, 30),
+            entry(0x409, 40),
+        ]);
         assert_eq!(chosen(&all, 0), Ok(40), "US English first");
         assert_eq!(chosen(&all, 0x407), Ok(20), "a language asked for by name");
-        assert_eq!(chosen(&all, 0x40c), Err(1815), "and not another when it is not there");
-        let no_us = module(vec![entry(1, 10), entry(0x407, 20), entry(0, 30), entry(0x809, 50)]);
+        assert_eq!(
+            chosen(&all, 0x40c),
+            Err(1815),
+            "and not another when it is not there"
+        );
+        let no_us = module(vec![
+            entry(1, 10),
+            entry(0x407, 20),
+            entry(0, 30),
+            entry(0x809, 50),
+        ]);
         assert_eq!(chosen(&no_us, 0), Ok(30), "then neutral");
         let english = module(vec![entry(1, 10), entry(0x809, 50)]);
         assert_eq!(chosen(&english, 0), Ok(50), "then any English");

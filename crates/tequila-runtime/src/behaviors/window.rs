@@ -429,7 +429,15 @@ pub(super) fn send_message<H: Host>(
     lparam: u64,
     wide: bool,
 ) -> Result<u64, SendError> {
-    send(state, hwnd, message, wparam, lparam, wide, SendWait::Forever)
+    send(
+        state,
+        hwnd,
+        message,
+        wparam,
+        lparam,
+        wide,
+        SendWait::Forever,
+    )
 }
 
 /// Synchronous non-text notification, routed to the window's owning thread.

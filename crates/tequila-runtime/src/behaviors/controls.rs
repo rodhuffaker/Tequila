@@ -233,7 +233,11 @@ pub(super) fn forget<H: Host>(state: &State<'_, H>, hwnd: u64) {
     state.controls.lock().expect("controls mutex").remove(&hwnd);
 }
 
-pub(super) fn with<H: Host, R>(state: &State<'_, H>, hwnd: u64, f: impl FnOnce(&mut ControlState) -> R) -> R {
+pub(super) fn with<H: Host, R>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    f: impl FnOnce(&mut ControlState) -> R,
+) -> R {
     let mut controls = state.controls.lock().expect("controls mutex");
     f(controls.entry(hwnd).or_default())
 }
@@ -319,7 +323,11 @@ pub(super) fn notify<H: Host>(state: &State<'_, H>, hwnd: u64, code: u64) -> Res
     };
     // A pop-up control (a combo box's drop-down list) has an owner where
     // others have a parent; `GetParent` names the owner too.
-    let target = if info.parent != 0 { info.parent } else { info.owner };
+    let target = if info.parent != 0 {
+        info.parent
+    } else {
+        info.owner
+    };
     if target == 0 {
         return Ok(());
     }
@@ -335,7 +343,11 @@ pub(super) fn notify<H: Host>(state: &State<'_, H>, hwnd: u64, code: u64) -> Res
 }
 
 pub(super) fn enabled<H: Host>(state: &State<'_, H>, hwnd: u64) -> bool {
-    state.windows.lock().expect("windows mutex").is_enabled(hwnd)
+    state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .is_enabled(hwnd)
 }
 
 /// `text` as a control shows it: `&x` is `x` (Windows underlines it) and
@@ -527,7 +539,10 @@ pub(super) fn paint_icon<H: Host>(c: &Canvas<'_, '_, H>, index: u32, x: i32, y: 
             for col in 0..32 {
                 let (dx, dy) = (2 * col - 31, 2 * row - 31);
                 if dx * dx + dy * dy <= 31 * 31 {
-                    c.fill(&Rect::new(x + col, y + row, x + col + 1, y + row + 1), color);
+                    c.fill(
+                        &Rect::new(x + col, y + row, x + col + 1, y + row + 1),
+                        color,
+                    );
                 }
             }
         }
@@ -544,7 +559,10 @@ pub(super) fn paint_icon<H: Host>(c: &Canvas<'_, '_, H>, index: u32, x: i32, y: 
             disc(rgb(200, 30, 30));
             for i in 0..12 {
                 for (a, b) in [(i, i), (i, 11 - i)] {
-                    c.fill(&Rect::new(x + 10 + a, y + 10 + b, x + 12 + a, y + 12 + b), white);
+                    c.fill(
+                        &Rect::new(x + 10 + a, y + 10 + b, x + 12 + a, y + 12 + b),
+                        white,
+                    );
                 }
             }
         }
@@ -556,7 +574,10 @@ pub(super) fn paint_icon<H: Host>(c: &Canvas<'_, '_, H>, index: u32, x: i32, y: 
             // A triangle, widening downward.
             for row in 0..28 {
                 let half = row / 2 + 1;
-                c.fill(&Rect::new(x + 16 - half, y + 3 + row, x + 16 + half, y + 4 + row), rgb(245, 200, 30));
+                c.fill(
+                    &Rect::new(x + 16 - half, y + 3 + row, x + 16 + half, y + 4 + row),
+                    rgb(245, 200, 30),
+                );
             }
             glyph("!", rgb(0, 0, 0));
         }
@@ -583,7 +604,12 @@ pub(super) fn button_type(style: u32) -> u32 {
 fn is_check_like(kind: u32) -> bool {
     matches!(
         kind,
-        BS_CHECKBOX | BS_AUTOCHECKBOX | BS_RADIOBUTTON | BS_3STATE | BS_AUTO3STATE | BS_AUTORADIOBUTTON
+        BS_CHECKBOX
+            | BS_AUTOCHECKBOX
+            | BS_RADIOBUTTON
+            | BS_3STATE
+            | BS_AUTO3STATE
+            | BS_AUTORADIOBUTTON
     )
 }
 
@@ -606,17 +632,22 @@ fn radio_group<H: Host>(state: &State<'_, H>, hwnd: u64) -> Vec<u64> {
     let Some(at) = children.iter().position(|&h| h == hwnd) else {
         return Vec::new();
     };
-    let grouped = |i: usize| ws.window(children[i]).is_some_and(|w| w.style & WS_GROUP != 0);
+    let grouped = |i: usize| {
+        ws.window(children[i])
+            .is_some_and(|w| w.style & WS_GROUP != 0)
+    };
     let start = (0..=at).rev().find(|&i| grouped(i)).unwrap_or(0);
-    let end = (at + 1..children.len()).find(|&i| grouped(i)).unwrap_or(children.len());
+    let end = (at + 1..children.len())
+        .find(|&i| grouped(i))
+        .unwrap_or(children.len());
     children[start..end]
         .iter()
         .copied()
         .filter(|&h| {
             h != hwnd
-                && ws.window(h).is_some_and(|w| {
-                    w.class_atom == BUTTON_ATOM && is_radio(button_type(w.style))
-                })
+                && ws
+                    .window(h)
+                    .is_some_and(|w| w.class_atom == BUTTON_ATOM && is_radio(button_type(w.style)))
         })
         .collect()
 }
@@ -710,7 +741,12 @@ fn button_proc<H: Host>(
             Ok(0)
         }
         BM_SETSTYLE => {
-            if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
+            if let Some(w) = state
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window_mut(hwnd)
+            {
                 w.style = (w.style & !0xFFFF) | (wparam as u32 & 0xFFFF);
             }
             sync_transparency(state, hwnd);
@@ -807,7 +843,10 @@ fn button_proc<H: Host>(
 
 /// Whether the client point `MAKELPARAM(x, y)` is inside `hwnd`.
 fn point_inside<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> bool {
-    let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
+    let (x, y) = (
+        i32::from(lparam as u16 as i16),
+        i32::from((lparam >> 16) as u16 as i16),
+    );
     state
         .windows
         .lock()
@@ -820,9 +859,18 @@ fn point_inside<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> bool {
 /// along the bottom and right.
 pub(super) fn bevel(c: &impl Drawing, r: &Rect, top_left: u32, bottom_right: u32) {
     c.fill(&Rect::new(r.left, r.top, r.right - 1, r.top + 1), top_left);
-    c.fill(&Rect::new(r.left, r.top, r.left + 1, r.bottom - 1), top_left);
-    c.fill(&Rect::new(r.left, r.bottom - 1, r.right, r.bottom), bottom_right);
-    c.fill(&Rect::new(r.right - 1, r.top, r.right, r.bottom), bottom_right);
+    c.fill(
+        &Rect::new(r.left, r.top, r.left + 1, r.bottom - 1),
+        top_left,
+    );
+    c.fill(
+        &Rect::new(r.left, r.bottom - 1, r.right, r.bottom),
+        bottom_right,
+    );
+    c.fill(
+        &Rect::new(r.right - 1, r.top, r.right, r.bottom),
+        bottom_right,
+    );
 }
 
 /// A dotted focus rectangle.
@@ -851,7 +899,11 @@ fn paint_button<H: Host>(
 ) {
     let kind = button_type(style);
     let all = Rect::new(0, 0, c.width, c.height);
-    let ink = color(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT });
+    let ink = color(if disabled {
+        COLOR_GRAYTEXT
+    } else {
+        COLOR_BTNTEXT
+    });
     let label = strip_prefix(text, false);
     let row = (c.height - GLYPH_HEIGHT) / 2;
     match kind {
@@ -864,24 +916,49 @@ fn paint_button<H: Host>(
                 color(COLOR_BTNHIGHLIGHT),
             );
             if !label.is_empty() {
-                c.text(GLYPH_WIDTH, 0, &format!(" {label} "), ink, Some(color(COLOR_BTNFACE)));
+                c.text(
+                    GLYPH_WIDTH,
+                    0,
+                    &format!(" {label} "),
+                    ink,
+                    Some(color(COLOR_BTNFACE)),
+                );
             }
         }
         k if is_check_like(k) => {
-            let box_left = if style & BS_LEFTTEXT != 0 { c.width - BOX } else { 0 };
+            let box_left = if style & BS_LEFTTEXT != 0 {
+                c.width - BOX
+            } else {
+                0
+            };
             let top = (c.height - BOX) / 2;
             let region = Rect::new(box_left, top, box_left + BOX, top + BOX);
             if is_radio(k) {
                 paint_radio(c, &region, control.check == 1, disabled);
             } else {
                 c.fill(&region, color(COLOR_WINDOW));
-                bevel(c, &region, color(COLOR_BTNSHADOW), color(COLOR_BTNHIGHLIGHT));
-                let inner = Rect::new(region.left + 1, region.top + 1, region.right - 1, region.bottom - 1);
+                bevel(
+                    c,
+                    &region,
+                    color(COLOR_BTNSHADOW),
+                    color(COLOR_BTNHIGHLIGHT),
+                );
+                let inner = Rect::new(
+                    region.left + 1,
+                    region.top + 1,
+                    region.right - 1,
+                    region.bottom - 1,
+                );
                 bevel(c, &inner, color(COLOR_3DDKSHADOW), color(COLOR_WINDOW));
                 match control.check {
                     1 => paint_tick(c, &region, ink),
                     2 => c.fill(
-                        &Rect::new(region.left + 3, region.top + 3, region.right - 3, region.bottom - 3),
+                        &Rect::new(
+                            region.left + 3,
+                            region.top + 3,
+                            region.right - 3,
+                            region.bottom - 3,
+                        ),
                         color(COLOR_BTNSHADOW),
                     ),
                     _ => {}
@@ -892,7 +969,12 @@ fn paint_button<H: Host>(
             if control.focused && !label.is_empty() {
                 focus_rect(
                     c,
-                    &Rect::new(x - 2, row - 2, x + text_width(&label) + 2, row + GLYPH_HEIGHT + 2),
+                    &Rect::new(
+                        x - 2,
+                        row - 2,
+                        x + text_width(&label) + 2,
+                        row + GLYPH_HEIGHT + 2,
+                    ),
                 );
             }
         }
@@ -920,7 +1002,10 @@ fn paint_button<H: Host>(
             };
             c.text(x + shift, row + shift, &label, ink, None);
             if control.focused {
-                focus_rect(c, &Rect::new(face.left + 3, face.top + 3, face.right - 3, face.bottom - 3));
+                focus_rect(
+                    c,
+                    &Rect::new(face.left + 3, face.top + 3, face.right - 3, face.bottom - 3),
+                );
             }
         }
     }
@@ -946,7 +1031,11 @@ fn paint_radio<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect, checked: bool, disabled
     for y in 0..BOX {
         for x in 0..BOX {
             let shade = if inside(x, y, dot) && checked {
-                Some(color(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT }))
+                Some(color(if disabled {
+                    COLOR_GRAYTEXT
+                } else {
+                    COLOR_BTNTEXT
+                }))
             } else if inside(x, y, inner) {
                 Some(color(COLOR_WINDOW))
             } else if inside(x, y, outer) {
@@ -965,7 +1054,10 @@ fn paint_radio<H: Host>(c: &Canvas<'_, '_, H>, r: &Rect, checked: bool, disabled
 // ---- EDIT ------------------------------------------------------------------------------
 
 fn edit_chars<H: Host>(state: &State<'_, H>, hwnd: u64) -> Vec<char> {
-    window_text(state, hwnd).unwrap_or_default().chars().collect()
+    window_text(state, hwnd)
+        .unwrap_or_default()
+        .chars()
+        .collect()
 }
 
 /// The selection as (start, end), in order.
@@ -987,7 +1079,10 @@ fn edit_replace<H: Host>(
     insert: &[char],
 ) -> Result<bool, GuestExit> {
     let mut chars = edit_chars(state, hwnd);
-    let (start, end) = (start.min(chars.len()), end.min(chars.len()).max(start.min(chars.len())));
+    let (start, end) = (
+        start.min(chars.len()),
+        end.min(chars.len()).max(start.min(chars.len())),
+    );
     let limit = with(state, hwnd, |c| c.limit);
     let room = limit.saturating_sub(chars.len() - (end - start));
     let insert = &insert[..insert.len().min(room)];
@@ -1055,7 +1150,15 @@ fn edit_proc<H: Host>(
             let disabled = !enabled(state, hwnd);
             let mut scroll = control.scroll;
             paint::paint_native(state, hwnd, |c| {
-                scroll = paint_edit(c, &info, &chars, &control, disabled || read_only, edge, ex_style);
+                scroll = paint_edit(
+                    c,
+                    &info,
+                    &chars,
+                    &control,
+                    disabled || read_only,
+                    edge,
+                    ex_style,
+                );
             });
             with(state, hwnd, |c| c.scroll = scroll);
             Ok(0)
@@ -1076,14 +1179,18 @@ fn edit_proc<H: Host>(
             // The edit control of a combo box wants what the combo wants
             // (every key, while it is dropped down).
             let extra = match combo_of(state, &info) {
-                Some(combo) => send_here(state, combo, WM_GETDLGCODE, wparam, lparam).map_err(GuestExit)?,
+                Some(combo) => {
+                    send_here(state, combo, WM_GETDLGCODE, wparam, lparam).map_err(GuestExit)?
+                }
                 None => 0,
             };
             Ok(DLGC_HASSETSEL | DLGC_WANTCHARS | DLGC_WANTARROWS | extra)
         }
         // A combo box's edit control passes on the keys that move through
         // the list and the ones that end it.
-        input::WM_KEYDOWN if combo_of(state, &info).is_some() && super::combobox::forwards(wparam) => {
+        input::WM_KEYDOWN
+            if combo_of(state, &info).is_some() && super::combobox::forwards(wparam) =>
+        {
             let combo = combo_of(state, &info).expect("checked");
             send_here(state, combo, message, wparam, lparam).map_err(GuestExit)
         }
@@ -1171,14 +1278,20 @@ fn edit_proc<H: Host>(
             let focused = message == WM_SETFOCUS;
             with(state, hwnd, |c| c.focused = focused);
             paint::invalidate(state, hwnd);
-            notify(state, hwnd, if focused { EN_SETFOCUS } else { EN_KILLFOCUS })?;
+            notify(
+                state,
+                hwnd,
+                if focused { EN_SETFOCUS } else { EN_KILLFOCUS },
+            )?;
             Ok(0)
         }
         EM_GETSEL => {
             let (start, end) = with(state, hwnd, |c| selection(c));
             for (ptr, value) in [(wparam, start), (lparam, end)] {
                 if ptr != 0 {
-                    let _ = state.host.write(ptr as usize, &(value as u32).to_le_bytes());
+                    let _ = state
+                        .host
+                        .write(ptr as usize, &(value as u32).to_le_bytes());
                 }
             }
             Ok((start as u64 & 0xFFFF) | ((end as u64 & 0xFFFF) << 16))
@@ -1191,7 +1304,11 @@ fn edit_proc<H: Host>(
                     c.anchor = c.caret; // -1: no selection
                 } else {
                     c.anchor = (start as usize).min(length);
-                    c.caret = if end < 0 { length } else { (end as usize).min(length) };
+                    c.caret = if end < 0 {
+                        length
+                    } else {
+                        (end as usize).min(length)
+                    };
                 }
             });
             paint::invalidate(state, hwnd);
@@ -1214,13 +1331,22 @@ fn edit_proc<H: Host>(
             Ok(0)
         }
         EM_SETLIMITTEXT => {
-            let limit = if wparam == 0 { DEFAULT_LIMIT } else { wparam as usize };
+            let limit = if wparam == 0 {
+                DEFAULT_LIMIT
+            } else {
+                wparam as usize
+            };
             with(state, hwnd, |c| c.limit = limit);
             Ok(0)
         }
         EM_GETLIMITTEXT => Ok(with(state, hwnd, |c| c.limit) as u64),
         EM_SETREADONLY => {
-            if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
+            if let Some(w) = state
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window_mut(hwnd)
+            {
                 if wparam != 0 {
                     w.style |= ES_READONLY;
                 } else {
@@ -1263,7 +1389,12 @@ fn edit_index<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> usize {
 pub(super) fn paint_border<H: Host>(c: &Canvas<'_, '_, H>, style: u32, ex_style: u32) {
     let inset = metrics::insets(style, ex_style);
     if inset.left > 0 {
-        let edge = Rect::new(-inset.left, -inset.top, c.width + inset.right, c.height + inset.bottom);
+        let edge = Rect::new(
+            -inset.left,
+            -inset.top,
+            c.width + inset.right,
+            c.height + inset.bottom,
+        );
         if ex_style & metrics::WS_EX_CLIENTEDGE != 0 {
             bevel(c, &edge, color(COLOR_BTNSHADOW), color(COLOR_BTNHIGHLIGHT));
             let inner = Rect::new(edge.left + 1, edge.top + 1, edge.right - 1, edge.bottom - 1);
@@ -1296,7 +1427,9 @@ fn paint_edit<H: Host>(
         color(if flat { COLOR_BTNFACE } else { COLOR_WINDOW }),
     );
     let shown: Vec<char> = if info.style & ES_PASSWORD != 0 || control.password != 0 {
-        let mask = char::from_u32(control.password).filter(|_| control.password != 0).unwrap_or('*');
+        let mask = char::from_u32(control.password)
+            .filter(|_| control.password != 0)
+            .unwrap_or('*');
         chars.iter().map(|_| mask).collect()
     } else {
         chars.to_vec()
@@ -1308,7 +1441,12 @@ fn paint_edit<H: Host>(
     } else if control.caret > scroll + columns {
         scroll = control.caret - columns;
     }
-    let visible: Vec<char> = shown.iter().copied().skip(scroll).take(columns + 1).collect();
+    let visible: Vec<char> = shown
+        .iter()
+        .copied()
+        .skip(scroll)
+        .take(columns + 1)
+        .collect();
     let used = visible.len() as i32 * GLYPH_WIDTH;
     let x0 = if info.style & ES_CENTER != 0 {
         ((c.width - used) / 2).max(EDIT_MARGIN)
@@ -1332,7 +1470,10 @@ fn paint_edit<H: Host>(
     }
     if control.focused && start == end {
         let x = x0 + (control.caret - scroll) as i32 * GLYPH_WIDTH;
-        c.fill(&Rect::new(x, y - 1, x + 1, y + GLYPH_HEIGHT + 1), color(COLOR_WINDOWTEXT));
+        c.fill(
+            &Rect::new(x, y - 1, x + 1, y + GLYPH_HEIGHT + 1),
+            color(COLOR_WINDOWTEXT),
+        );
     }
     scroll
 }
@@ -1345,8 +1486,16 @@ pub(super) fn set_default_push<H: Host>(state: &State<'_, H>, hwnd: u64, default
         match ws.window_mut(hwnd) {
             Some(w) if w.class_atom == BUTTON_ATOM => {
                 let kind = button_type(w.style);
-                let wanted = if default { BS_DEFPUSHBUTTON } else { BS_PUSHBUTTON };
-                let from = if default { BS_PUSHBUTTON } else { BS_DEFPUSHBUTTON };
+                let wanted = if default {
+                    BS_DEFPUSHBUTTON
+                } else {
+                    BS_PUSHBUTTON
+                };
+                let from = if default {
+                    BS_PUSHBUTTON
+                } else {
+                    BS_DEFPUSHBUTTON
+                };
                 let change = kind == from;
                 if change {
                     w.style = (w.style & !BS_TYPEMASK) | wanted;

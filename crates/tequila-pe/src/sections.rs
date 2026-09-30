@@ -67,7 +67,10 @@ impl SectionTable {
     pub fn parse(data: &[u8], offset: usize, count: u16) -> Result<Self, PeError> {
         let mut sections = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
-            sections.push(SectionHeader::parse(data, offset + i * SECTION_HEADER_SIZE)?);
+            sections.push(SectionHeader::parse(
+                data,
+                offset + i * SECTION_HEADER_SIZE,
+            )?);
         }
         Ok(Self(sections))
     }

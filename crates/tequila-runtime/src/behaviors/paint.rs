@@ -247,7 +247,11 @@ fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, result: u64, code:
     call.set_return_u64(result);
 }
 
-pub(super) fn read_bytes_pub<H: Host>(state: &State<'_, H>, ptr: u64, len: usize) -> Option<Vec<u8>> {
+pub(super) fn read_bytes_pub<H: Host>(
+    state: &State<'_, H>,
+    ptr: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
     super::window::read_bytes(state, ptr, len)
 }
 
@@ -626,7 +630,13 @@ pub(super) fn brush_color<H: Host>(state: &State<'_, H>, brush: u64) -> Option<O
         Object::Brush(color) => Some(color),
         // Where only a solid color can be used, a pattern is its first color.
         Object::PatternBrush => {
-            let pattern = state.gdi.lock().expect("gdi mutex").patterns.get(&brush).cloned()?;
+            let pattern = state
+                .gdi
+                .lock()
+                .expect("gdi mutex")
+                .patterns
+                .get(&brush)
+                .cloned()?;
             Some(Some(super::brushes::representative(&pattern)))
         }
         _ => None,
@@ -647,7 +657,13 @@ pub(super) fn insert_object<H: Host>(state: &State<'_, H>, object: Object) -> u6
 pub(super) fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut Bitmap)) {
     // With a clip region, what `f` draws outside it is put back afterwards.
     let region = if dc.has_region {
-        state.gdi.lock().expect("gdi mutex").clip_regions.get(&dc.id).cloned()
+        state
+            .gdi
+            .lock()
+            .expect("gdi mutex")
+            .clip_regions
+            .get(&dc.id)
+            .cloned()
     } else {
         None
     };
@@ -728,7 +744,12 @@ pub(super) fn update_dc<H: Host, R>(
 
 /// Reads a string argument of `count` characters (`-1`: up to its
 /// terminator), ANSI or wide.
-pub(super) fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, wide: bool) -> Option<String> {
+pub(super) fn read_counted<H: Host>(
+    state: &State<'_, H>,
+    ptr: u64,
+    count: i32,
+    wide: bool,
+) -> Option<String> {
     const MAX: usize = 32_767;
     if count < 0 {
         let read = if wide {
@@ -758,7 +779,9 @@ pub(super) fn read_counted<H: Host>(state: &State<'_, H>, ptr: u64, count: i32, 
 /// within the DC's clip.
 pub(super) fn fill<H: Host>(state: &State<'_, H>, dc: &Dc, rect: &Rect, colorref: u32) {
     let target = rect.offset(dc.origin.0, dc.origin.1);
-    draw(state, dc, |bitmap| bitmap.fill(&target, &dc.clip, pixel_of(colorref)));
+    draw(state, dc, |bitmap| {
+        bitmap.fill(&target, &dc.clip, pixel_of(colorref))
+    });
 }
 
 /// `DefWindowProc`'s `WM_ERASEBKGND`: fills the client area (within the
@@ -853,7 +876,15 @@ impl<H: Host> Canvas<'_, '_, H> {
     pub(super) fn line(&self, x0: i32, y0: i32, x1: i32, y1: i32, colorref: u32) {
         let (ox, oy) = self.dc.origin;
         draw(self.state, &self.dc, |bm| {
-            bm.line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, &self.dc.clip, pixel_of(colorref), 1);
+            bm.line(
+                x0 + ox,
+                y0 + oy,
+                x1 + ox,
+                y1 + oy,
+                &self.dc.clip,
+                pixel_of(colorref),
+                1,
+            );
             bm.set_pixel(x1 + ox, y1 + oy, &self.dc.clip, pixel_of(colorref));
         });
     }
@@ -863,7 +894,14 @@ impl<H: Host> Canvas<'_, '_, H> {
     pub(super) fn text(&self, x: i32, y: i32, text: &str, fg: u32, bg: Option<u32>) {
         let (ox, oy) = self.dc.origin;
         draw(self.state, &self.dc, |bm| {
-            bm.text(x + ox, y + oy, text, &self.dc.clip, pixel_of(fg), bg.map(pixel_of));
+            bm.text(
+                x + ox,
+                y + oy,
+                text,
+                &self.dc.clip,
+                pixel_of(fg),
+                bg.map(pixel_of),
+            );
         });
     }
 }
@@ -1402,7 +1440,11 @@ pub(super) fn register<'h, H: Host + Sync>(
             };
             let overlap = a.intersect(&b);
             let empty = a.is_empty() || b.is_empty() || overlap.is_empty();
-            let shown = if empty { Rect::new(0, 0, 0, 0) } else { overlap };
+            let shown = if empty {
+                Rect::new(0, 0, 0, 0)
+            } else {
+                overlap
+            };
             if !write_rect(&s, call.u64(0), &shown) {
                 return fail(&s, call, 0, ERROR_NOACCESS);
             }
@@ -1412,37 +1454,55 @@ pub(super) fn register<'h, H: Host + Sync>(
 
     // HMONITOR MonitorFromRect/Window/Point(...): there is one monitor,
     // whatever is asked about it.
-    for (function, arity) in [("MonitorFromRect", 2), ("MonitorFromWindow", 2), ("MonitorFromPoint", 2)] {
-        registry.register(SYSTEM_METRICS_GET, Evidence::Inferred, USER32, function, arity, move |call| {
-            call.set_return_u64(PRIMARY_MONITOR);
-        });
+    for (function, arity) in [
+        ("MonitorFromRect", 2),
+        ("MonitorFromWindow", 2),
+        ("MonitorFromPoint", 2),
+    ] {
+        registry.register(
+            SYSTEM_METRICS_GET,
+            Evidence::Inferred,
+            USER32,
+            function,
+            arity,
+            move |call| {
+                call.set_return_u64(PRIMARY_MONITOR);
+            },
+        );
     }
     // BOOL GetMonitorInfoA/W(HMONITOR, MONITORINFO *): the screen, the same
     // rectangle as the work area (Tequila has no task bar), primary.
     for function in ["GetMonitorInfoA", "GetMonitorInfoW"] {
         let s = state.clone();
-        registry.register(SYSTEM_METRICS_GET, Evidence::Inferred, USER32, function, 2, move |call| {
-            if call.u64(0) != PRIMARY_MONITOR {
-                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
-            }
-            let Some(head) = super::window::read_bytes(&s, call.u64(1), 4) else {
-                return fail(&s, call, 0, ERROR_NOACCESS);
-            };
-            // cbSize is 40 (MONITORINFO) or 104 (MONITORINFOEX).
-            let cb = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
-            if cb != 40 && cb != 104 {
-                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
-            }
-            let (w, h) = (system_metric(&s, 0), system_metric(&s, 1));
-            let mut info = Vec::new();
-            for v in [cb as i32, 0, 0, w, h, 0, 0, w, h, 1] {
-                info.extend(v.to_le_bytes());
-            }
-            if s.host.write(call.u64(1) as usize, &info).is_err() {
-                return fail(&s, call, 0, ERROR_NOACCESS);
-            }
-            call.set_return_u64(1);
-        });
+        registry.register(
+            SYSTEM_METRICS_GET,
+            Evidence::Inferred,
+            USER32,
+            function,
+            2,
+            move |call| {
+                if call.u64(0) != PRIMARY_MONITOR {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                }
+                let Some(head) = super::window::read_bytes(&s, call.u64(1), 4) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                // cbSize is 40 (MONITORINFO) or 104 (MONITORINFOEX).
+                let cb = u32::from_le_bytes(head[..4].try_into().expect("4 bytes"));
+                if cb != 40 && cb != 104 {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                }
+                let (w, h) = (system_metric(&s, 0), system_metric(&s, 1));
+                let mut info = Vec::new();
+                for v in [cb as i32, 0, 0, w, h, 0, 0, w, h, 1] {
+                    info.extend(v.to_le_bytes());
+                }
+                if s.host.write(call.u64(1) as usize, &info).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+                call.set_return_u64(1);
+            },
+        );
     }
 
     // BOOL RedrawWindow(HWND, const RECT *, HRGN, UINT flags): invalidates
@@ -1491,7 +1551,8 @@ pub(super) fn register<'h, H: Host + Sync>(
             if flags & RDW_UPDATENOW != 0 {
                 let needs = {
                     let ws = s.windows.lock().expect("windows mutex");
-                    ws.window(hwnd).is_some_and(|w| !w.update.is_empty() && ws.is_visible(hwnd))
+                    ws.window(hwnd)
+                        .is_some_and(|w| !w.update.is_empty() && ws.is_visible(hwnd))
                 };
                 if needs {
                     if let Err(code) = super::window::send_here(&s, hwnd, WM_PAINT, 0, 0) {
@@ -1515,7 +1576,11 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let (style, width, color) =
                 (call.u64(0) as u32, call.u64(1) as i32, call.u64(2) as u32);
-            let style = if (1..=PS_NULL).contains(&style) { style } else { PS_SOLID };
+            let style = if (1..=PS_NULL).contains(&style) {
+                style
+            } else {
+                PS_SOLID
+            };
             let pen = Pen {
                 style,
                 width: width.max(1),
@@ -1665,7 +1730,15 @@ pub(super) fn register<'h, H: Host + Sync>(
                     if dash.is_empty() {
                         bm.line(x0 + ox, y0 + oy, x + ox, y + oy, &dc.clip, pixel, width)
                     } else {
-                        bm.dashed_line((x0 + ox, y0 + oy), (x + ox, y + oy), &dc.clip, pixel, width, dash, &mut 0)
+                        bm.dashed_line(
+                            (x0 + ox, y0 + oy),
+                            (x + ox, y + oy),
+                            &dc.clip,
+                            pixel,
+                            width,
+                            dash,
+                            &mut 0,
+                        )
                     }
                 });
             }
@@ -1696,7 +1769,8 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
             let pen = pen_of(&s, &dc);
-            let f = super::brushes::fill_of(&s, &dc, dc.brush).unwrap_or(super::brushes::Fill::Nothing);
+            let f =
+                super::brushes::fill_of(&s, &dc, dc.brush).unwrap_or(super::brushes::Fill::Nothing);
             let r = r.offset(dc.origin.0, dc.origin.1);
             super::brushes::draw_shape(&s, &dc, &f, pen, |bm, inside, pen| match pen {
                 None => {
@@ -1751,9 +1825,12 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
             let pen = pen_of(&s, &dc);
-            let f = super::brushes::fill_of(&s, &dc, dc.brush).unwrap_or(super::brushes::Fill::Nothing);
+            let f =
+                super::brushes::fill_of(&s, &dc, dc.brush).unwrap_or(super::brushes::Fill::Nothing);
             let r = r.offset(dc.origin.0, dc.origin.1);
-            super::brushes::draw_shape(&s, &dc, &f, pen, |bm, inside, pen| bm.ellipse(&r, &dc.clip, inside, pen));
+            super::brushes::draw_shape(&s, &dc, &f, pen, |bm, inside, pen| {
+                bm.ellipse(&r, &dc.clip, inside, pen)
+            });
             call.set_return_u64(1);
         },
     );
@@ -1854,7 +1931,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
                 };
                 let handle = insert_object(&s, Object::Bitmap);
-                s.gdi.lock().expect("gdi mutex").bitmaps.insert(handle, bitmap);
+                s.gdi
+                    .lock()
+                    .expect("gdi mutex")
+                    .bitmaps
+                    .insert(handle, bitmap);
                 call.set_return_u64(handle);
             },
         );
@@ -1865,63 +1946,83 @@ pub(super) fn register<'h, H: Host + Sync>(
     // (0, 0) is drawn. `previous` gets the old origin, if it is not NULL.
     for (function, viewport) in [("SetViewportOrgEx", true), ("OffsetWindowOrgEx", false)] {
         let s = state.clone();
-        registry.register(GDI_DC_STATE, Evidence::Documented, GDI32, function, 4, move |call| {
-            let (hdc, x, y, out) = (call.u64(0), call.u64(1) as i32, call.u64(2) as i32, call.u64(3));
-            let before = update_dc(&s, hdc, |dc| {
-                let (old, shift) = if viewport {
-                    let old = dc.viewport;
-                    dc.viewport = (x, y);
-                    (old, (x - old.0, y - old.1))
-                } else {
-                    let old = dc.window_org;
-                    dc.window_org = (old.0 + x, old.1 + y);
-                    (old, (-x, -y))
+        registry.register(
+            GDI_DC_STATE,
+            Evidence::Documented,
+            GDI32,
+            function,
+            4,
+            move |call| {
+                let (hdc, x, y, out) = (
+                    call.u64(0),
+                    call.u64(1) as i32,
+                    call.u64(2) as i32,
+                    call.u64(3),
+                );
+                let before = update_dc(&s, hdc, |dc| {
+                    let (old, shift) = if viewport {
+                        let old = dc.viewport;
+                        dc.viewport = (x, y);
+                        (old, (x - old.0, y - old.1))
+                    } else {
+                        let old = dc.window_org;
+                        dc.window_org = (old.0 + x, old.1 + y);
+                        (old, (-x, -y))
+                    };
+                    dc.origin = (dc.origin.0 + shift.0, dc.origin.1 + shift.1);
+                    old
+                });
+                let Some(old) = before else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
                 };
-                dc.origin = (dc.origin.0 + shift.0, dc.origin.1 + shift.1);
-                old
-            });
-            let Some(old) = before else {
-                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
-            };
-            if out != 0 {
-                let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&old.0.to_le_bytes());
-                b[4..].copy_from_slice(&old.1.to_le_bytes());
-                if s.host.write(out as usize, &b).is_err() {
-                    return fail(&s, call, 0, ERROR_NOACCESS);
+                if out != 0 {
+                    let mut b = [0u8; 8];
+                    b[..4].copy_from_slice(&old.0.to_le_bytes());
+                    b[4..].copy_from_slice(&old.1.to_le_bytes());
+                    if s.host.write(out as usize, &b).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
                 }
-            }
-            call.set_return_u64(1);
-        });
+                call.set_return_u64(1);
+            },
+        );
     }
 
     // int MapWindowPoints(HWND from, HWND to, POINT *points, UINT count): a
     // NULL window is the screen. Returns the shift as (dy << 16) | dx.
     let s = state.clone();
-    registry.register(GDI_SHAPE, Evidence::Documented, USER32, "MapWindowPoints", 4, move |call| {
-        let (from, to, ptr, count) = (call.u64(0), call.u64(1), call.u64(2), call.u64(3) as usize);
-        let origin = |hwnd: u64| {
-            if hwnd == 0 {
-                Some((0, 0))
-            } else {
-                s.windows.lock().expect("windows mutex").client_origin(hwnd)
-            }
-        };
-        let (Some(a), Some(b)) = (origin(from), origin(to)) else {
-            return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
-        };
-        let (dx, dy) = (a.0 - b.0, a.1 - b.1);
-        for i in 0..count.min(4096) {
-            let at = ptr + i as u64 * 8;
-            let Some((x, y)) = super::input::read_point(&s, at) else {
-                return fail(&s, call, 0, ERROR_NOACCESS);
+    registry.register(
+        GDI_SHAPE,
+        Evidence::Documented,
+        USER32,
+        "MapWindowPoints",
+        4,
+        move |call| {
+            let (from, to, ptr, count) =
+                (call.u64(0), call.u64(1), call.u64(2), call.u64(3) as usize);
+            let origin = |hwnd: u64| {
+                if hwnd == 0 {
+                    Some((0, 0))
+                } else {
+                    s.windows.lock().expect("windows mutex").client_origin(hwnd)
+                }
             };
-            if !super::input::write_point(&s, at, (x + dx, y + dy)) {
-                return fail(&s, call, 0, ERROR_NOACCESS);
+            let (Some(a), Some(b)) = (origin(from), origin(to)) else {
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            };
+            let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+            for i in 0..count.min(4096) {
+                let at = ptr + i as u64 * 8;
+                let Some((x, y)) = super::input::read_point(&s, at) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                if !super::input::write_point(&s, at, (x + dx, y + dy)) {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
             }
-        }
-        call.set_return_u64((((dy as u32) << 16) | (dx as u32 & 0xFFFF)) as u64);
-    });
+            call.set_return_u64((((dy as u32) << 16) | (dx as u32 & 0xFFFF)) as u64);
+        },
+    );
 
     // BOOL DeleteDC(HDC): a memory DC goes (the bitmap selected into it is
     // not deleted); a DC from GetDC does not (ReleaseDC does that).
@@ -2005,25 +2106,42 @@ pub(super) fn register<'h, H: Host + Sync>(
                     super::brushes::fill_of(&s, &dest, dest.brush)
                 {
                     if !bitblt || !rop.uses_source() {
-                        let origin = (dest.origin.0 + dest.brush_org.0, dest.origin.1 + dest.brush_org.1);
+                        let origin = (
+                            dest.origin.0 + dest.brush_org.0,
+                            dest.origin.1 + dest.brush_org.1,
+                        );
                         let (iw, ih) = (image.width() as i32, image.height() as i32);
                         draw(&s, &dest, |bm| {
-                            for py in target.top.max(dest.clip.top)..target.bottom.min(dest.clip.bottom) {
-                                for px in target.left.max(dest.clip.left)..target.right.min(dest.clip.right) {
-                                    let p = image.pixel((px - origin.0).rem_euclid(iw), (py - origin.1).rem_euclid(ih)).unwrap_or(0);
+                            for py in
+                                target.top.max(dest.clip.top)..target.bottom.min(dest.clip.bottom)
+                            {
+                                for px in target.left.max(dest.clip.left)
+                                    ..target.right.min(dest.clip.right)
+                                {
+                                    let p = image
+                                        .pixel(
+                                            (px - origin.0).rem_euclid(iw),
+                                            (py - origin.1).rem_euclid(ih),
+                                        )
+                                        .unwrap_or(0);
                                     let shown = if p >> 24 == 0 { background } else { Some(p) };
                                     let dst = bm.pixel(px, py).unwrap_or(0);
-                                    bm.set_pixel(px, py, &dest.clip, rop.apply(dst, 0, shown.unwrap_or(dst)));
+                                    bm.set_pixel(
+                                        px,
+                                        py,
+                                        &dest.clip,
+                                        rop.apply(dst, 0, shown.unwrap_or(dst)),
+                                    );
                                 }
                             }
                         });
                         return call.set_return_u64(1);
                     }
                 }
-                let pattern = brush_color(&s, dest.brush)
-                    .flatten()
-                    .map_or(0, pixel_of);
-                draw(&s, &dest, |bm| bm.blit(&target, &dest.clip, &source, from, rop, pattern));
+                let pattern = brush_color(&s, dest.brush).flatten().map_or(0, pixel_of);
+                draw(&s, &dest, |bm| {
+                    bm.blit(&target, &dest.clip, &source, from, rop, pattern)
+                });
                 call.set_return_u64(1);
             },
         );

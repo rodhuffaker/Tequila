@@ -60,10 +60,28 @@ pub(super) fn civil(seconds: i64, millisecond: u16) -> Civil {
     }
 }
 
-const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const DAYS: [&str; 7] = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+];
 const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 
 /// Expands a date or time picture (`dddd, MMMM d, yyyy`, `h:mm:ss tt`).
@@ -124,10 +142,19 @@ pub(super) fn picture(pattern: &str, t: &Civil) -> String {
 }
 
 fn systemtime_bytes(t: &Civil) -> Vec<u8> {
-    [t.year, t.month, t.weekday, t.day, t.hour, t.minute, t.second, t.millisecond]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect()
+    [
+        t.year,
+        t.month,
+        t.weekday,
+        t.day,
+        t.hour,
+        t.minute,
+        t.second,
+        t.millisecond,
+    ]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect()
 }
 
 fn now<H: Host>(state: &ProcessState<'_, H>, local: bool) -> Civil {
@@ -135,7 +162,11 @@ fn now<H: Host>(state: &ProcessState<'_, H>, local: bool) -> Civil {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let seconds = elapsed.as_secs() as i64;
-    let offset = if local { i64::from(state.host.utc_offset_seconds(seconds)) } else { 0 };
+    let offset = if local {
+        i64::from(state.host.utc_offset_seconds(seconds))
+    } else {
+        0
+    };
     civil(seconds + offset, elapsed.subsec_millis() as u16)
 }
 
@@ -146,12 +177,19 @@ pub(super) fn register<'h, H: Host + Sync>(
     // void GetLocalTime(SYSTEMTIME *); void GetSystemTime(SYSTEMTIME *)
     for (function, local) in [("GetLocalTime", true), ("GetSystemTime", false)] {
         let s = state.clone();
-        registry.register(TIME_GET, Evidence::Documented, DLLS, function, 1, move |call| {
-            let bytes = systemtime_bytes(&now(&s, local));
-            if s.host.write(call.u64(0) as usize, &bytes).is_err() {
-                s.set_last_error(ERROR_NOACCESS);
-            }
-        });
+        registry.register(
+            TIME_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| {
+                let bytes = systemtime_bytes(&now(&s, local));
+                if s.host.write(call.u64(0) as usize, &bytes).is_err() {
+                    s.set_last_error(ERROR_NOACCESS);
+                }
+            },
+        );
     }
 
     // int GetDateFormatW(LCID, DWORD flags, const SYSTEMTIME *, LPCWSTR format,
@@ -160,57 +198,75 @@ pub(super) fn register<'h, H: Host + Sync>(
     // terminator) otherwise; 0 and ERROR_INSUFFICIENT_BUFFER if it does not fit.
     for (function, date) in [("GetDateFormatW", true), ("GetTimeFormatW", false)] {
         let s = state.clone();
-        registry.register(TIME_FORMAT, Evidence::Inferred, DLLS, function, 6, move |call| {
-            let (flags, time_ptr, format_ptr, buffer, cch) = (
-                call.u64(1) as u32,
-                call.u64(2),
-                call.u64(3),
-                call.u64(4),
-                call.u64(5) as i32,
-            );
-            let t = if time_ptr == 0 {
-                now(&s, true)
-            } else {
-                let Some(b) = read_bytes(&s, time_ptr, 16) else {
-                    return fail(&s, call, 0, ERROR_NOACCESS);
-                };
-                let f = |i: usize| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
-                Civil {
-                    year: f(0), month: f(1), weekday: f(2), day: f(3),
-                    hour: f(4), minute: f(5), second: f(6), millisecond: f(7),
-                }
-            };
-            let pattern = if format_ptr != 0 {
-                match read_wide(s.host, format_ptr as usize, 256) {
-                    Ok(p) => p,
-                    Err(_) => return fail(&s, call, 0, ERROR_NOACCESS),
-                }
-            } else if date {
-                // DATE_LONGDATE 2; DATE_SHORTDATE 1 and 0 are the short form.
-                if flags & 2 != 0 { "dddd, MMMM d, yyyy" } else { "M/d/yyyy" }.to_string()
-            } else {
-                // TIME_NOMINUTESORSECONDS 1, TIME_NOSECONDS 2, TIME_FORCE24HOURFORMAT 8.
-                let hour = if flags & 8 != 0 { "HH" } else { "h" };
-                let tail = if flags & 8 != 0 { "" } else { " tt" };
-                if flags & 1 != 0 {
-                    format!("{hour}{tail}")
-                } else if flags & 2 != 0 {
-                    format!("{hour}:mm{tail}")
+        registry.register(
+            TIME_FORMAT,
+            Evidence::Inferred,
+            DLLS,
+            function,
+            6,
+            move |call| {
+                let (flags, time_ptr, format_ptr, buffer, cch) = (
+                    call.u64(1) as u32,
+                    call.u64(2),
+                    call.u64(3),
+                    call.u64(4),
+                    call.u64(5) as i32,
+                );
+                let t = if time_ptr == 0 {
+                    now(&s, true)
                 } else {
-                    format!("{hour}:mm:ss{tail}")
+                    let Some(b) = read_bytes(&s, time_ptr, 16) else {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    };
+                    let f = |i: usize| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+                    Civil {
+                        year: f(0),
+                        month: f(1),
+                        weekday: f(2),
+                        day: f(3),
+                        hour: f(4),
+                        minute: f(5),
+                        second: f(6),
+                        millisecond: f(7),
+                    }
+                };
+                let pattern = if format_ptr != 0 {
+                    match read_wide(s.host, format_ptr as usize, 256) {
+                        Ok(p) => p,
+                        Err(_) => return fail(&s, call, 0, ERROR_NOACCESS),
+                    }
+                } else if date {
+                    // DATE_LONGDATE 2; DATE_SHORTDATE 1 and 0 are the short form.
+                    if flags & 2 != 0 {
+                        "dddd, MMMM d, yyyy"
+                    } else {
+                        "M/d/yyyy"
+                    }
+                    .to_string()
+                } else {
+                    // TIME_NOMINUTESORSECONDS 1, TIME_NOSECONDS 2, TIME_FORCE24HOURFORMAT 8.
+                    let hour = if flags & 8 != 0 { "HH" } else { "h" };
+                    let tail = if flags & 8 != 0 { "" } else { " tt" };
+                    if flags & 1 != 0 {
+                        format!("{hour}{tail}")
+                    } else if flags & 2 != 0 {
+                        format!("{hour}:mm{tail}")
+                    } else {
+                        format!("{hour}:mm:ss{tail}")
+                    }
+                };
+                let mut bytes = encode(&picture(&pattern, &t), true);
+                bytes.extend([0, 0]);
+                let units = (bytes.len() / 2) as u64;
+                if cch <= 0 {
+                    return call.set_return_u64(units);
                 }
-            };
-            let mut bytes = encode(&picture(&pattern, &t), true);
-            bytes.extend([0, 0]);
-            let units = (bytes.len() / 2) as u64;
-            if cch <= 0 {
-                return call.set_return_u64(units);
-            }
-            if units > cch as u64 || s.host.write(buffer as usize, &bytes).is_err() {
-                return fail(&s, call, 0, ERROR_INSUFFICIENT_BUFFER);
-            }
-            call.set_return_u64(units);
-        });
+                if units > cch as u64 || s.host.write(buffer as usize, &bytes).is_err() {
+                    return fail(&s, call, 0, ERROR_INSUFFICIENT_BUFFER);
+                }
+                call.set_return_u64(units);
+            },
+        );
     }
 }
 
@@ -221,7 +277,11 @@ mod tests {
     #[test]
     fn seconds_become_the_calendar_time() {
         let t = civil(0, 0);
-        assert_eq!((t.year, t.month, t.day, t.weekday, t.hour), (1970, 1, 1, 4, 0), "a Thursday");
+        assert_eq!(
+            (t.year, t.month, t.day, t.weekday, t.hour),
+            (1970, 1, 1, 4, 0),
+            "a Thursday"
+        );
         // 2000-02-29 12:34:56 UTC, a leap day (a Tuesday).
         let t = civil(951_827_696, 7);
         assert_eq!((t.year, t.month, t.day, t.weekday), (2000, 2, 29, 2));
@@ -233,11 +293,18 @@ mod tests {
     fn pictures_expand_as_the_format_language_says() {
         let t = civil(951_827_696, 0);
         assert_eq!(picture("M/d/yyyy", &t), "2/29/2000");
-        assert_eq!(picture("dddd, MMMM d, yyyy", &t), "Tuesday, February 29, 2000");
+        assert_eq!(
+            picture("dddd, MMMM d, yyyy", &t),
+            "Tuesday, February 29, 2000"
+        );
         assert_eq!(picture("ddd MMM dd yy", &t), "Tue Feb 29 00");
         assert_eq!(picture("h:mm:ss tt", &t), "12:34:56 PM", "noon is 12 PM");
         assert_eq!(picture("HH:mm", &civil(3600 * 5 + 60 * 7, 0)), "05:07");
         assert_eq!(picture("h tt", &civil(0, 0)), "12 AM", "midnight is 12 AM");
-        assert_eq!(picture("'at' H 'o''clock'", &t), "at 12 o'clock", "quotes make literals");
+        assert_eq!(
+            picture("'at' H 'o''clock'", &t),
+            "at 12 o'clock",
+            "quotes make literals"
+        );
     }
 }

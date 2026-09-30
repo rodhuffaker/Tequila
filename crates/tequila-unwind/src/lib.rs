@@ -58,7 +58,11 @@ pub const RBP: usize = 5;
 
 impl Default for Context {
     fn default() -> Self {
-        Self { gpr: [0; 16], rip: 0, xmm: [0; 16] }
+        Self {
+            gpr: [0; 16],
+            rip: 0,
+            xmm: [0; 16],
+        }
     }
 }
 
@@ -172,7 +176,10 @@ pub fn virtual_unwind<M: Memory>(
                 && into_prolog.is_none_or(|offset| {
                     // Only once the SET_FPREG code has run.
                     codes(memory, info, count)
-                        .map(|c| c.iter().any(|(at, op, _)| *op == 3 && u32::from(*at) <= offset))
+                        .map(|c| {
+                            c.iter()
+                                .any(|(at, op, _)| *op == 3 && u32::from(*at) <= offset)
+                        })
                         .unwrap_or(false)
                 });
             establisher = Some(if frame_set {
@@ -197,12 +204,17 @@ pub fn virtual_unwind<M: Memory>(
             let ran = into_prolog.is_none_or(|offset| u32::from(at) <= offset);
             if ran {
                 let next = |n: usize| -> Result<u16, UnwindError> {
-                    codes.get(i + n).map(|c| raw(*c)).ok_or(UnwindError::Malformed)
+                    codes
+                        .get(i + n)
+                        .map(|c| raw(*c))
+                        .ok_or(UnwindError::Malformed)
                 };
                 match op {
                     0 => {
                         // UWOP_PUSH_NONVOL
-                        let value = memory.read_u64(context.gpr[RSP]).ok_or(UnwindError::Unreadable)?;
+                        let value = memory
+                            .read_u64(context.gpr[RSP])
+                            .ok_or(UnwindError::Unreadable)?;
                         context.gpr[op_info as usize] = value;
                         context.gpr[RSP] += 8;
                     }
@@ -218,7 +230,8 @@ pub fn virtual_unwind<M: Memory>(
                     2 => context.gpr[RSP] += u64::from(op_info) * 8 + 8, // UWOP_ALLOC_SMALL
                     3 => {
                         // UWOP_SET_FPREG: rsp was set from the frame register
-                        context.gpr[RSP] = context.gpr[frame_register].wrapping_sub(frame_offset * 16);
+                        context.gpr[RSP] =
+                            context.gpr[frame_register].wrapping_sub(frame_offset * 16);
                     }
                     4 | 5 => {
                         // UWOP_SAVE_NONVOL / _FAR
@@ -249,7 +262,8 @@ pub fn virtual_unwind<M: Memory>(
                         // [error code], rip, cs, eflags, rsp, ss
                         let base = context.gpr[RSP] + if op_info == 1 { 8 } else { 0 };
                         context.rip = memory.read_u64(base).ok_or(UnwindError::Unreadable)?;
-                        context.gpr[RSP] = memory.read_u64(base + 24).ok_or(UnwindError::Unreadable)?;
+                        context.gpr[RSP] =
+                            memory.read_u64(base + 24).ok_or(UnwindError::Unreadable)?;
                         popped_return = false;
                     }
                     _ => return Err(UnwindError::Malformed), // epilog and reserved codes
@@ -266,12 +280,19 @@ pub fn virtual_unwind<M: Memory>(
             let begin = memory.read_u32(after).ok_or(UnwindError::Unreadable)?;
             let end = memory.read_u32(after + 4).ok_or(UnwindError::Unreadable)?;
             let next_info = memory.read_u32(after + 8).ok_or(UnwindError::Unreadable)?;
-            function = RuntimeFunction { begin, end, unwind_info: next_info };
+            function = RuntimeFunction {
+                begin,
+                end,
+                unwind_info: next_info,
+            };
             info_rva = next_info;
             first = false;
             continue;
         }
-        if want_handler && first_handler_wanted(&handler) && flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
+        if want_handler
+            && first_handler_wanted(&handler)
+            && flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0
+        {
             let rva = memory.read_u32(after).ok_or(UnwindError::Unreadable)?;
             handler = Some(Handler {
                 kind: HandlerKind {
@@ -286,7 +307,9 @@ pub fn virtual_unwind<M: Memory>(
     }
 
     if popped_return {
-        context.rip = memory.read_u64(context.gpr[RSP]).ok_or(UnwindError::Unreadable)?;
+        context.rip = memory
+            .read_u64(context.gpr[RSP])
+            .ok_or(UnwindError::Unreadable)?;
         context.gpr[RSP] += 8;
     }
     Ok(Unwound {
@@ -306,7 +329,9 @@ fn first_handler_wanted(found: &Option<Handler>) -> bool {
 fn codes<M: Memory>(memory: &M, info: u64, count: usize) -> Result<Vec<(u8, u8, u8)>, UnwindError> {
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let word = memory.read_u16(info + 4 + i as u64 * 2).ok_or(UnwindError::Unreadable)?;
+        let word = memory
+            .read_u16(info + 4 + i as u64 * 2)
+            .ok_or(UnwindError::Unreadable)?;
         out.push((word as u8, ((word >> 8) & 0xf) as u8, (word >> 12) as u8));
     }
     Ok(out)
@@ -322,7 +347,11 @@ fn slots_of(op: u8, info: u8) -> Result<usize, UnwindError> {
     Ok(match op {
         0 | 2 | 3 | 10 => 1,
         1 => {
-            if info == 0 { 2 } else { 3 }
+            if info == 0 {
+                2
+            } else {
+                3
+            }
         }
         4 | 8 => 2,
         5 | 9 => 3,

@@ -365,7 +365,10 @@ fn the_dynamically_loaded_dll_attaches_with_a_null_reserved_before_the_entry_cal
     // own LoadLibraryA call, so it comes after ENTRY.CALL, not before it.
     assert!(at("ENTRY.CALL") < at("MODULE.LOAD"));
     assert!(at("MODULE.LOAD") < at("MODULE.INIT"));
-    let module_load = events.iter().find(|e| e["behavior"] == "MODULE.LOAD").unwrap();
+    let module_load = events
+        .iter()
+        .find(|e| e["behavior"] == "MODULE.LOAD")
+        .unwrap();
     assert_eq!(module_load["arguments"]["module"], "libplug.dll");
 }
 
@@ -566,7 +569,13 @@ fn a_guest_using_critical_sections_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_onexit_cexit_and_signal_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_crt_exit.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 /// `__initenv`, `_fmode` and `_commode` (TQ71): `msvcrt.dll` exports these as
@@ -577,7 +586,13 @@ fn a_guest_using_onexit_cexit_and_signal_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_imported_data_symbols_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_crt_data.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 /// `__iob_func`, the classic pre-UCRT accessor for the standard streams
@@ -588,7 +603,13 @@ fn a_guest_using_imported_data_symbols_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_the_classic_iob_func_writes_to_real_stdout_and_stderr() {
     let output = run_path(&fixture("entry_crt_iob.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "out\n");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "err\n");
 }
@@ -599,7 +620,13 @@ fn a_guest_using_the_classic_iob_func_writes_to_real_stdout_and_stderr() {
 #[test]
 fn a_guest_using_more_crt_stream_and_lock_functions_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_crt_stream.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "abc\n7-x\n");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "e9\n");
 }
@@ -612,7 +639,10 @@ fn a_guest_using_more_crt_stream_and_lock_functions_reports_no_failed_checks() {
 fn a_cpp_exception_is_caught_after_running_destructors() {
     let output = run_path(&fixture("cxx_throw.exe"), &[]);
     assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "dtor\ncaught 42\ndone\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "dtor\ncaught 42\ndone\n"
+    );
 }
 
 /// A thread that never calls into Tequila cannot be stopped. The process
@@ -991,7 +1021,13 @@ fn a_guest_using_timers_reports_no_failed_checks() {
 #[test]
 fn a_guest_reading_its_thread_environment_block_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_teb.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1003,7 +1039,13 @@ fn a_guest_reading_its_thread_environment_block_reports_no_failed_checks() {
 #[test]
 fn a_guest_looking_up_functions_by_name_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_procaddr.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1016,7 +1058,13 @@ fn a_guest_looking_up_functions_by_name_reports_no_failed_checks() {
 #[test]
 fn a_guest_with_thread_local_storage_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_tls.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1029,7 +1077,13 @@ fn a_guest_with_thread_local_storage_reports_no_failed_checks() {
 #[test]
 fn a_guest_unwinding_its_own_stack_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_unwind.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1042,7 +1096,13 @@ fn a_guest_unwinding_its_own_stack_reports_no_failed_checks() {
 #[test]
 fn a_guest_raising_and_handling_exceptions_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_seh.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 /// An exception nothing handles ends the process with the exception's code.
@@ -1050,7 +1110,11 @@ fn a_guest_raising_and_handling_exceptions_reports_no_failed_checks() {
 fn an_unhandled_exception_ends_the_process_with_its_code() {
     let output = run_path(&fixture("entry_seh_crash.exe"), &[]);
     assert_eq!(exit_code(&output), 0x42, "{}", stderr(&output));
-    assert!(stderr(&output).contains("unhandled exception 0xe0000042"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("unhandled exception 0xe0000042"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 /// Hardware faults become exceptions: an access violation says what was
@@ -1059,7 +1123,13 @@ fn an_unhandled_exception_ends_the_process_with_its_code() {
 #[test]
 fn a_guest_taking_hardware_faults_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_seh_faults.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 /// A fault nothing handles ends the process as Windows' does.
@@ -1067,8 +1137,16 @@ fn a_guest_taking_hardware_faults_reports_no_failed_checks() {
 fn an_unhandled_access_violation_ends_the_process_and_says_why() {
     let output = run_path(&fixture("entry_seh_segv.exe"), &[]);
     assert_eq!(exit_code(&output), 0x05, "{}", stderr(&output));
-    assert!(stderr(&output).contains("unhandled exception 0xc0000005"), "{}", stderr(&output));
-    assert!(stderr(&output).contains("write to 0x10"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("unhandled exception 0xc0000005"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("write to 0x10"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1079,7 +1157,13 @@ fn an_unhandled_access_violation_ends_the_process_and_says_why() {
 #[test]
 fn a_guest_using_setjmp_and_longjmp_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_setjmp.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1091,7 +1175,13 @@ fn a_guest_using_setjmp_and_longjmp_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_regions_and_clipping_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_regions.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1103,7 +1193,13 @@ fn a_guest_using_regions_and_clipping_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_fonts_and_text_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_text.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1115,7 +1211,13 @@ fn a_guest_using_fonts_and_text_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_more_gdi_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_figures.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1127,5 +1229,11 @@ fn a_guest_using_more_gdi_reports_no_failed_checks() {
 #[test]
 fn a_guest_using_brush_patterns_and_pen_styles_reports_no_failed_checks() {
     let output = run_path(&fixture("entry_brushes.exe"), &[]);
-    assert_eq!(exit_code(&output), 0, "the first failed check is at line {}: {}", exit_code(&output) - 1, stderr(&output));
+    assert_eq!(
+        exit_code(&output),
+        0,
+        "the first failed check is at line {}: {}",
+        exit_code(&output) - 1,
+        stderr(&output)
+    );
 }

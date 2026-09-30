@@ -25,10 +25,9 @@ use super::input;
 use super::state::ProcessState;
 use super::win32::*;
 use super::window::{
-    call_guest, create_window_with, default_proc, destroy, dispatch, fail,
-    read_bytes, read_text, report_send, send_here, send_message, show,
-    wait_message_for, write_truncated, ClassName, CreateError, GuestExit, NewWindow, Scratch,
-    Waited, ERROR_CANNOT_FIND_WND_CLASS,
+    call_guest, create_window_with, default_proc, destroy, dispatch, fail, read_bytes, read_text,
+    report_send, send_here, send_message, show, wait_message_for, write_truncated, ClassName,
+    CreateError, GuestExit, NewWindow, Scratch, Waited, ERROR_CANNOT_FIND_WND_CLASS,
 };
 use crate::evidence::Evidence;
 use crate::guest_thread;
@@ -185,7 +184,10 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Result<&[u8], u32> {
         let end = self.at.checked_add(n).ok_or(ERROR_INVALID_PARAMETER)?;
-        let out = self.bytes.get(self.at..end).ok_or(ERROR_INVALID_PARAMETER)?;
+        let out = self
+            .bytes
+            .get(self.at..end)
+            .ok_or(ERROR_INVALID_PARAMETER)?;
         self.at = end;
         Ok(out)
     }
@@ -276,13 +278,21 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Template, u32> {
             ex_style = r.u32()?;
         }
         let (x, y, cx, cy) = (r.i16()?, r.i16()?, r.i16()?, r.i16()?);
-        let id = if extended { r.u32()? } else { u32::from(r.u16()?) };
+        let id = if extended {
+            r.u32()?
+        } else {
+            u32::from(r.u16()?)
+        };
         let class = r.name_or_id()?;
         let title = r.name_or_id()?;
         let extra = usize::from(r.u16()?);
         // In the classic layout `cbExtra` counts itself; the extended one
         // does not. Both leave `extra` bytes of data after the count.
-        let extra = if extended { extra } else { extra.saturating_sub(2) };
+        let extra = if extended {
+            extra
+        } else {
+            extra.saturating_sub(2)
+        };
         let data = r.take(extra)?.to_vec();
         items.push(Item {
             style,
@@ -385,9 +395,7 @@ pub(super) fn forget<H: Host>(state: &State<'_, H>, hwnd: u64) {
 /// Whether a control can be tabbed to: it has `WS_TABSTOP` and is visible
 /// and enabled.
 fn tabbable(style: u32) -> bool {
-    style & WS_TABSTOP != 0
-        && style & metrics::WS_VISIBLE != 0
-        && style & metrics::WS_DISABLED == 0
+    style & WS_TABSTOP != 0 && style & metrics::WS_VISIBLE != 0 && style & metrics::WS_DISABLED == 0
 }
 
 /// `GetNextDlgTabItem`: the next control (the previous, if `back`) after
@@ -401,7 +409,11 @@ fn next_tab<H: Host>(state: &State<'_, H>, dialog: u64, from: u64, back: bool) -
     // A window inside a control (a combo box's edit control) counts as the
     // control of the dialog it is in.
     let mut from = from;
-    while from != 0 && ws.window(from).is_some_and(|w| w.parent != dialog && w.parent != 0) {
+    while from != 0
+        && ws
+            .window(from)
+            .is_some_and(|w| w.parent != dialog && w.parent != 0)
+    {
         from = ws.window(from).map_or(0, |w| w.parent);
     }
     let at = children.iter().position(|&h| h == from);
@@ -428,16 +440,20 @@ fn next_group<H: Host>(state: &State<'_, H>, dialog: u64, from: u64, back: bool)
     let Some(at) = children.iter().position(|&h| h == from) else {
         return 0;
     };
-    let grouped = |i: usize| ws.window(children[i]).is_some_and(|w| w.style & WS_GROUP != 0);
+    let grouped = |i: usize| {
+        ws.window(children[i])
+            .is_some_and(|w| w.style & WS_GROUP != 0)
+    };
     let start = (0..=at).rev().find(|&i| grouped(i)).unwrap_or(0);
-    let end = (at + 1..children.len()).find(|&i| grouped(i)).unwrap_or(children.len());
+    let end = (at + 1..children.len())
+        .find(|&i| grouped(i))
+        .unwrap_or(children.len());
     let len = end - start;
     for step in 1..=len {
         let offset = if back { len - step % len } else { step % len };
         let i = start + (at - start + offset) % len;
-        let usable = |style: u32| {
-            style & metrics::WS_VISIBLE != 0 && style & metrics::WS_DISABLED == 0
-        };
+        let usable =
+            |style: u32| style & metrics::WS_VISIBLE != 0 && style & metrics::WS_DISABLED == 0;
         if ws.window(children[i]).is_some_and(|w| usable(w.style)) {
             return children[i];
         }
@@ -534,10 +550,19 @@ pub(super) fn proc<H: Host>(
 /// Makes the control with `id` the dialog's default push button: it and
 /// only it is drawn as one (`BS_DEFPUSHBUTTON`), and Enter presses it.
 fn set_default_id<H: Host>(state: &State<'_, H>, dialog: u64, id: u32) {
-    if let Some(d) = state.dialogs.lock().expect("dialogs mutex").get_mut(&dialog) {
+    if let Some(d) = state
+        .dialogs
+        .lock()
+        .expect("dialogs mutex")
+        .get_mut(&dialog)
+    {
         d.default_id = Some(id);
     }
-    let children = state.windows.lock().expect("windows mutex").children(dialog);
+    let children = state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .children(dialog);
     for child in children {
         let is_new = state
             .windows
@@ -577,7 +602,8 @@ pub(super) fn default_dialog_proc<H: Host>(
         // disabled swallows the close (Windows beeps).
         WM_CLOSE => {
             let cancel = child_with_id(state, hwnd, IDCANCEL);
-            let disabled = cancel.is_some_and(|c| !state.windows.lock().expect("windows mutex").is_enabled(c));
+            let disabled =
+                cancel.is_some_and(|c| !state.windows.lock().expect("windows mutex").is_enabled(c));
             if !disabled {
                 send_here(
                     state,
@@ -717,7 +743,11 @@ pub(super) fn is_dialog_message<H: Host>(
     match m.wparam {
         VK_TAB => {
             let focus = state.windows.lock().expect("windows mutex").input.focus;
-            let from = if inside(state, dialog, focus) { focus } else { 0 };
+            let from = if inside(state, dialog, focus) {
+                focus
+            } else {
+                0
+            };
             let next = next_tab(state, dialog, from, shift);
             if next != 0 {
                 focus_control(state, next)?;
@@ -749,7 +779,12 @@ pub(super) fn is_dialog_message<H: Host>(
                 IDOK
             };
             if let Some(control) = child_with_id(state, dialog, id) {
-                if state.windows.lock().expect("windows mutex").is_enabled(control) {
+                if state
+                    .windows
+                    .lock()
+                    .expect("windows mutex")
+                    .is_enabled(control)
+                {
                     send_here(state, dialog, WM_COMMAND, u64::from(id), control)?;
                 }
             }
@@ -767,7 +802,11 @@ pub(super) fn is_dialog_message<H: Host>(
 fn dialog_child<H: Host>(state: &State<'_, H>, dialog: u64, hwnd: u64) -> u64 {
     let ws = state.windows.lock().expect("windows mutex");
     let mut at = hwnd;
-    while at != 0 && ws.window(at).is_some_and(|w| w.parent != dialog && w.parent != 0) {
+    while at != 0
+        && ws
+            .window(at)
+            .is_some_and(|w| w.parent != dialog && w.parent != 0)
+    {
         at = ws.window(at).map_or(0, |w| w.parent);
     }
     at
@@ -794,7 +833,12 @@ pub(super) fn mnemonic_of(text: &str) -> Option<char> {
 /// Windows the dialog's own loop sees the key first (`IsDialogMessage`) and a
 /// control's mnemonic beats a menu item's.
 pub(super) fn wants_mnemonic<H: Host>(state: &State<'_, H>, dialog: u64, c: char) -> bool {
-    if !state.dialogs.lock().expect("dialogs mutex").contains_key(&dialog) {
+    if !state
+        .dialogs
+        .lock()
+        .expect("dialogs mutex")
+        .contains_key(&dialog)
+    {
         return false;
     }
     let wanted = c.to_lowercase().next();
@@ -803,7 +847,10 @@ pub(super) fn wants_mnemonic<H: Host>(state: &State<'_, H>, dialog: u64, c: char
         ws.window(h).is_some_and(|w| {
             w.style & metrics::WS_VISIBLE != 0
                 && w.style & metrics::WS_DISABLED == 0
-                && matches!(w.class_atom, super::controls::BUTTON_ATOM | super::controls::STATIC_ATOM)
+                && matches!(
+                    w.class_atom,
+                    super::controls::BUTTON_ATOM | super::controls::STATIC_ATOM
+                )
                 && mnemonic_of(&w.text) == wanted
         })
     })
@@ -823,14 +870,20 @@ fn mnemonic<H: Host>(state: &State<'_, H>, dialog: u64, m: &Message) -> Result<b
     let found = {
         let ws = state.windows.lock().expect("windows mutex");
         let children = ws.children(dialog);
-        let start = children.iter().position(|&h| h == current).map_or(0, |i| i + 1);
+        let start = children
+            .iter()
+            .position(|&h| h == current)
+            .map_or(0, |i| i + 1);
         (0..children.len())
             .map(|i| children[(start + i) % children.len()])
             .find(|&h| {
                 ws.window(h).is_some_and(|w| {
                     w.style & metrics::WS_VISIBLE != 0
                         && w.style & metrics::WS_DISABLED == 0
-                        && matches!(w.class_atom, super::controls::BUTTON_ATOM | super::controls::STATIC_ATOM)
+                        && matches!(
+                            w.class_atom,
+                            super::controls::BUTTON_ATOM | super::controls::STATIC_ATOM
+                        )
                         && mnemonic_of(&w.text) == Some(wanted)
                 })
             })
@@ -895,8 +948,10 @@ pub(super) fn create<H: Host>(
     }
     let menu = match &template.menu {
         NameOrId::None => 0,
-        NameOrId::Id(id) => super::menu::menu_resource(state, instance, &ResourceId::Id(u32::from(*id)))
-            .map_err(CreateError::Code)?,
+        NameOrId::Id(id) => {
+            super::menu::menu_resource(state, instance, &ResourceId::Id(u32::from(*id)))
+                .map_err(CreateError::Code)?
+        }
         NameOrId::Name(name) => {
             super::menu::menu_resource(state, instance, &ResourceId::Name(name.clone()))
                 .map_err(CreateError::Code)?
@@ -932,7 +987,10 @@ pub(super) fn create<H: Host>(
     };
 
     let (class, class_text) = match &template.class {
-        NameOrId::None => (ClassName::Name(DIALOG_CLASS.to_string()), Some(DIALOG_CLASS)),
+        NameOrId::None => (
+            ClassName::Name(DIALOG_CLASS.to_string()),
+            Some(DIALOG_CLASS),
+        ),
         NameOrId::Name(n) => (ClassName::Name(n.clone()), Some(n.as_str())),
         NameOrId::Id(a) => (ClassName::Atom(*a), None),
     };
@@ -944,7 +1002,14 @@ pub(super) fn create<H: Host>(
 
     // A modal dialog's owner stops taking input before the dialog exists.
     let mut disabled_owner = 0;
-    if modal && owner != 0 && state.windows.lock().expect("windows mutex").is_enabled(owner) {
+    if modal
+        && owner != 0
+        && state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .is_enabled(owner)
+    {
         input::set_enabled(state, owner, false).map_err(CreateError::Exit)?;
         disabled_owner = owner;
     }
@@ -1048,7 +1113,8 @@ pub(super) fn create<H: Host>(
     // WM_INITDIALOG: the first control that can be tabbed to is the
     // default focus, and the program says whether to give it the focus.
     let first = next_tab(state, hwnd, 0, false);
-    let wants_focus = send_here(state, hwnd, WM_INITDIALOG, first, param).map_err(CreateError::Exit)?;
+    let wants_focus =
+        send_here(state, hwnd, WM_INITDIALOG, first, param).map_err(CreateError::Exit)?;
     let alive = |state: &State<'_, H>| state.windows.lock().expect("windows mutex").is_window(hwnd);
     if wants_focus != 0 && first != 0 && alive(state) {
         focus_control(state, first).map_err(CreateError::Exit)?;
@@ -1135,7 +1201,13 @@ pub(super) fn run_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<i6
             let dialogs = state.dialogs.lock().expect("dialogs mutex");
             dialogs.get(&dialog).map_or(true, |d| d.ended)
         };
-        if done || !state.windows.lock().expect("windows mutex").is_window(dialog) {
+        if done
+            || !state
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .is_window(dialog)
+        {
             break;
         }
         let ended = || {
@@ -1242,8 +1314,12 @@ fn template_of<H: Host>(
         }
         .ok_or(126u32)?;
         let data = super::resource::find(module, &ResourceId::Id(RT_DIALOG), &name, 0)?;
-        read_bytes(state, module.base + u64::from(data.data_rva), data.size as usize)
-            .ok_or(ERROR_NOACCESS)?
+        read_bytes(
+            state,
+            module.base + u64::from(data.data_rva),
+            data.size as usize,
+        )
+        .ok_or(ERROR_NOACCESS)?
     };
     parse(&bytes)
 }
@@ -1252,7 +1328,12 @@ fn template_of<H: Host>(
 
 /// The child of `dialog` with `id`, or the failure `GetDlgItem` gives.
 fn item_of<H: Host>(state: &State<'_, H>, dialog: u64, id: u32) -> Result<u64, u32> {
-    if !state.windows.lock().expect("windows mutex").is_window(dialog) {
+    if !state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .is_window(dialog)
+    {
         return Err(ERROR_INVALID_WINDOW_HANDLE);
     }
     child_with_id(state, dialog, id).ok_or(ERROR_CONTROL_ID_NOT_FOUND)
@@ -1360,18 +1441,16 @@ pub(super) fn register<'h, H: Host + Sync>(
             DLLS,
             function,
             4,
-            move |call| {
-                match default_dialog_proc(
-                    &s,
-                    call.u64(0),
-                    call.u64(1) as u32,
-                    call.u64(2),
-                    call.u64(3),
-                    wide,
-                ) {
-                    Ok(r) => call.set_return_u64(r),
-                    Err(GuestExit(code)) => call.request_exit(code),
-                }
+            move |call| match default_dialog_proc(
+                &s,
+                call.u64(0),
+                call.u64(1) as u32,
+                call.u64(2),
+                call.u64(3),
+                wide,
+            ) {
+                Ok(r) => call.set_return_u64(r),
+                Err(GuestExit(code)) => call.request_exit(code),
             },
         );
     }
@@ -1389,8 +1468,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some(msg) = read_bytes(&s, call.u64(1), 48) else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
-                let word = |at: usize| u32::from_le_bytes(msg[at..at + 4].try_into().expect("4 bytes"));
-                let quad = |at: usize| u64::from_le_bytes(msg[at..at + 8].try_into().expect("8 bytes"));
+                let word =
+                    |at: usize| u32::from_le_bytes(msg[at..at + 4].try_into().expect("4 bytes"));
+                let quad =
+                    |at: usize| u64::from_le_bytes(msg[at..at + 8].try_into().expect("8 bytes"));
                 let m = Message {
                     hwnd: quad(0),
                     message: word(8),
@@ -1430,13 +1511,19 @@ pub(super) fn register<'h, H: Host + Sync>(
         "MapDialogRect",
         2,
         move |call| {
-            if !s.windows.lock().expect("windows mutex").is_window(call.u64(0)) {
+            if !s
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .is_window(call.u64(0))
+            {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             }
             let Some(rect) = read_bytes(&s, call.u64(1), 16) else {
                 return fail(&s, call, 0, ERROR_NOACCESS);
             };
-            let at = |i: usize| i32::from_le_bytes(rect[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+            let at =
+                |i: usize| i32::from_le_bytes(rect[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
             let mapped: Vec<u8> = [px_x(at(0)), px_y(at(1)), px_x(at(2)), px_y(at(3))]
                 .into_iter()
                 .flat_map(i32::to_le_bytes)
@@ -1507,7 +1594,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                     Ok(c) => c,
                     Err(code) => {
                         // A missing control leaves the text buffer empty.
-                        if function.starts_with("GetDlgItemText") && call.u64(2) != 0 && call.u64(3) != 0 {
+                        if function.starts_with("GetDlgItemText")
+                            && call.u64(2) != 0
+                            && call.u64(3) != 0
+                        {
                             let _ = write_truncated(&s, wide, "", call.u64(2), call.u64(3));
                         }
                         return fail(&s, call, 0, code);
@@ -1519,7 +1609,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                 } else if function.starts_with("GetDlgItemText") {
                     send_message(&s, control, WM_GETTEXT, call.u64(3), call.u64(2), wide)
                 } else if function.starts_with("SendDlgItemMessage") {
-                    send_message(&s, control, call.u64(2) as u32, call.u64(3), call.u64(4), wide)
+                    send_message(
+                        &s,
+                        control,
+                        call.u64(2) as u32,
+                        call.u64(3),
+                        call.u64(4),
+                        wide,
+                    )
                 } else if function == "SetDlgItemInt" {
                     let value = call.u64(2) as u32;
                     let text = if call.u64(3) as u32 != 0 {
@@ -1538,7 +1635,8 @@ pub(super) fn register<'h, H: Host + Sync>(
                     let text = (|| {
                         let len = send_message(&s, control, WM_GETTEXTLENGTH, 0, 0, false).ok()?;
                         let buffer = Scratch::new(&s, &vec![0u8; len as usize + 1]).ok()?;
-                        send_message(&s, control, WM_GETTEXT, len + 1, buffer.addr(), false).ok()?;
+                        send_message(&s, control, WM_GETTEXT, len + 1, buffer.addr(), false)
+                            .ok()?;
                         read_text(&s, false, buffer.addr())
                     })();
                     let value = text.as_deref().and_then(|t| parse_int(t, signed));
@@ -1690,11 +1788,19 @@ mod tests {
     fn a_mnemonic_is_the_character_after_an_ampersand() {
         assert_eq!(mnemonic_of("&Open"), Some('o'));
         assert_eq!(mnemonic_of("Thre&e"), Some('e'));
-        assert_eq!(mnemonic_of("Fish && &Chips"), Some('c'), "&& is a plain ampersand");
+        assert_eq!(
+            mnemonic_of("Fish && &Chips"),
+            Some('c'),
+            "&& is a plain ampersand"
+        );
         assert_eq!(mnemonic_of("Fish && Chips"), None);
         assert_eq!(mnemonic_of("Trailing&"), None);
         assert_eq!(mnemonic_of("no mark"), None);
-        assert_eq!(mnemonic_of("&\u{C9}t\u{E9}"), Some('\u{e9}'), "folded to lower case");
+        assert_eq!(
+            mnemonic_of("&\u{C9}t\u{E9}"),
+            Some('\u{e9}'),
+            "folded to lower case"
+        );
     }
 
     #[test]

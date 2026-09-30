@@ -741,7 +741,10 @@ fn a_window_is_enabled_only_if_everything_above_it_is() {
 #[test]
 fn system_classes_keep_their_fixed_atom() {
     let mut ws = WindowSystem::new();
-    assert_eq!(ws.register_system_class(class("#32770"), 0x8002), Ok(0x8002));
+    assert_eq!(
+        ws.register_system_class(class("#32770"), 0x8002),
+        Ok(0x8002)
+    );
     assert_eq!(ws.class(&ClassKey::Atom(0x8002)).unwrap().name, "#32770");
     assert_eq!(
         ws.register_system_class(class("#32770"), 0x8003),
@@ -759,7 +762,12 @@ fn hit_testing_passes_through_a_transparent_window_to_the_one_beneath() {
         .create_window(
             WindowSpec {
                 style: metrics::WS_POPUP | metrics::WS_VISIBLE,
-                placement: Placement { x: 0, y: 0, width: 100, height: 100 },
+                placement: Placement {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
                 ..spec(ClassKey::Name("C"), 0)
             },
             1,
@@ -769,7 +777,12 @@ fn hit_testing_passes_through_a_transparent_window_to_the_one_beneath() {
         ws.create_window(
             WindowSpec {
                 style: metrics::WS_CHILD | metrics::WS_VISIBLE,
-                placement: Placement { x, y, width: w, height: h },
+                placement: Placement {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                },
                 ..spec(ClassKey::Name("C"), top)
             },
             1,
@@ -783,7 +796,11 @@ fn hit_testing_passes_through_a_transparent_window_to_the_one_beneath() {
     assert_eq!(ws.window_at(top, ox + 15, oy + 15), cover);
     ws.window_mut(cover).unwrap().hit_transparent = true;
     assert_eq!(ws.window_at(top, ox + 15, oy + 15), under);
-    assert_eq!(ws.window_at(top, ox + 60, oy + 60), top, "nothing beneath there");
+    assert_eq!(
+        ws.window_at(top, ox + 60, oy + 60),
+        top,
+        "nothing beneath there"
+    );
 }
 
 #[test]
@@ -794,7 +811,12 @@ fn scroll_bars_take_room_from_the_client_area() {
         ws.create_window(
             WindowSpec {
                 style: metrics::WS_POPUP | style,
-                placement: Placement { x: 0, y: 0, width: 100, height: 80 },
+                placement: Placement {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 80,
+                },
                 ..spec(ClassKey::Name("C"), 0)
             },
             1,
@@ -814,5 +836,8 @@ fn scroll_bars_take_room_from_the_client_area() {
     assert_eq!(size(&ws, h), (100, 64), "a horizontal one at the bottom");
     assert_eq!(size(&ws, both), (84, 64));
     let inset = metrics::insets(metrics::WS_POPUP | metrics::WS_VSCROLL, 0);
-    assert_eq!((inset.left, inset.top, inset.right, inset.bottom), (0, 0, 16, 0));
+    assert_eq!(
+        (inset.left, inset.top, inset.right, inset.bottom),
+        (0, 0, 16, 0)
+    );
 }

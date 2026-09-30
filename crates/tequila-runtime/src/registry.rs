@@ -84,7 +84,8 @@ pub(crate) struct ProcessHooks<'a> {
     /// The process's TLS templates, indices assigned, before any thread
     /// (the main one included) gets its block.
     pub(crate) tls: Box<dyn Fn(Vec<crate::tls::TlsModule>) + Send + Sync + 'a>,
-    pub(crate) symbols: Box<dyn Fn(std::collections::HashMap<(String, String), u64>) + Send + Sync + 'a>,
+    pub(crate) symbols:
+        Box<dyn Fn(std::collections::HashMap<(String, String), u64>) + Send + Sync + 'a>,
 }
 
 /// One module of the running process, as behaviors that look things up in
@@ -218,7 +219,10 @@ impl<'a> Registry<'a> {
             let binding = Binding {
                 behavior,
                 evidence,
-                kind: BindingKind::Function { arity, adapter: adapter.clone() },
+                kind: BindingKind::Function {
+                    arity,
+                    adapter: adapter.clone(),
+                },
             };
             self.insert(key, binding);
         }

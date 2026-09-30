@@ -1631,18 +1631,18 @@ fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
 
     let _guard = serial();
     let (outcome, __seen, _) = run_hosted(ENTRY_GUI_HELLO, "", FINISH_GRACE, |display| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                if let Some((id, s)) = display.surfaces().into_iter().next() {
-                    if s.presents > 0 {
-                        display.inject(id, DisplayEvent::CloseRequested);
-                        return Some(s);
-                    }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some((id, s)) = display.surfaces().into_iter().next() {
+                if s.presents > 0 {
+                    display.inject(id, DisplayEvent::CloseRequested);
+                    return Some(s);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            None
-        });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        None
+    });
     let shown = __seen.expect("it painted");
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(shown.title, "Hello from Tequila");
@@ -1668,45 +1668,45 @@ fn typing_clicking_dragging_and_alt_f4_reach_the_program() {
 
     let _guard = serial();
     let (outcome, _, display) = run_hosted(ENTRY_INPUT, "", FINISH_GRACE, |display| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let id = loop {
-                assert!(std::time::Instant::now() < deadline, "never painted");
-                if let Some((id, s)) = display.surfaces().into_iter().next() {
-                    if s.presents > 0 {
-                        break id;
-                    }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let id = loop {
+            assert!(std::time::Instant::now() < deadline, "never painted");
+            if let Some((id, s)) = display.surfaces().into_iter().next() {
+                if s.presents > 0 {
+                    break id;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            };
-            let key = |key, scancode, pressed, text| DisplayEvent::Key {
-                key,
-                scancode,
-                pressed,
-                text,
-            };
-            let button = |pressed| DisplayEvent::PointerButton {
-                button: PointerButton::Left,
-                pressed,
-            };
-            for event in [
-                key(Key::Shift, 0x2A, true, None),
-                key(Key::Letter('H'), 0x23, true, Some('H')),
-                key(Key::Letter('H'), 0x23, false, None),
-                key(Key::Shift, 0x2A, false, None),
-                key(Key::Letter('I'), 0x17, true, Some('i')),
-                key(Key::Letter('I'), 0x17, false, None),
-                DisplayEvent::PointerMoved { x: 20, y: 30 },
-                DisplayEvent::PointerMoved { x: 110, y: 50 },
-                button(true),
-                DisplayEvent::PointerMoved { x: 5, y: 5 },
-                button(false),
-                DisplayEvent::Wheel { delta: 120 },
-                key(Key::Alt, 0x38, true, None),
-                key(Key::Function(4), 0x3E, true, None),
-            ] {
-                display.inject(id, event);
             }
-        });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let key = |key, scancode, pressed, text| DisplayEvent::Key {
+            key,
+            scancode,
+            pressed,
+            text,
+        };
+        let button = |pressed| DisplayEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed,
+        };
+        for event in [
+            key(Key::Shift, 0x2A, true, None),
+            key(Key::Letter('H'), 0x23, true, Some('H')),
+            key(Key::Letter('H'), 0x23, false, None),
+            key(Key::Shift, 0x2A, false, None),
+            key(Key::Letter('I'), 0x17, true, Some('i')),
+            key(Key::Letter('I'), 0x17, false, None),
+            DisplayEvent::PointerMoved { x: 20, y: 30 },
+            DisplayEvent::PointerMoved { x: 110, y: 50 },
+            button(true),
+            DisplayEvent::PointerMoved { x: 5, y: 5 },
+            button(false),
+            DisplayEvent::Wheel { delta: 120 },
+            key(Key::Alt, 0x38, true, None),
+            key(Key::Function(4), 0x3E, true, None),
+        ] {
+            display.inject(id, event);
+        }
+    });
     assert_eq!(
         outcome.exit_code,
         0,
@@ -1803,100 +1803,109 @@ fn a_form_of_standard_controls_is_filled_in_with_the_keyboard_and_mouse() {
 
     let _guard = serial();
     let (outcome, (form, result), _) = run_hosted(ENTRY_GUI_FORM, "", FINISH_GRACE, |display| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            let wait_for = |title: &str| loop {
-                assert!(std::time::Instant::now() < deadline, "never showed {title}");
-                let found = display
-                    .surfaces()
-                    .into_iter()
-                    .find(|(_, s)| s.title.starts_with(title) && s.presents > 0);
-                if let Some(found) = found {
-                    break found;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            };
-            let (form, shown) = wait_for("Registration");
-            let key = |key, scancode, pressed, text| DisplayEvent::Key {
-                key,
-                scancode,
-                pressed,
-                text,
-            };
-            let button = |pressed| DisplayEvent::PointerButton {
-                button: PointerButton::Left,
-                pressed,
-            };
-            // The name box has the focus; "Bob".
-            for event in [
-                key(Key::Shift, 0x2A, true, None),
-                key(Key::Letter('B'), 0x30, true, Some('B')),
-                key(Key::Letter('B'), 0x30, false, None),
-                key(Key::Shift, 0x2A, false, None),
-                key(Key::Letter('O'), 0x18, true, Some('o')),
-                key(Key::Letter('O'), 0x18, false, None),
-                key(Key::Letter('B'), 0x30, true, Some('b')),
-                key(Key::Letter('B'), 0x30, false, None),
-                // A click on "Pro" in the list: the second row, inside its frame.
-                DisplayEvent::PointerMoved { x: 100, y: 59 },
-                button(true),
-                button(false),
-                // A click on the billing drop-down's box, which drops its list.
-                DisplayEvent::PointerMoved { x: 100, y: 110 },
-                button(true),
-                button(false),
-            ] {
-                display.inject(form, event);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait_for = |title: &str| loop {
+            assert!(std::time::Instant::now() < deadline, "never showed {title}");
+            let found = display
+                .surfaces()
+                .into_iter()
+                .find(|(_, s)| s.title.starts_with(title) && s.presents > 0);
+            if let Some(found) = found {
+                break found;
             }
-            // The list is a window of its own, with a surface of its own,
-            // that appears under the box. A click on its second row chooses it.
-            let popup = loop {
-                assert!(std::time::Instant::now() < deadline, "the list never dropped");
-                let found = display
-                    .surfaces()
-                    .into_iter()
-                    .find(|(id, s)| *id != form && s.visible && s.presents > 0);
-                if let Some((id, _)) = found {
-                    break id;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            };
-            for event in [
-                DisplayEvent::PointerMoved { x: 20, y: 18 },
-                button(true),
-                button(false),
-            ] {
-                display.inject(popup, event);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let (form, shown) = wait_for("Registration");
+        let key = |key, scancode, pressed, text| DisplayEvent::Key {
+            key,
+            scancode,
+            pressed,
+            text,
+        };
+        let button = |pressed| DisplayEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed,
+        };
+        // The name box has the focus; "Bob".
+        for event in [
+            key(Key::Shift, 0x2A, true, None),
+            key(Key::Letter('B'), 0x30, true, Some('B')),
+            key(Key::Letter('B'), 0x30, false, None),
+            key(Key::Shift, 0x2A, false, None),
+            key(Key::Letter('O'), 0x18, true, Some('o')),
+            key(Key::Letter('O'), 0x18, false, None),
+            key(Key::Letter('B'), 0x30, true, Some('b')),
+            key(Key::Letter('B'), 0x30, false, None),
+            // A click on "Pro" in the list: the second row, inside its frame.
+            DisplayEvent::PointerMoved { x: 100, y: 59 },
+            button(true),
+            button(false),
+            // A click on the billing drop-down's box, which drops its list.
+            DisplayEvent::PointerMoved { x: 100, y: 110 },
+            button(true),
+            button(false),
+        ] {
+            display.inject(form, event);
+        }
+        // The list is a window of its own, with a surface of its own,
+        // that appears under the box. A click on its second row chooses it.
+        let popup = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the list never dropped"
+            );
+            let found = display
+                .surfaces()
+                .into_iter()
+                .find(|(id, s)| *id != form && s.visible && s.presents > 0);
+            if let Some((id, _)) = found {
+                break id;
             }
-            // Choosing closes it (its surface goes away, hidden).
-            while display.surface(popup).is_some_and(|s| s.visible) {
-                assert!(std::time::Instant::now() < deadline, "the list never closed");
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            for event in [
-                // Tab to the check box; the space bar checks it.
-                key(Key::Tab, 0x0F, true, None),
-                key(Key::Tab, 0x0F, false, None),
-                key(Key::Space, 0x39, true, Some(' ')),
-                key(Key::Space, 0x39, false, None),
-                // A click on "Large".
-                DisplayEvent::PointerMoved { x: 130, y: 192 },
-                button(true),
-                button(false),
-                // Enter presses the default button, OK.
-                key(Key::Enter, 0x1C, true, None),
-                key(Key::Enter, 0x1C, false, None),
-            ] {
-                display.inject(form, event);
-            }
-            let (result, done) = wait_for("Registered");
-            display.inject(result, DisplayEvent::CloseRequested);
-            (shown, done)
-        });
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        for event in [
+            DisplayEvent::PointerMoved { x: 20, y: 18 },
+            button(true),
+            button(false),
+        ] {
+            display.inject(popup, event);
+        }
+        // Choosing closes it (its surface goes away, hidden).
+        while display.surface(popup).is_some_and(|s| s.visible) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the list never closed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for event in [
+            // Tab to the check box; the space bar checks it.
+            key(Key::Tab, 0x0F, true, None),
+            key(Key::Tab, 0x0F, false, None),
+            key(Key::Space, 0x39, true, Some(' ')),
+            key(Key::Space, 0x39, false, None),
+            // A click on "Large".
+            DisplayEvent::PointerMoved { x: 130, y: 192 },
+            button(true),
+            button(false),
+            // Enter presses the default button, OK.
+            key(Key::Enter, 0x1C, true, None),
+            key(Key::Enter, 0x1C, false, None),
+        ] {
+            display.inject(form, event);
+        }
+        let (result, done) = wait_for("Registered");
+        display.inject(result, DisplayEvent::CloseRequested);
+        (shown, done)
+    });
     assert_eq!(outcome.exit_code, 0, "closing the result window exits 0");
     // What the program read back from the controls: the name typed with the
     // keyboard, the box checked with the space bar, the radio button
     // clicked with the mouse.
-    assert_eq!(result.title, "Registered: Bob, subscribed, Large, Pro, Yearly");
+    assert_eq!(
+        result.title,
+        "Registered: Bob, subscribed, Large, Pro, Yearly"
+    );
     // 120 by 130 dialog units of client area, at 2 pixels to the unit.
     assert_eq!((form.width, form.height), (240, 260));
 }
@@ -1926,7 +1935,10 @@ fn a_guest_using_scroll_bars_and_list_boxes_passes_its_own_checks() {
     assert_eq!((at(100, 37), at(100, 45)), (WHITE, HIGHLIGHT));
     assert_eq!(at(115, 68), TRACK, "the list's scroll bar below its thumb");
     // An extended-selection list scrolled by one, with its fourth item chosen.
-    assert_eq!((at(110, 100), at(190, 130), at(190, 118)), (FRAME, HIGHLIGHT, WHITE));
+    assert_eq!(
+        (at(110, 100), at(190, 130), at(190, 118)),
+        (FRAME, HIGHLIGHT, WHITE)
+    );
 }
 
 /// The combo box (TQ49): the guest's own checks, and what it left showing.
@@ -1990,10 +2002,17 @@ fn a_dialog_menu_is_chosen_from_with_the_mouse() {
     use tequila_host::{DisplayEvent, PointerButton};
 
     let _guard = serial();
-    let (outcome, _, _) = run_hosted(ENTRY_DIALOG_KEYS, "entry_dialog_keys.exe host", FINISH_GRACE, |display| {
+    let (outcome, _, _) = run_hosted(
+        ENTRY_DIALOG_KEYS,
+        "entry_dialog_keys.exe host",
+        FINISH_GRACE,
+        |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let (id, surface) = loop {
-                assert!(std::time::Instant::now() < deadline, "the dialog never showed");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the dialog never showed"
+                );
                 let found = display
                     .surfaces()
                     .into_iter()
@@ -2055,7 +2074,10 @@ fn a_dialog_menu_is_chosen_from_with_the_mouse() {
                 display.inject(id, event);
             }
             loop {
-                assert!(std::time::Instant::now() < deadline, "the Help menu never opened");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the Help menu never opened"
+                );
                 let opened = display.surface(id).is_some_and(|s| {
                     (52..132).any(|x| (19..41).any(|y| s.pixel(x, y) == Some(0xFF00_78D7)))
                 });
@@ -2078,20 +2100,30 @@ fn a_dialog_menu_is_chosen_from_with_the_mouse() {
                 display.inject(id, event);
             }
             loop {
-                assert!(std::time::Instant::now() < deadline, "the File menu never opened");
-                if display.surface(id).is_some_and(|s| s.pixel(2, 25) == Some(0xFFF0_F0F0)) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the File menu never opened"
+                );
+                if display
+                    .surface(id)
+                    .is_some_and(|s| s.pixel(2, 25) == Some(0xFFF0_F0F0))
+                {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             for event in [
-                DisplayEvent::PointerMoved { x: 30, y: 19 + 22 + 8 },
+                DisplayEvent::PointerMoved {
+                    x: 30,
+                    y: 19 + 22 + 8,
+                },
                 button(true),
                 button(false),
             ] {
                 display.inject(id, event);
             }
-        });
+        },
+    );
     assert_eq!(
         outcome.exit_code,
         0,
@@ -2107,15 +2139,27 @@ fn a_dialog_menu_is_chosen_from_with_the_mouse() {
 #[should_panic(expected = "the user's script failed")]
 fn a_user_script_that_fails_stops_the_program_instead_of_hanging() {
     let _guard = serial();
-    run_hosted(ENTRY_DIALOG_KEYS, "entry_dialog_keys.exe host", FINISH_GRACE, |display| {
-        // Wait until the program is waiting, then fail.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while display.surfaces().iter().all(|(_, s)| s.title != "Menu dialog" || !s.visible) {
-            assert!(std::time::Instant::now() < deadline, "the dialog never showed");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        panic!("the user's script failed");
-    });
+    run_hosted(
+        ENTRY_DIALOG_KEYS,
+        "entry_dialog_keys.exe host",
+        FINISH_GRACE,
+        |display| {
+            // Wait until the program is waiting, then fail.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while display
+                .surfaces()
+                .iter()
+                .all(|(_, s)| s.title != "Menu dialog" || !s.visible)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the dialog never showed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("the user's script failed");
+        },
+    );
 }
 
 #[test]
@@ -2134,24 +2178,19 @@ fn a_program_the_user_never_answers_is_stopped_and_reported() {
 #[test]
 fn a_user_who_does_what_the_program_waits_for_lets_it_finish() {
     let _guard = serial();
-    let (outcome, (), _) = run_hosted(
-        ENTRY_GUI_HELLO,
-        "",
-        FINISH_GRACE,
-        |display| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                assert!(std::time::Instant::now() < deadline, "it never painted");
-                if let Some((id, s)) = display.surfaces().into_iter().next() {
-                    if s.presents > 0 {
-                        display.inject(id, tequila_host::DisplayEvent::CloseRequested);
-                        return;
-                    }
+    let (outcome, (), _) = run_hosted(ENTRY_GUI_HELLO, "", FINISH_GRACE, |display| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "it never painted");
+            if let Some((id, s)) = display.surfaces().into_iter().next() {
+                if s.presents > 0 {
+                    display.inject(id, tequila_host::DisplayEvent::CloseRequested);
+                    return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-        },
-    );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
     assert_eq!(outcome.exit_code, 0);
 }
 
@@ -2188,7 +2227,10 @@ fn a_windows_scroll_bars_are_used_with_the_mouse() {
         |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let wait_title = |title: &str| loop {
-                assert!(std::time::Instant::now() < deadline, "the title never became {title:?}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the title never became {title:?}"
+                );
                 let found = display
                     .surfaces()
                     .into_iter()
@@ -2203,12 +2245,20 @@ fn a_windows_scroll_bars_are_used_with_the_mouse() {
                 pressed,
             };
             let click = |id, x, y| {
-                for event in [DisplayEvent::PointerMoved { x, y }, button(true), button(false)] {
+                for event in [
+                    DisplayEvent::PointerMoved { x, y },
+                    button(true),
+                    button(false),
+                ] {
                     display.inject(id, event);
                 }
             };
             let (id, first) = wait_title("v=0 h=0");
-            assert_eq!((first.width, first.height), (200, 120), "the client area and both bars");
+            assert_eq!(
+                (first.width, first.height),
+                (200, 120),
+                "the client area and both bars"
+            );
             // The vertical bar is the right 16 pixels: arrow at the top and
             // bottom, the track between (16 to 88 down), the thumb at the top.
             click(id, 192, 96); // the down arrow: SB_LINEDOWN
@@ -2216,7 +2266,11 @@ fn a_windows_scroll_bars_are_used_with_the_mouse() {
             click(id, 192, 60); // the track below the thumb: SB_PAGEDOWN (a page is 10)
             wait_title("v=11 h=0");
             // Drag the thumb (now at 22 to 38) from 30 down to 70: SB_THUMBTRACK.
-            for event in [DisplayEvent::PointerMoved { x: 192, y: 30 }, button(true), DisplayEvent::PointerMoved { x: 192, y: 70 }] {
+            for event in [
+                DisplayEvent::PointerMoved { x: 192, y: 30 },
+                button(true),
+                DisplayEvent::PointerMoved { x: 192, y: 70 },
+            ] {
                 display.inject(id, event);
             }
             let (_, dragging) = wait_title("v=74 h=0");
@@ -2248,17 +2302,28 @@ fn a_windows_scroll_bars_are_used_with_the_mouse() {
     assert_eq!(at(50, 50), WHITE);
     assert_eq!((at(192, 40), at(192, 70)), (TRACK, FACE));
     assert_eq!(at(192, 112), FACE, "the corner");
-    assert_eq!(at(100, 112), TRACK, "the horizontal bar's track, right of its thumb");
+    assert_eq!(
+        at(100, 112),
+        TRACK,
+        "the horizontal bar's track, right of its thumb"
+    );
 }
 
 #[test]
 fn mapped_resources_are_found_and_loaded() {
     let _guard = serial();
     let host = LinuxHostMemory::new();
-    let image = map(include_bytes!("../../../tests/pe/entry_resources.exe"), &host);
+    let image = map(
+        include_bytes!("../../../tests/pe/entry_resources.exe"),
+        &host,
+    );
     let registry = builtin_registry(&host);
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run resources");
-    assert_eq!(outcome.exit_code, 0, "resource fixture failed at line {}", outcome.exit_code);
+    assert_eq!(
+        outcome.exit_code, 0,
+        "resource fixture failed at line {}",
+        outcome.exit_code
+    );
 }
 
 #[test]
@@ -2268,113 +2333,295 @@ fn menu_resources_and_item_lifecycle() {
     let image = map(include_bytes!("../../../tests/pe/entry_menus.exe"), &host);
     let registry = builtin_registry(&host);
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run menus");
-    assert_eq!(outcome.exit_code, 0, "menu fixture failed at line {}", outcome.exit_code);
+    assert_eq!(
+        outcome.exit_code, 0,
+        "menu fixture failed at line {}",
+        outcome.exit_code
+    );
 }
 
 #[test]
 fn attached_menu_draws_and_mouse_selection_sends_a_command() {
     use tequila_host::{DisplayEvent, PointerButton};
     let _guard = serial();
-    let (outcome, _, display) = run_hosted(include_bytes!("../../../tests/pe/entry_menu_ui.exe"), "", FINISH_GRACE, |display| {
+    let (outcome, _, display) = run_hosted(
+        include_bytes!("../../../tests/pe/entry_menu_ui.exe"),
+        "",
+        FINISH_GRACE,
+        |display| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let (id, surface) = loop {
-                assert!(std::time::Instant::now() < deadline, "menu was never painted");
-                if let Some((id,s)) = display.surfaces().into_iter().next() {
-                    if s.visible && s.pixel(200,50)==Some(0xffffffff) {break (id,s);}
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "menu was never painted"
+                );
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.visible && s.pixel(200, 50) == Some(0xffffffff) {
+                        break (id, s);
+                    }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             };
-            assert_eq!(surface.pixel(200,5),Some(0xfff0f0f0));
-            let button = |pressed| DisplayEvent::PointerButton {button:PointerButton::Left,pressed};
-            for event in [DisplayEvent::PointerMoved{x:10,y:8},button(true),button(false)] {display.inject(id,event);}
+            assert_eq!(surface.pixel(200, 5), Some(0xfff0f0f0));
+            let button = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            for event in [
+                DisplayEvent::PointerMoved { x: 10, y: 8 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(id, event);
+            }
             loop {
-                assert!(std::time::Instant::now() < deadline, "popup was never painted");
-                if display.surface(id).is_some_and(|s| s.pixel(2,25)==Some(0xfff0f0f0)) {break;}
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "popup was never painted"
+                );
+                if display
+                    .surface(id)
+                    .is_some_and(|s| s.pixel(2, 25) == Some(0xfff0f0f0))
+                {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            display.inject(id, DisplayEvent::Key { key: tequila_host::Key::Escape, scancode: 1, pressed: true, text: None });
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: tequila_host::Key::Escape,
+                    scancode: 1,
+                    pressed: true,
+                    text: None,
+                },
+            );
             loop {
-                assert!(std::time::Instant::now() < deadline, "popup was not dismissed");
-                if display.surface(id).is_some_and(|s| s.pixel(2,25)==Some(0xffffffff)) {break;}
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "popup was not dismissed"
+                );
+                if display
+                    .surface(id)
+                    .is_some_and(|s| s.pixel(2, 25) == Some(0xffffffff))
+                {
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             // One Escape closes the popup; the second exits menu mode.
-            display.inject(id, DisplayEvent::Key { key: tequila_host::Key::Escape, scancode: 1, pressed: true, text: None });
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: tequila_host::Key::Escape,
+                    scancode: 1,
+                    pressed: true,
+                    text: None,
+                },
+            );
             // Host coordinates include the bar; guest client coordinates do not.
-            for event in [DisplayEvent::PointerMoved{x:200,y:50},button(true),button(false),DisplayEvent::PointerMoved{x:10,y:8},button(true),button(false)] {display.inject(id,event);}
+            for event in [
+                DisplayEvent::PointerMoved { x: 200, y: 50 },
+                button(true),
+                button(false),
+                DisplayEvent::PointerMoved { x: 10, y: 8 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(id, event);
+            }
             // Disabled row must not dispatch; the enabled row closes the window.
-            for event in [DisplayEvent::PointerMoved{x:30,y:50},button(true),button(false),DisplayEvent::PointerMoved{x:30,y:28},button(true),button(false)] {display.inject(id,event);}
-        });
-    assert_eq!(outcome.exit_code,0,"guest failed at {}",outcome.exit_code);
+            for event in [
+                DisplayEvent::PointerMoved { x: 30, y: 50 },
+                button(true),
+                button(false),
+                DisplayEvent::PointerMoved { x: 30, y: 28 },
+                button(true),
+                button(false),
+            ] {
+                display.inject(id, event);
+            }
+        },
+    );
+    assert_eq!(
+        outcome.exit_code, 0,
+        "guest failed at {}",
+        outcome.exit_code
+    );
     assert!(display.surfaces().is_empty());
 }
 
 #[test]
 fn tracked_popup_fixture_exercises_selection_and_cancellation() {
     use tequila_host::{DisplayEvent, Key, PointerButton};
-    let _guard = serial(); let (outcome, _, _) = run_hosted(include_bytes!("../../../tests/pe/entry_menu_track.exe"), "", FINISH_GRACE, |display| {
-        let id = loop { if let Some((id, s)) = display.surfaces().into_iter().next() { if s.visible { break id; } } std::thread::sleep(std::time::Duration::from_millis(2)); };
-        let click = |pressed| DisplayEvent::PointerButton { button: PointerButton::Left, pressed };
-        display.inject(id, DisplayEvent::PointerMoved { x: 10, y: 50 }); display.inject(id, click(true)); display.inject(id, click(false));
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        display.inject(id, DisplayEvent::Key { key: Key::Enter, scancode: 28, pressed: true, text: None });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        display.inject(id, DisplayEvent::Key { key: Key::Escape, scancode: 1, pressed: true, text: None });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        display.inject(id, DisplayEvent::PointerMoved { x: 250, y: 150 }); display.inject(id, click(true)); display.inject(id, click(false));
-    });
-    assert_eq!(outcome.exit_code, 0, "tracked popup failed at {}", outcome.exit_code);
+    let _guard = serial();
+    let (outcome, _, _) = run_hosted(
+        include_bytes!("../../../tests/pe/entry_menu_track.exe"),
+        "",
+        FINISH_GRACE,
+        |display| {
+            let id = loop {
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.visible {
+                        break id;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let click = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            display.inject(id, DisplayEvent::PointerMoved { x: 10, y: 50 });
+            display.inject(id, click(true));
+            display.inject(id, click(false));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Enter,
+                    scancode: 28,
+                    pressed: true,
+                    text: None,
+                },
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Escape,
+                    scancode: 1,
+                    pressed: true,
+                    text: None,
+                },
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            display.inject(id, DisplayEvent::PointerMoved { x: 250, y: 150 });
+            display.inject(id, click(true));
+            display.inject(id, click(false));
+        },
+    );
+    assert_eq!(
+        outcome.exit_code, 0,
+        "tracked popup failed at {}",
+        outcome.exit_code
+    );
 }
 
 #[test]
 fn cascading_menus_support_mouse_keyboard_and_mnemonics() {
-    use tequila_host::{DisplayEvent,Key,PointerButton};
-    let _guard=serial();let (outcome, _, _) = run_hosted(include_bytes!("../../../tests/pe/entry_menu_navigation.exe"), "", FINISH_GRACE, |display| {
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
-        let id=loop {
-            assert!(std::time::Instant::now()<deadline,"never painted");
-            if let Some((id,s))=display.surfaces().into_iter().next() {if s.visible && s.pixel(250,100)==Some(0xffffffff) {break id;}}
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        };
-        let click=|pressed| DisplayEvent::PointerButton {button:PointerButton::Left,pressed};
-        for event in [DisplayEvent::PointerMoved{x:10,y:8},click(true),click(false),DisplayEvent::PointerMoved{x:30,y:70}] {display.inject(id,event);}
-        // Both the parent popup and its child must be visible at once.
-        let child_x=8 * tequila_gdi::GLYPH_WIDTH + 44;
-        loop {
-            assert!(std::time::Instant::now()<deadline,"no cascade");
-            if display.surface(id).is_some_and(|s| s.pixel((child_x+2) as u32,65)==Some(0xfff0f0f0) && s.pixel(2,25)==Some(0xfff0f0f0)) {break;}
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        for event in [DisplayEvent::PointerMoved{x:child_x+30,y:70},click(true),click(false)] {display.inject(id,event);}
-        let key=|key,pressed| DisplayEvent::Key {key,pressed,scancode:0,text:None};
-        // Arrow navigation skips the disabled row and separator; Left and
-        // Escape retreat without dispatch, then Enter chooses Second.
-        for k in [Key::Function(10),Key::Down,Key::Right,Key::Left,Key::Right,Key::Escape,Key::Right,Key::End,Key::Home,Key::Down,Key::Enter] {
-            display.inject(id,key(k,true));display.inject(id,key(k,false));
-        }
-        display.inject(id,key(Key::Alt,true));
-        display.inject(id,key(Key::Letter('h'),true));
-        display.inject(id,key(Key::Letter('h'),false));
-        display.inject(id,key(Key::Alt,false));
-    });assert_eq!(outcome.exit_code,0,"guest failure {}",outcome.exit_code);
+    use tequila_host::{DisplayEvent, Key, PointerButton};
+    let _guard = serial();
+    let (outcome, _, _) = run_hosted(
+        include_bytes!("../../../tests/pe/entry_menu_navigation.exe"),
+        "",
+        FINISH_GRACE,
+        |display| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let id = loop {
+                assert!(std::time::Instant::now() < deadline, "never painted");
+                if let Some((id, s)) = display.surfaces().into_iter().next() {
+                    if s.visible && s.pixel(250, 100) == Some(0xffffffff) {
+                        break id;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let click = |pressed| DisplayEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed,
+            };
+            for event in [
+                DisplayEvent::PointerMoved { x: 10, y: 8 },
+                click(true),
+                click(false),
+                DisplayEvent::PointerMoved { x: 30, y: 70 },
+            ] {
+                display.inject(id, event);
+            }
+            // Both the parent popup and its child must be visible at once.
+            let child_x = 8 * tequila_gdi::GLYPH_WIDTH + 44;
+            loop {
+                assert!(std::time::Instant::now() < deadline, "no cascade");
+                if display.surface(id).is_some_and(|s| {
+                    s.pixel((child_x + 2) as u32, 65) == Some(0xfff0f0f0)
+                        && s.pixel(2, 25) == Some(0xfff0f0f0)
+                }) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for event in [
+                DisplayEvent::PointerMoved {
+                    x: child_x + 30,
+                    y: 70,
+                },
+                click(true),
+                click(false),
+            ] {
+                display.inject(id, event);
+            }
+            let key = |key, pressed| DisplayEvent::Key {
+                key,
+                pressed,
+                scancode: 0,
+                text: None,
+            };
+            // Arrow navigation skips the disabled row and separator; Left and
+            // Escape retreat without dispatch, then Enter chooses Second.
+            for k in [
+                Key::Function(10),
+                Key::Down,
+                Key::Right,
+                Key::Left,
+                Key::Right,
+                Key::Escape,
+                Key::Right,
+                Key::End,
+                Key::Home,
+                Key::Down,
+                Key::Enter,
+            ] {
+                display.inject(id, key(k, true));
+                display.inject(id, key(k, false));
+            }
+            display.inject(id, key(Key::Alt, true));
+            display.inject(id, key(Key::Letter('h'), true));
+            display.inject(id, key(Key::Letter('h'), false));
+            display.inject(id, key(Key::Alt, false));
+        },
+    );
+    assert_eq!(outcome.exit_code, 0, "guest failure {}", outcome.exit_code);
 }
 
 #[test]
 fn accelerator_tables_dispatch_synchronously_and_recheck_callback_changes() {
-    let _guard=serial();let host=LinuxHostMemory::new();
-    let image=map(include_bytes!("../../../tests/pe/entry_accelerators.exe"),&host);
-    let registry=builtin_registry(&host);
-    let outcome=run_entry_point(&image,&host,&registry,None).expect("run accelerators");
-    assert_eq!(outcome.exit_code,0,"accelerator fixture failed at line {}",outcome.exit_code);
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(
+        include_bytes!("../../../tests/pe/entry_accelerators.exe"),
+        &host,
+    );
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run accelerators");
+    assert_eq!(
+        outcome.exit_code, 0,
+        "accelerator fixture failed at line {}",
+        outcome.exit_code
+    );
 }
 
 #[test]
 fn exiting_from_accelerator_menu_initialization_stops_the_guest() {
-    let _guard=serial();let host=LinuxHostMemory::new();
-    let image=map(include_bytes!("../../../tests/pe/entry_accelerator_exit.exe"),&host);
-    let registry=builtin_registry(&host);
-    let outcome=run_entry_point(&image,&host,&registry,None).expect("run accelerator exit");
-    assert_eq!(outcome.exit_code,77);
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    let image = map(
+        include_bytes!("../../../tests/pe/entry_accelerator_exit.exe"),
+        &host,
+    );
+    let registry = builtin_registry(&host);
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run accelerator exit");
+    assert_eq!(outcome.exit_code, 77);
 }
 
 /// The milestone program (lab/corpus/tqdraw), a small drawing program built
@@ -2400,7 +2647,10 @@ fn the_milestone_drawing_program_is_used_like_a_person_would() {
                 .into_iter()
                 .find(|(_, s)| s.title == title && s.visible && s.presents > 0)
         };
-        wait("the program's window never showed", Box::new(|| find("Tequila Draw").is_some()));
+        wait(
+            "the program's window never showed",
+            Box::new(|| find("Tequila Draw").is_some()),
+        );
         let (id, surface) = find("Tequila Draw").unwrap();
         // 640x400 canvas and a 20-pixel status line under a 19-pixel menu bar.
         assert_eq!((surface.width, surface.height), (640, 400 + 20 + 19));
@@ -2411,31 +2661,111 @@ fn the_milestone_drawing_program_is_used_like_a_person_would() {
         let settle = |what: &str, mut check: Box<dyn FnMut() -> bool + '_>| {
             wait(what, Box::new(move || check()));
         };
-        settle("the canvas was never painted", Box::new(|| pixel(300, 200) == Some(WHITE)));
+        settle(
+            "the canvas was never painted",
+            Box::new(|| pixel(300, 200) == Some(WHITE)),
+        );
 
         let key = |key, scancode, text: Option<char>| {
             for pressed in [true, false] {
-                display.inject(id, DisplayEvent::Key { key, scancode, pressed, text: if pressed { text } else { None } });
+                display.inject(
+                    id,
+                    DisplayEvent::Key {
+                        key,
+                        scancode,
+                        pressed,
+                        text: if pressed { text } else { None },
+                    },
+                );
             }
         };
         let letter = |c: char| key(Key::Letter(c), 0x10, Some(c.to_ascii_lowercase()));
         let alt = |c: char| {
-            display.inject(id, DisplayEvent::Key { key: Key::Alt, scancode: 0x38, pressed: true, text: None });
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Alt,
+                    scancode: 0x38,
+                    pressed: true,
+                    text: None,
+                },
+            );
             letter(c);
-            display.inject(id, DisplayEvent::Key { key: Key::Alt, scancode: 0x38, pressed: false, text: None });
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Alt,
+                    scancode: 0x38,
+                    pressed: false,
+                    text: None,
+                },
+            );
         };
         let ctrl = |c: char| {
-            display.inject(id, DisplayEvent::Key { key: Key::Control, scancode: 0x1D, pressed: true, text: None });
-            display.inject(id, DisplayEvent::Key { key: Key::Letter(c), scancode: 0x10, pressed: true, text: None });
-            display.inject(id, DisplayEvent::Key { key: Key::Letter(c), scancode: 0x10, pressed: false, text: None });
-            display.inject(id, DisplayEvent::Key { key: Key::Control, scancode: 0x1D, pressed: false, text: None });
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Control,
+                    scancode: 0x1D,
+                    pressed: true,
+                    text: None,
+                },
+            );
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Letter(c),
+                    scancode: 0x10,
+                    pressed: true,
+                    text: None,
+                },
+            );
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Letter(c),
+                    scancode: 0x10,
+                    pressed: false,
+                    text: None,
+                },
+            );
+            display.inject(
+                id,
+                DisplayEvent::Key {
+                    key: Key::Control,
+                    scancode: 0x1D,
+                    pressed: false,
+                    text: None,
+                },
+            );
         };
-        let button = |pressed| DisplayEvent::PointerButton { button: PointerButton::Left, pressed };
+        let button = |pressed| DisplayEvent::PointerButton {
+            button: PointerButton::Left,
+            pressed,
+        };
         let drag = |from: (i32, i32), to: (i32, i32)| {
-            display.inject(id, DisplayEvent::PointerMoved { x: from.0, y: 19 + from.1 });
+            display.inject(
+                id,
+                DisplayEvent::PointerMoved {
+                    x: from.0,
+                    y: 19 + from.1,
+                },
+            );
             display.inject(id, button(true));
-            display.inject(id, DisplayEvent::PointerMoved { x: (from.0 + to.0) / 2, y: 19 + (from.1 + to.1) / 2 });
-            display.inject(id, DisplayEvent::PointerMoved { x: to.0, y: 19 + to.1 });
+            display.inject(
+                id,
+                DisplayEvent::PointerMoved {
+                    x: (from.0 + to.0) / 2,
+                    y: 19 + (from.1 + to.1) / 2,
+                },
+            );
+            display.inject(
+                id,
+                DisplayEvent::PointerMoved {
+                    x: to.0,
+                    y: 19 + to.1,
+                },
+            );
             display.inject(id, button(false));
         };
         // Tool > Rectangle, Color > Red: a rectangle outline from (100,100) to (200,180).
@@ -2444,7 +2774,10 @@ fn the_milestone_drawing_program_is_used_like_a_person_would() {
         alt('C');
         letter('R');
         drag((100, 100), (200, 180));
-        settle("the rectangle never appeared", Box::new(|| pixel(100, 100) == Some(RED)));
+        settle(
+            "the rectangle never appeared",
+            Box::new(|| pixel(100, 100) == Some(RED)),
+        );
         assert_eq!(pixel(150, 100), Some(RED), "its top edge");
         assert_eq!(pixel(199, 140), Some(RED), "its right edge");
         assert_eq!(pixel(150, 140), Some(WHITE), "an outline, not a fill");
@@ -2455,35 +2788,80 @@ fn the_milestone_drawing_program_is_used_like_a_person_would() {
         alt('C');
         letter('L');
         drag((300, 100), (400, 180));
-        settle("the ellipse never appeared", Box::new(|| pixel(350, 100) == Some(BLUE)));
+        settle(
+            "the ellipse never appeared",
+            Box::new(|| pixel(350, 100) == Some(BLUE)),
+        );
         assert_eq!(pixel(300, 140), Some(BLUE), "its left extreme");
-        assert_eq!(pixel(300, 100), Some(WHITE), "and not the corner of its box");
+        assert_eq!(
+            pixel(300, 100),
+            Some(WHITE),
+            "and not the corner of its box"
+        );
 
         // Undo takes the ellipse back and leaves the rectangle.
         ctrl('Z');
-        settle("Undo did nothing", Box::new(|| pixel(350, 100) == Some(WHITE)));
+        settle(
+            "Undo did nothing",
+            Box::new(|| pixel(350, 100) == Some(WHITE)),
+        );
         assert_eq!(pixel(100, 100), Some(RED), "the rectangle stays");
 
         // Help > About opens a dialog of its own; Enter closes it.
         alt('H');
         letter('A');
-        wait("the About box never showed", Box::new(|| find("About Tequila Draw").is_some()));
+        wait(
+            "the About box never showed",
+            Box::new(|| find("About Tequila Draw").is_some()),
+        );
         let (about, _) = find("About Tequila Draw").unwrap();
         for pressed in [true, false] {
-            display.inject(about, DisplayEvent::Key { key: Key::Enter, scancode: 0x1C, pressed, text: None });
+            display.inject(
+                about,
+                DisplayEvent::Key {
+                    key: Key::Enter,
+                    scancode: 0x1C,
+                    pressed,
+                    text: None,
+                },
+            );
         }
-        wait("the About box never closed", Box::new(|| find("About Tequila Draw").is_none()));
+        wait(
+            "the About box never closed",
+            Box::new(|| find("About Tequila Draw").is_none()),
+        );
 
         // New asks first; Enter takes the default answer, Yes, and the canvas is blank again.
         ctrl('N');
-        wait("the confirmation never showed", Box::new(|| {
-            display.surfaces().iter().any(|(sid, s)| *sid != id && s.visible && s.presents > 0)
-        }));
-        let (ask, _) = display.surfaces().into_iter().find(|(sid, s)| *sid != id && s.visible).unwrap();
+        wait(
+            "the confirmation never showed",
+            Box::new(|| {
+                display
+                    .surfaces()
+                    .iter()
+                    .any(|(sid, s)| *sid != id && s.visible && s.presents > 0)
+            }),
+        );
+        let (ask, _) = display
+            .surfaces()
+            .into_iter()
+            .find(|(sid, s)| *sid != id && s.visible)
+            .unwrap();
         for pressed in [true, false] {
-            display.inject(ask, DisplayEvent::Key { key: Key::Enter, scancode: 0x1C, pressed, text: None });
+            display.inject(
+                ask,
+                DisplayEvent::Key {
+                    key: Key::Enter,
+                    scancode: 0x1C,
+                    pressed,
+                    text: None,
+                },
+            );
         }
-        settle("New did not clear the canvas", Box::new(|| pixel(100, 100) == Some(WHITE)));
+        settle(
+            "New did not clear the canvas",
+            Box::new(|| pixel(100, 100) == Some(WHITE)),
+        );
 
         // File > Exit ends the program.
         alt('F');

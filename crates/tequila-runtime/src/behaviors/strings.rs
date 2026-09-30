@@ -69,7 +69,8 @@ pub(super) fn format(
             continue;
         }
         let start = i - 1;
-        let (mut left, mut plus, mut space, mut zero, mut alt) = (false, false, false, false, false);
+        let (mut left, mut plus, mut space, mut zero, mut alt) =
+            (false, false, false, false, false);
         while i < fmt.len() {
             match fmt[i] {
                 '-' => left = true,
@@ -136,7 +137,11 @@ pub(super) fn format(
                     (kind == 'c') == wide_default
                 };
                 let v = next();
-                let code = if wide { v as u16 as u32 } else { v as u8 as u32 };
+                let code = if wide {
+                    v as u16 as u32
+                } else {
+                    v as u8 as u32
+                };
                 char::from_u32(code).map_or_else(String::new, String::from)
             }
             's' | 'S' => {
@@ -162,13 +167,25 @@ pub(super) fn format(
                 let value: i128 = match (kind, long, short) {
                     ('p', _, _) => i128::from(raw),
                     (_, true, _) => {
-                        if signed { i128::from(raw as i64) } else { i128::from(raw) }
+                        if signed {
+                            i128::from(raw as i64)
+                        } else {
+                            i128::from(raw)
+                        }
                     }
                     (_, _, true) => {
-                        if signed { i128::from(raw as i16) } else { i128::from(raw as u16) }
+                        if signed {
+                            i128::from(raw as i16)
+                        } else {
+                            i128::from(raw as u16)
+                        }
                     }
                     _ => {
-                        if signed { i128::from(raw as i32) } else { i128::from(raw as u32) }
+                        if signed {
+                            i128::from(raw as i32)
+                        } else {
+                            i128::from(raw as u32)
+                        }
                     }
                 };
                 let magnitude = value.unsigned_abs();
@@ -240,10 +257,18 @@ pub(super) fn register<'h, H: Host + Sync>(
     // string, which Windows survives by catching the fault).
     for (function, wide) in [("lstrlenA", false), ("lstrlenW", true)] {
         let s = state.clone();
-        registry.register(STRING_LENGTH, Evidence::Documented, KERNEL32, function, 1, move |call| {
-            let n = text_at(&s, call.u64(0), wide).map_or(0, |t| super::window::text_units(&t, wide));
-            call.set_return_u64(n);
-        });
+        registry.register(
+            STRING_LENGTH,
+            Evidence::Documented,
+            KERNEL32,
+            function,
+            1,
+            move |call| {
+                let n = text_at(&s, call.u64(0), wide)
+                    .map_or(0, |t| super::window::text_units(&t, wide));
+                call.set_return_u64(n);
+            },
+        );
     }
 
     // LPSTR lstrcpyA/W(dst, src), lstrcpynA/W(dst, src, max): dst, or NULL
@@ -284,15 +309,23 @@ pub(super) fn register<'h, H: Host + Sync>(
     // LPSTR lstrcatA/W(dst, src)
     for (function, wide) in [("lstrcatA", false), ("lstrcatW", true)] {
         let s = state.clone();
-        registry.register(STRING_COPY, Evidence::Documented, KERNEL32, function, 2, move |call| {
-            let (dst, src) = (call.u64(0), call.u64(1));
-            let (Some(head), Some(tail)) = (text_at(&s, dst, wide), text_at(&s, src, wide)) else {
-                return call.set_return_u64(0);
-            };
-            let unit = if wide { 2 } else { 1 };
-            let end = dst + (super::window::text_units(&head, wide) * unit as u64);
-            call.set_return_u64(if store(&s, end, &tail, wide) { dst } else { 0 });
-        });
+        registry.register(
+            STRING_COPY,
+            Evidence::Documented,
+            KERNEL32,
+            function,
+            2,
+            move |call| {
+                let (dst, src) = (call.u64(0), call.u64(1));
+                let (Some(head), Some(tail)) = (text_at(&s, dst, wide), text_at(&s, src, wide))
+                else {
+                    return call.set_return_u64(0);
+                };
+                let unit = if wide { 2 } else { 1 };
+                let end = dst + (super::window::text_units(&head, wide) * unit as u64);
+                call.set_return_u64(if store(&s, end, &tail, wide) { dst } else { 0 });
+            },
+        );
     }
 
     // int lstrcmpA/W(a, b), lstrcmpiA/W(a, b): negative, zero or positive.
@@ -306,16 +339,23 @@ pub(super) fn register<'h, H: Host + Sync>(
         ("lstrcmpiW", true, true),
     ] {
         let s = state.clone();
-        registry.register(STRING_COMPARE, Evidence::Inferred, KERNEL32, function, 2, move |call| {
-            let get = |ptr| text_at(&s, ptr, wide).unwrap_or_default();
-            let (a, b) = (get(call.u64(0)), get(call.u64(1)));
-            let ord = if fold {
-                a.to_lowercase().cmp(&b.to_lowercase())
-            } else {
-                a.cmp(&b)
-            };
-            call.set_return_u64(ord as i32 as i64 as u64);
-        });
+        registry.register(
+            STRING_COMPARE,
+            Evidence::Inferred,
+            KERNEL32,
+            function,
+            2,
+            move |call| {
+                let get = |ptr| text_at(&s, ptr, wide).unwrap_or_default();
+                let (a, b) = (get(call.u64(0)), get(call.u64(1)));
+                let ord = if fold {
+                    a.to_lowercase().cmp(&b.to_lowercase())
+                } else {
+                    a.cmp(&b)
+                };
+                call.set_return_u64(ord as i32 as i64 as u64);
+            },
+        );
     }
 
     // int __cdecl wsprintfA/W(LPSTR buffer, LPCSTR format, ...): the
@@ -336,7 +376,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 let mut index = 2;
                 let mut next = || {
-                    let v = if index < 2 + WSPRINTF_ARGS { call.u64(index) } else { 0 };
+                    let v = if index < 2 + WSPRINTF_ARGS {
+                        call.u64(index)
+                    } else {
+                        0
+                    };
                     index += 1;
                     v
                 };
@@ -372,7 +416,10 @@ mod tests {
             v
         };
         let mut string_at = |ptr: u64, _wide: bool| {
-            strings.iter().find(|(a, _)| *a == ptr).map_or(String::new(), |(_, t)| (*t).to_string())
+            strings
+                .iter()
+                .find(|(a, _)| *a == ptr)
+                .map_or(String::new(), |(_, t)| (*t).to_string())
         };
         format(&chars, wide, false, &mut next, &mut string_at)
     }
@@ -380,36 +427,88 @@ mod tests {
     #[test]
     fn integers_are_formatted_with_flags_widths_and_signs() {
         assert_eq!(run("%d items", false, &[42], &[]), "42 items");
-        assert_eq!(run("%d", false, &[-7i32 as u32 as u64], &[]), "-7", "32 bits, signed");
+        assert_eq!(
+            run("%d", false, &[-7i32 as u32 as u64], &[]),
+            "-7",
+            "32 bits, signed"
+        );
         assert_eq!(run("%u", false, &[-1i32 as u32 as u64], &[]), "4294967295");
-        assert_eq!(run("%5d|%-5d|%05d", false, &[42, 42, 42], &[]), "   42|42   |00042");
-        assert_eq!(run("%05d", false, &[-42i32 as u32 as u64], &[]), "-0042", "zeros go after the sign");
+        assert_eq!(
+            run("%5d|%-5d|%05d", false, &[42, 42, 42], &[]),
+            "   42|42   |00042"
+        );
+        assert_eq!(
+            run("%05d", false, &[-42i32 as u32 as u64], &[]),
+            "-0042",
+            "zeros go after the sign"
+        );
         assert_eq!(run("%+d % d", false, &[5, 5], &[]), "+5  5");
-        assert_eq!(run("%x %X %#x %08X", false, &[255, 255, 255, 0xBEEF], &[]), "ff FF 0xff 0000BEEF");
+        assert_eq!(
+            run("%x %X %#x %08X", false, &[255, 255, 255, 0xBEEF], &[]),
+            "ff FF 0xff 0000BEEF"
+        );
         assert_eq!(run("%.3d", false, &[7], &[]), "007");
         assert_eq!(run("%hd", false, &[0x1_0005], &[]), "5", "a short");
-        assert_eq!(run("%I64d %lld", false, &[u64::MAX, 5_000_000_000], &[]), "-1 5000000000");
-        assert_eq!(run("%ld %lu", false, &[9, 9], &[]), "9 9", "long is still 32 bits");
-        assert_eq!(run("%*d|%-*d|", false, &[4, 1, 4, 2], &[]), "   1|2   |", "a width from the arguments");
+        assert_eq!(
+            run("%I64d %lld", false, &[u64::MAX, 5_000_000_000], &[]),
+            "-1 5000000000"
+        );
+        assert_eq!(
+            run("%ld %lu", false, &[9, 9], &[]),
+            "9 9",
+            "long is still 32 bits"
+        );
+        assert_eq!(
+            run("%*d|%-*d|", false, &[4, 1, 4, 2], &[]),
+            "   1|2   |",
+            "a width from the arguments"
+        );
     }
 
     #[test]
     fn strings_and_characters_follow_the_function_that_asks() {
         let strings = [(1, "abc"), (2, "wide")];
         assert_eq!(run("[%s]", false, &[1], &strings), "[abc]");
-        assert_eq!(run("[%8s|%-8s]", false, &[1, 1], &strings), "[     abc|abc     ]");
-        assert_eq!(run("[%.2s]", false, &[1], &strings), "[ab]", "a precision cuts a string");
+        assert_eq!(
+            run("[%8s|%-8s]", false, &[1, 1], &strings),
+            "[     abc|abc     ]"
+        );
+        assert_eq!(
+            run("[%.2s]", false, &[1], &strings),
+            "[ab]",
+            "a precision cuts a string"
+        );
         assert_eq!(run("[%s]", false, &[0], &strings), "[(null)]");
-        assert_eq!(run("%c%c%c", false, &[b'a' as u64, b'b' as u64, 0x263A], &[]), "ab:", "a char is 8 bits in the A form");
-        assert_eq!(run("%c", true, &[0x263A], &[]), "\u{263A}", "and 16 in the W form");
-        assert_eq!(run("%C", true, &[b'z' as u64], &[]), "z", "%C is the other kind");
+        assert_eq!(
+            run("%c%c%c", false, &[b'a' as u64, b'b' as u64, 0x263A], &[]),
+            "ab:",
+            "a char is 8 bits in the A form"
+        );
+        assert_eq!(
+            run("%c", true, &[0x263A], &[]),
+            "\u{263A}",
+            "and 16 in the W form"
+        );
+        assert_eq!(
+            run("%C", true, &[b'z' as u64], &[]),
+            "z",
+            "%C is the other kind"
+        );
     }
 
     #[test]
     fn what_it_does_not_understand_is_left_as_it_is() {
         assert_eq!(run("100%%", false, &[], &[]), "100%");
-        assert_eq!(run("%f", false, &[1], &[]), "%f", "floating point is not there");
-        assert_eq!(run("50%", false, &[], &[]), "50%", "a lone percent at the end");
+        assert_eq!(
+            run("%f", false, &[1], &[]),
+            "%f",
+            "floating point is not there"
+        );
+        assert_eq!(
+            run("50%", false, &[], &[]),
+            "50%",
+            "a lone percent at the end"
+        );
         assert_eq!(run("plain text", false, &[], &[]), "plain text");
         assert_eq!(run("%p", false, &[0x7FF6_1000], &[]), "7FF61000");
     }

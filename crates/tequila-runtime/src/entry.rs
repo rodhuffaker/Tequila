@@ -151,7 +151,15 @@ pub fn run_image<'a, H: HostMemory>(
     let imports = ManuallyDrop::new(imports);
     let stack = ManuallyDrop::new(stack);
 
-    let outcome = run_process(image, &set, &imports, &stack, registry, recorder, &tls_modules);
+    let outcome = run_process(
+        image,
+        &set,
+        &imports,
+        &stack,
+        registry,
+        recorder,
+        &tls_modules,
+    );
 
     // The process is over on every path, including errors: stop its
     // threads (a no-op if the run already did).
@@ -188,8 +196,11 @@ fn run_process<'a, H: HostMemory>(
     // The TLS callbacks of one module, or all, with `reason`; `true` if one
     // ended the process.
     let callbacks = |only: Option<u64>, reason: u64| -> Result<bool, RuntimeError> {
-        let chosen: Vec<crate::tls::TlsModule> =
-            tls.iter().filter(|m| only.is_none_or(|b| m.base == b)).cloned().collect();
+        let chosen: Vec<crate::tls::TlsModule> = tls
+            .iter()
+            .filter(|m| only.is_none_or(|b| m.base == b))
+            .cloned()
+            .collect();
         // Safety: the modules are mapped and bound, and `stack` is a private
         // stack with a guard page below.
         unsafe { crate::tls::call_callbacks(stack.top(), &chosen, reason) }
@@ -210,7 +221,11 @@ fn run_process<'a, H: HostMemory>(
     // programs read `gs:[0x30]` and `gs:[0x60]` from their first
     // instructions.
     if let Some(hooks) = registry.process_hooks() {
-        (hooks.main_thread_block)(image.base() as u64, stack.top() as u64, stack.limit() as u64);
+        (hooks.main_thread_block)(
+            image.base() as u64,
+            stack.top() as u64,
+            stack.limit() as u64,
+        );
     }
 
     // DLL_PROCESS_ATTACH, dependencies first. A DllMain that stops the
@@ -223,7 +238,10 @@ fn run_process<'a, H: HostMemory>(
         if module.image.entry_point_rva() == 0 {
             continue; // no DllMain
         }
-        if callbacks(Some(module.image.base() as u64), crate::tls::DLL_PROCESS_ATTACH)? {
+        if callbacks(
+            Some(module.image.base() as u64),
+            crate::tls::DLL_PROCESS_ATTACH,
+        )? {
             ended = Some(registry_exit_code(registry, 0));
             break;
         }
@@ -467,7 +485,9 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
 }
 
 /// An image's `.pdata` as the unwinder's own type.
-pub(crate) fn functions_of<H: HostMemory>(image: &MappedImage<'_, H>) -> Vec<tequila_unwind::RuntimeFunction> {
+pub(crate) fn functions_of<H: HostMemory>(
+    image: &MappedImage<'_, H>,
+) -> Vec<tequila_unwind::RuntimeFunction> {
     image
         .exception_table()
         .0

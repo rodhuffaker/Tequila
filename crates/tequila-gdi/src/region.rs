@@ -77,7 +77,13 @@ impl Region {
         if r.is_empty() {
             return Self::empty();
         }
-        Self { bands: vec![Band { top: r.top, bottom: r.bottom, spans: vec![(r.left, r.right)] }] }
+        Self {
+            bands: vec![Band {
+                top: r.top,
+                bottom: r.bottom,
+                spans: vec![(r.left, r.right)],
+            }],
+        }
     }
 
     /// Builds a region from one row of spans per y, `rows[i]` being row
@@ -116,7 +122,10 @@ impl Region {
         if r.is_empty() {
             return Self::empty();
         }
-        let (a, b) = (f64::from(ew.clamp(0, r.width())) / 2.0, f64::from(eh.clamp(0, r.height())) / 2.0);
+        let (a, b) = (
+            f64::from(ew.clamp(0, r.width())) / 2.0,
+            f64::from(eh.clamp(0, r.height())) / 2.0,
+        );
         let mut rows = Vec::new();
         for y in r.top..r.bottom {
             let (mut left, mut right) = (r.left, r.right);
@@ -124,7 +133,13 @@ impl Region {
             let dy = f64::from(y) + 0.5;
             let top_edge = f64::from(r.top) + b;
             let bottom_edge = f64::from(r.bottom) - b;
-            let ry = if dy < top_edge { top_edge - dy } else if dy > bottom_edge { dy - bottom_edge } else { 0.0 };
+            let ry = if dy < top_edge {
+                top_edge - dy
+            } else if dy > bottom_edge {
+                dy - bottom_edge
+            } else {
+                0.0
+            };
             if b > 0.0 && ry > 0.0 && a > 0.0 {
                 let t = ry / b;
                 if t <= 1.0 {
@@ -139,7 +154,11 @@ impl Region {
                     continue;
                 }
             }
-            rows.push(if left < right { vec![(left.max(r.left), right.min(r.right))] } else { Vec::new() });
+            rows.push(if left < right {
+                vec![(left.max(r.left), right.min(r.right))]
+            } else {
+                Vec::new()
+            });
         }
         Self::from_rows(r.top, rows)
     }
@@ -171,7 +190,11 @@ impl Region {
             let mut winding_number = 0;
             for i in 0..crossings.len().saturating_sub(1) {
                 winding_number += crossings[i].1;
-                let inside = if winding { winding_number != 0 } else { i % 2 == 0 };
+                let inside = if winding {
+                    winding_number != 0
+                } else {
+                    i % 2 == 0
+                };
                 if inside {
                     // Pixels whose centers lie between the two crossings.
                     let l = (crossings[i].0 - 0.5).ceil() as i32;
@@ -198,8 +221,18 @@ impl Region {
         let (Some(first), Some(last)) = (self.bands.first(), self.bands.last()) else {
             return Rect::default();
         };
-        let left = self.bands.iter().map(|b| b.spans[0].0).min().expect("a band");
-        let right = self.bands.iter().map(|b| b.spans[b.spans.len() - 1].1).max().expect("a band");
+        let left = self
+            .bands
+            .iter()
+            .map(|b| b.spans[0].0)
+            .min()
+            .expect("a band");
+        let right = self
+            .bands
+            .iter()
+            .map(|b| b.spans[b.spans.len() - 1].1)
+            .max()
+            .expect("a band");
         Rect::new(left, first.top, right, last.bottom)
     }
 
@@ -213,7 +246,9 @@ impl Region {
 
     /// Whether any pixel of `r` is in it.
     pub fn intersects(&self, r: &Rect) -> bool {
-        !self.combine(&Self::from_rect(r), CombineMode::And).is_empty()
+        !self
+            .combine(&Self::from_rect(r), CombineMode::And)
+            .is_empty()
     }
 
     /// The same shape moved.
@@ -232,7 +267,11 @@ impl Region {
     pub fn rects(&self) -> Vec<Rect> {
         self.bands
             .iter()
-            .flat_map(|b| b.spans.iter().map(move |&(l, r)| Rect::new(l, b.top, r, b.bottom)))
+            .flat_map(|b| {
+                b.spans
+                    .iter()
+                    .map(move |&(l, r)| Rect::new(l, b.top, r, b.bottom))
+            })
             .collect()
     }
 
@@ -269,7 +308,10 @@ impl Bitmap {
     /// was drawn outside a clip region is undone. The two bitmaps must be the
     /// same size.
     pub fn keep_inside(&mut self, original: &Bitmap, region: &Region) {
-        assert_eq!((self.width(), self.height()), (original.width(), original.height()));
+        assert_eq!(
+            (self.width(), self.height()),
+            (original.width(), original.height())
+        );
         let all = Region::from_rect(&self.bounds());
         for r in all.combine(region, CombineMode::Diff).rects() {
             self.copy_from(original, &r);

@@ -469,14 +469,14 @@ impl<'h, H: Host> ProcessState<'h, H> {
     pub(crate) fn append_modules(&self, new: Vec<crate::registry::ModuleInfo>) {
         let mut modules = self.modules.lock().expect("modules mutex");
         modules.extend(new);
-        if let Some(&entry) = self
-            .symbols
-            .lock()
-            .expect("symbols mutex")
-            .get(&(super::seh::FAULT_DLL.to_string(), super::seh::FAULT_FUNCTION.to_string()))
-        {
-            let ranges: Vec<(u64, u64)> =
-                modules.iter().map(|m| (m.base, m.base + m.size as u64)).collect();
+        if let Some(&entry) = self.symbols.lock().expect("symbols mutex").get(&(
+            super::seh::FAULT_DLL.to_string(),
+            super::seh::FAULT_FUNCTION.to_string(),
+        )) {
+            let ranges: Vec<(u64, u64)> = modules
+                .iter()
+                .map(|m| (m.base, m.base + m.size as u64))
+                .collect();
             self.host.deliver_faults(&ranges, entry);
         }
     }
@@ -536,12 +536,20 @@ impl<'h, H: Host> ProcessState<'h, H> {
         if !modules.is_empty() {
             let array = self.heaps.alloc(heap, modules.len() * 8, true).ok()?;
             for module in &modules {
-                let copy = self.heaps.alloc(heap, module.block_size().max(1), true).ok()?;
+                let copy = self
+                    .heaps
+                    .alloc(heap, module.block_size().max(1), true)
+                    .ok()?;
                 let mut initial = vec![0u8; module.raw_size];
-                self.host.read(module.raw_start as usize, &mut initial).ok()?;
+                self.host
+                    .read(module.raw_start as usize, &mut initial)
+                    .ok()?;
                 self.host.write(copy, &initial).ok()?;
                 self.host
-                    .write(array + module.index as usize * 8, &(copy as u64).to_le_bytes())
+                    .write(
+                        array + module.index as usize * 8,
+                        &(copy as u64).to_le_bytes(),
+                    )
                     .ok()?;
             }
             block[0x58..0x60].copy_from_slice(&(array as u64).to_le_bytes());
@@ -558,7 +566,11 @@ impl<'h, H: Host> ProcessState<'h, H> {
                 let array = u64::from_le_bytes(word) as usize;
                 if array != 0 {
                     for module in self.tls_modules.lock().expect("tls mutex").iter() {
-                        if self.host.read(array + module.index as usize * 8, &mut word).is_ok() {
+                        if self
+                            .host
+                            .read(array + module.index as usize * 8, &mut word)
+                            .is_ok()
+                        {
                             let _ = self.heaps.free(heap, u64::from_le_bytes(word) as usize);
                         }
                     }

@@ -235,7 +235,9 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
             .collect();
         wanted.sort();
         for key in wanted {
-            let binding = registry.lookup(&key.0, &key.1).expect("listed by the registry");
+            let binding = registry
+                .lookup(&key.0, &key.1)
+                .expect("listed by the registry");
             match &binding.kind {
                 BindingKind::Data { address } => {
                     data_addresses.insert(key, *address);
@@ -333,7 +335,11 @@ impl<'a, H: HostMemory> BoundImports<'a, H> {
                 .collect(),
             None => HashMap::new(),
         };
-        symbols.extend(data_addresses.iter().map(|(key, &address)| (key.clone(), address)));
+        symbols.extend(
+            data_addresses
+                .iter()
+                .map(|(key, &address)| (key.clone(), address)),
+        );
         Ok(Self {
             _stubs: stubs,
             _entries: entries,

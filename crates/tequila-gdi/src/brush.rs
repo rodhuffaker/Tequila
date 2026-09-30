@@ -62,7 +62,9 @@ impl Bitmap {
                 if mask.pixel(x, y) != Some(mark) {
                     continue;
                 }
-                let p = image.pixel((x - origin.0).rem_euclid(w), (y - origin.1).rem_euclid(h)).unwrap_or(0);
+                let p = image
+                    .pixel((x - origin.0).rem_euclid(w), (y - origin.1).rem_euclid(h))
+                    .unwrap_or(0);
                 let shown = if p >> 24 == 0 { background } else { Some(p) };
                 if let Some(pixel) = shown {
                     self.set_pixel(x, y, clip, pixel);
@@ -107,7 +109,11 @@ impl Bitmap {
                 drawn = !drawn;
             }
             if drawn {
-                self.fill(&Rect::new(x - half, y - half, x - half + width, y - half + width), clip, pixel);
+                self.fill(
+                    &Rect::new(x - half, y - half, x - half + width, y - half + width),
+                    clip,
+                    pixel,
+                );
             }
             *phase += 1;
             let e2 = 2 * err;

@@ -100,7 +100,11 @@ impl Font {
             underline,
             strike_out,
             charset,
-            face: if face.is_empty() { "System".to_string() } else { face.to_string() },
+            face: if face.is_empty() {
+                "System".to_string()
+            } else {
+                face.to_string()
+            },
             native: false,
         }
     }
@@ -110,7 +114,11 @@ impl Font {
     }
 
     pub fn ascent(&self) -> i32 {
-        if self.native { GLYPH_HEIGHT - 1 } else { (self.height * 4 + 2) / 5 }
+        if self.native {
+            GLYPH_HEIGHT - 1
+        } else {
+            (self.height * 4 + 2) / 5
+        }
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -118,7 +126,11 @@ impl Font {
             height: self.height,
             ascent: self.ascent(),
             descent: self.height - self.ascent(),
-            internal_leading: if self.requested_height < 0 { self.height + self.requested_height } else { 0 },
+            internal_leading: if self.requested_height < 0 {
+                self.height + self.requested_height
+            } else {
+                0
+            },
             external_leading: 0,
             ave_char_width: self.advance,
             max_char_width: self.advance,
@@ -140,7 +152,16 @@ impl Bitmap {
     /// [`Bitmap::text`] does for the stock font: glyph pixels in `fg`, the
     /// cell behind them in `bg` if there is one.
     #[allow(clippy::too_many_arguments)]
-    pub fn text_in(&mut self, font: &Font, x: i32, y: i32, text: &str, clip: &Rect, fg: u32, bg: Option<u32>) {
+    pub fn text_in(
+        &mut self,
+        font: &Font,
+        x: i32,
+        y: i32,
+        text: &str,
+        clip: &Rect,
+        fg: u32,
+        bg: Option<u32>,
+    ) {
         if font.native {
             self.text(x, y, text, clip, fg, bg);
             self.decorate(font, x, y, text.chars().count() as i32, clip, fg);

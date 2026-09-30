@@ -84,7 +84,9 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let section = get_or_create(&s, call.u64(0));
             let waitable: &dyn Waitable = &*section;
-            let outcome = s.dispatcher.wait(&[waitable], false, None, guest_thread::current_id());
+            let outcome = s
+                .dispatcher
+                .wait(&[waitable], false, None, guest_thread::current_id());
             if outcome == WaitOutcome::Shutdown {
                 call.request_exit(u64::from(s.exiting().unwrap_or(0)));
             }

@@ -33,10 +33,10 @@ use tequila_loader::{map_image, ExportKey, ExportTarget, MappedImage};
 use tequila_observe::EventBuilder;
 
 use super::guest::read_ansi;
+use super::resource::read_text_pub as read_text;
 use super::state::ProcessState;
 use super::win32::*;
 use super::window::fail;
-use super::resource::read_text_pub as read_text;
 use crate::evidence::Evidence;
 use crate::guest_thread;
 use crate::modules::{check_loadable, dependencies, Loaded};
@@ -88,14 +88,24 @@ fn system_dll_of<H: Host>(s: &State<'_, H>, handle: u64) -> Option<String> {
     if offset % SYSTEM_MODULE_STEP != 0 {
         return None;
     }
-    system_dlls(s).into_iter().nth((offset / SYSTEM_MODULE_STEP) as usize)
+    system_dlls(s)
+        .into_iter()
+        .nth((offset / SYSTEM_MODULE_STEP) as usize)
 }
 
 /// A file name as a module is named: the last path component, lower case,
 /// with `.dll` if it has no extension.
 fn module_name(path: &str) -> String {
-    let file = path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase();
-    if file.contains('.') { file } else { format!("{file}.dll") }
+    let file = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    if file.contains('.') {
+        file
+    } else {
+        format!("{file}.dll")
+    }
 }
 
 // ---- loading an application DLL nothing imports, at run time (TQ68) ------
@@ -147,7 +157,12 @@ fn map_closure<'h, H: Host + Sync>(
     name: &str,
     batch: &mut DynBatch<'h, H>,
 ) -> Result<(), ()> {
-    if s.modules.lock().expect("modules mutex").iter().any(|m| m.name == name) {
+    if s.modules
+        .lock()
+        .expect("modules mutex")
+        .iter()
+        .any(|m| m.name == name)
+    {
         return Ok(());
     }
     if batch.index.contains_key(name) {
@@ -228,7 +243,9 @@ fn resolve_dyn<H: Host + Sync>(
     if let Some(image) = batch.image(dll) {
         return match image.export(key) {
             Some(ExportTarget::Address(address)) => Ok(ResolveOutcome::Guest(address)),
-            Some(ExportTarget::Forwarder(forwarder)) => resolve_forwarder(s, batch, &forwarder, depth),
+            Some(ExportTarget::Forwarder(forwarder)) => {
+                resolve_forwarder(s, batch, &forwarder, depth)
+            }
             None => Err(()),
         };
     }
@@ -301,7 +318,10 @@ fn bind_batch<H: Host + Sync>(s: &State<'_, H>, batch: &DynBatch<'_, H>) -> Resu
                             .ok_or(())?
                     }
                 };
-                loaded.image.write_u64(function.iat_rva, address).map_err(|_| ())?;
+                loaded
+                    .image
+                    .write_u64(function.iat_rva, address)
+                    .map_err(|_| ())?;
             }
         }
     }
@@ -336,7 +356,11 @@ fn call_dll_main<H: Host + Sync>(
     let (call_name, return_name, reason_name) = if reason == DLL_PROCESS_ATTACH {
         ("MODULE.INIT", "MODULE.INIT.RETURN", "DLL_PROCESS_ATTACH")
     } else {
-        ("MODULE.DETACH", "MODULE.DETACH.RETURN", "DLL_PROCESS_DETACH")
+        (
+            "MODULE.DETACH",
+            "MODULE.DETACH.RETURN",
+            "DLL_PROCESS_DETACH",
+        )
     };
     let call_event = s.emit(
         call_name,
@@ -511,50 +535,75 @@ pub(super) fn register<'h, H: Host + Sync>(
     // BOOL FreeLibrary(HMODULE): every module stays loaded for the life of
     // the process; freeing one is accepted.
     let s = state.clone();
-    registry.register(LIBRARY_FREE, Evidence::Inferred, DLLS, "FreeLibrary", 1, move |call| {
-        let handle = call.u64(0);
-        let known = system_dll_of(&s, handle).is_some()
-            || s.modules.lock().expect("modules mutex").iter().any(|m| m.base == handle);
-        if known {
-            call.set_return_u64(1);
-        } else {
-            fail(&s, call, 0, ERROR_INVALID_HANDLE);
-        }
-    });
+    registry.register(
+        LIBRARY_FREE,
+        Evidence::Inferred,
+        DLLS,
+        "FreeLibrary",
+        1,
+        move |call| {
+            let handle = call.u64(0);
+            let known = system_dll_of(&s, handle).is_some()
+                || s.modules
+                    .lock()
+                    .expect("modules mutex")
+                    .iter()
+                    .any(|m| m.base == handle);
+            if known {
+                call.set_return_u64(1);
+            } else {
+                fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
+        },
+    );
 
     // FARPROC GetProcAddress(HMODULE, LPCSTR name-or-ordinal)
     let s = state.clone();
-    registry.register(LIBRARY_SYMBOL, Evidence::Documented, DLLS, "GetProcAddress", 2, move |call| {
-        let (handle, name_ptr) = (call.u64(0), call.u64(1));
-        // A value below 64 KiB is an ordinal, not a pointer.
-        let wanted: Result<String, u32> = if name_ptr <= 0xFFFF {
-            Err(name_ptr as u32)
-        } else {
-            match read_ansi(s.host, name_ptr as usize, 512) {
-                Ok(n) => Ok(n),
-                Err(_) => return fail(&s, call, 0, ERROR_INVALID_PARAMETER),
+    registry.register(
+        LIBRARY_SYMBOL,
+        Evidence::Documented,
+        DLLS,
+        "GetProcAddress",
+        2,
+        move |call| {
+            let (handle, name_ptr) = (call.u64(0), call.u64(1));
+            // A value below 64 KiB is an ordinal, not a pointer.
+            let wanted: Result<String, u32> = if name_ptr <= 0xFFFF {
+                Err(name_ptr as u32)
+            } else {
+                match read_ansi(s.host, name_ptr as usize, 512) {
+                    Ok(n) => Ok(n),
+                    Err(_) => return fail(&s, call, 0, ERROR_INVALID_PARAMETER),
+                }
+            };
+            let address = if let Some(dll) = system_dll_of(&s, handle) {
+                // Only by name: the system's ordinals are not the ones a real
+                // Windows has.
+                wanted.ok().and_then(|name| {
+                    s.symbols
+                        .lock()
+                        .expect("symbols mutex")
+                        .get(&(dll, name))
+                        .copied()
+                })
+            } else {
+                let modules = s.modules.lock().expect("modules mutex");
+                modules.iter().find(|m| m.base == handle).and_then(|m| {
+                    let export = m.exports.iter().find(|e| match &wanted {
+                        Ok(name) => e.name.as_deref() == Some(name.as_str()),
+                        Err(ordinal) => e.ordinal == *ordinal,
+                    })?;
+                    // A forwarded export is not followed here.
+                    export
+                        .rva
+                        .filter(|_| export.forwarder.is_none())
+                        .map(|rva| m.base + u64::from(rva))
+                })
+            };
+            match address {
+                Some(a) => call.set_return_u64(a),
+                None => fail(&s, call, 0, ERROR_PROC_NOT_FOUND),
             }
-        };
-        let address = if let Some(dll) = system_dll_of(&s, handle) {
-            // Only by name: the system's ordinals are not the ones a real
-            // Windows has.
-            wanted.ok().and_then(|name| {
-                s.symbols.lock().expect("symbols mutex").get(&(dll, name)).copied()
-            })
-        } else {
-            let modules = s.modules.lock().expect("modules mutex");
-            modules.iter().find(|m| m.base == handle).and_then(|m| {
-                let export = m.exports.iter().find(|e| match &wanted {
-                    Ok(name) => e.name.as_deref() == Some(name.as_str()),
-                    Err(ordinal) => e.ordinal == *ordinal,
-                })?;
-                // A forwarded export is not followed here.
-                export.rva.filter(|_| export.forwarder.is_none()).map(|rva| m.base + u64::from(rva))
-            })
-        };
-        match address {
-            Some(a) => call.set_return_u64(a),
-            None => fail(&s, call, 0, ERROR_PROC_NOT_FOUND),
-        }
-    });
+        },
+    );
 }

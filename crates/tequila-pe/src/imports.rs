@@ -32,7 +32,9 @@ pub struct ImportedModule {
 }
 
 fn rva_to_offset(sections: &SectionTable, rva: u32, context: &'static str) -> Result<u32, PeError> {
-    sections.rva_to_offset(rva).ok_or(PeError::Malformed(context))
+    sections
+        .rva_to_offset(rva)
+        .ok_or(PeError::Malformed(context))
 }
 
 fn read_thunk_chain(
@@ -45,7 +47,9 @@ fn read_thunk_chain(
     let mut i = 0usize;
     loop {
         if i >= MAX_FUNCTIONS_PER_MODULE {
-            return Err(PeError::Malformed("import thunk chain exceeds sanity limit"));
+            return Err(PeError::Malformed(
+                "import thunk chain exceeds sanity limit",
+            ));
         }
         let thunk_rva = thunk_table_rva as usize + i * THUNK_SIZE;
         let thunk_offset = rva_to_offset(sections, thunk_rva as u32, "import thunk entry")?;
@@ -56,7 +60,9 @@ fn read_thunk_chain(
 
         let iat_rva = iat_rva
             .checked_add((i * THUNK_SIZE) as u32)
-            .ok_or(PeError::Malformed("import address table extends past 4 GiB"))?;
+            .ok_or(PeError::Malformed(
+                "import address table extends past 4 GiB",
+            ))?;
 
         if thunk & ORDINAL_FLAG != 0 {
             functions.push(ImportedFunction {
@@ -82,7 +88,11 @@ fn read_thunk_chain(
     Ok(functions)
 }
 
-pub fn parse_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -> Result<Vec<ImportedModule>, PeError> {
+pub fn parse_imports(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
     let mut i = 0usize;
     loop {
@@ -93,13 +103,19 @@ pub fn parse_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -
         // The import directory table is terminated by a null descriptor;
         // running past its declared size before finding one is malformed.
         if descriptor_rva as u32 >= dir.virtual_address + dir.size {
-            return Err(PeError::Malformed("import directory missing null terminator"));
+            return Err(PeError::Malformed(
+                "import directory missing null terminator",
+            ));
         }
-        let descriptor_offset = rva_to_offset(sections, descriptor_rva as u32, "import descriptor")?;
+        let descriptor_offset =
+            rva_to_offset(sections, descriptor_rva as u32, "import descriptor")?;
 
-        let original_first_thunk = crate::reader::read_u32(data, descriptor_offset as usize, "OriginalFirstThunk")?;
-        let name_rva = crate::reader::read_u32(data, descriptor_offset as usize + 12, "import Name")?;
-        let first_thunk = crate::reader::read_u32(data, descriptor_offset as usize + 16, "FirstThunk")?;
+        let original_first_thunk =
+            crate::reader::read_u32(data, descriptor_offset as usize, "OriginalFirstThunk")?;
+        let name_rva =
+            crate::reader::read_u32(data, descriptor_offset as usize + 12, "import Name")?;
+        let first_thunk =
+            crate::reader::read_u32(data, descriptor_offset as usize + 16, "FirstThunk")?;
 
         if original_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
             break;
@@ -108,7 +124,11 @@ pub fn parse_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -
         let name_offset = rva_to_offset(sections, name_rva, "import module name")?;
         let name = read_cstr(data, name_offset as usize, "import module name")?;
 
-        let thunk_table_rva = if original_first_thunk != 0 { original_first_thunk } else { first_thunk };
+        let thunk_table_rva = if original_first_thunk != 0 {
+            original_first_thunk
+        } else {
+            first_thunk
+        };
         let functions = read_thunk_chain(data, sections, thunk_table_rva, first_thunk)?;
 
         modules.push(ImportedModule {
@@ -130,7 +150,11 @@ const DELAY_DESCRIPTOR_SIZE: usize = 32;
 /// binds those slots up front makes the delay a no-op, which is what
 /// Tequila does. Only the RVA form (attribute bit 0, what every modern
 /// linker writes) is understood.
-pub fn parse_delay_imports(data: &[u8], sections: &SectionTable, dir: DataDirectory) -> Result<Vec<ImportedModule>, PeError> {
+pub fn parse_delay_imports(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
     for i in 0..MAX_MODULES {
         let at = dir.virtual_address as usize + i * DELAY_DESCRIPTOR_SIZE;
@@ -146,12 +170,18 @@ pub fn parse_delay_imports(data: &[u8], sections: &SectionTable, dir: DataDirect
             break;
         }
         if attributes & 1 == 0 {
-            return Err(PeError::Malformed("delay import descriptor uses virtual addresses"));
+            return Err(PeError::Malformed(
+                "delay import descriptor uses virtual addresses",
+            ));
         }
         let name_offset = rva_to_offset(sections, name_rva, "delay import module name")?;
         let name = read_cstr(data, name_offset as usize, "delay import module name")?;
         let functions = read_thunk_chain(data, sections, int_rva, iat_rva)?;
-        modules.push(ImportedModule { name, iat_rva, functions });
+        modules.push(ImportedModule {
+            name,
+            iat_rva,
+            functions,
+        });
     }
     Ok(modules)
 }

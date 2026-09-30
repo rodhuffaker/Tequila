@@ -34,8 +34,8 @@ use super::place;
 use super::scrollbar::THICKNESS;
 use super::state::ProcessState;
 use super::window::{
-    create_window_with, send_here, send_message, show, write_truncated, ClassName,
-    CreateError, GuestExit, NewWindow, Scratch,
+    create_window_with, send_here, send_message, show, write_truncated, ClassName, CreateError,
+    GuestExit, NewWindow, Scratch,
 };
 use tequila_window::Placement;
 
@@ -149,7 +149,10 @@ pub(super) struct Combo {
 /// Whether a key that reaches a combo box's edit control is one the combo
 /// box takes (moving in the list, dropping it, ending it).
 pub(super) fn forwards(vk: u64) -> bool {
-    matches!(vk, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_F4 | VK_ESCAPE | VK_RETURN)
+    matches!(
+        vk,
+        VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_F4 | VK_ESCAPE | VK_RETURN
+    )
 }
 
 /// The combo messages that carry a string the caller of the other
@@ -178,7 +181,12 @@ pub(super) struct Layout {
 pub(super) fn layout(kind: u32, width: i32, height: i32) -> Layout {
     let frame = Rect::new(0, 0, width, BOX_HEIGHT.min(height.max(BOX_HEIGHT)));
     let button = (kind != CBS_SIMPLE).then(|| {
-        Rect::new(width - BORDER - THICKNESS, BORDER, width - BORDER, frame.bottom - BORDER)
+        Rect::new(
+            width - BORDER - THICKNESS,
+            BORDER,
+            width - BORDER,
+            frame.bottom - BORDER,
+        )
     });
     let text_right = button.map_or(width - BORDER, |b| b.left);
     Layout {
@@ -242,7 +250,8 @@ fn make_part<H: Host>(
 
 fn client_size<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> (i32, i32) {
     let ws = state.windows.lock().expect("windows mutex");
-    ws.client_rect(hwnd).map_or((0, 0), |r| (r.width(), r.height()))
+    ws.client_rect(hwnd)
+        .map_or((0, 0), |r| (r.width(), r.height()))
 }
 
 /// Gives a new combo box its edit control and list, and shrinks it to the
@@ -262,7 +271,8 @@ fn create_parts<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Result<(), C
     let list_style = WS_BORDER | WS_VSCROLL | LBS_NOTIFY | sort;
 
     if kind != CBS_DROPDOWNLIST {
-        let case = (i.style & CBS_UPPERCASE != 0) as u32 * 0x8 + (i.style & CBS_LOWERCASE != 0) as u32 * 0x10;
+        let case = (i.style & CBS_UPPERCASE != 0) as u32 * 0x8
+            + (i.style & CBS_LOWERCASE != 0) as u32 * 0x10;
         let edit = make_part(
             state,
             hwnd,
@@ -378,7 +388,11 @@ fn chosen<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Result<Option<usiz
 /// The text of item `index`.
 fn item_text<H: Host>(state: &ProcessState<'_, H>, hwnd: u64, index: usize) -> String {
     with(state, list_of(state, hwnd), |c| {
-        c.list.items.get(index).map(|i| i.text.clone()).unwrap_or_default()
+        c.list
+            .items
+            .get(index)
+            .map(|i| i.text.clone())
+            .unwrap_or_default()
     })
 }
 
@@ -413,7 +427,9 @@ fn cbn<H: Host>(state: &ProcessState<'_, H>, hwnd: u64, code: u64) -> Result<(),
 // ---- dropping down ------------------------------------------------------------------------------
 
 fn drop_down<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Result<(), GuestExit> {
-    let (list, dropped, total) = with(state, hwnd, |c| (c.combo.list, c.combo.dropped, c.combo.total_height));
+    let (list, dropped, total) = with(state, hwnd, |c| {
+        (c.combo.list, c.combo.dropped, c.combo.total_height)
+    });
     if dropped || list == 0 {
         return Ok(());
     }
@@ -441,7 +457,9 @@ fn drop_down<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Result<(), Gues
 }
 
 fn close_up<H: Host>(state: &ProcessState<'_, H>, hwnd: u64) -> Result<(), GuestExit> {
-    let (list, dropped) = with(state, hwnd, |c| (c.combo.list, std::mem::take(&mut c.combo.dropped)));
+    let (list, dropped) = with(state, hwnd, |c| {
+        (c.combo.list, std::mem::take(&mut c.combo.dropped))
+    });
     if !dropped {
         return Ok(());
     }
@@ -502,7 +520,12 @@ pub(super) fn combobox_proc<H: Host>(
         // `WS_VSCROLL` on a combo box is for its drop-down list, which always
         // has one when it needs it; the combo box itself has no scroll bars.
         WM_NCCREATE => {
-            if let Some(w) = state.windows.lock().expect("windows mutex").window_mut(hwnd) {
+            if let Some(w) = state
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window_mut(hwnd)
+            {
                 w.style &= !(WS_VSCROLL | WS_HSCROLL);
             }
             other(state, hwnd, message, wparam, lparam)
@@ -529,14 +552,25 @@ pub(super) fn combobox_proc<H: Host>(
             let control = with(state, hwnd, |c| c.clone());
             let selected = control.combo.list;
             let choice = if kind == CBS_DROPDOWNLIST {
-                with(state, selected, |c| c.list.sel.and_then(|at| c.list.items.get(at).map(|i| i.text.clone())))
+                with(state, selected, |c| {
+                    c.list
+                        .sel
+                        .and_then(|at| c.list.items.get(at).map(|i| i.text.clone()))
+                })
             } else {
                 None
             };
             let (width, height) = client_size(state, hwnd);
             let disabled = !enabled(state, hwnd);
             paint::paint_native(state, hwnd, |c| {
-                paint_box(c, kind, (width, height), choice.as_deref(), &control, disabled);
+                paint_box(
+                    c,
+                    kind,
+                    (width, height),
+                    choice.as_deref(),
+                    &control,
+                    disabled,
+                );
             });
             Ok(0)
         }
@@ -663,7 +697,9 @@ pub(super) fn combobox_proc<H: Host>(
             })
         }
         WM_GETTEXT | WM_GETTEXTLENGTH if kind == CBS_DROPDOWNLIST => {
-            let text = chosen(state, hwnd)?.map(|at| item_text(state, hwnd, at)).unwrap_or_default();
+            let text = chosen(state, hwnd)?
+                .map(|at| item_text(state, hwnd, at))
+                .unwrap_or_default();
             Ok(if message == WM_GETTEXTLENGTH {
                 text.chars().count() as u64
             } else {
@@ -742,7 +778,11 @@ pub(super) fn combobox_proc<H: Host>(
         }
         CB_GETDROPPEDSTATE => Ok(u64::from(dropped)),
         CB_GETDROPPEDCONTROLRECT => {
-            let rect = state.windows.lock().expect("windows mutex").window_rect(hwnd);
+            let rect = state
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window_rect(hwnd);
             let total = with(state, hwnd, |c| c.combo.total_height);
             let Some(r) = rect else {
                 return Ok(CB_ERR);
@@ -751,15 +791,23 @@ pub(super) fn combobox_proc<H: Host>(
                 .into_iter()
                 .flat_map(i32::to_le_bytes)
                 .collect();
-            Ok(if state.host.write(lparam as usize, &bytes).is_ok() { 1 } else { CB_ERR })
+            Ok(if state.host.write(lparam as usize, &bytes).is_ok() {
+                1
+            } else {
+                CB_ERR
+            })
         }
         CB_SETEXTENDEDUI => {
             with(state, hwnd, |c| c.combo.extended_ui = wparam != 0);
             Ok(0)
         }
         CB_GETEXTENDEDUI => Ok(u64::from(with(state, hwnd, |c| c.combo.extended_ui))),
-        CB_LIMITTEXT if edit != 0 => send_here(state, edit, EM_SETLIMITTEXT_MSG, wparam, 0).map_err(GuestExit),
-        CB_GETEDITSEL if edit != 0 => send_here(state, edit, EM_GETSEL_MSG, wparam, lparam).map_err(GuestExit),
+        CB_LIMITTEXT if edit != 0 => {
+            send_here(state, edit, EM_SETLIMITTEXT_MSG, wparam, 0).map_err(GuestExit)
+        }
+        CB_GETEDITSEL if edit != 0 => {
+            send_here(state, edit, EM_GETSEL_MSG, wparam, lparam).map_err(GuestExit)
+        }
         CB_SETEDITSEL if edit != 0 => {
             // MAKELPARAM(start, end), with 0xFFFF for "to the end".
             let (start, end) = (lparam & 0xFFFF, (lparam >> 16) & 0xFFFF);
@@ -788,9 +836,21 @@ fn paint_box<H: Host>(
 ) {
     let parts = layout(kind, width, height);
     let frame = parts.frame;
-    c.fill(&frame, color(if disabled { COLOR_BTNFACE } else { COLOR_WINDOW }));
+    c.fill(
+        &frame,
+        color(if disabled {
+            COLOR_BTNFACE
+        } else {
+            COLOR_WINDOW
+        }),
+    );
     bevel(c, &frame, color(COLOR_BTNSHADOW), color(COLOR_BTNHIGHLIGHT));
-    let inner = Rect::new(frame.left + 1, frame.top + 1, frame.right - 1, frame.bottom - 1);
+    let inner = Rect::new(
+        frame.left + 1,
+        frame.top + 1,
+        frame.right - 1,
+        frame.bottom - 1,
+    );
     bevel(c, &inner, color(COLOR_3DDKSHADOW), color(COLOR_WINDOW));
     if kind == CBS_DROPDOWNLIST {
         let text = parts.text;
@@ -802,9 +862,22 @@ fn paint_box<H: Host>(
             let (fg, bg) = if focused {
                 (color(COLOR_HIGHLIGHTTEXT), None)
             } else {
-                (color(if disabled { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT }), None)
+                (
+                    color(if disabled {
+                        COLOR_GRAYTEXT
+                    } else {
+                        COLOR_WINDOWTEXT
+                    }),
+                    None,
+                )
             };
-            c.text(text.left + 1, text.top + (text.height() - GLYPH_HEIGHT) / 2, choice, fg, bg);
+            c.text(
+                text.left + 1,
+                text.top + (text.height() - GLYPH_HEIGHT) / 2,
+                choice,
+                fg,
+                bg,
+            );
         }
     }
     if let Some(button) = parts.button {
@@ -812,15 +885,35 @@ fn paint_box<H: Host>(
         if control.combo.dropped {
             c.frame(&button, color(COLOR_BTNSHADOW));
         } else {
-            bevel(c, &button, color(COLOR_BTNHIGHLIGHT), color(COLOR_3DDKSHADOW));
-            let inner = Rect::new(button.left + 1, button.top + 1, button.right - 1, button.bottom - 1);
+            bevel(
+                c,
+                &button,
+                color(COLOR_BTNHIGHLIGHT),
+                color(COLOR_3DDKSHADOW),
+            );
+            let inner = Rect::new(
+                button.left + 1,
+                button.top + 1,
+                button.right - 1,
+                button.bottom - 1,
+            );
             bevel(c, &inner, color(COLOR_BTNHIGHLIGHT), color(COLOR_BTNSHADOW));
         }
         // A small triangle pointing down.
-        let ink = color(if disabled { COLOR_GRAYTEXT } else { COLOR_BTNTEXT });
-        let (cx, cy) = ((button.left + button.right) / 2, (button.top + button.bottom) / 2);
+        let ink = color(if disabled {
+            COLOR_GRAYTEXT
+        } else {
+            COLOR_BTNTEXT
+        });
+        let (cx, cy) = (
+            (button.left + button.right) / 2,
+            (button.top + button.bottom) / 2,
+        );
         for row in 0..3 {
-            c.fill(&Rect::new(cx - (2 - row), cy - 1 + row, cx + (2 - row) + 1, cy + row), ink);
+            c.fill(
+                &Rect::new(cx - (2 - row), cy - 1 + row, cx + (2 - row) + 1, cy + row),
+                ink,
+            );
         }
     }
 }
@@ -834,7 +927,11 @@ mod tests {
         let l = layout(CBS_DROPDOWN, 100, 20);
         assert_eq!(l.frame, Rect::new(0, 0, 100, 20));
         assert_eq!(l.button, Some(Rect::new(82, 2, 98, 18)));
-        assert_eq!(l.text, Rect::new(2, 2, 82, 18), "the text stops at the button");
+        assert_eq!(
+            l.text,
+            Rect::new(2, 2, 82, 18),
+            "the text stops at the button"
+        );
         assert_eq!(l.list, None, "the list is a pop-up");
     }
 

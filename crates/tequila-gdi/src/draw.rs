@@ -126,7 +126,11 @@ impl Bitmap {
                     0
                 };
                 let dst = self.pixel(x, y).unwrap_or(0);
-                self.fill(&Rect::new(x, y, x + 1, y + 1), clip, rop.apply(dst, source, pattern));
+                self.fill(
+                    &Rect::new(x, y, x + 1, y + 1),
+                    clip,
+                    rop.apply(dst, source, pattern),
+                );
             }
         }
     }
@@ -147,7 +151,10 @@ impl Bitmap {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let (cx, cy) = (f64::from(rect.left) + w / 2.0, f64::from(rect.top) + h / 2.0);
+        let (cx, cy) = (
+            f64::from(rect.left) + w / 2.0,
+            f64::from(rect.top) + h / 2.0,
+        );
         let inside = |x: i32, y: i32, a: f64, b: f64| {
             if a <= 0.0 || b <= 0.0 {
                 return false;

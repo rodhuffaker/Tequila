@@ -79,7 +79,8 @@ pub(super) fn rects(client_width: i32, client_height: i32, style: u32) -> Rects 
     let vertical = style & metrics::WS_VSCROLL != 0;
     let horizontal = style & metrics::WS_HSCROLL != 0;
     Rects {
-        vertical: vertical.then(|| Rect::new(client_width, 0, client_width + THICKNESS, client_height)),
+        vertical: vertical
+            .then(|| Rect::new(client_width, 0, client_width + THICKNESS, client_height)),
         horizontal: horizontal
             .then(|| Rect::new(0, client_height, client_width, client_height + THICKNESS)),
         corner: (vertical && horizontal).then(|| {
@@ -96,8 +97,16 @@ pub(super) fn rects(client_width: i32, client_height: i32, style: u32) -> Rects 
 /// How much a window's bars add to its client area's width and height.
 pub(super) fn extra_of(style: u32) -> (i32, i32) {
     (
-        if style & metrics::WS_VSCROLL != 0 { THICKNESS } else { 0 },
-        if style & metrics::WS_HSCROLL != 0 { THICKNESS } else { 0 },
+        if style & metrics::WS_VSCROLL != 0 {
+            THICKNESS
+        } else {
+            0
+        },
+        if style & metrics::WS_HSCROLL != 0 {
+            THICKNESS
+        } else {
+            0
+        },
     )
 }
 
@@ -166,8 +175,18 @@ pub(super) fn compose<H: Host>(state: &State<'_, H>, top: u64, client: Bitmap) -
                     return None;
                 }
                 let c = ws.client_rect(h)?;
-                let origin = if h == top { (0, 0) } else { ws.offset_in_top_level(h)? };
-                Some((h, origin, (c.width(), c.height()), w.style, ws.is_enabled(h)))
+                let origin = if h == top {
+                    (0, 0)
+                } else {
+                    ws.offset_in_top_level(h)?
+                };
+                Some((
+                    h,
+                    origin,
+                    (c.width(), c.height()),
+                    w.style,
+                    ws.is_enabled(h),
+                ))
             })
             .collect()
     };
@@ -213,7 +232,8 @@ pub(super) fn compose<H: Host>(state: &State<'_, H>, top: u64, client: Bitmap) -
     for item in &items {
         let r = rects(item.client.0, item.client.1, item.style);
         let shift = |r: &Rect| r.offset(item.origin.0, item.origin.1);
-        for (rect, which, vertical) in [(r.vertical, SB_VERT, true), (r.horizontal, SB_HORZ, false)] {
+        for (rect, which, vertical) in [(r.vertical, SB_VERT, true), (r.horizontal, SB_HORZ, false)]
+        {
             let Some(rect) = rect else {
                 continue;
             };
@@ -259,12 +279,7 @@ pub(super) enum Route {
 
 /// Which bar `(x, y)`, a point in `target`'s client coordinates, is on, and
 /// where in it.
-fn bar_at(
-    style: u32,
-    client: (i32, i32),
-    x: i32,
-    y: i32,
-) -> Option<(usize, Rect, bool)> {
+fn bar_at(style: u32, client: (i32, i32), x: i32, y: i32) -> Option<(usize, Rect, bool)> {
     let r = rects(client.0, client.1, style);
     let inside = |r: &Rect| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     if let Some(v) = r.vertical.filter(inside) {
@@ -281,7 +296,11 @@ fn scroll_message(ws: &mut WindowSystem, hwnd: u64, which: usize, code: u64, pos
     let Some(owner) = ws.window(hwnd).map(|w| w.thread) else {
         return;
     };
-    let message = if which == SB_VERT as usize { WM_VSCROLL } else { WM_HSCROLL };
+    let message = if which == SB_VERT as usize {
+        WM_VSCROLL
+    } else {
+        WM_HSCROLL
+    };
     ws.post_input(
         owner,
         Message {
@@ -320,15 +339,21 @@ pub(super) fn route<H: Host>(
         let client = (c.width(), c.height());
         let rect = {
             let r = rects(client.0, client.1, style);
-            if which == SB_VERT as usize { r.vertical } else { r.horizontal }
+            if which == SB_VERT as usize {
+                r.vertical
+            } else {
+                r.horizontal
+            }
         };
         let vertical = which == SB_VERT as usize;
         let mut controls = state.controls.lock().expect("controls mutex");
         let control = controls.entry(hwnd).or_default();
         match message {
             WM_MOUSEMOVE => {
-                let (Some(drag), Some(rect)) = (control.nc_drag.filter(|(w, _)| *w == which).map(|(_, d)| d), rect)
-                else {
+                let (Some(drag), Some(rect)) = (
+                    control.nc_drag.filter(|(w, _)| *w == which).map(|(_, d)| d),
+                    rect,
+                ) else {
                     return Route::Taken { redraw: false };
                 };
                 let bar = control.bars[which];
@@ -361,9 +386,16 @@ pub(super) fn route<H: Host>(
             _ => Route::Taken { redraw: false },
         }
     } else if message == WM_LBUTTONDOWN {
-        let target = if ws.input.capture != 0 { ws.input.capture } else { ws.window_at(top, cx, cy) };
-        let (Some(w), Some(c), Some((ox, oy))) = (ws.window(target), ws.client_rect(target), ws.client_origin(target))
-        else {
+        let target = if ws.input.capture != 0 {
+            ws.input.capture
+        } else {
+            ws.window_at(top, cx, cy)
+        };
+        let (Some(w), Some(c), Some((ox, oy))) = (
+            ws.window(target),
+            ws.client_rect(target),
+            ws.client_origin(target),
+        ) else {
             return Route::Pass;
         };
         let (style, client) = (w.style, (c.width(), c.height()));
@@ -402,7 +434,9 @@ pub(super) fn route<H: Host>(
             _ => None,
         };
         if let Some(code) = code {
-            state.dispatcher.locked(|| scroll_message(ws, target, which, code, 0, time));
+            state
+                .dispatcher
+                .locked(|| scroll_message(ws, target, which, code, 0, time));
         }
         Route::Taken { redraw: true }
     } else {
@@ -463,7 +497,11 @@ pub(super) fn update<H: Host>(
         .expect("controls mutex")
         .get(&hwnd)
         .is_some_and(|c| c.bars[which as usize].scrollable());
-    let flag = if which == SB_VERT { metrics::WS_VSCROLL } else { metrics::WS_HSCROLL };
+    let flag = if which == SB_VERT {
+        metrics::WS_VSCROLL
+    } else {
+        metrics::WS_HSCROLL
+    };
     let want = scrollable || keep_when_empty;
     let (toggled, top) = {
         let mut ws = state.windows.lock().expect("windows mutex");
@@ -545,7 +583,12 @@ pub(super) fn register<'h, H: Host + Sync>(
         "EnableScrollBar",
         3,
         move |call| {
-            if !s.windows.lock().expect("windows mutex").is_window(call.u64(0)) {
+            if !s
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .is_window(call.u64(0))
+            {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             }
             call.set_return_u64(1);
@@ -560,7 +603,10 @@ mod tests {
     #[test]
     fn bars_are_outside_the_client_area() {
         let none = rects(100, 80, 0);
-        assert_eq!((none.vertical, none.horizontal, none.corner), (None, None, None));
+        assert_eq!(
+            (none.vertical, none.horizontal, none.corner),
+            (None, None, None)
+        );
         let v = rects(100, 80, metrics::WS_VSCROLL);
         assert_eq!(v.vertical, Some(Rect::new(100, 0, 116, 80)));
         assert_eq!(v.horizontal, None);
@@ -568,16 +614,31 @@ mod tests {
         assert_eq!(both.horizontal, Some(Rect::new(0, 80, 100, 96)));
         assert_eq!(both.corner, Some(Rect::new(100, 80, 116, 96)));
         assert_eq!(extra_of(metrics::WS_HSCROLL), (0, 16));
-        assert_eq!(extra_of(metrics::WS_VSCROLL | metrics::WS_HSCROLL), (16, 16));
+        assert_eq!(
+            extra_of(metrics::WS_VSCROLL | metrics::WS_HSCROLL),
+            (16, 16)
+        );
     }
 
     #[test]
     fn a_point_is_on_at_most_one_bar() {
         let style = metrics::WS_VSCROLL | metrics::WS_HSCROLL;
-        assert_eq!(bar_at(style, (100, 80), 105, 10).map(|b| b.0), Some(SB_VERT as usize));
-        assert_eq!(bar_at(style, (100, 80), 10, 85).map(|b| b.0), Some(SB_HORZ as usize));
-        assert!(bar_at(style, (100, 80), 105, 85).is_none(), "the corner is no bar");
-        assert!(bar_at(style, (100, 80), 50, 40).is_none(), "the client area");
+        assert_eq!(
+            bar_at(style, (100, 80), 105, 10).map(|b| b.0),
+            Some(SB_VERT as usize)
+        );
+        assert_eq!(
+            bar_at(style, (100, 80), 10, 85).map(|b| b.0),
+            Some(SB_HORZ as usize)
+        );
+        assert!(
+            bar_at(style, (100, 80), 105, 85).is_none(),
+            "the corner is no bar"
+        );
+        assert!(
+            bar_at(style, (100, 80), 50, 40).is_none(),
+            "the client area"
+        );
         assert!(bar_at(0, (100, 80), 105, 10).is_none());
     }
 }
