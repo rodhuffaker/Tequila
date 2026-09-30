@@ -1076,31 +1076,28 @@ sets errno itself yet, so every cell starts, and stays, zero), and
 reading its arguments from a caller-built `va_list` in guest memory, then
 writes the result to whichever standard stream `stdio_of` recognizes).
 
-**`fprintf` (the raw vararg form) is deliberately not implemented**, and
-this is worth explaining rather than leaving as a silent gap: unlike
-`vfprintf`, whose extra arguments come from a `va_list` pointer read safely
-out of guest memory (`HostMemory::read`, which fails cleanly rather than
-faulting), a direct vararg call's extra arguments are read through
-`ImportCall::slot`, whose own doc comment (`tequila-abi/src/import.rs`) says
-plainly that reading argument index 4 and above is only sound "if the guest
-passed at least that many arguments" — a stack-passed slot beyond what the
-*specific call* actually supplied is not bounds-checked the way a guest
-memory read is, since it is read directly off the host's own native call
-frame. Declaring a generous argument cap for a genuinely variadic function
-(as `wsprintf`, `strings.rs`, already does) is therefore only safe for a
-call that happens to supply at least that many real arguments; discovered
-by writing a test that called a raw vararg `fprintf` directly with fewer,
-which read into unmapped memory and crashed the host process outright, not
-merely the guest. Since a compiled program's own `printf`/`fprintf` calls
-already reach Tequila through `vfprintf` (a real `va_list` is what its own
-compiled code builds internally), nothing has demonstrated an actual need
-for the raw vararg form, and it is not safe to add speculatively. `wsprintf`
-carries the same latent risk for any call that supplies fewer than its own
-declared cap; existing tests do not exercise that case, but a real,
-uncontrolled binary could.
+`fprintf` (the raw vararg form) remains unimplemented. The earlier
+investigation exposed eager reads of unused stack arguments in `wsprintf`;
+the checked variadic argument path described below resolves that risk.
 
 `tests/pe/entry_crt_stream.c` exercises `fputc`, `fputs` and `vfprintf`
 (through a small `va_list`-building wrapper) against both a real stream and
 an unrecognized one, `_lock`/`_unlock` recursively (including two distinct
 lock numbers, independent of each other), and `_errno`'s cell surviving a
 second call.
+
+## Checked variadic formatting arguments (TQ75)
+
+`wsprintfA/W` now declares only its two fixed arguments, so import tracing
+never reads nonexistent variadic stack slots. `ImportCall::variadic_u64`
+reads register arguments directly and delegates stack reads to the host's
+checked guest-memory reader, with checked address arithmetic. Formatting
+fetches each argument only when the format requests it. An unreadable
+requested argument returns zero with `ERROR_NOACCESS`; this is Tequila's
+failure policy, not a Windows-verified contract. Existing format and output
+limits remain unchanged.
+
+`entry_format.c` exercises literal and escaped-percent formats, register
+and stack arguments, and A/W calls with unused stack arguments behind an
+inaccessible page, both with and without tracing. Its alternate stack has
+1 MiB below the boundary because Rust import handlers run on it too.

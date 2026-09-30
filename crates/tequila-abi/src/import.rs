@@ -155,6 +155,22 @@ impl ImportCall<'_> {
         self.slot(index, false)
     }
 
+    /// Read an integer variadic argument on demand. Stack slots are read
+    /// through the caller's checked guest-memory reader, never dereferenced
+    /// here. Unlike fixed arguments, these are not included in the arity.
+    pub fn variadic_u64(
+        &self,
+        index: usize,
+        mut read: impl FnMut(usize) -> Option<u64>,
+    ) -> Option<u64> {
+        if index < 4 {
+            return Some(self.raw.gp[index]);
+        }
+        let offset = (index - 4).checked_mul(8)?;
+        let address = (self.raw.stack_args as usize).checked_add(offset)?;
+        read(address)
+    }
+
     pub fn f64(&self, index: usize) -> f64 {
         f64::from_bits(self.slot(index, true))
     }
@@ -284,5 +300,42 @@ pub(crate) extern "C" fn dispatch(raw: *mut RawImportCall) {
             (*active).exited = 1;
             call.raw.exit_rbp = (*active).frame;
         }
+    }
+}
+
+#[cfg(test)]
+mod variadic_tests {
+    use super::*;
+
+    #[test]
+    fn variadic_stack_reads_are_checked_and_lazy() {
+        // No valid stack memory: even a failed read must not dereference it.
+        let mut raw: RawImportCall = unsafe { std::mem::zeroed() };
+        raw.gp = [10, 20, 30, 40];
+        raw.stack_args = 0x1000usize as *const u64;
+        let call = ImportCall {
+            raw: &mut raw,
+            arity: 2,
+            exit_requested: false,
+        };
+        assert_eq!(
+            call.variadic_u64(2, |_| panic!("register needs no memory read")),
+            Some(30)
+        );
+        assert_eq!(
+            call.variadic_u64(4, |address| {
+                assert_eq!(address, 0x1000);
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            call.variadic_u64(5, |address| {
+                assert_eq!(address, 0x1008);
+                Some(99)
+            }),
+            Some(99)
+        );
+        assert_eq!(call.variadic_u64(usize::MAX, |_| panic!("overflow")), None);
     }
 }

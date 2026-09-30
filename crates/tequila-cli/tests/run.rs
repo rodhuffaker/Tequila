@@ -1237,3 +1237,11 @@ fn a_guest_using_brush_patterns_and_pen_styles_reports_no_failed_checks() {
         stderr(&output)
     );
 }
+
+#[test]
+fn variadic_formatting_reads_only_requested_arguments() {
+    for args in [&[][..], &["--trace"][..]] {
+        let output = run_path(&fixture("entry_format.exe"), args);
+        assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    }
+}

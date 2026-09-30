@@ -1,0 +1,10 @@
+KERNEL32.dll iat=0x00003090
+  ExitProcess hint=364
+  VirtualAlloc hint=1483
+  VirtualFree hint=1486
+  VirtualProtect hint=1489
+  lstrcmpA hint=1596
+  lstrcmpW hint=1597
+USER32.dll iat=0x000030c8
+  wsprintfA hint=958
+  wsprintfW hint=959

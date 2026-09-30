@@ -4,8 +4,8 @@
 //!
 //! `wsprintf` is the one that matters: the way a program with no C runtime
 //! formats text. It is a C-style variadic function, so the handler is
-//! declared with the most arguments it will look at and reads only as many
-//! as the format string asks for. The format itself (`format`) is pure and
+//! declared with its two fixed arguments and reads additional arguments
+//! through checked guest memory only as the format string asks for. The format itself (`format`) is pure and
 //! unit-tested.
 
 use std::sync::Arc;
@@ -368,16 +368,25 @@ pub(super) fn register<'h, H: Host + Sync>(
             Evidence::Documented,
             USER32,
             function,
-            2 + WSPRINTF_ARGS,
+            2,
             move |call| {
                 let (buffer, fmt_ptr) = (call.u64(0), call.u64(1));
                 let Some(fmt) = text_at(&s, fmt_ptr, wide) else {
                     return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
                 };
                 let mut index = 2;
+                let mut unreadable = false;
                 let mut next = || {
                     let v = if index < 2 + WSPRINTF_ARGS {
-                        call.u64(index)
+                        call.variadic_u64(index, |address| {
+                            let mut bytes = [0; 8];
+                            s.host.read(address, &mut bytes).ok()?;
+                            Some(u64::from_le_bytes(bytes))
+                        })
+                        .unwrap_or_else(|| {
+                            unreadable = true;
+                            0
+                        })
                     } else {
                         0
                     };
@@ -391,6 +400,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                     .chars()
                     .take(WSPRINTF_LIMIT)
                     .collect();
+                if unreadable {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
                 if store(&s, buffer, &text, wide) {
                     call.set_return_u64(super::window::text_units(&text, wide));
                 } else {
