@@ -1,0 +1,11 @@
+KERNEL32.dll iat=0x00003098
+  CloseHandle hint=141
+  CreateFileW hint=212
+  GetModuleFileNameA hint=647
+  GetModuleFileNameW hint=648
+  GetModuleHandleA hint=649
+  LoadLibraryA hint=986
+  lstrcmpA hint=1596
+  lstrlenA hint=1608
+libbase.dll iat=0x000030e0
+  base_add hint=0

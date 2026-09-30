@@ -253,6 +253,11 @@ pub fn run(args: &[String]) -> i32 {
     let recorder = FlightRecorder::new(1024);
     let command_line = build_command_line(path, &options.guest_args);
     let image_path = image_path_in_namespace(Path::new(path), &namespace).unwrap_or_default();
+    let mut provider = DirectoryModules::new(dir);
+    if let Some((parent, _)) = image_path.rsplit_once('\\') {
+        provider = provider.with_guest_directory(parent.to_string());
+    }
+    let provider = Arc::new(provider);
     let environment = options
         .env
         .iter()
@@ -262,7 +267,7 @@ pub fn run(args: &[String]) -> i32 {
         path,
         &data,
         &host,
-        &DirectoryModules::new(dir),
+        provider.as_ref(),
         ProcessOptions {
             namespace,
             command_line,
@@ -272,7 +277,7 @@ pub fn run(args: &[String]) -> i32 {
             // The same directory `run_image` itself asks for the main
             // image's own application DLLs, so a `LoadLibrary` of one
             // nothing imports finds it too.
-            provider: Some(Arc::new(DirectoryModules::new(dir))),
+            provider: Some(provider.clone()),
         },
         &recorder,
         options.trace,

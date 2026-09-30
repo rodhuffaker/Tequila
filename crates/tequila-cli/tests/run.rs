@@ -1332,3 +1332,21 @@ fn peb_image_paths_follow_drive_mappings_without_inventing_a_drive() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn module_filenames_include_static_and_dynamic_dlls() {
+    let dir = std::env::temp_dir().join(format!("tequila-module-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (src, dst) in [
+        ("app_module_names.exe", "app.exe"),
+        ("libbase.dll", "libbase.dll"),
+        ("libplug.dll", "LiBpLuG.dll"),
+    ] {
+        std::fs::copy(fixture(&format!("dll/{src}")), dir.join(dst)).unwrap();
+    }
+    for flags in [&[][..], &["--trace"][..]] {
+        let output = run_path(&dir.join("app.exe"), flags);
+        assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

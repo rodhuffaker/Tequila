@@ -114,3 +114,5 @@ build_app app_dynamic -lkernel32
 "$dlltool" -d "$dll/ordinal.def" -l "$dll/libbase_ordinal.a"
 build_app app_ordinal "$dll/libbase_ordinal.a"
 rm -f "$dll/libbase_ordinal.a"
+
+build_app app_module_names "$dll/libbase.dll" -lkernel32

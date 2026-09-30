@@ -1164,3 +1164,13 @@ header. CLI coverage checks Unicode names, tracing, explicit and nested
 mappings, drive-letter tie breaking, dot components, sibling directories,
 invalid roots, and unrepresentable filenames. Embeddings supplying
 `ProcessOptions` directly continue to choose their own image path.
+
+## Module filename identity (TQ79)
+
+`ModuleProvider::guest_path` optionally identifies a module in the guest
+namespace. `DirectoryModules::with_guest_directory` supplies the CLI's
+mapped directory while retaining the actual file's case. `Loaded` and
+`ModuleInfo` carry this metadata unchanged through static and dynamic
+loading. The executable's record receives `ProcessOptions::image_path`.
+`GetModuleFileNameA/W` reads those records and applies the documented
+terminated/truncated-buffer behavior; see TQ79 in the ledger for limits.

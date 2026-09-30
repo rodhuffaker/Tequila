@@ -103,6 +103,7 @@ pub fn run_image<'a, H: HostMemory>(
     let set = ModuleSet::load(image, host, modules, recorder)?;
     let mut infos = vec![crate::registry::ModuleInfo {
         name: String::new(),
+        path: None,
         base: image.base() as u64,
         size: image.size(),
         resources: image.resources().cloned(),
@@ -112,6 +113,7 @@ pub fn run_image<'a, H: HostMemory>(
     }];
     infos.extend(set.modules.iter().map(|m| crate::registry::ModuleInfo {
         name: m.name.clone(),
+        path: m.path.clone(),
         base: m.image.base() as u64,
         size: m.image.size(),
         resources: m.image.resources().cloned(),

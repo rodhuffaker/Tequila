@@ -417,6 +417,7 @@ mod tests {
             )),
         );
         let mut module = ModuleInfo {
+            path: None,
             name: String::new(),
             base: 0x10000,
             size: 4096,
@@ -459,6 +460,7 @@ mod tests {
             entries,
         };
         let module = |langs: Vec<ResourceEntry>| ModuleInfo {
+            path: None,
             name: String::new(),
             base: 0x10000,
             size: 4096,

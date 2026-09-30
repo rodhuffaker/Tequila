@@ -40,6 +40,31 @@ unsigned entry(void) {
     CHECK(valid(&main_parameters->ImagePathName));
     CHECK(valid(&main_parameters->CommandLine));
     CHECK(lstrcmpW(main_parameters->CommandLine.Buffer, GetCommandLineW()) == 0);
+    WCHAR filename[1024];
+    char ansi[1024], tiny_a[2] = { 1, 42 };
+    WCHAR tiny[3] = { 1, 1, 42 };
+    DWORD length = main_parameters->ImagePathName.Length / 2;
+    if (length) {
+        SetLastError(777);
+        CHECK(GetModuleFileNameW(0, filename, 1024) == length);
+        CHECK(GetLastError() == 777);
+        CHECK(lstrcmpW(filename, main_parameters->ImagePathName.Buffer) == 0);
+        CHECK(GetModuleFileNameW(GetModuleHandleW(0), filename, length + 1) == length);
+        CHECK(GetModuleFileNameW(0, filename, length) == length);
+        CHECK(filename[length - 1] == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        CHECK(GetModuleFileNameW(0, tiny, 2) == 2);
+        CHECK(tiny[0] == main_parameters->ImagePathName.Buffer[0] && tiny[1] == 0 && tiny[2] == 42);
+        CHECK(GetModuleFileNameW(0, 0, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        CHECK(GetModuleFileNameW(0, 0, 2) == 0);
+        CHECK(GetModuleFileNameA(0, ansi, 1024) == (DWORD)lstrlenA(ansi));
+        CHECK(GetModuleFileNameA(0, tiny_a, 1) == 1);
+        CHECK(tiny_a[0] == 0 && tiny_a[1] == 42 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    } else {
+        CHECK(GetModuleFileNameW(0, filename, 1024) == 0);
+        CHECK(GetLastError() == ERROR_MOD_NOT_FOUND);
+    }
+    CHECK(GetModuleFileNameW((HMODULE)0x1234, filename, 1024) == 0);
+    CHECK(GetLastError() == ERROR_INVALID_HANDLE);
     /* A supplied image path must be a usable guest filename. With explicit
      * drives that do not cover the image, Tequila leaves the field empty. */
     if (main_parameters->ImagePathName.Length) {

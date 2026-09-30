@@ -1354,3 +1354,25 @@ Windows path parser yields an empty image-path descriptor, without creating
 implicit drives. The original command line is preserved. These policies
 are exercised through the CLI and a guest `CreateFileW`/`ReadFile` round
 trip, not claimed as Windows oracle observations.
+
+## Module filenames (TQ79)
+
+`MODULE.FILENAME` implements `GetModuleFileNameA/W` for the executable
+(NULL or its image base) and mapped application DLL handles. Success
+returns the encoded length excluding the terminator and preserves last
+error. Insufficient capacity returns the capacity, terminates within the
+buffer, and sets 122; zero capacity returns zero with 122. This follows the
+modern [Microsoft contract](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamew).
+Invalid handles return zero with 6; missing provider path metadata returns
+zero with 126; unwritable output returns zero with 998 (Tequila policies).
+The A form retains the existing single-byte encoding and `?` replacement.
+System behavior handles do not identify mapped files and have no filename.
+
+Module providers can supply a guest path independently of bytes. The CLI's
+directory provider uses the mapped image directory and the actual DLL
+filename's casing; unnamed/in-memory providers may omit it. Static and
+dynamic load records retain the path. No extra host search paths or fake
+system DLL files are introduced. The parameter fixture checks Unicode and
+buffer boundaries; `app_module_names` checks both loader paths and reopens
+the returned DLL filenames. Visibility during dynamic DllMain is addressed
+by the following loader-list milestone.

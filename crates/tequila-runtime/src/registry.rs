@@ -95,6 +95,7 @@ pub(crate) struct ModuleInfo {
     /// Lower-case, with its extension; empty for the executable, whose
     /// file name the runtime is not told.
     pub(crate) name: String,
+    pub(crate) path: Option<String>,
     pub(crate) base: u64,
     pub(crate) size: usize,
     pub(crate) resources: Option<tequila_pe::ResourceDirectory>,

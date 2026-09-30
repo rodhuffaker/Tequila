@@ -333,7 +333,10 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         main_thread_block: Box::new(move |image, top, limit| {
             block.install_thread_block(image, top, limit, guest_thread::MAIN_THREAD_ID);
         }),
-        modules: Box::new(move |modules| {
+        modules: Box::new(move |mut modules| {
+            if let Some(main) = modules.first_mut() {
+                main.path = (!loaded.image_path.is_empty()).then(|| loaded.image_path.clone());
+            }
             // Hardware faults in these images become exceptions; with none
             // loaded, the run is over and they are left alone again.
             if modules.is_empty() {

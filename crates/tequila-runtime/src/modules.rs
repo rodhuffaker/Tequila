@@ -23,6 +23,10 @@ const MAIN_THREAD: u64 = 1;
 /// Windows name and never sees how it is stored.
 pub trait ModuleProvider {
     fn find(&self, dll: &str) -> Option<Vec<u8>>;
+    /// Guest-visible filename, when this provider has a filesystem identity.
+    fn guest_path(&self, _dll: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Provides no application modules: every import is a system symbol.
@@ -40,25 +44,50 @@ impl ModuleProvider for NoModules {
 /// filesystem does.
 pub struct DirectoryModules {
     dir: PathBuf,
+    guest_directory: Option<String>,
 }
 
 impl DirectoryModules {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            guest_directory: None,
+        }
+    }
+    /// Give file-backed modules an explicit guest directory, independent
+    /// of their host storage location.
+    pub fn with_guest_directory(mut self, directory: String) -> Self {
+        self.guest_directory = Some(directory);
+        self
+    }
+
+    fn file(&self, dll: &str) -> Option<PathBuf> {
+        let wanted = normalize_dll(dll);
+        let mut entries: Vec<_> = std::fs::read_dir(&self.dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        entries
+            .into_iter()
+            .find(|entry| {
+                entry.file_name().to_string_lossy().to_ascii_lowercase() == wanted
+                    && entry.path().is_file()
+            })
+            .map(|e| e.path())
     }
 }
 
 impl ModuleProvider for DirectoryModules {
     fn find(&self, dll: &str) -> Option<Vec<u8>> {
-        let wanted = normalize_dll(dll);
-        for entry in std::fs::read_dir(&self.dir).ok()? {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            if name.to_string_lossy().to_ascii_lowercase() == wanted && entry.path().is_file() {
-                return std::fs::read(entry.path()).ok();
-            }
-        }
-        None
+        std::fs::read(self.file(dll)?).ok()
+    }
+
+    fn guest_path(&self, dll: &str) -> Option<String> {
+        let dir = self.guest_directory.as_ref()?;
+        let file = self.file(dll)?;
+        let name = file.file_name()?.to_str()?;
+        Some(format!("{}\\{}", dir.trim_end_matches('\\'), name))
     }
 }
 
@@ -66,6 +95,7 @@ impl ModuleProvider for DirectoryModules {
 pub(crate) struct Loaded<'h, H: HostMemory> {
     /// Normalized name, as importers spell it.
     pub(crate) name: String,
+    pub(crate) path: Option<String>,
     pub(crate) image: MappedImage<'h, H>,
 }
 
@@ -163,6 +193,7 @@ impl<'h, H: HostMemory> ModuleSet<'h, H> {
         self.index.insert(name.to_string(), position);
         self.modules.push(Loaded {
             name: name.to_string(),
+            path: provider.guest_path(name),
             image,
         });
         for dep in deps {

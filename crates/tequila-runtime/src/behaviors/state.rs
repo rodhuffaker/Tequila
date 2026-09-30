@@ -93,7 +93,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// process the same text it was invoked with, unparsed; splitting it
     /// into words is the caller's job, not the kernel's.
     pub(crate) command_line: String,
-    image_path: String,
+    pub(crate) image_path: String,
     /// The process environment block, once made.
     peb: Mutex<Option<usize>>,
     /// Where `command_line` has been copied for `GetCommandLineA`/`W`, on

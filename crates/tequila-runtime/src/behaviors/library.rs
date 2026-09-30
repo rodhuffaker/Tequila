@@ -51,6 +51,7 @@ const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 const SYSTEM_MODULE_BASE: u64 = 0x7FF0_0000_0000;
 const SYSTEM_MODULE_STEP: u64 = 0x1_0000;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// A forwarder chain longer than this is a loop or an attack (matches
@@ -201,6 +202,7 @@ fn map_closure<'h, H: Host + Sync>(
     batch.index.insert(name.to_string(), position);
     batch.order.push(Loaded {
         name: name.to_string(),
+        path: s.provider.guest_path(name),
         image,
     });
     for dep in deps {
@@ -471,6 +473,7 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
         .iter()
         .map(|m| crate::registry::ModuleInfo {
             name: m.name.clone(),
+            path: m.path.clone(),
             base: m.image.base() as u64,
             size: m.image.size(),
             resources: m.image.resources().cloned(),
@@ -491,6 +494,53 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    for (function, wide) in [("GetModuleFileNameA", false), ("GetModuleFileNameW", true)] {
+        let s = state.clone();
+        registry.register(
+            "MODULE.FILENAME",
+            Evidence::Documented,
+            DLLS,
+            function,
+            3,
+            move |call| {
+                let (handle, buffer, capacity) = (
+                    call.u64(0),
+                    call.u64(1) as usize,
+                    call.u64(2) as u32 as usize,
+                );
+                let modules = s.modules.lock().expect("modules mutex");
+                let module = if handle == 0 {
+                    modules.first()
+                } else {
+                    modules.iter().find(|m| m.base == handle)
+                };
+                let Some(module) = module else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                };
+                let Some(path) = module.path.clone() else {
+                    return fail(&s, call, 0, ERROR_MOD_NOT_FOUND);
+                };
+                drop(modules);
+                if capacity == 0 {
+                    return fail(&s, call, 0, ERROR_INSUFFICIENT_BUFFER);
+                }
+                let mut bytes = super::window::encode(&path, wide);
+                let unit = if wide { 2 } else { 1 };
+                let length = bytes.len() / unit;
+                let truncated = length >= capacity;
+                bytes.truncate(capacity.saturating_sub(1).saturating_mul(unit));
+                bytes.resize(bytes.len() + unit, 0);
+                if s.host.write(buffer, &bytes).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+                if truncated {
+                    s.set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                }
+                call.set_return_u64(if truncated { capacity } else { length } as u64);
+            },
+        );
+    }
+
     // HMODULE LoadLibraryA/W(name); LoadLibraryExA/W(name, HANDLE, flags)
     for (function, wide, extended) in [
         ("LoadLibraryA", false, false),
