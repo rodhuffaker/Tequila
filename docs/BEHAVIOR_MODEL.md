@@ -886,15 +886,15 @@ discovers and loads by name at run time, that nothing's import table ever
 names, could not be loaded at all. `behaviors/library.rs`'s `load_dynamic`
 closes that gap: asked for a name that is neither an already-known module nor
 a system DLL, it asks the same `ModuleProvider` the static loader itself used
-(now kept on `ProcessState`, alongside a table that keeps every dynamically
-mapped image alive for the rest of the process, since nothing is ever
-unmapped underneath a running guest), maps it and, recursively, everything it
+(now kept on `ProcessState`, alongside the owning dynamic mappings and
+their reference/dependency records; TQ84 releases unreachable mappings
+after detach callbacks), maps it and, recursively, everything it
 depends on, binds every new import (an application module's export, followed
 through forwarders, or a Windows system symbol reached through the very stub
 table `GetProcAddress` already hands out addresses from), and calls each new
-module's `DllMain(DLL_PROCESS_ATTACH)` in dependency order before the batch is
-published to `ProcessState::modules`, where every other behavior finds it
-exactly as it would a statically-loaded module.
+module's `DllMain(DLL_PROCESS_ATTACH)` in dependency order. TQ81 publishes
+the batch to `ProcessState::modules` before these callbacks, so every other
+behavior finds it during initialization as well as after it.
 
 Two rules keep it correct. First, `DllMain` is called reentrantly, on the
 calling guest thread's own stack, through `tequila_abi::call`'s zero
@@ -913,8 +913,7 @@ propagates exactly as the static loader's own attach loop does, and an import
 this run-time load cannot resolve fails the whole call — a narrower
 guarantee than the static loader's "runs as far as what it calls exists",
 recorded as a simplification in `docs/BEHAVIOR_LEDGER.md` rather than left
-implicit. TLS remains unattached for a module loaded this way, the ledger's
-one still-open piece of this gap.
+implicit. TQ83 below attaches TLS for dynamically loaded modules.
 
 `tests/pe/dll/app_dynamic.exe` is the exhibit: its own import table names no
 DLL, and it loads `libplug.dll`, resolves and calls an export, and checks
@@ -1212,3 +1211,73 @@ per-module cross-check against `GetModuleHandle`. It statically imports
 `libbase.dll` and dynamically loads `libplug.dll` with `LoadLibraryA`
 before walking, so the loader list it checks has all three modules the
 static and dynamic loaders between them produce.
+
+
+## Forwarded export lookup (TQ82)
+
+`GetProcAddress` validates its module handle, releases the module-table
+lock, then calls `resolve_dyn` with an empty batch to resolve against the
+published modules. This shares named/ordinal export matching, forwarder
+recursion, normalized target DLL names and the depth limit with import
+binding. A guest target returns its mapped code address; a system target
+returns the registered behavior stub (system ordinals remain unsupported).
+A failed resolution returns NULL and sets 127. No guest code executes while
+the module-table mutex is held.
+
+Forwarder dependencies are already loaded by the static or dynamic
+loader's dependency walk. Direct lookup does not map additional images or
+run initialization callbacks. `app_lookup` calls forwarded functions and
+compares their addresses with direct exports, and exercises missing targets
+and cycles without binding those failing exports into its import table.
+
+
+## Dynamic image TLS (TQ83)
+
+ProcessState tracks live TEBs and stable arrays of image-TLS pointers. A
+thread's array reserves 1088 module slots even when startup images have no
+TLS; later loads fill new slots without moving an array guest code may be
+reading. add_dynamic_tls holds the TLS-module lock while validating and
+installing new templates on all live threads, then publishes the templates
+for future threads. Thread creation and cleanup use the same lock order
+(TLS modules, then live thread blocks). Failed installation clears newly
+written pointers and frees its allocations before returning failure.
+
+The dynamic loader publishes mapped module metadata first, attaches TLS,
+and calls validated callbacks through the nested ABI entry point before
+DllMain. MODULE.TLS.CALL/RETURN records dynamic attach and unwind calls.
+Failed initialization removes TLS records and copies alongside module
+metadata, preserving nested successful loads. The startup runner queries
+the current TLS set for process detach; guest threads refresh the set for
+thread detach. A subsequent run retires the previous main TEB before
+replacing startup templates. Image-TLS indices are separate from TlsAlloc.
+
+
+## Dynamic DLL lifetime (TQ84)
+
+ProcessState owns a Lifetimes graph beside its dynamic mapped images.
+Nodes record direct LoadLibrary references, import/forwarder dependency
+bases, and initialization/unload status; a separate sequence records
+completed initialization order. Newly published nodes are temporary roots
+until initialization completes. Successful loads add a direct reference;
+failed batches discard their records. Each FreeLibrary decrements the
+module's direct references, marks everything reachable from retained or
+initializing roots, and selects the remaining completed nodes for unload.
+This releases an unreferenced cycle without pretending each internal edge
+is an independent external reference.
+
+Selected nodes are marked unloading before any callback runs, preventing
+recursive retention or duplicate detach. All selected mappings, TLS and
+lookup metadata stay alive until the callback pass is complete. Removal
+then updates TLS arrays, loader-list links and fault ranges before dropping
+the images. Removed loader entries and their counted strings are freed;
+surviving entries retain their addresses. MODULE.REFERENCE records load/free
+operations and the direct count (or pinned status); MODULE.UNLOAD records
+released dynamic images.
+
+LoaderGate tracks the owning host thread and nesting depth through a
+mutex/condition variable. Other host threads wait; same-thread callbacks
+can reenter. It protects dynamic load/unload, direct symbol and filename
+lookup, and TLS thread callback snapshots/invocation. Individual state
+mutexes are released before executing guest code. Guest start routines run
+outside the gate. Startup modules and system behavior handles are pinned;
+full process-termination and DllMain thread notifications are future work.

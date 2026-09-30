@@ -200,7 +200,11 @@ fn run_process<'a, H: HostMemory>(
     // The TLS callbacks of one module, or all, with `reason`; `true` if one
     // ended the process.
     let callbacks = |only: Option<u64>, reason: u64| -> Result<bool, RuntimeError> {
-        let chosen: Vec<crate::tls::TlsModule> = tls
+        let current = registry
+            .process_hooks()
+            .map(|h| (h.tls_snapshot)())
+            .unwrap_or_else(|| tls.to_vec());
+        let chosen: Vec<crate::tls::TlsModule> = current
             .iter()
             .filter(|m| only.is_none_or(|b| m.base == b))
             .cloned()
@@ -280,9 +284,7 @@ fn run_process<'a, H: HostMemory>(
             result = Some(call_entry(image, stack, stack_event, recorder, imports)?);
         }
     }
-    if !tls.is_empty() {
-        let _ = callbacks(None, crate::tls::DLL_PROCESS_DETACH)?;
-    }
+    let _ = callbacks(None, crate::tls::DLL_PROCESS_DETACH)?;
 
     // The main thread is done, so the process is ending: every other thread
     // is woken and joined (or abandoned) before the DLLs are told, as

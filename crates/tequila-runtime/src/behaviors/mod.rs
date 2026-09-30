@@ -319,6 +319,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         state.clone(),
         state.clone(),
     );
+    let tls_snapshot = state.clone();
     registry.set_process_hooks(ProcessHooks {
         begin: Box::new(move |recorder| begin.begin_run(recorder)),
         end: Box::new(move |code, grace| end.end_process(code, grace)),
@@ -327,6 +328,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         tls: Box::new(move |modules| {
             *tls.tls_modules.lock().expect("tls mutex") = modules;
         }),
+        tls_snapshot: Box::new(move || tls_snapshot.tls_modules.lock().expect("tls mutex").clone()),
         symbols: Box::new(move |table| {
             *symbols.symbols.lock().expect("symbols mutex") = table;
         }),

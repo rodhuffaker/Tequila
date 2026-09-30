@@ -393,13 +393,15 @@ fn run_guest_thread<H: Host + Sync>(
 
     // A thread created suspended waits here; one that finds the process
     // already ending never starts.
-    let tls = state.tls_modules.lock().expect("tls mutex").clone();
     let code = if thread.wait_until_running() && state.exiting().is_none() {
+        let loader = state.loader_gate.enter();
+        let tls = state.tls_modules.lock().expect("tls mutex").clone();
         // Safety: the modules are mapped and bound; the stack is this
         // thread's own.
         let ended =
             unsafe { crate::tls::call_callbacks(stack.top(), &tls, crate::tls::DLL_THREAD_ATTACH) }
                 .unwrap_or(true);
+        drop(loader);
         if ended {
             0
         } else {
@@ -412,6 +414,10 @@ fn run_guest_thread<H: Host + Sync>(
                     Ok(returned) => returned.as_u32(),
                     Err(_) => 0,
                 };
+            // Serialize the fresh snapshot and callbacks with unloading.
+            let _loader = state.loader_gate.enter();
+            // Include DLLs loaded after this thread started.
+            let tls = state.tls_modules.lock().expect("tls mutex").clone();
             // Safety: as above.
             let _ = unsafe {
                 crate::tls::call_callbacks(stack.top(), &tls, crate::tls::DLL_THREAD_DETACH)

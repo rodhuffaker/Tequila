@@ -1388,3 +1388,104 @@ fn dynamic_attach_sees_modules_and_failed_batches_are_removed() {
     assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
     assert!(output.stderr.is_empty(), "{}", stderr(&output));
 }
+
+#[test]
+fn get_proc_address_follows_forwarders_and_rejects_broken_chains() {
+    let dir = install(&[
+        ("app_lookup.exe", "app_lookup.exe"),
+        ("liblookup.dll", "liblookup.dll"),
+        ("libbase.dll", "libbase.dll"),
+        ("libfwd.dll", "libfwd.dll"),
+    ]);
+    let output = run_path(&dir.join("app_lookup.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn dynamically_loaded_tls_is_installed_on_existing_and_future_threads() {
+    for no_dll_main in [false, true] {
+        let dir = install(&[
+            ("app_dyntls.exe", "app_dyntls.exe"),
+            ("libdyntls.dll", "libdyntls.dll"),
+            ("libtlsrefuse.dll", "libtlsrefuse.dll"),
+            ("libtlsinvalid.dll", "libtlsinvalid.dll"),
+        ]);
+        if no_dll_main {
+            let path = dir.join("libdyntls.dll");
+            let mut bytes = std::fs::read(&path).unwrap();
+            let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+            // IMAGE_OPTIONAL_HEADER64.AddressOfEntryPoint: zero is legal for
+            // a TLS-callback-only DLL, and must not suppress its callbacks.
+            bytes[pe + 24 + 16..pe + 24 + 20].fill(0);
+            std::fs::write(path, bytes).unwrap();
+        }
+        let output = run_path(&dir.join("app_dyntls.exe"), &["--trace"]);
+        assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+        let events: Vec<serde_json::Value> = stderr(&output)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let returned = events
+            .iter()
+            .position(|e| e["behavior"] == "ENTRY.RETURN")
+            .unwrap();
+        // Only the successful DLL's process-detach callback remains after the
+        // entry point returns; failed loads must leave no stale callback code.
+        let sleeps = events[returned + 1..]
+            .iter()
+            .filter(|e| e["arguments"]["symbol"] == "kernel32.dll!Sleep")
+            .count();
+        assert_eq!(sleeps, 1, "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn free_library_releases_references_dependencies_cycles_and_tls() {
+    let dir = install(&[
+        ("app_lifetime.exe", "app_lifetime.exe"),
+        ("liblife_a.dll", "liblife_a.dll"),
+        ("liblife_b.dll", "liblife_b.dll"),
+        ("liblife_dep.dll", "liblife_dep.dll"),
+        ("libpure.dll", "libpure.dll"),
+        ("libcyca.dll", "libcyca.dll"),
+        ("libcycb.dll", "libcycb.dll"),
+        ("libplug.dll", "libplug.dll"),
+        ("liblookup.dll", "liblookup.dll"),
+        ("libfwd.dll", "libfwd.dll"),
+        ("libbase.dll", "libbase.dll"),
+    ]);
+    let output = run_path(&dir.join("app_lifetime.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let unloaded: Vec<_> = events
+        .iter()
+        .filter(|e| e["behavior"] == "MODULE.UNLOAD")
+        .map(|e| e["arguments"]["module"].as_str().unwrap())
+        .collect();
+    let detached: Vec<_> = events
+        .iter()
+        .filter(|e| e["behavior"] == "MODULE.DETACH" && e["arguments"]["module"] != "libpure.dll")
+        .map(|e| e["arguments"]["module"].as_str().unwrap())
+        .collect();
+    assert_eq!(detached, unloaded);
+    assert_eq!(
+        unloaded,
+        [
+            "liblife_a.dll",
+            "liblife_b.dll",
+            "liblife_dep.dll",
+            "liblife_a.dll",
+            "liblife_dep.dll",
+            "libcyca.dll",
+            "libcycb.dll",
+            "liblookup.dll",
+            "libfwd.dll",
+            "libbase.dll",
+            "libplug.dll"
+        ]
+    );
+}

@@ -53,7 +53,7 @@ covers loader and runtime decisions that are not import behaviors.
 | `CRT.STARTUP`'s `__initenv`, `_fmode`, `_commode` (TQ71) | `__initenv`, `_fmode`, `_commode` | DOCUMENTED | Plain variables `msvcrt.dll` exports, not functions (confirmed with `nm` on this project's own MinGW toolchain's import library: `I`, imported data, not `T`, code) — the first imports Tequila has ever bound to a data address rather than a generated stub (`Registry::register_data`, `imports.rs`). `_fmode` starts at `_O_TEXT` (`0x4000`) and `_commode` at `0` ("do not commit"), Windows' own documented defaults; `__initenv` starts at zero, since `mainCRTStartup` overwrites it itself first. **Not implemented**: a data import nothing has registered still gets the existing function-shaped "unresolved" stub, so a program that dereferences one as data (rather than calling it) crashes oddly rather than getting a clean diagnostic — nothing has demonstrated a need to generalize that yet. |
 | `CRT.STREAM`'s `__iob_func` (TQ72) | `__iob_func` | DOCUMENTED | The classic, pre-UCRT accessor for the standard streams: unlike `__acrt_iob_func` (already implemented, one call per stream), the caller computes each stream's own address itself, as `base + index * sizeof(FILE)`, so this needs a cell of the real, classic `struct _iobuf` layout (48 bytes, 8-byte aligned; confirmed against this project's own MinGW headers with `_Static_assert(offsetof(...))`/`sizeof`), not `__acrt_iob_func`'s own Tequila-invented 16-byte stride — a separate cell, since a program may reach either accessor depending on which of its own compiled objects happens to call which. `fwrite` recognizes a stream address from either cell; `stdin` (index 0) is not a writable target through either, matching `__acrt_iob_func`'s existing precedent. Found bringing up a normally linked MinGW C++ program: its own CRT startup object calls this internally regardless of what a user's `#include <stdio.h>` would macro-expand to. |
 | `CRT.STREAM`'s `fputc`/`fputs`/`vfprintf`, `_lock`/`_unlock`, `_errno` (TQ73) | `fputc`, `fputs`, `vfprintf`, `_lock`, `_unlock`, `_errno` | DOCUMENTED | `fputc`/`fputs` reach stdout/stderr through `stdio_of` (factored out of `fwrite`'s own check); `vfprintf` formats with the same engine `_vsnprintf` uses and writes the result the same way. `_lock`/`_unlock` are the CRT's own internal locks, by a small integer index whose meaning Tequila does not need to know, each an ordinary `KernelMutex` (recursive, like a critical section) through the shared dispatcher. `_errno` is a zeroed cell per thread; nothing in this codebase sets errno itself yet. Direct `fprintf` is implemented in TQ76 using the checked variadic reader; see below. **Resolved in TQ75**: `wsprintfA/W` declares only two fixed arguments and fetches variadic slots on demand through checked guest reads. The guarded-page fixture runs with and without tracing. Unreadable requested slots return zero with `ERROR_NOACCESS` (Tequila policy, not Windows-verified). |
-| `TLS.*` | `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue` | DOCUMENTED | 1088 slots; a new thread sees zero; a successful `TlsGetValue` sets last-error to zero; a freed slot is invalid (`87`) and loses every thread's value. The PE TLS directory (`__declspec(thread)`, the C runtime's TLS) is **not** implemented: an image with one is refused. |
+| `TLS.*` | `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue` | DOCUMENTED | 1088 slots; a new thread sees zero; a successful `TlsGetValue` sets last-error to zero; a freed slot is invalid (`87`) and loses every thread's value. PE image TLS is implemented for startup and dynamically loaded images (TQ60, TQ83), separately from these slots. |
 | `REGISTRY.KEY.OPEN` / `.CREATE` / `.CLOSE` / `.DELETE` | `RegOpenKeyExA/W`, `RegCreateKeyExA/W`, `RegCloseKey`, `RegDeleteKeyA/W` | DOCUMENTED (the calls return their error directly, not through `GetLastError`) / Tequila-specific (what exists to open) | A fresh registry starts with only the five predefined roots and nothing under them; there is no copied Windows registry, and nothing persists past the process. `RegCreateKeyEx` creates every missing component along the path, matching its documentation; closing one of the five root pseudo-handles is a documented no-op, since they were never really opened. |
 | `REGISTRY.VALUE.GET` / `.SET` / `.DELETE` | `RegQueryValueExA/W`, `RegSetValueExA/W`, `RegDeleteValueA/W` | DOCUMENTED | `REG_SZ`, `REG_EXPAND_SZ` (stored, never expanded — see Open, below), `REG_MULTI_SZ`, `REG_DWORD`, `REG_QWORD` and `REG_BINARY` are modeled; any other type code is refused, not reinterpreted. A `NULL` value name (or, since nothing distinguishes it from one once read, an empty string) means the key's own unnamed default value, unlike a file path, where an absent name is refused. A too-small buffer is `ERROR_MORE_DATA` (`234`) with the needed size reported; a `NULL` data buffer with a non-`NULL` size pointer reports only the size, copying nothing (both documented, and both common two-call idioms real programs use). |
 | `RegDeleteKeyEx` on a key with subkeys fails | INFERRED | Documented to fail, but the exact code (`ERROR_ACCESS_DENIED`, `5`) is recalled from widely repeated descriptions, not confirmed against a Windows SDK reference for every version. |
@@ -204,8 +204,9 @@ covers loader and runtime decisions that are not import behaviors.
   before the end of its last section maps and runs. Windows probably
   refuses an image whose sections extend past the end of the file. Unknown
   until observed; the loader currently tolerates it.
-- **TLS** is refused for both executables and DLLs; Windows supports it.
-  This is a missing feature, not a divergence.
+- **Image TLS:** implemented for startup images (TQ60) and dynamic DLLs
+  (TQ83); alignment characteristics and DllMain thread notifications remain
+  open.
 
 - **Registry keys as objects, not names.** Two independent
   `RegOpenKeyExA` calls on the same path are given two separate kernel
@@ -1019,10 +1020,11 @@ INFERRED: Windows' system DLLs have made-up handles (`0x7FF0_0000_0000` plus
 looked up in one is the stub an import of it would have used, so it is
 exactly as implemented as an import is; a function nothing implements is not
 found (a real Windows has more, so a program that finds it there gets NULL
-here and must cope); system ordinals are not understood; `FreeLibrary` only
-checks the handle (everything stays loaded); an application DLL's export is
-found by name or ordinal, and a forwarded one is not followed (in
-`GetProcAddress`; a run-time load's own binding does follow them, see below);
+here and must cope); system ordinals are not understood; dynamic modules
+are released by FreeLibrary (TQ84), while startup images and system handles
+remain pinned; an application DLL's export is
+found by name or ordinal, following forwarders through the shared resolver
+(TQ82 below);
 `LoadLibraryEx`'s flags are ignored.
 
 An application DLL that is not already loaded and is not a system DLL is now
@@ -1046,9 +1048,8 @@ documents for that case). TQ81 publishes the batch before attach callbacks
 and removes it after unwind on failure, preserving successful nested loads.
 
 Open / not implemented: `GetModuleHandleEx`; a
-run-time-loaded module's `DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH` and TLS
-directory (see TQ60, below — same open gap); forwarders in `GetProcAddress`
-itself (only a run-time load's own binding follows them).
+run-time-loaded module's `DllMain` thread notifications (TLS callbacks and
+storage are now supported by TQ83 below).
 
 ## Thread-local storage from the PE TLS directory (TQ60)
 
@@ -1071,10 +1072,8 @@ over 16 MiB per thread, refuses the image (`MalformedTls`); copies are freed
 when the thread ends.
 
 Open / not implemented: a DLL's `DLL_THREAD_ATTACH` (its `DllMain` is not
-called for new threads, only its TLS callbacks); TLS of a library loaded by
-`LoadLibrary` at run time (TQ68 gave that a `DllMain` call, but still no TLS:
-its directory, if it has one, is neither collected nor attached, so no
-thread gets a copy); `TlsAlloc` slots living in the TEB's `TlsSlots`; the
+called for new threads, only its TLS callbacks); `TlsAlloc` slots living in
+the TEB's `TlsSlots`; the
 alignment `Characteristics` asks for; the `.CRT$XLx` callback arrays (only
 the directory's pointer is used).
 
@@ -1457,4 +1456,126 @@ Windows application pattern or a claim of observed Windows behavior.
 self filename and export lookup and PEB membership inside the callback,
 then verifies success. A refused variant is loaded twice to check removal
 and well-formed loader links, while a successful nested load survives both
-failures. Existing TLS, unload and module-order limitations remain open.
+failures. Existing unload and module-order limitations remain open; TQ83 below adds
+dynamic TLS storage and callbacks.
+
+
+## Forwarded exports in GetProcAddress (TQ82)
+
+DOCUMENTED: PE forwarder strings identify another DLL's export by name or
+ordinal (`DLL.name` or `DLL.#ordinal`), as specified by Microsoft's
+[PE export address table contract](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table).
+`GetProcAddress` now follows application forwarders using the same resolver
+as dynamic import binding, across loaded application modules and registered
+system behavior stubs. The result is the target's callable address, rather
+than the forwarder string's address. Both source lookup by name and by
+ordinal work, and successful lookup preserves last error.
+
+Tequila policy: the existing 32-step resolution bound rejects loops and
+excessively long chains. Missing modules, missing exports and unsupported
+system ordinals return NULL with 127 (`ERROR_PROC_NOT_FOUND`), as do
+invalid module handles. The loader already maps application dependencies
+named by forwarder strings, so this lookup does not introduce another
+module search or initialization path. Exact Windows failure behavior and
+chain limits have not been verified by the Windows oracle.
+
+`liblookup.def` and `app_lookup.c` check named and ordinal targets, source
+ordinals, multi-hop chains, callable application and system targets,
+address equality with direct lookup, last-error preservation, missing
+modules/exports/ordinals, unsupported system ordinals, self and two-export
+cycles, invalid handles and recovery after a failed lookup.
+
+
+## TLS for dynamically loaded images (TQ83)
+
+Dynamic batches now validate their TLS directories, assign indices beyond
+active modules and populate every live thread's image-TLS array before any
+initialization callback runs. Future threads also receive template copies.
+Existing threads receive storage without a retroactive thread-attach
+callback. Each module's process-attach callbacks run before its DllMain,
+on the loading thread's current stack; a DLL without DllMain still receives
+its TLS callbacks. Loading an already known module does not repeat setup.
+
+Failed initialization runs detach callbacks for TLS modules reached by the
+attach loop, then clears and frees this batch's per-thread copies and
+removes its callback records before unmapping the images. Successful nested
+loads keep their indices and storage. Thread-detach and process-detach
+callback lists use current module records, so libraries loaded after thread
+or process startup are included and failed batches are excluded.
+
+Tequila limits/policies: image TLS uses stable arrays with capacity 1088,
+independent of TlsAlloc's 1088 behavior slots. Indices follow active indices;
+holes below surviving indices are not reused. Templates are limited to
+16 MiB, index words and callback tables must fit inside the image, callback
+addresses must lie in executable sections, and a terminator must occur
+within 64 callback entries. Dynamic TLS validation or allocation failure
+returns 193 (ERROR_BAD_EXE_FORMAT); this error mapping is Tequila policy.
+Allocation, update, thread creation and cleanup share the TLS-record lock,
+which is released before calling guest code. TQ84 adds a reentrant gate
+for dynamic load/unload and thread TLS notifications; full Windows startup
+and shutdown loader-lock semantics, alignment characteristics and DllMain
+thread notifications remain unimplemented. Exact callback ordering and
+rollback policy have not been checked against a Windows oracle.
+Microsoft's [DLL TLS example](https://learn.microsoft.com/en-us/windows/desktop/Dlls/using-thread-local-storage-in-a-dynamic-link-library)
+discusses manual TlsAlloc storage and the lack of attach notifications for
+preexisting threads; the PE-template implementation here extends TQ60.
+
+`app_dyntls` starts with its own static TLS, creates a thread before loading
+the DLL, rejects a non-executable callback, repeats a refused initialization,
+then loads a valid DLL. It checks template data, zero fill, callback-before-
+DllMain order, no repeated initialization, isolation on existing and new
+threads, and detach notification counts. The CLI also zeros the valid DLL's
+entry-point RVA and repeats the run to verify callback-only DLLs. A trace
+assertion confirms exactly one surviving process-detach callback after the
+entry point returns.
+
+
+## Dynamic DLL lifetime and FreeLibrary (TQ84)
+
+DOCUMENTED: each LoadLibrary call acquires a reference; FreeLibrary releases
+one, unloading when a DLL is no longer retained. GetModuleHandle does not
+acquire a reference. DllMain receives DLL_PROCESS_DETACH before unmapping,
+with a NULL reserved argument for explicit unloading; its return value is
+ignored. These contracts are described by Microsoft's
+[FreeLibrary documentation](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-freelibrary)
+and [DllMain documentation](https://learn.microsoft.com/en-us/windows/win32/dlls/dllmain).
+
+Tequila tracks direct load references and a graph of import/forwarder
+module dependencies. Initializing modules are temporary roots; completed
+modules are retained while reachable from a root. FreeLibrary selects
+unreachable dynamic modules in reverse initialization order, including
+cycles that no outside reference retains. LoadLibraryA/W and Ex variants
+share this tracking. GetModuleHandle and GetProcAddress leave counts alone.
+Module reference changes and logical unmapping emit MODULE.REFERENCE and
+MODULE.UNLOAD events alongside existing detach and TLS callback events.
+
+The selected batch stays mapped, published and TLS-accessible throughout
+DllMain and TLS process-detach callbacks. Each module's DllMain is called
+before its TLS detach callbacks. Then TLS blocks, metadata, loader-list
+entries and their strings, fault ranges and lifetime records are removed,
+and the owning mapped images are dropped. Survivors keep their loader-entry
+addresses and TLS indices. A reentrant host-thread gate serializes dynamic
+load/unload and TLS thread notifications; callbacks can perform nested
+lookup without holding a Rust state mutex. A module selected for unloading
+cannot be retained or freed recursively. Failed initialization removes its
+lifetime records alongside the existing rollback.
+
+Tequila policy/remaining limits: startup executable/DLL mappings and system
+behavior handles remain pinned; FreeLibrary accepts their known handles
+without unloading. A borrowed dependency handle with no direct references
+cannot remove retention by its importers. Exact graph accounting, cycle
+order, TLS detach ordering and last-error behavior have not been measured
+against Windows. Full startup/shutdown loader locking, dynamic DllMain
+process-termination and thread notifications, and FreeLibraryAndExitThread
+remain open. Nested successful loads relying on a batch that subsequently
+fails initialization are not qualified. This milestone covers explicit
+FreeLibrary unloading, not those outstanding lifecycle behaviors.
+
+`app_lifetime` verifies repeated A/W loads, dependency sharing, independent
+references to a dependency, GetModuleHandle's lack of retention, callable
+exports and intact TLS during ordered detach, ignored detach return values,
+lookup removal, an unreadable former image header through lstrlenA, stale
+handle rejection, fresh reloads, circular dependencies, forwarder target
+retention, pinned startup/system modules, and independent references from
+two guest threads. The trace asserts each expected dynamic unload occurs
+once and in the expected order.

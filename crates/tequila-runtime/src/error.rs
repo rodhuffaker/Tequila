@@ -22,7 +22,6 @@ pub enum RuntimeError {
         dll: String,
         function: String,
     },
-    /// The image has a TLS directory, and there is no TLS setup yet.
     /// An image's TLS directory names memory outside the image, or asks
     /// for an absurd amount.
     MalformedTls,

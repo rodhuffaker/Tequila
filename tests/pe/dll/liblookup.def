@@ -1,0 +1,14 @@
+LIBRARY liblookup.dll
+EXPORTS
+  by_name = libbase.base_add @1
+  by_ordinal = "libbase.#2" @2
+  by_chain = libfwd.fwd_add @3
+  system_name = kernel32.GetTickCount @4
+  missing_module = absent_lookup.no_such_export @5
+  missing_export = libbase.no_such_export @6
+  self_cycle = liblookup.self_cycle @7
+  cycle_a = liblookup.cycle_b @8
+  cycle_b = liblookup.cycle_a @9
+  system_ordinal = "kernel32.#1" @10
+  missing_system_export = kernel32.NoSuchLookupExport @11
+  missing_ordinal = "libbase.#65000" @12

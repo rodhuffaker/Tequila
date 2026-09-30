@@ -84,6 +84,8 @@ pub(crate) struct ProcessHooks<'a> {
     /// The process's TLS templates, indices assigned, before any thread
     /// (the main one included) gets its block.
     pub(crate) tls: Box<dyn Fn(Vec<crate::tls::TlsModule>) + Send + Sync + 'a>,
+    /// Current templates, including successful dynamic loads.
+    pub(crate) tls_snapshot: Box<dyn Fn() -> Vec<crate::tls::TlsModule> + Send + Sync + 'a>,
     pub(crate) symbols:
         Box<dyn Fn(std::collections::HashMap<(String, String), u64>) + Send + Sync + 'a>,
 }
@@ -100,8 +102,7 @@ pub(crate) struct ModuleInfo {
     pub(crate) size: usize,
     /// The absolute address of the module's entry point (`DllMain`, or the
     /// executable's own entry), 0 for a DLL with none. Used only for the
-    /// PEB loader list's `LDR_DATA_TABLE_ENTRY.EntryPoint` (TQ80); nothing
-    /// else in Tequila calls through it from here.
+    /// PEB loader list and dynamic unloading detach callbacks.
     pub(crate) entry_point: u64,
     pub(crate) resources: Option<tequila_pe::ResourceDirectory>,
     /// What it exports, for `GetProcAddress`.

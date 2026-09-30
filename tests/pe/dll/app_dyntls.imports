@@ -1,0 +1,10 @@
+KERNEL32.dll iat=0x00005078
+  CloseHandle hint=141
+  CreateEventA hint=197
+  CreateThread hint=250
+  GetLastError hint=628
+  GetModuleHandleA hint=649
+  GetProcAddress hint=708
+  LoadLibraryA hint=986
+  SetEvent hint=1304
+  WaitForSingleObject hint=1500

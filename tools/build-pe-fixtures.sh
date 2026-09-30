@@ -78,6 +78,7 @@ build_dll() {  # build_dll name [extra args...]
 build_dll libbase "$dll/libbase.def" -lkernel32
 build_dll libmid "$dll/libbase.dll" -lkernel32
 build_dll libfwd "$dll/libfwd.def"
+build_dll liblookup "$dll/liblookup.def"
 build_dll libbad "$dll/libbase.dll" -lkernel32
 build_dll libpure
 build_dll libplug
@@ -121,3 +122,16 @@ build_app app_module_names "$dll/libbase.dll" -lkernel32
 build_app app_ldr "$dll/libbase.dll" -lkernel32
 
 build_app app_visible -lkernel32
+
+build_app app_lookup -lkernel32
+
+build_dll libdyntls -lkernel32 '-DSELF_NAME="libdyntls.dll"'
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/libdyntls.c" -lkernel32 '-DSELF_NAME="libtlsrefuse.dll"' -DFAIL_ATTACH -o "$dll/libtlsrefuse.dll"
+build_app app_dyntls -lkernel32
+
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/libdyntls.c" -lkernel32 '-DSELF_NAME="libtlsinvalid.dll"' -DINVALID_CALLBACK -o "$dll/libtlsinvalid.dll"
+
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/liblife.c" -lkernel32 -DLEAF -DLIFE_ID=3 '-DSELF_NAME="liblife_dep.dll"' -o "$dll/liblife_dep.dll"
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/liblife.c" "$dll/liblife_dep.dll" -lkernel32 -DLIFE_ID=1 '-DSELF_NAME="liblife_a.dll"' -o "$dll/liblife_a.dll"
+"$cc" "${dllflags[@]}" -shared -Wl,-e,DllMain "$dll/liblife.c" "$dll/liblife_dep.dll" -lkernel32 -DLIFE_ID=2 '-DSELF_NAME="liblife_b.dll"' -o "$dll/liblife_b.dll"
+build_app app_lifetime "$dll/libpure.dll" -lkernel32

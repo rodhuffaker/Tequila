@@ -180,12 +180,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// image imports before any of this runs; this is only consulted for a
     /// name nothing so far has heard of.
     pub(crate) provider: Arc<dyn ModuleProvider + Send + Sync>,
-    /// Every module `LoadLibrary` mapped at run time, kept mapped for the
-    /// life of the process like every other module (`FreeLibrary` does not
-    /// unmap anything; see `library.rs`). Never read directly: `modules`
-    /// above is what every behavior queries; this only keeps the mapping
-    /// alive and, through it, patched IATs valid.
+    /// Owning mappings for successful dynamic loads; released after detach.
     pub(crate) dynamic_modules: Mutex<Vec<Loaded<'h, H>>>,
+    pub(crate) module_lifetimes: Mutex<super::library::Lifetimes>,
+    pub(crate) loader_gate: super::library::LoaderGate,
     /// Every critical section a guest has initialized, by the guest address
     /// of its `CRITICAL_SECTION` structure (TQ69): Tequila keeps none of
     /// that structure's own layout, only this table. See `behaviors/critsec.rs`.
@@ -198,6 +196,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) seh: Mutex<Seh>,
     /// The modules' TLS templates.
     pub(crate) tls_modules: Mutex<Vec<crate::tls::TlsModule>>,
+    /// Live TEB addresses and their stable image-TLS arrays. Lock after tls_modules.
+    thread_blocks: Mutex<std::collections::HashMap<usize, usize>>,
     /// `SetCursor`'s cursor: the arrow to begin with.
     pub(crate) cursor: Mutex<u64>,
     /// The PEB's loader list (TQ80): `PEB_LDR_DATA`'s address, once the PEB
@@ -320,9 +320,12 @@ impl<'h, H: Host> ProcessState<'h, H> {
             modules: Mutex::new(Vec::new()),
             provider,
             dynamic_modules: Mutex::new(Vec::new()),
+            module_lifetimes: Mutex::new(super::library::Lifetimes::default()),
+            loader_gate: super::library::LoaderGate::default(),
             critical_sections: Mutex::new(HashMap::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),
             tls_modules: Mutex::new(Vec::new()),
+            thread_blocks: Mutex::new(std::collections::HashMap::new()),
             seh: Mutex::new(Seh::default()),
             window_regions: Mutex::new(std::collections::HashMap::new()),
             accelerators: Mutex::new(super::accelerator::Tables::default()),
@@ -526,21 +529,41 @@ impl<'h, H: Host> ProcessState<'h, H> {
         self.sync_ldr(&modules);
     }
 
-    /// Removes a failed dynamic batch without disturbing modules published
+    /// Removes an unloaded or failed batch without disturbing modules published
     /// by nested loads or the loader-entry addresses of surviving modules.
     pub(crate) fn remove_modules(&self, bases: &[u64]) {
+        let mut removed_entries = Vec::new();
         {
             let mut modules = self.modules.lock().expect("modules mutex");
             let mut ldr = self.ldr.lock().expect("ldr mutex");
             let mut index = 0;
-            ldr.entries.retain(|_| {
+            ldr.entries.retain(|entry| {
                 let keep = !bases.contains(&modules[index].base);
                 index += 1;
+                if !keep {
+                    removed_entries.push(*entry);
+                }
                 keep
             });
             modules.retain(|m| !bases.contains(&m.base));
         }
         self.append_modules(Vec::new());
+        // Unlink before freeing loader records and their counted strings.
+        if let Ok(heap) = self.heaps.process_heap() {
+            for entry in removed_entries {
+                for field in [LDR_ENTRY_FULL_NAME, LDR_ENTRY_BASE_NAME] {
+                    let mut pointer = [0; 8];
+                    if self
+                        .host
+                        .read((entry + field + 8) as usize, &mut pointer)
+                        .is_ok()
+                    {
+                        let _ = self.heaps.free(heap, u64::from_le_bytes(pointer) as usize);
+                    }
+                }
+                let _ = self.heaps.free(heap, entry as usize);
+            }
+        }
     }
 
     /// Replaces the process's whole module list: a fresh set right after
@@ -789,19 +812,19 @@ impl<'h, H: Host> ProcessState<'h, H> {
         block[0x60..0x68].copy_from_slice(&(peb as u64).to_le_bytes());
         // ThreadLocalStoragePointer (+0x58): an array with a pointer to this
         // thread's copy of each module's TLS, at the module's index.
-        let modules = self.tls_modules.lock().expect("tls mutex").clone();
-        if !modules.is_empty() {
-            let array = self.heaps.alloc(heap, modules.len() * 8, true).ok()?;
-            for module in &modules {
-                let copy = self
-                    .heaps
-                    .alloc(heap, module.block_size().max(1), true)
-                    .ok()?;
-                let mut initial = vec![0u8; module.raw_size];
-                self.host
-                    .read(module.raw_start as usize, &mut initial)
-                    .ok()?;
-                self.host.write(copy, &initial).ok()?;
+        let modules = self.tls_modules.lock().expect("tls mutex");
+        let array = match self.heaps.alloc(heap, crate::tls::MAX_MODULES * 8, true) {
+            Ok(array) => array,
+            Err(_) => {
+                let _ = self.heaps.free(heap, teb);
+                return None;
+            }
+        };
+        let mut copies = Vec::new();
+        let made = (|| {
+            for module in modules.iter() {
+                let copy = self.make_tls_copy(heap, module)?;
+                copies.push(copy);
                 self.host
                     .write(
                         array + module.index as usize * 8,
@@ -810,30 +833,119 @@ impl<'h, H: Host> ProcessState<'h, H> {
                     .ok()?;
             }
             block[0x58..0x60].copy_from_slice(&(array as u64).to_le_bytes());
+            self.host.write(teb, &block).ok()?;
+            guest_thread::set_gs_base(teb).then_some(())
+        })();
+        if made.is_none() {
+            for copy in copies {
+                let _ = self.heaps.free(heap, copy);
+            }
+            let _ = self.heaps.free(heap, array);
+            let _ = self.heaps.free(heap, teb);
+            return None;
         }
-        self.host.write(teb, &block).ok()?;
-        guest_thread::set_gs_base(teb).then_some(teb)
+        self.thread_blocks
+            .lock()
+            .expect("thread blocks mutex")
+            .insert(teb, array);
+        Some(teb)
     }
 
-    /// Frees a block [`Self::install_thread_block`] made.
-    pub(crate) fn free_thread_block(&self, teb: usize) {
-        if let Ok(heap) = self.heaps.process_heap() {
-            let mut word = [0u8; 8];
-            if self.host.read(teb + 0x58, &mut word).is_ok() {
-                let array = u64::from_le_bytes(word) as usize;
-                if array != 0 {
-                    for module in self.tls_modules.lock().expect("tls mutex").iter() {
-                        if self
-                            .host
-                            .read(array + module.index as usize * 8, &mut word)
-                            .is_ok()
-                        {
-                            let _ = self.heaps.free(heap, u64::from_le_bytes(word) as usize);
-                        }
-                    }
-                    let _ = self.heaps.free(heap, array);
+    fn make_tls_copy(&self, heap: usize, module: &crate::tls::TlsModule) -> Option<usize> {
+        let mut initial = vec![0u8; module.raw_size];
+        self.host
+            .read(module.raw_start as usize, &mut initial)
+            .ok()?;
+        let copy = self
+            .heaps
+            .alloc(heap, module.block_size().max(1), true)
+            .ok()?;
+        if self.host.write(copy, &initial).is_err() {
+            let _ = self.heaps.free(heap, copy);
+            return None;
+        }
+        Some(copy)
+    }
+
+    /// Validates and installs a dynamic batch's TLS on every live thread.
+    /// The module lock also serializes this with thread creation and cleanup.
+    pub(crate) fn add_dynamic_tls(
+        &self,
+        images: &[&tequila_loader::MappedImage<'_, H>],
+    ) -> Option<Vec<crate::tls::TlsModule>> {
+        let mut modules = self.tls_modules.lock().expect("tls mutex");
+        let first = modules.iter().map(|m| m.index + 1).max().unwrap_or(0);
+        let new = crate::tls::collect_from(images, self.host, first).ok()?;
+        if new.is_empty() {
+            return Some(new);
+        }
+        let heap = self.heaps.process_heap().ok()?;
+        let blocks = self.thread_blocks.lock().expect("thread blocks mutex");
+        let mut copies = Vec::new();
+        let installed = (|| {
+            for &array in blocks.values() {
+                for module in &new {
+                    let copy = self.make_tls_copy(heap, module)?;
+                    let slot = array + module.index as usize * 8;
+                    copies.push((slot, copy));
+                    self.host.write(slot, &(copy as u64).to_le_bytes()).ok()?;
                 }
             }
+            Some(())
+        })();
+        if installed.is_none() {
+            for (slot, copy) in copies {
+                let _ = self.host.write(slot, &[0; 8]);
+                let _ = self.heaps.free(heap, copy);
+            }
+            return None;
+        }
+        modules.extend(new.iter().cloned());
+        Some(new)
+    }
+
+    /// Drops only a failed batch's TLS; nested successful loads keep theirs.
+    pub(crate) fn remove_dynamic_tls(&self, bases: &[u64]) {
+        let mut modules = self.tls_modules.lock().expect("tls mutex");
+        let blocks = self.thread_blocks.lock().expect("thread blocks mutex");
+        if let Ok(heap) = self.heaps.process_heap() {
+            for module in modules.iter().filter(|m| bases.contains(&m.base)) {
+                for &array in blocks.values() {
+                    let slot = array + module.index as usize * 8;
+                    let mut word = [0; 8];
+                    if self.host.read(slot, &mut word).is_ok() {
+                        let _ = self.host.write(slot, &[0; 8]);
+                        let _ = self.heaps.free(heap, u64::from_le_bytes(word) as usize);
+                    }
+                }
+            }
+        }
+        modules.retain(|m| !bases.contains(&m.base));
+    }
+
+    /// Frees a block install_thread_block made, serialized with dynamic TLS.
+    pub(crate) fn free_thread_block(&self, teb: usize) {
+        let modules = self.tls_modules.lock().expect("tls mutex");
+        let Some(array) = self
+            .thread_blocks
+            .lock()
+            .expect("thread blocks mutex")
+            .remove(&teb)
+        else {
+            return;
+        };
+        if let Ok(heap) = self.heaps.process_heap() {
+            for module in modules.iter() {
+                let mut word = [0; 8];
+                if self
+                    .host
+                    .read(array + module.index as usize * 8, &mut word)
+                    .is_ok()
+                {
+                    let _ = self.heaps.free(heap, u64::from_le_bytes(word) as usize);
+                }
+            }
+            let _ = self.heaps.free(heap, array);
             let _ = self.heaps.free(heap, teb);
         }
     }
@@ -842,6 +954,26 @@ impl<'h, H: Host> ProcessState<'h, H> {
 
     /// A run is starting: start from a clean slate.
     pub(crate) fn begin_run(&self, recorder: Option<FlightRecorder>) {
+        // Previous run's main TEB remains through its final callbacks. Retire
+        // it before replacing templates or starting another guest run.
+        let old: Vec<usize> = self
+            .thread_blocks
+            .lock()
+            .expect("thread blocks mutex")
+            .keys()
+            .copied()
+            .collect();
+        for teb in old {
+            self.free_thread_block(teb);
+        }
+        *self
+            .module_lifetimes
+            .lock()
+            .expect("module lifetimes mutex") = super::library::Lifetimes::default();
+        self.dynamic_modules
+            .lock()
+            .expect("dynamic modules mutex")
+            .clear();
         *self.recorder.lock().expect("recorder mutex") = recorder;
         *self.exit.lock().expect("exit mutex") = ExitState::default();
         *self.accelerators.lock().expect("accelerators mutex") =

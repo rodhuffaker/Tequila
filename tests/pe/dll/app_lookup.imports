@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003060
+  ExitProcess hint=364
+  GetLastError hint=628
+  GetModuleHandleA hint=649
+  GetProcAddress hint=708
+  LoadLibraryA hint=986
+  SetLastError hint=1332
