@@ -1121,9 +1121,8 @@ strings, with byte lengths excluding the NUL and capacities including it.
 All guest threads see the same parameters. The command buffer is shared
 with `GetCommandLineW`; the image path comes independently from the new
 `ProcessOptions::image_path` field, which defaults to empty for embeddings
-that have no path. The CLI passes the image path exactly as invoked, using
-the same existing spelling convention as its command line; it does not yet
-translate that host path to an absolute Windows namespace path.
+that have no path. Since TQ78 the CLI translates the image path through
+its mapped drives; the command-line text still uses the path as invoked.
 
 The parameter prefix and image string live in the PEB's heap allocation;
 reserved fields are zero. No loader list, current directory, environment
@@ -1141,3 +1140,27 @@ spaces and a surrogate pair, plus quoted, Unicode, and empty arguments,
 with tracing enabled and disabled. Before this change the fixture returned
 39 at its null-parameters check. Unit coverage checks empty and maximum
 representable string lengths as well as the overflow boundary.
+
+## Guest-visible image paths (TQ78)
+
+The CLI now derives `ProcessOptions::image_path` from its configured drive
+mappings, so the PEB image filename can be reopened with `CreateFileW`.
+With the default mapping, `/host/app/program.exe` becomes `C:\program.exe`.
+Explicit mappings use the deepest containing directory; equal roots choose
+the first drive letter. Both the image and drive roots are canonicalized
+on the host, resolving relative paths and symlinks before comparison.
+
+This is Tequila's namespace policy. It does not invent an extra drive when
+explicit mappings leave the image outside the guest filesystem. An image
+without a representable mapped name gets an empty `ImagePathName`; startup
+still succeeds. Invalid roots are skipped. A candidate must round-trip
+through the Windows path parser unchanged, so host filenames containing
+Windows separators, reserved device names, or trailing dots cannot expose
+a path to a different file. `GetCommandLineA/W` still returns the original
+invocation text; image identity and argument text are independent.
+
+The parameter fixture now opens a nonempty image path and reads its `MZ`
+header. CLI coverage checks Unicode names, tracing, explicit and nested
+mappings, drive-letter tie breaking, dot components, sibling directories,
+invalid roots, and unrepresentable filenames. Embeddings supplying
+`ProcessOptions` directly continue to choose their own image path.

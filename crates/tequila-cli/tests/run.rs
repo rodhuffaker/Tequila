@@ -1271,7 +1271,7 @@ fn peb_parameters_preserve_unicode_paths_and_quoted_arguments() {
         let output = tequila(&args);
         assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
         let command = format!("\"{name}\" \"hello world\" é😀 \"\"");
-        let expected: Vec<u8> = name
+        let expected: Vec<u8> = "C:\\image é😀 with spaces.exe"
             .encode_utf16()
             .chain([0])
             .chain(command.encode_utf16())
@@ -1279,6 +1279,56 @@ fn peb_parameters_preserve_unicode_paths_and_quoted_arguments() {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert_eq!(output.stdout, expected);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn peb_image_paths_follow_drive_mappings_without_inventing_a_drive() {
+    let dir = std::env::temp_dir().join(format!("tequila-image-paths-{}", std::process::id()));
+    let apps = dir.join("apps");
+    let sibling = dir.join("apps-other");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let image = apps.join("params.exe");
+    let outside = sibling.join("params.exe");
+    let unusual = apps.join("params.exe.");
+    let device_name = apps.join("NUL.exe");
+    for path in [&image, &outside, &unusual, &device_name] {
+        std::fs::copy(fixture("entry_parameters.exe"), path).unwrap();
+    }
+    let root_c = format!("C={}", dir.display());
+    let apps_d = format!("D={}", apps.display());
+    let apps_b = format!("B={}", apps.display());
+    let missing_a = format!("A={}/missing", dir.display());
+    let file_root = format!("D={}", image.display());
+    let dotted = apps.join("../apps/params.exe");
+    for (path, mappings, expected_path) in [
+        (&image, vec![&root_c], "C:\\apps\\params.exe"),
+        (&image, vec![&root_c, &apps_d], "D:\\params.exe"),
+        (&image, vec![&apps_d, &apps_b], "B:\\params.exe"),
+        (&dotted, vec![&missing_a, &apps_d], "D:\\params.exe"),
+        (&outside, vec![&apps_d], ""),
+        (&unusual, vec![&apps_d], ""),
+        (&device_name, vec![&apps_d], ""),
+        (&image, vec![&file_root], ""),
+    ] {
+        let mut args = vec!["run"];
+        for mapping in mappings {
+            args.extend(["--drive", mapping.as_str()]);
+        }
+        let name = path.to_str().unwrap();
+        args.push(name);
+        let output = tequila(&args);
+        assert_eq!(exit_code(&output), 0, "{args:?}: {}", stderr(&output));
+        let expected: Vec<u8> = expected_path
+            .encode_utf16()
+            .chain([0])
+            .chain(name.encode_utf16())
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(output.stdout, expected, "{args:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

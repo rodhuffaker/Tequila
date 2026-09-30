@@ -128,6 +128,54 @@ fn build_command_line(path: &str, guest_args: &[&str]) -> String {
     line
 }
 
+/// Reverse the configured drive mappings for the image's canonical host
+/// path. Prefer the deepest root, then the first drive letter. This is a
+/// CLI policy: command-line text remains exactly as supplied by the user.
+fn image_path_in_namespace(path: &Path, namespace: &Namespace) -> Option<String> {
+    let image = path.canonicalize().ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for (drive, root) in namespace.drives() {
+        let Ok(root) = root.canonicalize() else {
+            continue;
+        };
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(relative) = image.strip_prefix(&root) else {
+            continue;
+        };
+        let Some(components) = relative
+            .iter()
+            .map(|p| p.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let candidate = tequila_fs::AbsPath {
+            drive,
+            components,
+            trailing_separator: false,
+            extended: false,
+        };
+        let text = candidate.to_windows();
+        // Linux allows names which ordinary Windows paths cannot express.
+        // Never publish a path that normalizes to another file or device.
+        if tequila_fs::parse(&text, &tequila_fs::WinCwd::root(drive))
+            != Ok(tequila_fs::Parsed::Path(candidate))
+        {
+            continue;
+        }
+        let depth = root.components().count();
+        if best
+            .as_ref()
+            .is_none_or(|(old_depth, _)| depth > *old_depth)
+        {
+            best = Some((depth, text));
+        }
+    }
+    best.map(|(_, text)| text)
+}
+
 fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && arg.chars().all(|c| c != ' ' && c != '\t' && c != '"') {
         return arg.to_string();
@@ -204,6 +252,7 @@ pub fn run(args: &[String]) -> i32 {
     let host = LinuxHost::new();
     let recorder = FlightRecorder::new(1024);
     let command_line = build_command_line(path, &options.guest_args);
+    let image_path = image_path_in_namespace(Path::new(path), &namespace).unwrap_or_default();
     let environment = options
         .env
         .iter()
@@ -217,7 +266,7 @@ pub fn run(args: &[String]) -> i32 {
         ProcessOptions {
             namespace,
             command_line,
-            image_path: path.to_string(),
+            image_path,
             environment,
             display,
             // The same directory `run_image` itself asks for the main

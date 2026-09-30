@@ -1340,6 +1340,17 @@ Implemented: a shared process-lifetime parameter prefix with those two
 UTF-16 descriptors. Tequila policy: command-line buffer sharing with
 `GetCommandLineW`, exact caller-supplied image-path spelling (empty by
 default for embeddings), zero reserved fields, and rejection of lengths
-that cannot fit the descriptor. Windows path normalization and additional
-internal parameter fields are not implemented. The guarded limits and
+that cannot fit the descriptor. TQ78 adds CLI drive-mapped image paths;
+additional internal parameter fields remain unimplemented. The guarded limits and
 Unicode CLI fixture are described in the behavior model's TQ77 entry.
+
+## Image-path namespace mapping (TQ78)
+
+Tequila-specific policy: the CLI publishes an absolute Windows drive path
+for an image under a mapped host directory. Canonical host containment,
+longest matching root, and drive-letter tie breaking make the choice
+deterministic. No mapping, invalid roots, or a name changed/rejected by the
+Windows path parser yields an empty image-path descriptor, without creating
+implicit drives. The original command line is preserved. These policies
+are exercised through the CLI and a guest `CreateFileW`/`ReadFile` round
+trip, not claimed as Windows oracle observations.

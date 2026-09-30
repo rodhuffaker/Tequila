@@ -97,7 +97,8 @@ Known gaps, so the next session does not rediscover them: there is one
 typeface (stretched to the size a font asks for); SEH works for C
 (`__try`/`__except`, `RaiseException`, hardware faults) and `setjmp`/`longjmp`,
 stack overflow and calls through null pointers, and C++ exceptions (TQ74). PEB `ProcessParameters` exposes the image path
-and command line (TQ77); `Ldr` is absent. Floating point is
+and command line (TQ77), with CLI image paths mapped to guest drives
+(TQ78); `Ldr` is absent. Floating point is
 missing from `printf`; delay-load imports are bound when the image loads; a
 `LoadLibrary` of an application DLL nothing imports (TQ68) attaches it with
 no TLS, even if it has a TLS directory. `docs/BEHAVIOR_LEDGER.md` says,

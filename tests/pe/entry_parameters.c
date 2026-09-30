@@ -40,6 +40,18 @@ unsigned entry(void) {
     CHECK(valid(&main_parameters->ImagePathName));
     CHECK(valid(&main_parameters->CommandLine));
     CHECK(lstrcmpW(main_parameters->CommandLine.Buffer, GetCommandLineW()) == 0);
+    /* A supplied image path must be a usable guest filename. With explicit
+     * drives that do not cover the image, Tequila leaves the field empty. */
+    if (main_parameters->ImagePathName.Length) {
+        HANDLE file = CreateFileW(main_parameters->ImagePathName.Buffer,
+            GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+        CHECK(file != INVALID_HANDLE_VALUE);
+        BYTE signature[2];
+        DWORD read;
+        CHECK(ReadFile(file, signature, 2, &read, 0));
+        CHECK(read == 2 && signature[0] == 'M' && signature[1] == 'Z');
+        CHECK(CloseHandle(file));
+    }
     HANDLE thread = CreateThread(0, 0, worker, 0, 0, 0);
     CHECK(thread != 0);
     CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
