@@ -1757,3 +1757,67 @@ RVA 0x900f. It posts quit, refuses its main window's WM_CREATE, and exits
 with zero. That is a failed application startup, not successful GUI
 qualification. The rebar class and its toolbar children are the next
 application-driven control work.
+
+### TQ89 — Horizontal rebar containers
+
+The native ReBarWindow32 class uses the standard creation, message routing,
+painting and control-state lifetime machinery. RB_SETBARINFO/GETBARINFO
+validate the 16-byte Win64 REBARINFO. No-image-list initialization works;
+nonzero image-list assignment fails because there is no image-list backend.
+
+RB_INSERTBANDA/W, RB_SETBANDINFOA/W and RB_GETBANDINFOA/W support style,
+colors, text, child, minimum child size, band width/id, ideal size, LPARAM
+and header width. The 128-byte Win64 structure and V3/V6 prefixes (76/108,
+plus padded 80/112-byte variants) are read with size checks before field
+access. Unsupported fields/flags, inaccessible memory, dimensions over
+65535, invalid indexes, a child whose parent is not the rebar, and duplicate
+child assignment fail before state changes. Child sizes and fixed-height
+metrics are reported; variable-height bands are not supported. Image -1
+and NULL background bitmap fields can be queried/set; nonempty images and
+background bitmaps fail. There is a 256-band limit. These rejection rules
+and limits are Tequila policies.
+
+RB_DELETEBAND, RB_MOVEBAND, RB_SHOWBAND, RB_IDTOINDEX, RB_GETBANDCOUNT,
+RB_GETRECT, RB_GETROWCOUNT/HEIGHT and RB_GETBARHEIGHT use the same band
+state. Deleting a band does not destroy its child; children still parented
+to the rebar follow ordinary subtree teardown when it is destroyed. Hidden
+bands hide their child and occupy no row. WM_COMMAND, WM_NOTIFY, drawing
+and list-item messages forward synchronously to the rebar's parent.
+
+The horizontal layout wraps bands at the parent's client width; RBBS_BREAK
+starts a new row. Each row uses the largest minimum child height (at least
+Tequila's bitmap glyph height), with 4 pixels of padding and a 2-pixel row
+and band gap. Header space uses text width, an 8-pixel gripper reservation
+unless fixed/no-gripper, and padding; an explicit header width overrides
+it. Minimum child width is retained even when a band exceeds the available
+client width. Default/top alignment tracks the parent's client width;
+CCS_BOTTOM aligns to its bottom, while CCS_NORESIZE preserves the control's
+window geometry. WM_SIZE recomputes placement. These layout metrics are
+inferred policy. Native painting draws backgrounds, text and gripper marks;
+RB_SETBKCOLOR/GETBKCOLOR and RB_SETTEXTCOLOR/GETTEXTCOLOR maintain defaults,
+with band colors overriding them.
+
+Height changes send RBN_HEIGHTCHANGE with a Win64 NMHDR. No window/control
+lock is held across a child procedure or parent callback. Nested layout
+requests mark the layout dirty and are applied after the current pass.
+A callback can alter band dimensions or destroy the rebar without recursive
+layout or recreating destroyed state. Mouse dragging/reordering, vertical
+bands, variable heights, image lists, background bitmaps, chevrons,
+reparenting foreign children, tooltips, font selection and additional
+rebar notifications remain open.
+
+Sources:
+https://learn.microsoft.com/en-us/windows/win32/controls/rebar-controls
+https://learn.microsoft.com/en-us/windows/win32/api/commctrl/ns-commctrl-rebarbandinfow
+https://learn.microsoft.com/en-us/windows/win32/controls/rb-setbarinfo
+https://learn.microsoft.com/en-us/windows/win32/controls/rb-insertband
+https://learn.microsoft.com/en-us/windows/win32/controls/rb-getbandinfo
+
+entry_rebar independently checks Win64 offsets via MinGW static assertions,
+empty/initialized bars, invalid image lists and pointers, A/W and old-prefix
+band queries, 64-bit application data, child placement, row breaks, hiding,
+moving/deleting bands, minimum dimensions, resizing, forwarded messages,
+rendered pixels, reentrant band edits and destruction during notifications.
+WordPad now creates the rebar and accepts its zero-image-list initialization,
+then stops at comctl32.dll!CreateToolbarEx at caller RVA 0x90ab. Its toolbar
+and full main-window construction remain unqualified.

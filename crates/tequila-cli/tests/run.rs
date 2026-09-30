@@ -1657,3 +1657,9 @@ fn status_bars_support_helpers_parts_text_layout_and_painting() {
         .unwrap();
     assert_eq!(call["arguments"]["symbol"], "user32.dll!CreateWindowExW");
 }
+
+#[test]
+fn rebars_manage_bands_children_layout_painting_and_reentrant_notifications() {
+    let output = run_path(&fixture("entry_rebar.exe"), &["--timeout-ms", "5000"]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}

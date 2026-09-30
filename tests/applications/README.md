@@ -3,7 +3,7 @@
 Small GUI corpus applications live in `lab/corpus`. Larger application
 probes are recorded here without treating startup as usability qualification.
 
-## WordPad startup probe (TQ86–TQ88)
+## WordPad startup probe (TQ86–TQ89)
 
 Source: `/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/wordpad.exe`, from
 Ubuntu `libwine:amd64` version `9.0~repack-4build3` (Wine, LGPL).
@@ -30,7 +30,10 @@ TQ88 creates the status bar successfully. The next CreateWindowExW request
 is for `ReBarWindow32` (caller RVA `0x900f`), which fails with error 1407.
 WordPad posts quit, refuses main-window creation and exits 0. The trace now
 names the class and error in `WINDOW.CREATE.FAILURE`; exit 0 does not imply
-successful startup. Rebar and toolbar controls are the next blockers.
+successful startup.
+TQ89 creates `ReBarWindow32` and completes the zero-image-list RB_SETBARINFO
+request. It next reaches `comctl32.dll!CreateToolbarEx` (caller RVA
+`0x90ab`, exit 126). Toolbar creation is the next blocker.
 WordPad is not yet qualified for editing or visible GUI use.
 
 `--timeout-ms` is a Tequila diagnostic deadline, rather than an external

@@ -38,6 +38,7 @@ mod place;
 mod process;
 mod query;
 mod region;
+mod rebar;
 mod registry;
 mod resource;
 mod scrollbar;
