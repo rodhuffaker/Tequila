@@ -1243,8 +1243,42 @@ fn variadic_formatting_reads_only_requested_arguments() {
     for args in [&[][..], &["--trace"][..]] {
         let output = run_path(&fixture("entry_format.exe"), args);
         assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "1 two 3 4\nguarded%\n");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "1 two 3 4\nguarded%\n"
+        );
         let errors = stderr(&output);
-        assert!(errors.starts_with("err:0007\n") || errors.contains("\nerr:0007\n"), "{errors}");
+        assert!(
+            errors.starts_with("err:0007\n") || errors.contains("\nerr:0007\n"),
+            "{errors}"
+        );
     }
+}
+
+#[test]
+fn peb_parameters_preserve_unicode_paths_and_quoted_arguments() {
+    let dir = std::env::temp_dir().join(format!("tequila-parameters-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("image é😀 with spaces.exe");
+    std::fs::copy(fixture("entry_parameters.exe"), &path).unwrap();
+    let name = path.to_str().unwrap();
+    for trace in [false, true] {
+        let mut args = vec!["run"];
+        if trace {
+            args.push("--trace");
+        }
+        args.extend([name, "--", "hello world", "é😀", ""]);
+        let output = tequila(&args);
+        assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+        let command = format!("\"{name}\" \"hello world\" é😀 \"\"");
+        let expected: Vec<u8> = name
+            .encode_utf16()
+            .chain([0])
+            .chain(command.encode_utf16())
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(output.stdout, expected);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

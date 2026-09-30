@@ -1112,3 +1112,32 @@ stream write, so unreadable arguments fail with a negative return and no
 partial output. `vfprintf` uses the same path with checked address addition.
 The existing format subset, argument cap, and standard-stream restriction
 still apply. See the TQ76 ledger entry for evidence and remaining gaps.
+
+## PEB startup parameters (TQ77)
+
+The PEB now points to a process-owned `RTL_USER_PROCESS_PARAMETERS` prefix.
+Its documented `ImagePathName` and `CommandLine` fields are counted UTF-16
+strings, with byte lengths excluding the NUL and capacities including it.
+All guest threads see the same parameters. The command buffer is shared
+with `GetCommandLineW`; the image path comes independently from the new
+`ProcessOptions::image_path` field, which defaults to empty for embeddings
+that have no path. The CLI passes the image path exactly as invoked, using
+the same existing spelling convention as its command line; it does not yet
+translate that host path to an absolute Windows namespace path.
+
+The parameter prefix and image string live in the PEB's heap allocation;
+reserved fields are zero. No loader list, current directory, environment
+pointer, standard handles, or remaining internal process-parameter fields
+are supplied yet. Strings whose terminated UTF-16 buffers cannot fit a
+16-bit `MaximumLength` cause startup block creation to fail instead of
+wrapping the descriptor. Guest mutation of descriptor pointers is not
+synchronized back to process options or the command-line accessor.
+
+`entry_parameters.c` compiles static layout assertions against MinGW's
+`winternl.h`, reads the PEB through `gs`, and compares the command line to
+`GetCommandLineW` on both the main thread and a worker. It emits raw UTF-16
+so the CLI regression can independently compare an image path containing
+spaces and a surrogate pair, plus quoted, Unicode, and empty arguments,
+with tracing enabled and disabled. Before this change the fixture returned
+39 at its null-parameters check. Unit coverage checks empty and maximum
+representable string lengths as well as the overflow boundary.

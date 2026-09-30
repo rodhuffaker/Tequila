@@ -950,6 +950,9 @@ Open / not implemented: `StretchBlt`, `MaskBlt`, `PlgBlt`, `SetDIBits`, `GetDIBi
 
 ## A program nobody wrote for Tequila: TEB, the C runtime, delay imports (TQ57)
 
+The gaps below describe TQ57's original state. `ProcessParameters` image
+path and command line are now implemented in TQ77; see that entry below.
+
 `lab/corpus/winemine` (Wine's Minesweeper, see its README) ran a real person
 through the game on the X11 desktop.
 
@@ -1321,3 +1324,22 @@ The `entry_format` fixture calls the actual CRT import, crosses the register
 and stack argument boundary, checks stdout/stderr and return counts, and
 places unused or requested stack arguments in an inaccessible page. Both
 traced and untraced CLI runs check that failed calls produce no output.
+
+## PEB startup parameters (TQ77)
+
+Evidence: DOCUMENTED layout and field meanings, checked against the local
+MinGW x64 headers; no Windows oracle run yet. Microsoft's
+[PEB reference](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-peb)
+exposes `ProcessParameters`; its
+[parameter structure](https://learn.microsoft.com/en-us/windows/win32/api/winternl/ns-winternl-rtl_user_process_parameters)
+exposes `ImagePathName` and `CommandLine`. The
+[UNICODE_STRING contract](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string)
+defines lengths in bytes, excluding a terminator from `Length`.
+
+Implemented: a shared process-lifetime parameter prefix with those two
+UTF-16 descriptors. Tequila policy: command-line buffer sharing with
+`GetCommandLineW`, exact caller-supplied image-path spelling (empty by
+default for embeddings), zero reserved fields, and rejection of lengths
+that cannot fit the descriptor. Windows path normalization and additional
+internal parameter fields are not implemented. The guarded limits and
+Unicode CLI fixture are described in the behavior model's TQ77 entry.

@@ -1,0 +1,59 @@
+/* TQ77: direct startup-data reads using the toolchain's winternl layout. */
+#include <windows.h>
+#include <winternl.h>
+#include <stddef.h>
+
+_Static_assert(offsetof(PEB, ProcessParameters) == 0x20, "x64 PEB");
+_Static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, ImagePathName) == 0x60, "image path");
+_Static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "command line");
+_Static_assert(sizeof(UNICODE_STRING) == 16, "x64 counted string");
+_Static_assert(offsetof(UNICODE_STRING, Buffer) == 8, "aligned buffer");
+
+#define CHECK(c) do { if (!(c)) return __LINE__; } while (0)
+static PRTL_USER_PROCESS_PARAMETERS main_parameters;
+
+static PRTL_USER_PROCESS_PARAMETERS parameters(void) {
+    PEB *peb;
+    __asm__ volatile("movq %%gs:0x60, %0" : "=r"(peb));
+    return peb->ProcessParameters;
+}
+
+static int valid(UNICODE_STRING *s) {
+    if (!s->Buffer || (s->Length & 1) || s->MaximumLength < s->Length + 2)
+        return 0;
+    unsigned n = 0;
+    while (n < s->MaximumLength / 2 && s->Buffer[n]) ++n;
+    return n * 2 == s->Length;
+}
+
+static DWORD WINAPI worker(void *arg) {
+    (void)arg;
+    CHECK(parameters() == main_parameters);
+    CHECK(valid(&parameters()->CommandLine));
+    CHECK(lstrcmpW(parameters()->CommandLine.Buffer, GetCommandLineW()) == 0);
+    return 0;
+}
+
+unsigned entry(void) {
+    main_parameters = parameters();
+    CHECK(main_parameters != 0);
+    CHECK(valid(&main_parameters->ImagePathName));
+    CHECK(valid(&main_parameters->CommandLine));
+    CHECK(lstrcmpW(main_parameters->CommandLine.Buffer, GetCommandLineW()) == 0);
+    HANDLE thread = CreateThread(0, 0, worker, 0, 0, 0);
+    CHECK(thread != 0);
+    CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    DWORD result = 1;
+    CHECK(GetExitCodeThread(thread, &result) && result == 0);
+    CHECK(CloseHandle(thread));
+    /* Raw UTF-16 lets the host test verify every byte, including surrogate
+     * pairs and quoted arguments, without using Tequila's text formatter. */
+    DWORD written;
+    UNICODE_STRING *strings[] = { &main_parameters->ImagePathName, &main_parameters->CommandLine };
+    for (unsigned i = 0; i < 2; ++i) {
+        DWORD size = strings[i]->Length + 2;
+        CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), strings[i]->Buffer, size, &written, 0));
+        CHECK(written == size);
+    }
+    return 0;
+}

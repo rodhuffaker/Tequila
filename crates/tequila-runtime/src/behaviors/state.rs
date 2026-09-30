@@ -93,6 +93,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// process the same text it was invoked with, unparsed; splitting it
     /// into words is the caller's job, not the kernel's.
     pub(crate) command_line: String,
+    image_path: String,
     /// The process environment block, once made.
     peb: Mutex<Option<usize>>,
     /// Where `command_line` has been copied for `GetCommandLineA`/`W`, on
@@ -184,6 +185,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
         host: &'h H,
         namespace: Namespace,
         command_line: String,
+        image_path: String,
         environment: Vec<(String, String)>,
         display: Arc<dyn DisplayHost>,
         provider: Arc<dyn ModuleProvider + Send + Sync>,
@@ -251,6 +253,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             exit: Mutex::new(ExitState::default()),
             started: Instant::now(),
             command_line,
+            image_path,
             peb: Mutex::new(None),
             command_line_ptrs: Mutex::new((None, None)),
             registry: WindowsRegistry::new(),
@@ -486,15 +489,35 @@ impl<'h, H: Host> ProcessState<'h, H> {
     /// The process environment block's address, made the first time it is
     /// asked for: on the process heap, zeroed, with the few fields programs
     /// read filled in (the image base, the process heap, the number of
-    /// processors, the Windows version).
+    /// processors, the Windows version, and the startup parameters).
     fn peb(&self, image_base: u64) -> Option<usize> {
         let mut peb = self.peb.lock().expect("peb mutex");
         if let Some(address) = *peb {
             return Some(address);
         }
         let heap = self.heaps.process_heap().ok()?;
-        let address = self.heaps.alloc(heap, 0x800, true).ok()?;
-        let mut block = vec![0u8; 0x800];
+        // Published x64 winternl layout: parameters +0x60 ImagePathName,
+        // +0x70 CommandLine. Keep the image buffer in the same allocation
+        // as the PEB and parameters; the command line shares GetCommandLineW.
+        let (image_length, image_capacity) = unicode_lengths(&self.image_path)?;
+        let (command_length, command_capacity) = unicode_lengths(&self.command_line)?;
+        let command = self.command_line_ptr(true).ok()?;
+        let mut block = vec![0u8; 0x880 + usize::from(image_capacity)];
+        let address = self.heaps.alloc(heap, block.len(), true).ok()?;
+        let parameters = address + 0x800;
+        let image = address + 0x880;
+        block[0x20..0x28].copy_from_slice(&(parameters as u64).to_le_bytes());
+        for (offset, length, capacity, buffer) in [
+            (0x860, image_length, image_capacity, image as u64),
+            (0x870, command_length, command_capacity, command),
+        ] {
+            block[offset..offset + 2].copy_from_slice(&length.to_le_bytes());
+            block[offset + 2..offset + 4].copy_from_slice(&capacity.to_le_bytes());
+            block[offset + 8..offset + 16].copy_from_slice(&buffer.to_le_bytes());
+        }
+        for (i, unit) in self.image_path.encode_utf16().enumerate() {
+            block[0x880 + i * 2..0x882 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
         block[0x10..0x18].copy_from_slice(&image_base.to_le_bytes());
         block[0x30..0x38].copy_from_slice(&(heap as u64).to_le_bytes());
         block[0xB8..0xBC].copy_from_slice(&1u32.to_le_bytes()); // NumberOfProcessors
@@ -792,5 +815,28 @@ fn telemetry_of(event: &KernelEvent) -> Telemetry {
         behavior: behavior.to_string(),
         arguments,
         result,
+    }
+}
+
+/// UNICODE_STRING lengths are bytes, with a separate two-byte terminator.
+/// Refuse unrepresentable strings instead of wrapping either USHORT field.
+fn unicode_lengths(text: &str) -> Option<(u16, u16)> {
+    let bytes = text.encode_utf16().count().checked_mul(2)?;
+    Some((
+        u16::try_from(bytes).ok()?,
+        u16::try_from(bytes.checked_add(2)?).ok()?,
+    ))
+}
+
+#[cfg(test)]
+mod process_parameter_tests {
+    use super::unicode_lengths;
+
+    #[test]
+    fn unicode_string_lengths_count_utf16_bytes_and_reject_overflow() {
+        assert_eq!(unicode_lengths(""), Some((0, 2)));
+        assert_eq!(unicode_lengths("aé😀"), Some((8, 10)));
+        assert_eq!(unicode_lengths(&"x".repeat(32766)), Some((65532, 65534)));
+        assert_eq!(unicode_lengths(&"x".repeat(32767)), None);
     }
 }

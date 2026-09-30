@@ -217,6 +217,7 @@ pub fn run(args: &[String]) -> i32 {
         ProcessOptions {
             namespace,
             command_line,
+            image_path: path.to_string(),
             environment,
             display,
             // The same directory `run_image` itself asks for the main

@@ -214,6 +214,7 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
         ProcessOptions {
             namespace,
             command_line,
+            image_path: String::new(),
             environment,
             display: None,
             provider: None,
@@ -228,6 +229,9 @@ pub struct ProcessOptions {
     pub namespace: Namespace,
     /// What `GetCommandLineA`/`W` return.
     pub command_line: String,
+    /// Image path exposed in PEB.ProcessParameters, supplied independently
+    /// of the command line. Empty when the embedding caller has no path.
+    pub image_path: String,
     /// Its starting environment variables.
     pub environment: Vec<(String, String)>,
     /// Where its windows are shown. `None`: a fresh headless display of its
@@ -258,6 +262,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         host,
         options.namespace,
         options.command_line,
+        options.image_path,
         options.environment,
         display,
         provider,

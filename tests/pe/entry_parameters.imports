@@ -1,0 +1,9 @@
+KERNEL32.dll iat=0x00003070
+  CloseHandle hint=141
+  CreateThread hint=250
+  GetCommandLineW hint=486
+  GetExitCodeThread hint=591
+  GetStdHandle hint=744
+  WaitForSingleObject hint=1500
+  WriteFile hint=1564
+  lstrcmpW hint=1597
