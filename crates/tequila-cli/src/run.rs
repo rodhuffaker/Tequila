@@ -18,6 +18,9 @@ const EXIT_USAGE: i32 = 2;
 
 struct Options<'a> {
     trace: bool,
+    /// Optional diagnostic deadline. Timeout snapshots the recorder when
+    /// tracing, then terminates the host process with exit code 124.
+    timeout_ms: Option<u64>,
     path: &'a str,
     drives: Vec<(char, &'a str)>,
     /// `--display headless|linux`: where windows are shown. Headless (the
@@ -51,6 +54,7 @@ fn parse_env(spec: &str) -> Option<(&str, &str)> {
 
 fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut trace = false;
+    let mut timeout_ms = None;
     let mut path = None;
     let mut drives = Vec::new();
     let mut env = Vec::new();
@@ -59,6 +63,16 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--trace" => trace = true,
+            "--timeout-ms" => {
+                let value = iter.next().ok_or("--timeout-ms needs a positive integer")?;
+                timeout_ms = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|ms| *ms > 0)
+                        .ok_or("--timeout-ms needs a positive integer")?,
+                );
+            }
             "--drive" => {
                 let spec = iter
                     .next()
@@ -90,6 +104,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
             "--" if path.is_some() => {
                 return Ok(Options {
                     trace,
+                    timeout_ms,
                     path: path.expect("checked above"),
                     drives,
                     display,
@@ -103,6 +118,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     }
     Ok(Options {
         trace,
+        timeout_ms,
         path: path.ok_or("no executable given")?,
         drives,
         display,
@@ -191,7 +207,7 @@ fn quote_arg(arg: &str) -> String {
     quoted
 }
 
-/// Runs `tequila run [--trace] [--drive X=DIR]... [--env NAME=VALUE]...
+/// Runs `tequila run [--trace] [--timeout-ms MILLISECONDS] [--drive X=DIR]... [--env NAME=VALUE]...
 /// [--display headless|linux]
 /// <path> [-- args...]`: maps the PE32+ executable and the application DLLs
 /// beside it, runs it, and exits with the process's exit code (Linux keeps
@@ -281,6 +297,7 @@ pub fn run(args: &[String]) -> i32 {
         },
         &recorder,
         options.trace,
+        options.timeout_ms,
     )
 }
 
@@ -298,7 +315,24 @@ fn execute(
     process: ProcessOptions,
     recorder: &FlightRecorder,
     trace: bool,
+    timeout_ms: Option<u64>,
 ) -> ! {
+    // A host watchdog can stop even a guest spinning without imported calls.
+    // End the entire host process: never unmap memory beneath executing guest code.
+    if let Some(ms) = timeout_ms {
+        let recorder = recorder.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            eprintln!("tequila: execution timed out after {ms} ms");
+            if trace {
+                if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
+                    eprintln!("tequila: cannot write trace: {e}");
+                }
+            }
+            std::process::exit(124);
+        });
+    }
+
     let finish = |code: i32| -> ! {
         if trace {
             if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
@@ -328,7 +362,7 @@ fn execute(
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }

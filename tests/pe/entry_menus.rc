@@ -11,3 +11,18 @@ BEGIN
         MENUITEM "E&xit", 102, GRAYED
     END
 END
+
+202 MENUEX
+BEGIN
+    POPUP "&Tools", 0x12345678, 0, 0, 0x42
+    BEGIN
+        MENUITEM "Odd", 0x10001, 0, 8
+        MENUITEM "Even", 0x10002, 0x200, 3
+        POPUP "Nested", 123, 0, 0, 0x99
+        BEGIN
+            MENUITEM L"\x03a9", 0x10003
+        END
+        MENUITEM "", 0, 0x800
+    END
+    MENUITEM "Quit", 0x20000
+END

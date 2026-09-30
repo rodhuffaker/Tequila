@@ -18,6 +18,7 @@ pub(crate) const PROCESS_ID: u32 = 0x1234;
 
 thread_local! {
     static CURRENT_ID: Cell<u32> = const { Cell::new(MAIN_THREAD_ID) };
+    static COMMON_DIALOG_ERROR: Cell<u32> = const { Cell::new(0) };
     static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
     /// The event guest calls made by this thread are recorded as children of.
     static PARENT: Cell<Option<EventId>> = const { Cell::new(None) };
@@ -33,6 +34,7 @@ thread_local! {
 pub(crate) fn reset_for_process() {
     CURRENT_ID.set(MAIN_THREAD_ID);
     LAST_ERROR.set(0);
+    COMMON_DIALOG_ERROR.set(0);
     PARENT.set(None);
     CALL.set(None);
 }
@@ -41,6 +43,7 @@ pub(crate) fn reset_for_process() {
 pub(crate) fn enter_thread(id: u32) {
     CURRENT_ID.set(id);
     LAST_ERROR.set(0);
+    COMMON_DIALOG_ERROR.set(0);
     PARENT.set(None);
     CALL.set(None);
 }
@@ -123,4 +126,11 @@ impl Drop for DllNotifications {
     fn drop(&mut self) {
         DLL_NOTIFICATIONS.set(self.0);
     }
+}
+
+pub(crate) fn common_dialog_error() -> u32 {
+    COMMON_DIALOG_ERROR.get()
+}
+pub(crate) fn set_common_dialog_error(code: u32) {
+    COMMON_DIALOG_ERROR.set(code);
 }

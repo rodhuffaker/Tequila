@@ -1,4 +1,4 @@
-//! Menu data and classic MENU resources; presentation is not implemented yet.
+//! Menu data and classic MENU / extended MENUEX resources.
 use super::{
     resource,
     state::ProcessState,
@@ -90,12 +90,74 @@ fn parse_items(bytes: &[u8], at: &mut usize, depth: usize) -> Result<Vec<Templat
 }
 fn parse(bytes: &[u8]) -> Result<Vec<TemplateItem>, u32> {
     let mut at = 0;
-    if word(bytes, &mut at)? != 0 {
-        return Err(50);
-    } // MENUEX has a different layout
+    let version = word(bytes, &mut at)?;
     let offset = word(bytes, &mut at)?;
     at += usize::from(offset);
-    parse_items(bytes, &mut at, 0)
+    match version {
+        0 => parse_items(bytes, &mut at, 0),
+        1 if offset >= 4 && at % 4 == 0 => {
+            // The header's help id is present even though help dispatch is not supported.
+            let mut help_at = 4;
+            dword(bytes, &mut help_at)?;
+            parse_extended_items(bytes, &mut at, 0)
+        }
+        1 => Err(1812),
+        _ => Err(50),
+    }
+}
+fn dword(bytes: &[u8], at: &mut usize) -> Result<u32, u32> {
+    let low = u32::from(word(bytes, at)?);
+    Ok(low | (u32::from(word(bytes, at)?) << 16))
+}
+fn parse_extended_items(
+    bytes: &[u8],
+    at: &mut usize,
+    depth: usize,
+) -> Result<Vec<TemplateItem>, u32> {
+    if depth > 64 {
+        return Err(1812);
+    }
+    let mut items = Vec::new();
+    loop {
+        *at = (*at + 3) & !3;
+        let item_type = dword(bytes, at)?;
+        let state = dword(bytes, at)?;
+        let command = dword(bytes, at)?;
+        let flags = word(bytes, at)?;
+        if flags & !0x81 != 0 || state & !(3 | 8 | 0x80 | 0x1000) != 0 {
+            return Err(50);
+        }
+        let mut text = Vec::new();
+        loop {
+            let ch = word(bytes, at)?;
+            if ch == 0 {
+                break;
+            }
+            text.push(ch);
+        }
+        let children = if flags & 1 != 0 {
+            *at = (*at + 3) & !3;
+            dword(bytes, at)?; // Popup help id: consumed, not dispatched.
+            Some(parse_extended_items(bytes, at, depth + 1)?)
+        } else {
+            None
+        };
+        items.push(TemplateItem {
+            item: MenuItem {
+                command,
+                text: String::from_utf16_lossy(&text),
+                separator: item_type & SEPARATOR != 0,
+                checked: state & 8 != 0,
+                disabled: state & 3,
+                item_type,
+                ..Default::default()
+            },
+            children,
+        });
+        if flags & 0x80 != 0 {
+            return Ok(items);
+        }
+    }
 }
 fn materialize(menus: &mut Menus, items: Vec<TemplateItem>) -> u64 {
     let handle = menus.create();
@@ -659,6 +721,33 @@ pub(super) fn register<'h, H: Host + Sync>(
 mod tests {
     use super::*;
     #[test]
+    fn extended_templates_reject_truncation_bad_headers_and_unfinished_popups() {
+        // One checked command, id 0x12345678, text "A". Final DWORD padding
+        // is not needed because no following item is read.
+        let valid = [
+            1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0x80, 0, 65, 0,
+            0, 0,
+        ];
+        assert!(parse(&valid).is_ok());
+        for end in 0..valid.len() {
+            assert!(parse(&valid[..end]).is_err(), "truncated at {end}");
+        }
+        for (offset, value) in [(0, 2), (2, 0), (2, 5), (20, 0), (20, 0x82), (20, 0x81)] {
+            let mut malformed = valid;
+            malformed[offset] = value;
+            assert!(parse(&malformed).is_err(), "byte {offset} = {value}");
+        }
+        // Every popup is itself the last item and has an empty label and
+        // help id. Reject excessive nesting before using the host stack up.
+        let mut nested = valid[..8].to_vec();
+        for _ in 0..66 {
+            nested.extend([0; 12]);
+            nested.extend([0x81, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        nested.extend(&valid[8..]);
+        assert!(matches!(parse(&nested), Err(1812)));
+    }
+    #[test]
     fn malformed_templates_fail_without_allocating_menus() {
         for bytes in [
             &[][..],
@@ -669,6 +758,6 @@ mod tests {
         ] {
             assert!(parse(bytes).is_err());
         }
-        assert!(matches!(parse(&[1, 0, 4, 0]), Err(50)));
+        assert!(matches!(parse(&[1, 0, 4, 0]), Err(1812)));
     }
 }

@@ -1,5 +1,8 @@
 #include <windows.h>
 #define CHECK(x) do { if (!(x)) return __LINE__; } while (0)
+static LRESULT CALLBACK menu_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    return DefWindowProcW(h, m, w, l);
+}
 int entry(void) {
     HMENU menu = CreateMenu(), popup = CreatePopupMenu();
     CHECK(menu && popup && IsMenu(menu) && GetMenuItemCount(menu) == 0);
@@ -42,5 +45,26 @@ int entry(void) {
     CHECK(DestroyMenu(menu) && !IsMenu(popup) && !IsMenu(nested) && IsMenu(second));
     CHECK(DestroyMenu(second));
     CHECK(!LoadMenuA(NULL, MAKEINTRESOURCEA(999)));
+    menu = LoadMenuW(NULL, MAKEINTRESOURCEW(202));
+    CHECK(menu && GetMenuItemCount(menu) == 2);
+    popup = GetSubMenu(menu, 0);
+    CHECK(popup && GetMenuItemCount(popup) == 4);
+    MENUITEMINFOW info = {0}; info.cbSize = sizeof(info); info.fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE;
+    CHECK(GetMenuItemInfoW(menu, 0, TRUE, &info) && info.wID == 0x12345678);
+    CHECK(GetMenuItemID(popup, 0) == 0x10001);
+    CHECK(GetMenuState(popup, 0, MF_BYPOSITION) & MF_CHECKED);
+    CHECK(GetMenuItemInfoW(popup, 1, TRUE, &info) && info.fType == MFT_RADIOCHECK && (info.fState & 3) == 3);
+    nested = GetSubMenu(popup, 2);
+    CHECK(nested && GetMenuItemID(nested, 0) == 0x10003);
+    CHECK(GetMenuStringW(nested, 0, wide, 12, MF_BYPOSITION) == 1 && wide[0] == 0x03a9);
+    CHECK(GetMenuState(popup, 3, MF_BYPOSITION) & MF_SEPARATOR);
+    CHECK(GetMenuItemID(menu, 1) == 0x20000);
+    WNDCLASSW wc = {0}; wc.lpfnWndProc = menu_proc; wc.lpszClassName = L"ExtendedMenuClass";
+    wc.lpszMenuName = MAKEINTRESOURCEW(202); wc.hInstance = GetModuleHandleW(NULL);
+    CHECK(RegisterClassW(&wc));
+    HWND h = CreateWindowExW(0, wc.lpszClassName, L"MENUEX", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
+    CHECK(h && GetMenu(h) && GetMenu(h) != menu && GetMenuItemCount(GetMenu(h)) == 2);
+    CHECK(DestroyWindow(h));
+    CHECK(DestroyMenu(menu));
     return 0;
 }

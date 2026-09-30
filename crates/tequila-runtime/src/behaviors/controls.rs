@@ -43,6 +43,7 @@ pub(super) const BUTTON_PROC: u64 = NATIVE_PROCS | 0x34;
 pub(super) const STATIC_PROC: u64 = NATIVE_PROCS | 0x35;
 const LISTBOX_PROC: u64 = NATIVE_PROCS | 0x36;
 const SCROLLBAR_PROC: u64 = NATIVE_PROCS | 0x37;
+pub(super) const STATUSBAR_PROC: u64 = NATIVE_PROCS | 0x39;
 const COMBOBOX_PROC: u64 = NATIVE_PROCS | 0x38;
 
 pub(super) const EDIT_ATOM: u16 = 0x8001;
@@ -202,6 +203,7 @@ pub(super) struct ControlState {
     pub(super) icon: u64,
     /// A combo box's parts and whether it is dropped down.
     pub(super) combo: super::combobox::Combo,
+    pub(super) status: super::statusbar::Status,
 }
 
 impl Default for ControlState {
@@ -225,6 +227,7 @@ impl Default for ControlState {
             nc_held: None,
             icon: 0,
             combo: Default::default(),
+            status: Default::default(),
         }
     }
 }
@@ -252,6 +255,7 @@ pub(super) fn register_classes(ws: &mut WindowSystem) {
         ("LISTBOX", LISTBOX_ATOM, LISTBOX_PROC, 0x0008),
         ("SCROLLBAR", SCROLLBAR_ATOM, SCROLLBAR_PROC, 0x0008),
         ("COMBOBOX", COMBOBOX_ATOM, COMBOBOX_PROC, 0x0008),
+        ("msctls_statusbar32", 0x8008, STATUSBAR_PROC, 0),
     ] {
         let class = Class {
             name: name.to_string(),
@@ -286,6 +290,7 @@ pub(super) fn call<H: Host>(
         LISTBOX_PROC => super::listbox::listbox_proc(state, hwnd, message, wparam, lparam),
         SCROLLBAR_PROC => super::scrollbar::scrollbar_proc(state, hwnd, message, wparam, lparam),
         COMBOBOX_PROC => super::combobox::combobox_proc(state, hwnd, message, wparam, lparam),
+        STATUSBAR_PROC => super::statusbar::proc(state, hwnd, message, wparam, lparam),
         _ => Ok(0),
     }
 }

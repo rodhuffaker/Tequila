@@ -13,6 +13,7 @@
 mod accelerator;
 mod brushes;
 mod combobox;
+mod common_dialog;
 mod controls;
 mod critsec;
 mod crt;
@@ -42,6 +43,7 @@ mod resource;
 mod scrollbar;
 mod seh;
 mod state;
+mod statusbar;
 mod strings;
 mod sync;
 mod text;
@@ -298,8 +300,10 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     time::register(&mut registry, &state);
     crt::register(&mut registry, &state);
     dialog::register(&mut registry, &state);
+    common_dialog::register(&mut registry, &state);
     msgbox::register(&mut registry, &state);
     controls::register(&mut registry, &state);
+    statusbar::register(&mut registry, &state);
     scrollbar::register(&mut registry, &state);
     winbars::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);

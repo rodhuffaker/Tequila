@@ -864,6 +864,10 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
             None => return fail(state, call, 0, ERROR_NOACCESS),
         }
     };
+    let class_label = match &class {
+        ClassName::Name(name) => name.clone(),
+        ClassName::Atom(atom) => format!("#{atom}"),
+    };
     let created = create_window_with(
         state,
         NewWindow {
@@ -884,8 +888,24 @@ fn create_window<H: Host>(state: &State<'_, H>, call: &mut ImportCall, wide: boo
     );
     match created {
         Ok(hwnd) => call.set_return_u64(hwnd),
-        Err(CreateError::Code(code)) => fail(state, call, 0, code),
-        Err(CreateError::Refused) => call.set_return_u64(0),
+        Err(CreateError::Code(code)) => {
+            state.emit(
+                "WINDOW.CREATE.FAILURE",
+                guest_thread::call_event(),
+                serde_json::json!({"class": class_label, "parent": format!("0x{parent:x}")}),
+                serde_json::json!({"error": code, "reason": "error"}),
+            );
+            fail(state, call, 0, code);
+        }
+        Err(CreateError::Refused) => {
+            state.emit(
+                "WINDOW.CREATE.FAILURE",
+                guest_thread::call_event(),
+                serde_json::json!({"class": class_label, "parent": format!("0x{parent:x}")}),
+                serde_json::json!({"reason": "window procedure refused creation"}),
+            );
+            call.set_return_u64(0);
+        }
         Err(CreateError::Exit(code)) => call.request_exit(code),
     }
 }

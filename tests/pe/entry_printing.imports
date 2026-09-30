@@ -1,0 +1,14 @@
+comdlg32.dll iat=0x000020b0
+  CommDlgExtendedError hint=5
+  PrintDlgA hint=17
+  PrintDlgW hint=20
+KERNEL32.dll iat=0x000020d0
+  CloseHandle hint=141
+  CreateThread hint=250
+  ExitProcess hint=364
+  GetExitCodeThread hint=591
+  GetLastError hint=628
+  SetLastError hint=1332
+  VirtualAlloc hint=1483
+  VirtualFree hint=1486
+  WaitForSingleObject hint=1500

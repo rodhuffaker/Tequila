@@ -904,6 +904,11 @@ fn a_guest_using_windows_and_messages_reports_no_failed_checks() {
         nested["parent_event_id"], create["event_id"],
         "DefWindowProcA, called from the window procedure during creation, is a child of CreateWindowExA"
     );
+    assert!(events
+        .iter()
+        .any(|event| event["behavior"] == "WINDOW.CREATE.FAILURE"
+            && event["arguments"]["class"] == "TqMain"
+            && event["result"]["reason"] == "window procedure refused creation"));
 }
 
 /// Messages between threads (TQ22a). A message sent across threads is run
@@ -1590,4 +1595,65 @@ fn dll_notifications_cover_thread_exit_and_process_shutdown() {
             .0;
         assert!(last_thread_end < first_final_detach);
     }
+}
+
+#[test]
+fn printing_reports_empty_backend_and_thread_local_dialog_errors() {
+    let output = run_path(&fixture("entry_printing.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
+fn execution_timeout_keeps_the_flight_recorder_for_blocked_and_spinning_guests() {
+    for name in ["entry_timeout.exe", "entry_timeout_spin.exe"] {
+        let output = run_path(&fixture(name), &["--trace", "--timeout-ms", "500"]);
+        assert_eq!(exit_code(&output), 124, "{}", stderr(&output));
+        let diagnostic = stderr(&output);
+        assert!(diagnostic.contains("execution timed out after 500 ms"));
+        let events: Vec<serde_json::Value> = diagnostic
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().any(|event| event["behavior"] == "ERROR.SET"
+            && event["arguments"]["arguments"][0] == "0x7b"));
+    }
+    let output = run_path(&fixture("entry_exit.exe"), &["--timeout-ms", "5000"]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    assert!(!stderr(&output).contains("timed out"));
+    let output = run_path(&fixture("entry_timeout.exe"), &["--timeout-ms", "100"]);
+    assert_eq!(exit_code(&output), 124);
+    assert!(!stderr(&output).lines().any(|line| line.starts_with('{')));
+}
+
+#[test]
+fn execution_timeout_requires_a_positive_integer() {
+    for value in ["0", "-1", "abc", "18446744073709551616"] {
+        let output = run_path(&fixture("entry_exit.exe"), &["--timeout-ms", value]);
+        assert_eq!(exit_code(&output), 2, "{}", stderr(&output));
+        assert!(stderr(&output).contains("positive integer"));
+    }
+    let output = tequila(&["run", "--timeout-ms"]);
+    assert_eq!(exit_code(&output), 2);
+}
+
+#[test]
+fn status_bars_support_helpers_parts_text_layout_and_painting() {
+    let output = run_path(&fixture("entry_statusbar.exe"), &["--trace"]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stderr(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let failure = events
+        .iter()
+        .find(|event| event["behavior"] == "WINDOW.CREATE.FAILURE")
+        .unwrap();
+    assert_eq!(failure["arguments"]["class"], "MissingStatusClass");
+    assert_eq!(failure["result"]["error"], 1407);
+    let call = events
+        .iter()
+        .find(|event| event["event_id"] == failure["parent_event_id"])
+        .unwrap();
+    assert_eq!(call["arguments"]["symbol"], "user32.dll!CreateWindowExW");
 }

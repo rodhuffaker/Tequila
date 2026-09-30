@@ -1634,3 +1634,126 @@ no retroactive attach, and guarded recursive unloading. The trace checks
 module order, lack of forced-thread detach, non-NULL final reserved values,
 completion of multiple imported calls in every final DLL and TLS callback,
 and that every worker ends before final detach begins.
+
+### TQ86 — Empty printer backend and common-dialog errors
+
+`PRINTER.DIALOG` binds PrintDlgA/W; `DIALOG.ERROR` binds
+CommDlgExtendedError. The documented Win64 PRINTDLG layout is 120 bytes.
+PD_RETURNDEFAULT fails with PDERR_NODEFAULTPRN because Tequila has no
+configured printer. Non-NULL hDevMode/hDevNames with PD_RETURNDEFAULT
+fail with PDERR_RETDEFFAILURE. Other requests fail with PDERR_NODEVICES;
+there is no printing dialog or printer backend. An incorrect lStructSize
+returns CDERR_STRUCTSIZE. An unreadable pointer returns CDERR_INITIALIZATION
+as an explicit Tequila policy. These calls leave caller memory and Win32
+last-error unchanged. Common-dialog errors are kept per guest thread,
+initialized to zero, and retained by the error getter.
+
+Sources: Microsoft PrintDlgW, PRINTDLGW and CommDlgExtendedError documentation:
+https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-printdlgw
+https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-printdlgw
+https://learn.microsoft.com/en-us/windows/win32/api/commdlg/nf-commdlg-commdlgextendederror
+
+`entry_printing` checks A/W default queries, invalid structure size and
+pointers, invalid default handles, unchanged fields and last-error,
+nondefault requests, repeated error reads, and worker-thread isolation.
+Wine WordPad 9.0 motivated this behavior: its first unresolved import was
+PrintDlgW. After this change the isolated executable remains running until
+an external 15-second timeout. This is not GUI qualification: its original
+trace also shows failed main-window creation, and the CLI emits its flight
+recorder only when execution returns. Diagnosing that failure and capturing
+bounded runs remain the next application work.
+
+### TQ87 — Extended menu resources and bounded application diagnosis
+
+MENU.LOAD and class-default menu loading now recognize version-1 MENUEX
+resources as well as classic version-0 MENU resources. The parser observes
+the header offset, DWORD item alignment, UTF-16 labels, 32-bit command and
+popup ids, popup help-id fields, nested trees and per-level end flags.
+Separator/type flags, checked and disabled state survive materialization.
+Header and popup help ids are consumed but help dispatch is not supported;
+highlight/default state has no persistent representation in the current
+menu model. Unknown resource versions/flags return 50; malformed headers,
+truncated fields/strings, missing final items and depth beyond 64 return
+1812. Parsing completes before any handles are allocated. These rejection
+codes and the depth limit are Tequila policies.
+
+Format sources:
+https://learn.microsoft.com/en-us/windows/win32/menurc/menuex-template-header
+https://learn.microsoft.com/en-us/windows/win32/menurc/menuex-template-item
+Popup help-id placement is also described by the upstream Wine MENUEX
+resource reader: https://github.com/wine-mirror/wine/blob/master/dlls/user32/menu.c
+
+The MinGW/windres-built entry_menus resource checks nested popups, Unicode,
+alignment, command/popup ids above 16 bits, type/state flags, separators,
+and implicit class-menu loading during actual CreateWindowExW callbacks.
+Parser tests check truncation, bad offsets/flags, unfinished popups and
+excessive depth. WordPad's menu resource 0x898 begins with a version-1
+header; previously this returned 50 before any creation message. It now
+passes WM_NCCREATE and enters WM_CREATE, stopping at the unresolved
+comctl32.dll!CreateStatusWindowW (RVA 0x8fb1). Main-window construction has
+advanced but has not completed.
+
+The CLI accepts --timeout-ms with a positive integer duration. A host
+watchdog snapshots the bounded flight recorder when --trace is enabled
+and exits the host process with 124 on expiry, without unmapping live
+guest memory or attempting DLL/window teardown. Normal completion retains
+its existing exit code and trace behavior. The deadline begins before
+image mapping, after CLI file/display preparation. Timeout fixtures cover
+a blocked Sleep and a guest spinning without imports; CLI tests also check
+invalid values, normal early completion, and timeout without tracing.
+
+### TQ88 — Native status bars and window-creation failure traces
+
+CONTROL.STATUS.CREATE binds CreateStatusWindowA/W to the ordinary window
+creation path, using the native msctls_statusbar32 class. Direct
+CreateWindowExA/W creation of that class uses the same procedure and state.
+Native state is discarded with the window by the existing control teardown.
+The helper preserves caller style, text encoding, parent and 32-bit id;
+NULL text is empty. Existing window errors and nested guest exits propagate.
+The helper's instance comes from the main image, a Tequila policy.
+
+Status bars keep independent parts and simple-mode text. SB_SETPARTS and
+SB_GETPARTS use signed right edges, with -1 stretching to the client edge.
+SB_GETRECT and SB_GETBORDERS expose geometry. SB_SETTEXTA/W,
+SB_GETTEXTA/W and SB_GETTEXTLENGTHA/W use their explicit encoding and return
+packed text lengths/drawing flags. WM_SETTEXT/GETTEXT/GETTEXTLENGTH address
+part zero. NOBORDERS and POPOUT text flags work; unsupported owner-draw,
+reading-direction and tab-parsing flags fail rather than reporting success.
+Parts and text remain intact on invalid input. SB_SIMPLE switches to a
+separate text slot (SB_SIMPLEID), SB_ISSIMPLE reports it, and changes send
+SBN_SIMPLEMODECHANGE with a Win64 NMHDR to the parent without holding
+control/window locks across the callback.
+
+WM_CREATE and WM_SIZE align the bar to its parent's client bottom (or top
+with CCS_TOP); CCS_NORESIZE preserves requested geometry. SB_SETMINHEIGHT
+is applied by a subsequent WM_SIZE. Tequila uses its fixed bitmap font,
+height max(minimum, GLYPH_HEIGHT+2)+4, and borders [0,2,2]. These metrics,
+rejecting zero/excessive part counts, descending/negative edges other than
+a final -1, unreadable/unwritable pointers, and minimum heights above 65535
+are explicit policies. Native painting draws the face, part borders and
+text clipped to each part’s width into the parent's surface. Font selection, size-grip
+interaction, owner drawing, tab alignment, RTL, tooltips, icons, vertical
+styles and other common-control positioning styles remain unsupported.
+
+Sources:
+https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-createstatuswindoww
+https://learn.microsoft.com/en-us/windows/win32/controls/status-bars
+https://learn.microsoft.com/en-us/windows/win32/controls/sb-settext
+https://learn.microsoft.com/en-us/windows/win32/controls/sb-setparts
+https://learn.microsoft.com/en-us/windows/win32/controls/sb-gettext
+
+entry_statusbar checks A/W helpers and direct class creation, parent/id,
+Unicode/ANSI text, packed flags, parts/rects, preserved state after failed
+requests, simple-mode notification and text isolation, parent resizing,
+minimum height, pixels, and destruction. CLI checks also verify that a
+missing class records WINDOW.CREATE.FAILURE with the class, parent and
+error code as a child of the original creation import. The existing
+entry_window fixture checks procedure-refused creation telemetry. These
+events distinguish a rejected creation from an unresolved import.
+
+WordPad now creates its status bar at HWND 0x10014. Next it requests
+ReBarWindow32, which fails with ERROR_CANNOT_FIND_WND_CLASS (1407) at caller
+RVA 0x900f. It posts quit, refuses its main window's WM_CREATE, and exits
+with zero. That is a failed application startup, not successful GUI
+qualification. The rebar class and its toolbar children are the next
+application-driven control work.
