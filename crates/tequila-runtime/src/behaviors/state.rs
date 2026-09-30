@@ -36,6 +36,38 @@ pub(crate) const TLS_SLOTS: usize = 1088;
 /// exhausting the host, not a Windows limit.
 pub(crate) const MAX_THREADS: usize = 1024;
 
+// ---- the PEB loader list (TQ80) ------------------------------------------
+//
+// `PEB_LDR_DATA` and `LDR_DATA_TABLE_ENTRY`'s x64 layout is not in
+// Microsoft's own headers: MinGW's `winternl.h` names only
+// `PEB_LDR_DATA::InMemoryOrderModuleList` and
+// `LDR_DATA_TABLE_ENTRY::InMemoryOrderLinks`, leaving the rest as anonymous
+// `Reserved` bytes. The fuller layout below (both other module lists, and a
+// module's base address, entry point, size and names) is nonetheless one of
+// the most widely relied-upon parts of the Windows ABI: it is how programs
+// that do not want to call `GetModuleHandle` — manual `kernel32.dll`
+// resolution, hand-rolled loaders, and the like — find a module through the
+// PEB instead, and has been stable since x64 Windows shipped. It is asserted
+// against the well-known public offsets (as documented by, for example,
+// ReactOS's `ldrtypes.h` and Geoff Chappell's NTDLL notes), not against a
+// Microsoft header or a Windows oracle run; see `tests/pe/dll/app_ldr.c`'s
+// own hand-written struct for the fixture's independent check.
+const LDR_DATA_SIZE: usize = 0x58;
+const LDR_LOAD_ORDER: u64 = 0x10;
+const LDR_MEMORY_ORDER: u64 = 0x20;
+const LDR_INIT_ORDER: u64 = 0x30;
+/// Generous enough to leave `Flags`, `ObsoleteLoadCount` and `TlsIndex`
+/// zeroed after the fields Tequila fills in below.
+const LDR_ENTRY_SIZE: usize = 0x80;
+const LDR_ENTRY_LOAD_LINKS: u64 = 0x00;
+const LDR_ENTRY_MEMORY_LINKS: u64 = 0x10;
+const LDR_ENTRY_INIT_LINKS: u64 = 0x20;
+const LDR_ENTRY_DLL_BASE: u64 = 0x30;
+const LDR_ENTRY_ENTRY_POINT: u64 = 0x38;
+const LDR_ENTRY_SIZE_OF_IMAGE: u64 = 0x40;
+const LDR_ENTRY_FULL_NAME: u64 = 0x48;
+const LDR_ENTRY_BASE_NAME: u64 = 0x58;
+
 /// A secondary guest thread: the kernel's own reference to its object (so
 /// the object outlives every handle while the thread runs) and the host
 /// thread to join at process end.
@@ -168,6 +200,18 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) tls_modules: Mutex<Vec<crate::tls::TlsModule>>,
     /// `SetCursor`'s cursor: the arrow to begin with.
     pub(crate) cursor: Mutex<u64>,
+    /// The PEB's loader list (TQ80): `PEB_LDR_DATA`'s address, once the PEB
+    /// exists, and each of `modules`' `LDR_DATA_TABLE_ENTRY` addresses, in
+    /// the same order. An already-published module keeps its entry's
+    /// address for the life of the process; [`Self::sync_ldr`] only adds
+    /// entries for modules appended since, then relinks the lists.
+    ldr: Mutex<LdrState>,
+}
+
+#[derive(Default)]
+struct LdrState {
+    data: Option<u64>,
+    entries: Vec<u64>,
 }
 
 /// Process-wide exception handling settings.
@@ -292,6 +336,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             dialogs: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
             nc_scroll: Mutex::new(None),
+            ldr: Mutex::new(LdrState::default()),
         }
     }
 
@@ -468,7 +513,13 @@ impl<'h, H: Host> ProcessState<'h, H> {
     /// exceptions in this process, extends the ranges they are delivered
     /// for to cover them too (mirroring the same extension the process
     /// hooks make for the modules loaded before the entry point runs; see
-    /// `behaviors/mod.rs`'s `modules` hook).
+    /// `behaviors/mod.rs`'s `modules` hook). Also extends the PEB loader
+    /// list (TQ80) with an entry for each new module, so a manual PEB walk
+    /// finds a run-time-loaded DLL exactly as `GetModuleHandle` does: once
+    /// this call returns, both agree, and neither sees the new module
+    /// while its own or a same-batch sibling's `DllMain` is still running
+    /// (`library.rs`'s `load_dynamic` publishes only after that batch's
+    /// `DLL_PROCESS_ATTACH` calls have all returned).
     pub(crate) fn append_modules(&self, new: Vec<crate::registry::ModuleInfo>) {
         let mut modules = self.modules.lock().expect("modules mutex");
         modules.extend(new);
@@ -482,6 +533,32 @@ impl<'h, H: Host> ProcessState<'h, H> {
                 .collect();
             self.host.deliver_faults(&ranges, entry);
         }
+        self.sync_ldr(&modules);
+    }
+
+    /// Replaces the process's whole module list: a fresh set right after
+    /// the static loader maps everything (the executable first), or the
+    /// empty list once the process is over. Keeps the fault-range
+    /// extension and the PEB loader list (TQ80) in step with it, the same
+    /// way [`Self::append_modules`] does for a run-time load.
+    pub(crate) fn set_modules(&self, mut modules: Vec<crate::registry::ModuleInfo>) {
+        if let Some(main) = modules.first_mut() {
+            main.path = (!self.image_path.is_empty()).then(|| self.image_path.clone());
+        }
+        if modules.is_empty() {
+            self.host.stop_delivering_faults();
+        } else if let Some(&entry) = self.symbols.lock().expect("symbols mutex").get(&(
+            super::seh::FAULT_DLL.to_string(),
+            super::seh::FAULT_FUNCTION.to_string(),
+        )) {
+            let ranges: Vec<(u64, u64)> = modules
+                .iter()
+                .map(|m| (m.base, m.base + m.size as u64))
+                .collect();
+            self.host.deliver_faults(&ranges, entry);
+        }
+        self.sync_ldr(&modules);
+        *self.modules.lock().expect("modules mutex") = modules;
     }
 
     // ---- the thread environment block ---------------------------------------
@@ -524,9 +601,159 @@ impl<'h, H: Host> ProcessState<'h, H> {
         block[0x118..0x11C].copy_from_slice(&10u32.to_le_bytes()); // OSMajorVersion
         block[0x120..0x122].copy_from_slice(&19045u16.to_le_bytes()); // OSBuildNumber
         block[0x124..0x128].copy_from_slice(&2u32.to_le_bytes()); // OSPlatformId
+
+        // PEB.Ldr (+0x18, just before ProcessParameters at the checked
+        // +0x20): a PEB_LDR_DATA the loader list (TQ80) below fills in.
+        let ldr_data = self.heaps.alloc(heap, LDR_DATA_SIZE, true).ok()?;
+        block[0x18..0x20].copy_from_slice(&(ldr_data as u64).to_le_bytes());
         self.host.write(address, &block).ok()?;
+        // Length and Initialized are the only PEB_LDR_DATA fields any known
+        // consumer reads before walking its module lists.
+        self.host
+            .write(ldr_data, &(LDR_DATA_SIZE as u32).to_le_bytes())
+            .ok()?;
+        self.host.write(ldr_data + 4, &[1u8]).ok()?;
+        self.ldr.lock().expect("ldr mutex").data = Some(ldr_data as u64);
+        self.sync_ldr(&self.modules.lock().expect("modules mutex"));
         *peb = Some(address);
         Some(address)
+    }
+
+    /// Adds an `LDR_DATA_TABLE_ENTRY` for every module in `modules` beyond
+    /// what the loader list already has an entry for, then relinks all
+    /// three lists to match `modules`' order. Tequila does not track load
+    /// order, memory order and initialization order separately, so all
+    /// three lists end up in the same order — a documented simplification;
+    /// see `docs/BEHAVIOR_LEDGER.md`'s TQ80 entry. A no-op before the PEB
+    /// exists: [`Self::peb`] builds the list fresh, from whatever
+    /// `modules` holds by then, the first time it is asked for.
+    fn sync_ldr(&self, modules: &[crate::registry::ModuleInfo]) {
+        let mut ldr = self.ldr.lock().expect("ldr mutex");
+        let Some(data) = ldr.data else { return };
+        let Ok(heap) = self.heaps.process_heap() else {
+            return;
+        };
+        ldr.entries.truncate(modules.len());
+        let made = ldr.entries.len();
+        for module in &modules[made..] {
+            match self.build_ldr_entry(heap, module) {
+                Some(entry) => ldr.entries.push(entry),
+                None => break,
+            }
+        }
+        let entries = ldr.entries.clone();
+        drop(ldr);
+        for (offset, link_offset) in [
+            (LDR_LOAD_ORDER, LDR_ENTRY_LOAD_LINKS),
+            (LDR_MEMORY_ORDER, LDR_ENTRY_MEMORY_LINKS),
+            (LDR_INIT_ORDER, LDR_ENTRY_INIT_LINKS),
+        ] {
+            self.link_circular(data + offset, &entries, link_offset);
+        }
+    }
+
+    /// Allocates and fills in one module's `LDR_DATA_TABLE_ENTRY`. Its link
+    /// fields are left zeroed here; [`Self::sync_ldr`]'s relinking pass
+    /// sets them once the entry's final position in the lists is known.
+    fn build_ldr_entry(&self, heap: usize, module: &crate::registry::ModuleInfo) -> Option<u64> {
+        let entry = self.heaps.alloc(heap, LDR_ENTRY_SIZE, true).ok()? as u64;
+        self.host
+            .write(
+                (entry + LDR_ENTRY_DLL_BASE) as usize,
+                &module.base.to_le_bytes(),
+            )
+            .ok()?;
+        self.host
+            .write(
+                (entry + LDR_ENTRY_ENTRY_POINT) as usize,
+                &module.entry_point.to_le_bytes(),
+            )
+            .ok()?;
+        self.host
+            .write(
+                (entry + LDR_ENTRY_SIZE_OF_IMAGE) as usize,
+                &(module.size as u32).to_le_bytes(),
+            )
+            .ok()?;
+        // A module without a filesystem identity (an application DLL its
+        // provider cannot name, or an embedding with no image path) falls
+        // back to the name Tequila does track, rather than an empty string.
+        let full_name = module.path.clone().unwrap_or_else(|| module.name.clone());
+        let base_name = full_name
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full_name)
+            .to_string();
+        self.write_unicode_field(heap, entry, LDR_ENTRY_FULL_NAME, &full_name)?;
+        self.write_unicode_field(heap, entry, LDR_ENTRY_BASE_NAME, &base_name)?;
+        Some(entry)
+    }
+
+    /// Writes a counted, NUL-terminated UTF-16 string and its
+    /// `UNICODE_STRING` header at `entry + field_offset`: the same shape
+    /// [`Self::peb`] uses for the startup parameters.
+    fn write_unicode_field(
+        &self,
+        heap: usize,
+        entry: u64,
+        field_offset: u64,
+        text: &str,
+    ) -> Option<()> {
+        let (length, capacity) = unicode_lengths(text)?;
+        let buffer = self.heaps.alloc(heap, usize::from(capacity), true).ok()? as u64;
+        let mut units = Vec::with_capacity(usize::from(capacity));
+        for unit in text.encode_utf16() {
+            units.extend_from_slice(&unit.to_le_bytes());
+        }
+        units.extend_from_slice(&0u16.to_le_bytes());
+        self.host.write(buffer as usize, &units).ok()?;
+        let mut header = [0u8; 16];
+        header[0..2].copy_from_slice(&length.to_le_bytes());
+        header[2..4].copy_from_slice(&capacity.to_le_bytes());
+        header[8..16].copy_from_slice(&buffer.to_le_bytes());
+        self.host
+            .write((entry + field_offset) as usize, &header)
+            .ok()
+    }
+
+    /// Relinks one circular doubly-linked list (a `LIST_ENTRY` at `head`,
+    /// and one embedded in each of `entries` at `link_offset`) so it holds
+    /// exactly `entries`, in order. Every entry's link fields are
+    /// rewritten, not only a new tail's, since Tequila does not track which
+    /// entries changed; the result is identical to what Windows' own
+    /// incremental relinking would produce either way. Best-effort: a
+    /// write failure leaves the list partially updated, which nothing but
+    /// a fault-injection test should ever see.
+    fn link_circular(&self, head: u64, entries: &[u64], link_offset: u64) {
+        let node = |i: usize| entries[i] + link_offset;
+        let flink = |i: usize| {
+            if i + 1 < entries.len() {
+                node(i + 1)
+            } else {
+                head
+            }
+        };
+        let blink = |i: usize| if i > 0 { node(i - 1) } else { head };
+        let head_flink = if entries.is_empty() { head } else { node(0) };
+        let head_blink = if entries.is_empty() {
+            head
+        } else {
+            node(entries.len() - 1)
+        };
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&head_flink.to_le_bytes());
+        buf[8..16].copy_from_slice(&head_blink.to_le_bytes());
+        if self.host.write(head as usize, &buf).is_err() {
+            return;
+        }
+        for i in 0..entries.len() {
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&flink(i).to_le_bytes());
+            buf[8..16].copy_from_slice(&blink(i).to_le_bytes());
+            if self.host.write(node(i) as usize, &buf).is_err() {
+                return;
+            }
+        }
     }
 
     /// Gives the calling host thread a thread environment block and points

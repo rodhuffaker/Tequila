@@ -1350,3 +1350,27 @@ fn module_filenames_include_static_and_dynamic_dlls() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// TQ80: the PEB's loader list (`PEB_LDR_DATA` and its three module lists)
+/// names the executable, a statically-imported DLL and one loaded at run
+/// time with `LoadLibraryA`, and stays a well-formed circular list. Most of
+/// the actual checking (the layout, the walk, the per-module fields) is in
+/// `app_ldr.c` itself; this only confirms the whole run succeeds under both
+/// the traced and untraced paths, as the other module fixtures do.
+#[test]
+fn peb_loader_list_names_static_and_dynamic_modules() {
+    let dir = std::env::temp_dir().join(format!("tequila-ldr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (src, dst) in [
+        ("app_ldr.exe", "app.exe"),
+        ("libbase.dll", "libbase.dll"),
+        ("libplug.dll", "LiBpLuG.dll"),
+    ] {
+        std::fs::copy(fixture(&format!("dll/{src}")), dir.join(dst)).unwrap();
+    }
+    for flags in [&[][..], &["--trace"][..]] {
+        let output = run_path(&dir.join("app.exe"), flags);
+        assert_eq!(exit_code(&output), 0, "{}", stderr(&output));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

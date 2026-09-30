@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003078
+  GetModuleHandleA hint=649
+  GetModuleHandleW hint=652
+  LoadLibraryA hint=986
+  lstrcmpW hint=1597
+libbase.dll iat=0x000030a0
+  base_add hint=0

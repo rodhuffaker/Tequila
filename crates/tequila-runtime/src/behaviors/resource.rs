@@ -421,6 +421,7 @@ mod tests {
             name: String::new(),
             base: 0x10000,
             size: 4096,
+            entry_point: 0,
             resources: Some(resources),
             exports: Vec::new(),
             functions: Vec::new(),
@@ -464,6 +465,7 @@ mod tests {
             name: String::new(),
             base: 0x10000,
             size: 4096,
+            entry_point: 0,
             resources: Some(tree(
                 4,
                 ResourceNode::Directory(tree(1, ResourceNode::Directory(names(langs)))),

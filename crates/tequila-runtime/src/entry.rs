@@ -106,6 +106,7 @@ pub fn run_image<'a, H: HostMemory>(
         path: None,
         base: image.base() as u64,
         size: image.size(),
+        entry_point: entry_point_of(image),
         resources: image.resources().cloned(),
         exports: image.exports().to_vec(),
         functions: functions_of(image),
@@ -116,6 +117,7 @@ pub fn run_image<'a, H: HostMemory>(
         path: m.path.clone(),
         base: m.image.base() as u64,
         size: m.image.size(),
+        entry_point: entry_point_of(&m.image),
         resources: m.image.resources().cloned(),
         exports: m.image.exports().to_vec(),
         functions: functions_of(&m.image),
@@ -484,6 +486,16 @@ fn check_runnable<H: HostMemory>(image: &MappedImage<'_, H>) -> Result<(), Runti
         });
     }
     Ok(())
+}
+
+/// An image's entry point as an absolute address, or 0 for one with none
+/// (a resource-only DLL). For `ModuleInfo::entry_point`.
+pub(crate) fn entry_point_of<H: HostMemory>(image: &MappedImage<'_, H>) -> u64 {
+    if image.entry_point_rva() == 0 {
+        0
+    } else {
+        image.entry_point() as u64
+    }
 }
 
 /// An image's `.pdata` as the unwinder's own type.

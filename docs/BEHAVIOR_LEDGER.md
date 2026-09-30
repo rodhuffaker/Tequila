@@ -1376,3 +1376,65 @@ system DLL files are introduced. The parameter fixture checks Unicode and
 buffer boundaries; `app_module_names` checks both loader paths and reopens
 the returned DLL filenames. Visibility during dynamic DllMain is addressed
 by the following loader-list milestone.
+
+## The PEB loader list (TQ80)
+
+Evidence: not in Microsoft's own headers. MinGW's `winternl.h` names only
+`PEB_LDR_DATA::InMemoryOrderModuleList` and `LDR_DATA_TABLE_ENTRY::
+{InMemoryOrderLinks, DllBase, FullDllName, TimeDateStamp}`, leaving the rest
+as anonymous `Reserved` bytes. The fuller x64 layout implemented here — the
+other two module lists, and a module's entry point, size and base name — is
+well established by public reverse-engineering references (for example,
+ReactOS's `ldrtypes.h` and the layout `windbg`'s `dt` shows against a real
+`ntdll.dll`), not by a Microsoft header or a Windows oracle run. It is
+cross-checked against the toolchain's own header regardless: every field
+claimed below sits exactly inside one of that header's `Reserved` regions,
+whose sizes only add up if the claimed offsets are right (see `app_ldr.c`'s
+own static assertions, against both a hand-written struct and, where named,
+`winternl.h` itself).
+
+Implemented: `PEB.Ldr` (`+0x18`) points to a `PEB_LDR_DATA` with
+`InLoadOrderModuleList` (`+0x10`), `InMemoryOrderModuleList` (`+0x20`, the
+one MinGW names) and `InInitializationOrderModuleList` (`+0x30`), each a
+circular, doubly-linked `LIST_ENTRY` of every module in `ProcessState::
+modules` (the executable, then application DLLs): `LDR_DATA_TABLE_ENTRY`'s
+`InLoadOrderLinks`/`InMemoryOrderLinks`/`InInitializationOrderLinks`
+(`+0x00`/`+0x10`/`+0x20`), `DllBase` (`+0x30`), `EntryPoint` (`+0x38`, 0 for
+a module with none), `SizeOfImage` (`+0x40`), and `FullDllName`/
+`BaseDllName` (`+0x48`/`+0x58`, counted UTF-16 strings built the same way as
+the startup parameters). A module without a filesystem identity falls back
+to the name Tequila already tracks rather than an empty string. An
+already-published module keeps its entry's own address for the life of the
+process; a newly-loaded one only extends the lists, and the whole loader
+list is rebuilt fresh whenever the process's module set is replaced wholesale
+(a fresh load, or the empty set once the process ends).
+
+Tequila-specific policy and simplifications: Tequila does not track load
+order, memory order and initialization order separately, so all three lists
+are given the same order — the executable, then application DLLs, in
+`modules`'s own order — where real Windows' three lists can differ. A module
+dynamically loaded with `LoadLibrary` (TQ68) is published to the loader list
+at the same point it is published to `GetModuleHandle`: after every module
+in that call's batch has already run `DllMain(DLL_PROCESS_ATTACH)`. A
+manual PEB walk from a dynamically-loading module's own `DllMain`, or from a
+same-batch sibling's, therefore does not find it either — the same,
+already-documented (TQ79) limitation `GetModuleHandle` has there, not a new
+one. Windows' own system DLLs (`kernel32.dll` and the rest) are not real
+modules to Tequila and have no loader-list entry, matching
+`GetModuleFileName`'s existing behavior for their handles.
+
+`app_ldr.c` asserts the layout (against a hand-written struct, and, where
+the toolchain's header names a field, against `winternl.h` itself), walks
+all three lists from a running MinGW program with a statically-imported DLL
+and one loaded with `LoadLibraryA`, checks each is a well-formed, bounded
+circular list, checks the three walks agree node for node, and cross-checks
+every entry's `DllBase`/`SizeOfImage`/`EntryPoint`/`BaseDllName` against
+`GetModuleHandle`.
+
+Open / not implemented: `Flags`, `LoadCount`/`ObsoleteLoadCount`,
+`TlsIndex`, `HashLinks`, `TimeDateStamp` and every other
+`LDR_DATA_TABLE_ENTRY` field beyond those above; `PEB_LDR_DATA`'s
+`SsHandle`, `EntryInProgress`, `ShutdownInProgress` and `ShutdownThreadId`;
+and making a dynamically-loaded module (and its batch siblings) visible to
+its own `DllMain`'s PEB walk, which needs the same fix as
+`GetModuleHandle`'s equivalent gap.

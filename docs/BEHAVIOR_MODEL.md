@@ -1174,3 +1174,39 @@ mapped directory while retaining the actual file's case. `Loaded` and
 loading. The executable's record receives `ProcessOptions::image_path`.
 `GetModuleFileNameA/W` reads those records and applies the documented
 terminated/truncated-buffer behavior; see TQ79 in the ledger for limits.
+
+## The PEB loader list (TQ80)
+
+`ProcessState` now keeps a small loader-list state alongside `modules`: the
+address of a `PEB_LDR_DATA` once the PEB is built, and each module's
+`LDR_DATA_TABLE_ENTRY` address, aligned by index with `modules`. `sync_ldr`
+is the only thing that touches it: it allocates an entry for each module
+`modules` has grown by since the last call, then relinks all three
+`LIST_ENTRY` module lists (`InLoadOrder`/`InMemoryOrder`/
+`InInitializationOrder`) from scratch over the current, full set of entries.
+Relinking the whole list on every change, rather than only the two
+neighbors a real insert touches, is simpler and produces the identical
+result; only a module already published keeps its own entry's address,
+since a manual PEB walk elsewhere in the guest may already hold it.
+
+`ProcessState::set_modules` and `append_modules` are the loader list's only
+two writers, matching `modules`' own: `set_modules` replaces the whole
+module set (the static loader's initial publish, and the empty set at
+process end) and folds in what used to be the `behaviors/mod.rs` `modules`
+hook's own body (the executable's path, and extending hardware-fault
+delivery ranges) so both paths keep the fault-range and loader-list logic in
+one place; `append_modules` is `library.rs`'s existing dynamic-`LoadLibrary`
+publish point, unchanged in when it runs. `peb()` builds the `PEB_LDR_DATA`
+header itself (`Length`, `Initialized`, zero otherwise) right after
+allocating the parameter block, points `PEB.Ldr` at it, and calls
+`sync_ldr` once against whatever `modules` already holds — by then, for the
+static loader, everything the process starts with.
+
+`app_ldr.c` (`tests/pe/dll`) is the fixture: a hand-written struct for the
+layout MinGW's `winternl.h` does not name, checked with `_Static_assert`
+both against itself and, where the header does name a field, against it
+directly; a bounded, back-link-checked circular walk of each list; and a
+per-module cross-check against `GetModuleHandle`. It statically imports
+`libbase.dll` and dynamically loads `libplug.dll` with `LoadLibraryA`
+before walking, so the loader list it checks has all three modules the
+static and dynamic loaders between them produce.

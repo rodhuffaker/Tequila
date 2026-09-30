@@ -98,7 +98,9 @@ typeface (stretched to the size a font asks for); SEH works for C
 (`__try`/`__except`, `RaiseException`, hardware faults) and `setjmp`/`longjmp`,
 stack overflow and calls through null pointers, and C++ exceptions (TQ74). PEB `ProcessParameters` exposes the image path
 and command line (TQ77), with CLI image paths mapped to guest drives
-(TQ78); `Ldr` is absent. Floating point is
+(TQ78); `Ldr` and its three module lists name the executable and every
+application DLL, but not until after a dynamically-loaded batch's own
+`DllMain` calls have all returned (TQ80). Floating point is
 missing from `printf`; delay-load imports are bound when the image loads; a
 `LoadLibrary` of an application DLL nothing imports (TQ68) attaches it with
 no TLS, even if it has a TLS directory. `docs/BEHAVIOR_LEDGER.md` says,

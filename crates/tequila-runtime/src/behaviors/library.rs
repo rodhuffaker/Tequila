@@ -476,6 +476,7 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
             path: m.path.clone(),
             base: m.image.base() as u64,
             size: m.image.size(),
+            entry_point: crate::entry::entry_point_of(&m.image),
             resources: m.image.resources().cloned(),
             exports: m.image.exports().to_vec(),
             functions: crate::entry::functions_of(&m.image),

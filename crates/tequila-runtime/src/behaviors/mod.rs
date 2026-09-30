@@ -333,27 +333,8 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         main_thread_block: Box::new(move |image, top, limit| {
             block.install_thread_block(image, top, limit, guest_thread::MAIN_THREAD_ID);
         }),
-        modules: Box::new(move |mut modules| {
-            if let Some(main) = modules.first_mut() {
-                main.path = (!loaded.image_path.is_empty()).then(|| loaded.image_path.clone());
-            }
-            // Hardware faults in these images become exceptions; with none
-            // loaded, the run is over and they are left alone again.
-            if modules.is_empty() {
-                loaded.host.stop_delivering_faults();
-            } else if let Some(&entry) = loaded
-                .symbols
-                .lock()
-                .expect("symbols mutex")
-                .get(&(seh::FAULT_DLL.to_string(), seh::FAULT_FUNCTION.to_string()))
-            {
-                let ranges: Vec<(u64, u64)> = modules
-                    .iter()
-                    .map(|m| (m.base, m.base + m.size as u64))
-                    .collect();
-                loaded.host.deliver_faults(&ranges, entry);
-            }
-            *loaded.modules.lock().expect("modules mutex") = modules;
+        modules: Box::new(move |modules| {
+            loaded.set_modules(modules);
         }),
     });
     registry
