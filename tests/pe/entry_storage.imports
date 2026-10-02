@@ -1,0 +1,4 @@
+KERNEL32.dll iat=0x00003060
+  lstrcmpA hint=1596
+ole32.dll iat=0x00003070
+  StgCreateDocfile hint=488

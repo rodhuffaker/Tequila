@@ -149,6 +149,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// back in); when taken together with the dispatcher's lock, the
     /// dispatcher's is taken first.
     pub(crate) windows: Mutex<WindowSystem>,
+    pub(crate) registered_messages: Mutex<(HashMap<String, u32>, u32)>,
     pub(crate) accelerators: Mutex<super::accelerator::Tables>,
     pub(crate) menus: Mutex<tequila_window::Menus>,
     pub(crate) menu_ui: Mutex<std::collections::HashMap<u64, super::menu_ui::Interaction>>,
@@ -168,6 +169,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(super) nc_scroll: Mutex<Option<(u64, usize)>>,
     /// What each standard control remembers (see `controls.rs`).
     pub(super) controls: Mutex<HashMap<u64, super::controls::ControlState>>,
+    /// In-memory structured storage objects and their open streams.
+    pub(super) storage: Mutex<super::storage::StorageState>,
     /// What the display host has reported and no guest thread has acted on
     /// yet (see behaviors/place.rs).
     pub(crate) host_events: HostEvents,
@@ -317,6 +320,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
                 ws
             }),
             host_events,
+            registered_messages: Mutex::new((HashMap::new(), 0xC000)),
             cursor: Mutex::new(super::query::FIRST_CURSOR),
             modules: Mutex::new(Vec::new()),
             provider,
@@ -340,6 +344,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             gdi: Mutex::new(GdiObjects::default()),
             dialogs: Mutex::new(HashMap::new()),
             controls: Mutex::new(HashMap::new()),
+            storage: Mutex::new(super::storage::StorageState::default()),
             nc_scroll: Mutex::new(None),
             ldr: Mutex::new(LdrState::default()),
         }

@@ -6,6 +6,16 @@ static LRESULT CALLBACK menu_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 int entry(void) {
     HMENU menu = CreateMenu(), popup = CreatePopupMenu();
     CHECK(menu && popup && IsMenu(menu) && GetMenuItemCount(menu) == 0);
+    MENUITEMINFOW recent = {0};
+    recent.cbSize = sizeof(recent); recent.fMask = MIIM_ID | MIIM_STRING;
+    recent.wID = 77; recent.dwTypeData = L"Recent";
+    CHECK(InsertMenuItemW(menu, 0, TRUE, &recent));
+    MENUITEMINFOW recent_out = {0}; WCHAR recent_text[16] = {0};
+    recent_out.cbSize = sizeof(recent_out); recent_out.fMask = MIIM_ID | MIIM_STRING;
+    recent_out.dwTypeData = recent_text; recent_out.cch = 16;
+    CHECK(GetMenuItemInfoW(menu, 0, TRUE, &recent_out));
+    CHECK(recent_out.wID == 77 && lstrcmpW(recent_text, L"Recent") == 0);
+    CHECK(RemoveMenu(menu, 0, MF_BYPOSITION));
     CHECK(AppendMenuA(popup, MF_STRING, 10, "Open"));
     CHECK(AppendMenuW(popup, MF_STRING, 20, L"Close"));
     CHECK(AppendMenuA(menu, MF_POPUP, (UINT_PTR)popup, "File"));

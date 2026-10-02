@@ -1663,3 +1663,27 @@ fn rebars_manage_bands_children_layout_painting_and_reentrant_notifications() {
     let output = run_path(&fixture("entry_rebar.exe"), &["--timeout-ms", "5000"]);
     assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
 }
+
+#[test]
+fn toolbars_support_image_free_buttons_state_layout_and_commands() {
+    let output = run_path(&fixture("entry_toolbar.exe"), &["--timeout-ms", "5000"]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
+fn structured_storage_streams_create_open_read_write_and_seek() {
+    let output = run_path(&fixture("entry_storage.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
+fn richedit_streams_import_and_export_basic_rtf() {
+    let output = run_path(&fixture("entry_richedit_stream.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
+fn common_file_dialog_cancel_keeps_the_guest_running() {
+    let output = run_path(&fixture("entry_file_dialog_cancel.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}

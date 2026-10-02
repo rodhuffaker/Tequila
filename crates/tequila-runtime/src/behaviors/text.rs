@@ -757,6 +757,84 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // GDI font enumeration calls the guest callback with native A/W records.
+    for (function, wide) in [
+        ("EnumFontFamiliesExA", false),
+        ("EnumFontFamiliesExW", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            TEXT_MEASURE,
+            Evidence::Inferred,
+            GDI32,
+            function,
+            5,
+            move |call| {
+                let hdc = call.u64(0);
+                let Some(dc) = dc_of(&s, hdc) else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                };
+                let lf_size = if wide { 92 } else { 60 };
+                let Some(input) = read_bytes(&s, call.u64(1), lf_size) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                let face = face_at(&input[28..], wide);
+                let callback = call.u64(2);
+                if callback == 0 {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                }
+                let enum_size = if wide { 348 } else { 188 };
+                let names = [
+                    "Arial",
+                    "Times New Roman",
+                    "Courier New",
+                    "Tahoma",
+                    "Verdana",
+                ];
+                let mut result = 0;
+                for name in names {
+                    if !face.is_empty() && !name.eq_ignore_ascii_case(&face) {
+                        continue;
+                    }
+                    let mut bytes = vec![0u8; enum_size + 160];
+                    bytes[..lf_size].copy_from_slice(&input);
+                    let mut face_bytes = encode(name, wide);
+                    face_bytes.resize(if wide { 64 } else { 32 }, 0);
+                    bytes[28..28 + face_bytes.len()].copy_from_slice(&face_bytes);
+                    let mut full_name = encode(name, wide);
+                    full_name.resize(if wide { 128 } else { 64 }, 0);
+                    bytes[lf_size..lf_size + full_name.len()].copy_from_slice(&full_name);
+                    let metrics = text_metrics_bytes(&font_of(&s, &dc), wide);
+                    bytes[enum_size..enum_size + metrics.len()].copy_from_slice(&metrics);
+                    let heap = match s.heaps.process_heap() {
+                        Ok(h) => h,
+                        Err(_) => return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY),
+                    };
+                    let ptr = match s.heaps.alloc(heap, bytes.len(), true) {
+                        Ok(p) => p,
+                        Err(_) => return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY),
+                    };
+                    if s.host.write(ptr, &bytes).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                    match super::window::call_guest(
+                        callback,
+                        &[ptr as u64, (ptr + enum_size) as u64, 4, call.u64(3)],
+                    ) {
+                        Ok(value) => {
+                            result = value;
+                            if value == 0 {
+                                break;
+                            }
+                        }
+                        Err(code) => return call.request_exit(code),
+                    }
+                }
+                call.set_return_u64(result);
+            },
+        );
+    }
+
     // int SetMapMode(HDC, int): only MM_TEXT (1), pixels with y down, exists;
     // the previous mode is always MM_TEXT. int GetMapMode(HDC).
     let s = state.clone();

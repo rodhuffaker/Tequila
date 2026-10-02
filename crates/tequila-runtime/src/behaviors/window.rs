@@ -1648,6 +1648,28 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // void DragAcceptFiles(HWND, BOOL): accepts the shell's drop enablement
+    // request. Tequila has no host file-drop event source yet.
+    let s = state.clone();
+    registry.register(
+        "WINDOW.DRAG.ACCEPT",
+        Evidence::Documented,
+        &["shell32.dll"],
+        "DragAcceptFiles",
+        2,
+        move |call| {
+            if call.u64(0) != 0
+                && s.windows
+                    .lock()
+                    .expect("windows mutex")
+                    .window(call.u64(0))
+                    .is_none()
+            {
+                return;
+            }
+        },
+    );
+
     // ATOM RegisterClassExA/W(const WNDCLASSEX *), RegisterClassA/W(const WNDCLASS *)
     for (function, ex, wide) in [
         ("RegisterClassExA", true, false),
@@ -1676,6 +1698,42 @@ pub(super) fn register<'h, H: Host + Sync>(
                     Ok(atom) => call.set_return_u64(u64::from(atom)),
                     Err(e) => fail(&s, call, 0, error_code(e)),
                 }
+            },
+        );
+    }
+
+    // UINT RegisterWindowMessageA/W(LPCTSTR): a stable process-unique
+    // message identifier in the registered-message range.
+    for (function, wide) in [
+        ("RegisterWindowMessageA", false),
+        ("RegisterWindowMessageW", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "WINDOW.MESSAGE.REGISTER",
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| {
+                let Some(name) = read_text(&s, wide, call.u64(0)) else {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                };
+                let mut messages = s
+                    .registered_messages
+                    .lock()
+                    .expect("registered messages mutex");
+                let key = name.to_lowercase();
+                if let Some(&id) = messages.0.get(&key) {
+                    return call.set_return_u64(u64::from(id));
+                }
+                if messages.1 > 0xffff {
+                    return call.set_return_u64(0);
+                }
+                let id = messages.1;
+                messages.1 += 1;
+                messages.0.insert(key, id);
+                call.set_return_u64(u64::from(id));
             },
         );
     }

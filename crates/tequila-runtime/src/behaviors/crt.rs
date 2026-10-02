@@ -218,10 +218,12 @@ fn write_formatted<H: Host>(
         }
     };
     let mut unreadable = false;
-    let mut checked_next = || next().unwrap_or_else(|| {
-        unreadable = true;
-        0
-    });
+    let mut checked_next = || {
+        next().unwrap_or_else(|| {
+            unreadable = true;
+            0
+        })
+    };
     let text = strings::format(&fmt, false, true, &mut checked_next, &mut string_at);
     if unreadable {
         return -1;
@@ -836,6 +838,22 @@ pub(super) fn register<'h, H: Host + Sync>(
                 call.set_return_u64(alloc(&s, &text).unwrap_or(0));
             },
         );
+        let s = state.clone();
+        registry.register(
+            CRT_STRING,
+            Evidence::Documented,
+            DLLS,
+            "_wcsdup",
+            1,
+            move |call| {
+                let Some(text) = super::window::read_text(&s, true, call.u64(0)) else {
+                    return call.set_return_u64(0);
+                };
+                let mut bytes = super::window::encode(&text, true);
+                bytes.extend([0, 0]);
+                call.set_return_u64(alloc(&s, &bytes).unwrap_or(0));
+            },
+        );
         for (function, upper) in [("toupper", true), ("tolower", false)] {
             registry.register(
                 CRT_STRING,
@@ -854,6 +872,20 @@ pub(super) fn register<'h, H: Host + Sync>(
                 },
             );
         }
+        registry.register(
+            CRT_STRING,
+            Evidence::Documented,
+            DLLS,
+            "isspace",
+            1,
+            move |call| {
+                let c = call.u64(0) as i32;
+                let is_space = u8::try_from(c)
+                    .ok()
+                    .is_some_and(|byte| byte.is_ascii_whitespace());
+                call.set_return_u64(u64::from(is_space));
+            },
+        );
     }
 
     // ---- formatted output ----------------------------------------------------
@@ -1098,6 +1130,73 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 let result = write_formatted(&s, &crt_state, stream, fmt_ptr, &mut next);
                 call.set_return_u64(result as u64);
+            },
+        );
+    }
+
+    // void qsort(base, count, width, compare): sort copied elements while
+    // invoking the application's comparator with readable guest pointers.
+    {
+        let s = state.clone();
+        registry.register(
+            CRT_MISC,
+            Evidence::Documented,
+            DLLS,
+            "qsort",
+            4,
+            move |call| {
+                let (base, count, width, compare) = (
+                    call.u64(0),
+                    call.u64(1) as usize,
+                    call.u64(2) as usize,
+                    call.u64(3),
+                );
+                if count > 65_536
+                    || width == 0
+                    || width > 65_536
+                    || count.checked_mul(width).is_none()
+                    || compare == 0
+                {
+                    return;
+                }
+                let bytes = count * width;
+                let mut data = vec![0u8; bytes];
+                if s.host.read(base as usize, &mut data).is_err() {
+                    return;
+                }
+                let Ok(heap) = s.heaps.process_heap() else {
+                    return;
+                };
+                let (Ok(left), Ok(right)) = (
+                    s.heaps.alloc(heap, width, true),
+                    s.heaps.alloc(heap, width, true),
+                ) else {
+                    return;
+                };
+                let mut elements: Vec<Vec<u8>> =
+                    data.chunks_exact(width).map(|e| e.to_vec()).collect();
+                let mut fault = None;
+                elements.sort_unstable_by(|a, b| {
+                    if fault.is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    if s.host.write(left, a).is_err() || s.host.write(right, b).is_err() {
+                        fault = Some(0xc0000005);
+                        return std::cmp::Ordering::Equal;
+                    }
+                    match super::window::call_guest(compare, &[left as u64, right as u64]) {
+                        Ok(result) => (result as i32).cmp(&0),
+                        Err(code) => {
+                            fault = Some(code);
+                            std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(code) = fault {
+                    return call.request_exit(code);
+                }
+                let sorted: Vec<u8> = elements.into_iter().flatten().collect();
+                let _ = s.host.write(base as usize, &sorted);
             },
         );
     }

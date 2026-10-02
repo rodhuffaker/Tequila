@@ -1,0 +1,4 @@
+comdlg32.dll iat=0x00002048
+  CommDlgExtendedError hint=5
+  GetOpenFileNameW hint=11
+  GetSaveFileNameW hint=13

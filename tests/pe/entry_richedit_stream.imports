@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00004078
+  GetModuleHandleW hint=652
+USER32.dll iat=0x00004088
+  CreateWindowExW hint=116
+  DestroyWindow hint=177
+  GetWindowTextW hint=485
+  SendMessageW hint=754

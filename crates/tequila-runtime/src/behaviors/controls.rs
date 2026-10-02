@@ -39,13 +39,16 @@ pub(super) const DLLS: &[&str] = &["user32.dll"];
 /// The classes' window procedures: addresses no guest can have mapped.
 pub(super) const NATIVE_PROCS: u64 = 0x7E00_0000_0000_0000;
 pub(super) const EDIT_PROC: u64 = NATIVE_PROCS | 0x33;
+const RICHEDIT_PROC: u64 = NATIVE_PROCS | 0x3d;
 pub(super) const BUTTON_PROC: u64 = NATIVE_PROCS | 0x34;
 pub(super) const STATIC_PROC: u64 = NATIVE_PROCS | 0x35;
 const LISTBOX_PROC: u64 = NATIVE_PROCS | 0x36;
 const SCROLLBAR_PROC: u64 = NATIVE_PROCS | 0x37;
+const TOOLBAR_PROC: u64 = NATIVE_PROCS | 0x3b;
 const REBAR_PROC: u64 = NATIVE_PROCS | 0x3a;
 pub(super) const STATUSBAR_PROC: u64 = NATIVE_PROCS | 0x39;
 const COMBOBOX_PROC: u64 = NATIVE_PROCS | 0x38;
+const COMBOBOXEX_PROC: u64 = NATIVE_PROCS | 0x3c;
 
 pub(super) const EDIT_ATOM: u16 = 0x8001;
 pub(super) const BUTTON_ATOM: u16 = 0x8003;
@@ -205,6 +208,7 @@ pub(super) struct ControlState {
     /// A combo box's parts and whether it is dropped down.
     pub(super) combo: super::combobox::Combo,
     pub(super) status: super::statusbar::Status,
+    pub(super) toolbar: super::toolbar::Toolbar,
     pub(super) rebar: super::rebar::Rebar,
 }
 
@@ -230,6 +234,7 @@ impl Default for ControlState {
             icon: 0,
             combo: Default::default(),
             status: Default::default(),
+            toolbar: Default::default(),
             rebar: Default::default(),
         }
     }
@@ -258,7 +263,12 @@ pub(super) fn register_classes(ws: &mut WindowSystem) {
         ("LISTBOX", LISTBOX_ATOM, LISTBOX_PROC, 0x0008),
         ("SCROLLBAR", SCROLLBAR_ATOM, SCROLLBAR_PROC, 0x0008),
         ("COMBOBOX", COMBOBOX_ATOM, COMBOBOX_PROC, 0x0008),
+        ("ComboBoxEx32", 0x800b, COMBOBOXEX_PROC, 0x0008),
+        ("RichEdit20W", 0x800c, RICHEDIT_PROC, 0x0008),
+        ("RichEdit20A", 0x800d, RICHEDIT_PROC, 0x0008),
+        ("RICHEDIT", 0x800e, RICHEDIT_PROC, 0x0008),
         ("msctls_statusbar32", 0x8008, STATUSBAR_PROC, 0),
+        ("ToolbarWindow32", 0x800a, TOOLBAR_PROC, 0),
         ("ReBarWindow32", 0x8009, REBAR_PROC, 0),
     ] {
         let class = Class {
@@ -289,12 +299,15 @@ pub(super) fn call<H: Host>(
     match proc {
         super::dialog::DIALOG_PROC => super::dialog::proc(state, hwnd, message, wparam, lparam),
         EDIT_PROC => edit_proc(state, hwnd, message, wparam, lparam),
+        RICHEDIT_PROC => super::richedit::proc(state, hwnd, message, wparam, lparam),
         BUTTON_PROC => button_proc(state, hwnd, message, wparam, lparam),
         STATIC_PROC => static_proc(state, hwnd, message, wparam, lparam),
         LISTBOX_PROC => super::listbox::listbox_proc(state, hwnd, message, wparam, lparam),
         SCROLLBAR_PROC => super::scrollbar::scrollbar_proc(state, hwnd, message, wparam, lparam),
         COMBOBOX_PROC => super::combobox::combobox_proc(state, hwnd, message, wparam, lparam),
+        COMBOBOXEX_PROC => super::comboex::proc(state, hwnd, message, wparam, lparam),
         STATUSBAR_PROC => super::statusbar::proc(state, hwnd, message, wparam, lparam),
+        TOOLBAR_PROC => super::toolbar::proc(state, hwnd, message, wparam, lparam),
         REBAR_PROC => super::rebar::proc(state, hwnd, message, wparam, lparam),
         _ => Ok(0),
     }
@@ -1137,7 +1150,15 @@ fn edit_move<H: Host>(state: &State<'_, H>, hwnd: u64, to: usize, extend: bool) 
     paint::invalidate(state, hwnd);
 }
 
-fn edit_proc<H: Host>(
+pub(super) fn set_edit_selection<H: Host>(state: &State<'_, H>, hwnd: u64, at: usize) {
+    with(state, hwnd, |c| {
+        c.anchor = at;
+        c.caret = at;
+        c.modified = false;
+    });
+}
+
+pub(super) fn edit_proc<H: Host>(
     state: &State<'_, H>,
     hwnd: u64,
     message: u32,

@@ -11,6 +11,26 @@ pub struct Bitmap {
 }
 
 impl Bitmap {
+    /// Copies a sub-rectangle. Rectangles outside the bitmap are rejected.
+    pub fn crop(&self, rect: &Rect) -> Option<Bitmap> {
+        if rect.left < 0
+            || rect.top < 0
+            || rect.right > self.width as i32
+            || rect.bottom > self.height as i32
+            || rect.is_empty()
+        {
+            return None;
+        }
+        let (w, h) = (rect.width() as u32, rect.height() as u32);
+        let mut pixels = Vec::with_capacity(w as usize * h as usize);
+        for y in rect.top..rect.bottom {
+            for x in rect.left..rect.right {
+                pixels.push(self.pixel(x, y)?);
+            }
+        }
+        Some(Bitmap::from_pixels(w, h, pixels))
+    }
+
     /// A new bitmap, every pixel `fill`.
     pub fn new(width: u32, height: u32, fill: u32) -> Self {
         Self {

@@ -326,6 +326,92 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    {
+        let s = state.clone();
+        registry.register(
+            MENU_ITEM_INSERT,
+            Evidence::Documented,
+            DLLS,
+            "InsertMenuItemW",
+            4,
+            move |call| {
+                let Some(bytes) = read_bytes(&s, call.u64(3), 80) else {
+                    return fail(&s, call, 0, 998);
+                };
+                let menu = call.u64(0);
+                let item_arg = call.u64(1) as u32;
+                let by_position = call.u64(2) != 0;
+                let mask = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                let mut menus = s.menus.lock().expect("menus mutex");
+                let Some(items) = menus.get(menu) else {
+                    return fail(&s, call, 0, BAD_MENU);
+                };
+                let target = if by_position {
+                    (item_arg as usize <= items.len()).then_some((menu, item_arg as usize))
+                } else {
+                    menus.locate(menu, item_arg, false)
+                };
+                let Some((owner, index)) = target else {
+                    return fail(&s, call, 0, NOT_FOUND);
+                };
+                let item_type = if mask & MIIM_FTYPE != 0 {
+                    u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+                } else {
+                    0
+                };
+                let item_state = if mask & MIIM_STATE != 0 {
+                    u32::from_le_bytes(bytes[12..16].try_into().unwrap())
+                } else {
+                    0
+                };
+                let item_id = if mask & MIIM_ID != 0 {
+                    u32::from_le_bytes(bytes[16..20].try_into().unwrap())
+                } else {
+                    0
+                };
+                let submenu = if mask & MIIM_SUBMENU != 0 {
+                    u64::from_le_bytes(bytes[24..32].try_into().unwrap())
+                } else {
+                    0
+                };
+                let item_data = if mask & MIIM_DATA != 0 {
+                    u64::from_le_bytes(bytes[48..56].try_into().unwrap())
+                } else {
+                    0
+                };
+                let text = if mask & MIIM_STRING != 0 {
+                    let ptr = u64::from_le_bytes(bytes[56..64].try_into().unwrap());
+                    if ptr == 0 {
+                        String::new()
+                    } else {
+                        let Some(text) = read_text(&s, true, ptr) else {
+                            return fail(&s, call, 0, 998);
+                        };
+                        text
+                    }
+                } else {
+                    String::new()
+                };
+                let separator = item_type & SEPARATOR != 0;
+                let item = MenuItem {
+                    command: if separator { 0 } else { item_id },
+                    text,
+                    submenu: (submenu != 0 && !separator).then_some(submenu),
+                    separator,
+                    checked: item_state & 8 != 0,
+                    disabled: item_state & 3,
+                    item_type,
+                    item_data,
+                    ..Default::default()
+                };
+                if menus.insert(owner, index, item) {
+                    call.set_return_u64(1);
+                } else {
+                    fail(&s, call, 0, 87);
+                }
+            },
+        );
+    }
     for function in ["GetSubMenu", "GetMenuItemID"] {
         let s = state.clone();
         registry.register(

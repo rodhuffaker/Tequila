@@ -3,7 +3,7 @@
 Small GUI corpus applications live in `lab/corpus`. Larger application
 probes are recorded here without treating startup as usability qualification.
 
-## WordPad startup probe (TQ86–TQ89)
+## WordPad probes (TQ86–TQ92)
 
 Source: `/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/wordpad.exe`, from
 Ubuntu `libwine:amd64` version `9.0~repack-4build3` (Wine, LGPL).
@@ -33,9 +33,40 @@ names the class and error in `WINDOW.CREATE.FAILURE`; exit 0 does not imply
 successful startup.
 TQ89 creates `ReBarWindow32` and completes the zero-image-list RB_SETBARINFO
 request. It next reaches `comctl32.dll!CreateToolbarEx` (caller RVA
-`0x90ab`, exit 126). Toolbar creation is the next blocker.
-WordPad is not yet qualified for editing or visible GUI use.
+`0x90ab`, exit 126). Toolbar creation is the next blocker at this stage.
+TQ90 adds CreateToolbarEx with PE bitmap strips. TQ91 adds ComboBoxEx32,
+the startup-facing RichEdit20 class, a minimal in-memory IStorage interface,
+font enumeration callbacks, qsort, _wcsdup, registered window messages and
+DragAcceptFiles. Both resource-backed toolbars and both ComboBoxEx controls
+are created; WordPad loads RICHED20.DLL through Tequila's built-in module
+name, creates its editor, and creates the main window at HWND 0x10010.
+It enumerates fonts and enters its message loop, presenting frames until
+the 1-second diagnostic timeout returns 124. The trace has no unresolved
+imports, failed window creations or guest exceptions before timeout.
 
+This establishes startup only. RichEdit remains a plain edit control, with
+EM_STREAMIN/EM_STREAMOUT support for text and basic RTF (formatting is
+discarded). Those stream paths are unit-tested but WordPad document open/save
+is not yet qualified. IStorage supports named in-memory streams but does not
+serialize them to files. Menus, printing, dialogs, drag/drop and visible
+interactive use remain unqualified.
+
+The `entry_richedit_stream` guest fixture exercises basic RTF import and
+export through RichEdit messages; `entry_storage` exercises the in-memory
+storage stream vtables. These isolate and verify those APIs but do not
+qualify WordPad's complete file dialog and persistence flow.
+
+The open/save common-dialog imports now resolve to a cancel-only behavior:
+they report user cancellation without presenting a picker. This lets the app
+survive those commands, but file selection and durable saving still need a
+host-backed dialog.
+
+A command-line load probe maps `C:` to the sample directory and passes
+`C:\\sample.rtf`. WordPad opens and reads the file, sends its RTF through
+`EM_STREAMIN` (33 characters), rebuilds its recent-file menu and reaches the
+message loop. It times out diagnostically with no unresolved imports, window
+creation failures or guest exceptions. This verifies command-line RTF load;
+interactive file selection, editing, and save-to-file are still outstanding.
 `--timeout-ms` is a Tequila diagnostic deadline, rather than an external
 kill: it returns 124 and, with `--trace`, saves the bounded recorder even
 when the guest is blocked or spinning. It ends the host process without

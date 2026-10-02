@@ -165,6 +165,7 @@ const SYS_COLOR_BRUSH_LIMIT: u64 = 32;
 pub(crate) struct TopSurface {
     pub(crate) id: SurfaceId,
     pub(crate) bitmap: Bitmap,
+    last_presented_hash: Option<u64>,
 }
 
 /// A device context: where drawing through it lands, and where it may.
@@ -316,6 +317,7 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
         TopSurface {
             id,
             bitmap: Bitmap::new(size.0, size.1, UNPAINTED),
+            last_presented_hash: None,
         },
     );
 }
@@ -430,12 +432,21 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
     };
     let bitmap = super::winbars::compose(state, top, bitmap);
     let bitmap = super::menu_ui::compose(state, top, bitmap);
-    let (width, height, pixels, hash) = (
-        bitmap.width(),
-        bitmap.height(),
-        bitmap.bytes(),
-        bitmap.hash(),
-    );
+    let hash = bitmap.hash();
+    // Pointer motion and other input events can request a present without
+    // changing any pixels. Avoid resubmitting an identical frame: some
+    // display backends visibly flash while replacing a surface even when
+    // the new frame is byte-for-byte unchanged.
+    {
+        let surfaces = state.surfaces.lock().expect("surfaces mutex");
+        let Some(surface) = surfaces.get(&top) else {
+            return;
+        };
+        if surface.last_presented_hash == Some(hash) {
+            return;
+        }
+    }
+    let (width, height, pixels, hash) = (bitmap.width(), bitmap.height(), bitmap.bytes(), hash);
     let presented = state
         .display
         .present(
@@ -447,6 +458,11 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             },
         )
         .is_ok();
+    if presented {
+        if let Some(surface) = state.surfaces.lock().expect("surfaces mutex").get_mut(&top) {
+            surface.last_presented_hash = Some(hash);
+        }
+    }
     state.emit(
         "DISPLAY.PRESENT",
         guest_thread::call_event(),
@@ -863,6 +879,19 @@ impl<H: Host> Canvas<'_, '_, H> {
         fill(self.state, &self.dc, rect, colorref);
     }
 
+    pub(super) fn bitmap(&self, dest: &Rect, source: &Bitmap) {
+        let (ox, oy) = self.dc.origin;
+        let translated = Rect::new(
+            dest.left + ox,
+            dest.top + oy,
+            dest.right + ox,
+            dest.bottom + oy,
+        );
+        draw(self.state, &self.dc, |target| {
+            target.blit(&translated, &self.dc.clip, source, (0, 0), Rop::SrcCopy, 0);
+        });
+    }
+
     /// A one-pixel outline just inside `rect`.
     pub(super) fn frame(&self, rect: &Rect, colorref: u32) {
         let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
@@ -1191,8 +1220,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
-    // HDC GetDC(HWND): a DC for the client area, until ReleaseDC. The
-    // screen's DC (a NULL window) is not implemented.
+    // HDC GetDC(HWND): a DC for the client area. A NULL HWND names the
+    // desktop; its Tequila DC is clipped to the first top-level surface.
     let s = state.clone();
     registry.register(
         DC_GET,
@@ -1200,9 +1229,22 @@ pub(super) fn register<'h, H: Host + Sync>(
         USER32,
         "GetDC",
         1,
-        move |call| match open_dc(&s, call.u64(0), None, false) {
-            Some(hdc) => call.set_return_u64(hdc),
-            None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),
+        move |call| {
+            let hwnd = if call.u64(0) == 0 {
+                s.windows
+                    .lock()
+                    .expect("windows mutex")
+                    .top_levels()
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                call.u64(0)
+            };
+            match open_dc(&s, hwnd, None, false) {
+                Some(hdc) => call.set_return_u64(hdc),
+                None => fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE),
+            }
         },
     );
 

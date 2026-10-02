@@ -50,4 +50,35 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    // Tequila has no host-backed common-file-picker surface yet. Treat a
+    // valid open/save request as the user cancelling the modal picker, so the
+    // application can continue running and inspect CommDlgExtendedError().
+    for name in [
+        "GetOpenFileNameA",
+        "GetOpenFileNameW",
+        "GetSaveFileNameA",
+        "GetSaveFileNameW",
+    ] {
+        let s = state.clone();
+        registry.register(
+            "FILE.DIALOG.CANCEL",
+            Evidence::Inferred,
+            &["comdlg32.dll"],
+            name,
+            1,
+            move |call| {
+                let ptr = call.u64(0) as usize;
+                let mut size = [0; 4];
+                let error = if ptr == 0 || s.host.read(ptr, &mut size).is_err() {
+                    2 // CDERR_INITIALIZATION
+                } else if u32::from_le_bytes(size) < 76 {
+                    1 // CDERR_STRUCTSIZE
+                } else {
+                    0 // A valid request was cancelled; no path was selected.
+                };
+                guest_thread::set_common_dialog_error(error);
+                call.set_return_u64(0);
+            },
+        );
+    }
 }

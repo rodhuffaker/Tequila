@@ -168,6 +168,7 @@ impl Lifetimes {
 fn system_dlls<H: Host>(s: &State<'_, H>) -> Vec<String> {
     let symbols = s.symbols.lock().expect("symbols mutex");
     let mut dlls: Vec<String> = symbols.keys().map(|(dll, _)| dll.clone()).collect();
+    dlls.push("riched20.dll".to_string());
     dlls.sort();
     dlls.dedup();
     dlls

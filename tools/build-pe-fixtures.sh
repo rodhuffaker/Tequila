@@ -27,9 +27,12 @@ for src in "$root"/tests/pe/entry_*.c; do
             mkdir -p "$root/target"
             "${cc%gcc}windres" "${src%.c}.rc" -o "$root/target/$name.o"
             extra=("$root/target/$name.o" -lkernel32 -luser32 -lgdi32) ;;
-        entry_rebar | entry_statusbar) extra=(-lkernel32 -luser32 -lgdi32 -lcomctl32) ;;
+        entry_toolbar | entry_rebar | entry_statusbar) extra=(-lkernel32 -luser32 -lgdi32 -lcomctl32) ;;
+        entry_storage) extra=(-lole32 -lkernel32) ;;
+        entry_richedit_stream) extra=(-lkernel32 -luser32) ;;
         entry_timeout | entry_timeout_spin) extra=(-lkernel32) ;;
         entry_printing) extra=(-lkernel32 -lcomdlg32) ;;
+        entry_file_dialog_cancel) extra=(-lkernel32 -lcomdlg32) ;;
         entry_unimplemented) extra=(-luser32) ;;
         entry_imports_multi) extra=(-lkernel32 -luser32 -ladvapi32) ;;
         entry_registry) extra=(-lkernel32 -ladvapi32) ;;

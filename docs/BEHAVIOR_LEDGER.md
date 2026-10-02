@@ -1821,3 +1821,118 @@ rendered pixels, reentrant band edits and destruction during notifications.
 WordPad now creates the rebar and accepts its zero-image-list initialization,
 then stops at comctl32.dll!CreateToolbarEx at caller RVA 0x90ab. Its toolbar
 and full main-window construction remain unqualified.
+
+
+### TQ90 — Horizontal toolbars with PE bitmap strips
+
+ToolbarWindow32 is a native class using ordinary child-window lifetime,
+painting and input routing. CreateToolbarEx creates toolbars from the
+application's image strip resource, adds WS_CHILD, retains the control ID,
+and initializes the Win64 32-byte TBBUTTON contract. DWORD and int arguments
+are truncated to their declared width, including stack arguments whose
+upper bits are unspecified. Resource strips are decoded as DIBs and divided
+into fixed-size cells; each button's iBitmap chooses its image. Bad resource
+IDs, dimensions, or image indexes fail before window creation. hBMInst must
+name a mapped module; caller-supplied HBITMAP strips remain open.
+
+TB_BUTTONSTRUCTSIZE is required before direct-class button insertion.
+TB_ADDBUTTONSA/W, TB_INSERTBUTTONA/W, TB_DELETEBUTTON, TB_GETBUTTON,
+TB_BUTTONCOUNT and TB_COMMANDTOINDEX maintain up to 256 buttons. Button
+arrays are copied and validated before mutation; dwData and iString retain
+all 64 bits. Direct ANSI/Unicode text pointers are copied for painting.
+Only plain buttons, BTNS_SHOWTEXT and separators are accepted. String-table
+indexes other than the empty zero/-1 values, image lists, dropdown/check/
+group styles and string pools remain open. These limits are Tequila policies.
+
+TB_GETITEMRECT/GETRECT, TB_SETBUTTONSIZE/GETBUTTONSIZE and TB_AUTOSIZE
+share a single horizontal geometry model. Hidden buttons occupy no width;
+separators use their specified width (at least 8). Default buttons are
+24 by 22; source images are centered in each button, while text uses
+Tequila's native metrics. Top/bottom alignment tracks parent width unless
+CCS_NORESIZE is set. Wrapping and vertical layout remain open.
+
+TB_ENABLEBUTTON/CHECKBUTTON/PRESSBUTTON/HIDEBUTTON, TB_SETSTATE/GETSTATE
+and the five TB_ISBUTTON* predicates share stored state. An enabled,
+visible plain button acquires capture on mouse down and sends WM_COMMAND
+with its command ID and toolbar HWND on release over that same button.
+Release elsewhere and capture loss cancel the click. No control or window
+lock crosses a parent callback; the callback may destroy the toolbar.
+Keyboard navigation, check-button toggling, tooltips and notifications
+remain open.
+
+Sources:
+https://learn.microsoft.com/en-us/windows/win32/api/commctrl/nf-commctrl-createtoolbarex
+https://learn.microsoft.com/en-us/windows/win32/controls/tb-addbuttons
+https://learn.microsoft.com/en-us/windows/win32/controls/create-toolbars
+
+entry_toolbar independently asserts Win64 structure offsets and checks
+helper/direct creation, A/W insertion, 64-bit data, invalid requests without
+state changes, geometry, hiding, disabled clicks, command delivery,
+rendered pixels, parent-callback destruction and subtree cleanup.
+
+### TQ91 — WordPad startup compatibility boundary
+
+The application probe exposed several shared behaviors. ComboBoxEx32 is
+registered as a native wrapper over Tequila's combo implementation; its
+A/W item insertion maps text and item data to the ordinary combo list.
+RichEdit20A/W classes use the existing plain edit behavior with EM_STREAMIN
+and EM_STREAMOUT callbacks for text and basic RTF. RTF import discards
+formatting; export writes a minimal RTF document. LoadLibrary recognizes
+RICHED20.DLL as a built-in module name, though RichEdit is available before
+that module is loaded. Other RichEdit exports and formatting remain absent.
+
+StgCreateDocfile supports WordPad's null-name, in-memory request by returning
+a guest IStorage interface. CreateStream/OpenStream and IStream Read, Write,
+Seek, SetSize and Commit operate on named byte streams held in process memory;
+data is lost when the process ends. QueryInterface returns E_NOINTERFACE,
+several storage operations remain E_NOTIMPL, and there is no compound-file
+serialization. EnumFontFamiliesExA/W call
+the guest callback with five deterministic family records and native
+structure layouts. GetDC(NULL) is approximated by a DC clipped to the first
+top-level surface. qsort invokes the guest comparator over copied elements;
+_wcsdup allocates a UTF-16 copy. RegisterWindowMessageA/W assigns stable
+process-local IDs. DragAcceptFiles resolves the enablement request, but the
+host has no file-drop event source.
+
+`entry_storage` independently checks the COM vtables. It creates storage and
+a named stream, writes and reads bytes, seeks, commits, closes, reopens the
+stream and reads the same bytes. This verifies the in-memory stream ABI, but
+not WordPad's complete open/save or file persistence path.
+
+`entry_richedit_stream` drives EM_STREAMIN/EM_STREAMOUT via SendMessage,
+checks basic RTF import into edit text and verifies RTF output. The callback
+reader accepts MinGW's four-byte-packed EDITSTREAM layout and the naturally
+aligned Win64 layout. Callback failures reach `dwError`; `SF_UNICODE` text
+streams and partial output writes are handled. This remains plain text with
+formatting discarded, not a complete RichEdit implementation.
+
+The bounded WordPad probe now creates both bitmap-backed toolbars, both
+ComboBoxEx controls, the RichEdit20W editor and the main window at HWND
+0x10010. It enumerates fonts and enters the message loop, presenting frames
+until the 1-second diagnostic timeout returns 124. The trace has no
+unresolved imports, failed window creations, or guest exceptions before the
+timeout. This establishes startup only. Stream callback behavior is
+implemented and unit-tested, but WordPad has not yet exercised document
+load/save. Menus, printing, dialogs, drag/drop, and visible interactive use
+remain unqualified; several of those paths still reach unresolved imports.
+
+GetOpenFileNameA/W and GetSaveFileNameA/W now resolve and report a valid
+request as cancelled (FALSE with CommDlgExtendedError equal to zero); an
+unreadable structure reports CDERR_INITIALIZATION. Tequila does not yet show
+a picker or choose a path, so this keeps WordPad running after a cancelled
+menu action but does not enable file selection. `entry_file_dialog_cancel`
+checks the open/save cancel result and error state.
+
+### TQ92 — WordPad command-line RTF load
+
+The command-line file path exposed three more startup behaviors. UCRT
+`isspace` supports WordPad's argument parsing; `SHGetFolderPathW` returns the
+process current directory for `CSIDL_PERSONAL`; and `InsertMenuItemW` adds
+extended menu items using the existing menu model. With a mapped `C:` drive
+and an RTF filename argument, WordPad opens the file, reads it, streams 33
+characters into RichEdit, builds its recent-file menu and reaches the message
+loop. `ShellAboutW` returns success without showing its cosmetic dialog, so
+it does not stop the run. The bounded run ends at the diagnostic timeout
+(124), without an unresolved import, window-creation failure or guest
+exception. The folder mapping is intentionally narrow, and the file picker
+still cannot select a path.
