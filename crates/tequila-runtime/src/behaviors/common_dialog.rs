@@ -4,6 +4,47 @@ use crate::{evidence::Evidence, guest_thread, registry::Registry};
 use std::sync::Arc;
 use tequila_host::Host;
 
+fn path_offsets(path: &str, wide: bool) -> (u16, u16) {
+    let filename_byte = path
+        .char_indices()
+        .filter(|(_, c)| *c == '\\' || *c == '/')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let extension_byte = path
+        .rfind('.')
+        .filter(|dot| *dot >= filename_byte)
+        .map(|dot| dot + 1)
+        .unwrap_or(path.len());
+    let units = |prefix: &str| {
+        if wide {
+            prefix.encode_utf16().count()
+        } else {
+            prefix.chars().count()
+        }
+    };
+    (
+        u16::try_from(units(&path[..filename_byte])).unwrap_or(0),
+        if extension_byte == path.len() && !path[filename_byte..].contains('.') {
+            0
+        } else {
+            u16::try_from(units(&path[..extension_byte])).unwrap_or(0)
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_offsets;
+
+    #[test]
+    fn selected_path_offsets_are_tchar_indices() {
+        assert_eq!(path_offsets(r"C:\docs\sample.rtf", true), (8, 15));
+        assert_eq!(path_offsets("/tmp/é.txt", true), (5, 7));
+        assert_eq!(path_offsets("plain", false), (0, 0));
+    }
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -50,18 +91,17 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
-    // Tequila has no host-backed common-file-picker surface yet. Treat a
-    // valid open/save request as the user cancelling the modal picker, so the
-    // application can continue running and inspect CommDlgExtendedError().
-    for name in [
-        "GetOpenFileNameA",
-        "GetOpenFileNameW",
-        "GetSaveFileNameA",
-        "GetSaveFileNameW",
+    // File dialog selection is mediated by the host. Backends without a
+    // picker return None, preserving the usual cancellation behavior.
+    for (name, save, wide) in [
+        ("GetOpenFileNameA", false, false),
+        ("GetOpenFileNameW", false, true),
+        ("GetSaveFileNameA", true, false),
+        ("GetSaveFileNameW", true, true),
     ] {
         let s = state.clone();
         registry.register(
-            "FILE.DIALOG.CANCEL",
+            "FILE.DIALOG",
             Evidence::Inferred,
             &["comdlg32.dll"],
             name,
@@ -70,14 +110,93 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let ptr = call.u64(0) as usize;
                 let mut size = [0; 4];
                 let error = if ptr == 0 || s.host.read(ptr, &mut size).is_err() {
-                    2 // CDERR_INITIALIZATION
-                } else if u32::from_le_bytes(size) < 76 {
-                    1 // CDERR_STRUCTSIZE
+                    2
+                } else if u32::from_le_bytes(size) < 152 {
+                    1
                 } else {
-                    0 // A valid request was cancelled; no path was selected.
+                    0
                 };
-                guest_thread::set_common_dialog_error(error);
-                call.set_return_u64(0);
+                if error != 0 {
+                    guest_thread::set_common_dialog_error(error);
+                    call.set_return_u64(0);
+                    return;
+                }
+
+                let mut bytes = [0u8; 152];
+                if s.host.read(ptr, &mut bytes).is_err() {
+                    guest_thread::set_common_dialog_error(2);
+                    call.set_return_u64(0);
+                    return;
+                }
+                let read_ptr = |offset: usize| {
+                    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap()) as usize
+                };
+                // OPENFILENAME is 152 bytes on Win64. Pointer and scalar offsets
+                // follow the public structure layout shared by A and W variants.
+                let initial_path = read_ptr(80); // lpstrInitialDir
+                let initial_name = read_ptr(48); // lpstrFile
+                let title = read_ptr(88); // lpstrTitle
+                let decode = |address| {
+                    if address == 0 {
+                        None
+                    } else if wide {
+                        super::guest::read_wide(s.host, address, 32767).ok()
+                    } else {
+                        super::guest::read_ansi(s.host, address, 32767).ok()
+                    }
+                };
+                let request = tequila_host::FileDialogRequest {
+                    save,
+                    initial_path: decode(initial_path),
+                    initial_name: decode(initial_name),
+                    title: decode(title),
+                };
+                let Some(selected) = s.host.pick_file(&request) else {
+                    guest_thread::set_common_dialog_error(0);
+                    call.set_return_u64(0);
+                    return;
+                };
+                let file_ptr = read_ptr(48);
+                let file_capacity = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
+                let Some(file_ptr) = (file_ptr != 0).then_some(file_ptr) else {
+                    guest_thread::set_common_dialog_error(2);
+                    call.set_return_u64(0);
+                    return;
+                };
+                let offsets = path_offsets(&selected, wide);
+                let encoded = if wide {
+                    selected
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .chain([0, 0])
+                        .collect::<Vec<_>>()
+                } else {
+                    selected
+                        .chars()
+                        .map(|c| if c as u32 <= 255 { c as u8 } else { b'?' })
+                        .chain([0])
+                        .collect()
+                };
+                let required = if wide {
+                    encoded.len() / 2
+                } else {
+                    encoded.len()
+                };
+                if file_capacity == 0 || required > file_capacity {
+                    guest_thread::set_common_dialog_error(0x3003);
+                    call.set_return_u64(0);
+                    return;
+                }
+                if s.host.write(file_ptr, &encoded).is_err()
+                    || s.host.write(ptr + 100, &offsets.0.to_le_bytes()).is_err()
+                    || s.host.write(ptr + 102, &offsets.1.to_le_bytes()).is_err()
+                {
+                    guest_thread::set_common_dialog_error(2);
+                    call.set_return_u64(0);
+                    return;
+                }
+                guest_thread::set_common_dialog_error(0);
+                call.set_return_u64(1);
             },
         );
     }

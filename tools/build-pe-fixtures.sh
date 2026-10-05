@@ -32,7 +32,7 @@ for src in "$root"/tests/pe/entry_*.c; do
         entry_richedit_stream) extra=(-lkernel32 -luser32) ;;
         entry_timeout | entry_timeout_spin) extra=(-lkernel32) ;;
         entry_printing) extra=(-lkernel32 -lcomdlg32) ;;
-        entry_file_dialog_cancel) extra=(-lkernel32 -lcomdlg32) ;;
+        entry_file_dialog_cancel | entry_file_dialog_selected) extra=(-lkernel32 -lcomdlg32) ;;
         entry_unimplemented) extra=(-luser32) ;;
         entry_imports_multi) extra=(-lkernel32 -luser32 -ladvapi32) ;;
         entry_registry) extra=(-lkernel32 -ladvapi32) ;;

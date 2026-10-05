@@ -4,7 +4,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use tequila_host_linux::LinuxHostMemory;
+use tequila_host::{FileDialogRequest, HostClock, HostFaults, HostFiles, HostMemory};
+use tequila_host_linux::{LinuxHost, LinuxHostMemory};
 use tequila_loader::{map_image, MappedImage};
 use tequila_memory::MappedRegion;
 use tequila_observe::FlightRecorder;
@@ -50,6 +51,8 @@ const ENTRY_MSGBOX: &[u8] = include_bytes!("../../../tests/pe/entry_msgbox.exe")
 const ENTRY_COMBOS: &[u8] = include_bytes!("../../../tests/pe/entry_combos.exe");
 const ENTRY_LISTS: &[u8] = include_bytes!("../../../tests/pe/entry_lists.exe");
 const ENTRY_GUI_FORM: &[u8] = include_bytes!("../../../tests/pe/entry_gui_form.exe");
+const ENTRY_FILE_DIALOG_SELECTED: &[u8] =
+    include_bytes!("../../../tests/pe/entry_file_dialog_selected.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -66,6 +69,94 @@ pub(crate) fn serial() -> MutexGuard<'static, ()> {
 pub(crate) fn map<'h>(data: &[u8], host: &'h LinuxHostMemory) -> MappedImage<'h, LinuxHostMemory> {
     map_image(data, host, None).expect("fixture should map")
 }
+
+struct PickerHost {
+    inner: LinuxHost,
+    selected: String,
+}
+
+impl HostMemory for PickerHost {
+    fn reserve(
+        &self,
+        len: usize,
+        preferred_base: Option<usize>,
+    ) -> Result<usize, tequila_host::HostError> {
+        self.inner.reserve(len, preferred_base)
+    }
+
+    fn protect(
+        &self,
+        base: usize,
+        len: usize,
+        protection: tequila_host::Protection,
+    ) -> Result<(), tequila_host::HostError> {
+        self.inner.protect(base, len, protection)
+    }
+
+    fn decommit(&self, base: usize, len: usize) -> Result<(), tequila_host::HostError> {
+        self.inner.decommit(base, len)
+    }
+
+    fn read(&self, addr: usize, out: &mut [u8]) -> Result<(), tequila_host::HostError> {
+        self.inner.read(addr, out)
+    }
+
+    fn write(&self, addr: usize, data: &[u8]) -> Result<(), tequila_host::HostError> {
+        self.inner.write(addr, data)
+    }
+
+    unsafe fn release(&self, base: usize, len: usize) -> Result<(), tequila_host::HostError> {
+        self.inner.release(base, len)
+    }
+}
+
+impl HostFiles for PickerHost {
+    fn pick_file(&self, _request: &FileDialogRequest) -> Option<String> {
+        Some(self.selected.clone())
+    }
+
+    fn open(
+        &self,
+        path: &std::path::Path,
+        mode: tequila_host::OpenMode,
+    ) -> Result<Box<dyn tequila_host::HostFile>, tequila_host::FileError> {
+        self.inner.open(path, mode)
+    }
+
+    fn stat(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<tequila_host::Metadata, tequila_host::FileError> {
+        self.inner.stat(path)
+    }
+
+    fn list_dir(&self, path: &std::path::Path) -> Result<Vec<String>, tequila_host::FileError> {
+        self.inner.list_dir(path)
+    }
+
+    fn remove_file(&self, path: &std::path::Path) -> Result<(), tequila_host::FileError> {
+        self.inner.remove_file(path)
+    }
+
+    fn create_dir(&self, path: &std::path::Path) -> Result<(), tequila_host::FileError> {
+        self.inner.create_dir(path)
+    }
+
+    fn remove_dir(&self, path: &std::path::Path) -> Result<(), tequila_host::FileError> {
+        self.inner.remove_dir(path)
+    }
+
+    fn stdio(&self, which: tequila_host::Stdio) -> Box<dyn tequila_host::HostFile> {
+        self.inner.stdio(which)
+    }
+
+    fn null(&self) -> Box<dyn tequila_host::HostFile> {
+        self.inner.null()
+    }
+}
+
+impl HostClock for PickerHost {}
+impl HostFaults for PickerHost {}
 
 fn u32_at(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap())
@@ -1791,6 +1882,18 @@ fn a_guest_using_the_standard_controls_passes_its_own_checks() {
     assert_eq!((at(98, 74), at(10, 74), at(10, 68)), (BLACK, WHITE, SHADOW));
     // An edit control with WS_BORDER has a frame outside its client area.
     assert_eq!((at(120, 100), at(150, 105)), (FRAME, WHITE));
+}
+
+#[test]
+fn a_selected_file_dialog_populates_the_full_path_and_offsets() {
+    let _guard = serial();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: r"C:\docs\sample.rtf".to_string(),
+    };
+    let image = map_image(ENTRY_FILE_DIALOG_SELECTED, &host, None).expect("fixture should map");
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
 }
 
 /// TQ47's exhibit: a registration form filled in through the display the

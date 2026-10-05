@@ -107,8 +107,26 @@ pub trait HostFile: Send + Sync {
     }
 }
 
+/// Parameters supplied to a host's native common-file picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDialogRequest {
+    /// Whether the picker selects an existing file or a save destination.
+    pub save: bool,
+    /// Initial Windows path, if the guest supplied one.
+    pub initial_path: Option<String>,
+    /// Initial filename, if the guest supplied one.
+    pub initial_name: Option<String>,
+    /// Optional title supplied by the guest.
+    pub title: Option<String>,
+}
+
 /// Host filesystem primitives.
 pub trait HostFiles {
+    /// Shows a native file picker. Backends without an interactive picker
+    /// should return `None`, which the Windows adapter treats as cancellation.
+    fn pick_file(&self, _request: &FileDialogRequest) -> Option<String> {
+        None
+    }
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError>;
     fn stat(&self, path: &Path) -> Result<Metadata, FileError>;
     /// The entry names in a directory (not `.` or `..`).
