@@ -36,9 +36,75 @@ impl Namespace {
         self.drives.iter().map(|(l, p)| (*l, p.as_path()))
     }
 
+    /// Translates a host picker selection into the most specific mapped drive.
+    /// Paths outside the namespace and names that Windows cannot represent fail.
+    pub fn windows_path(&self, selected: &Path) -> Option<String> {
+        let (letter, relative) = self
+            .drives()
+            .filter_map(|(letter, root)| {
+                selected
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| (letter, p, root.components().count()))
+            })
+            .max_by_key(|(_, _, depth)| *depth)
+            .map(|(letter, relative, _)| (letter, relative))?;
+        let mut names = Vec::new();
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                return None;
+            };
+            let name = name.to_str()?;
+            if name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+                || name.ends_with(['.', ' '])
+            {
+                return None;
+            }
+            names.push(name);
+        }
+        let result = format!("{letter}:\\{}", names.join("\\"));
+        match crate::parse(&result, &crate::WinCwd::root(letter)).ok()? {
+            crate::Parsed::Path(path) if path.to_windows() == result => Some(result),
+            _ => None,
+        }
+    }
+
     /// The first mapped drive, which is where a process starts if nothing
     /// says otherwise.
     pub fn first_drive(&self) -> Option<char> {
         self.drives.keys().next().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_paths_stay_inside_the_mapped_namespace() {
+        let mut namespace = Namespace::new();
+        namespace.map_drive('C', "/tmp/documents");
+        namespace.map_drive('D', "/tmp/documents/nested");
+        assert_eq!(
+            namespace.windows_path(Path::new("/tmp/documents/sample.rtf")),
+            Some(r"C:\sample.rtf".into())
+        );
+        assert_eq!(
+            namespace.windows_path(Path::new("/tmp/documents/nested/é.txt")),
+            Some(r"D:\é.txt".into())
+        );
+        for invalid in [
+            "/tmp/documents-other/a.txt",
+            "/tmp/documents/../escape",
+            "/tmp/documents/CON",
+            "/tmp/documents/a:b",
+            "/tmp/documents/trailing.",
+        ] {
+            assert_eq!(
+                namespace.windows_path(Path::new(invalid)),
+                None,
+                "{invalid}"
+            );
+        }
     }
 }

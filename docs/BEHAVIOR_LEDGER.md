@@ -1936,3 +1936,32 @@ it does not stop the run. The bounded run ends at the diagnostic timeout
 (124), without an unresolved import, window-creation failure or guest
 exception. The folder mapping is intentionally narrow, and the file picker
 still cannot select a path.
+
+### File-dialog continuation — host paths and Linux picker (2026-10-06)
+
+The host-mediated selection introduced after TQ92 now uses host paths at
+its interface. The runtime translates the initial directory through the
+process namespace and converts selected paths back to mapped drive letters.
+The most specific mapped root wins. Selections outside mapped drives or
+with unrepresentable Windows names report FNERR_INVALIDFILENAME; they do
+not create new drive mappings. The Linux backend uses Zenity for single-file
+Open and Save As dialogs when explicitly enabled (`tequila run --display
+linux`). Cancellation, missing Zenity, and headless sessions return FALSE
+with no common-dialog error. Save requests ask Zenity to confirm overwrite.
+
+The selection fixture checks ANSI and Unicode open/save paths and offsets.
+A short output buffer reports FNERR_BUFFERTOOSMALL and, where two bytes are
+available, stores the required character count in its first WORD, following
+[Microsoft's documented contract](https://learn.microsoft.com/en-us/windows/win32/dlgbox/open-and-save-as-dialog-boxes).
+Namespace tests cover overlapping roots, Unicode filenames, outside paths,
+parent traversal and invalid/reserved Windows names. `cargo test --workspace`
+passes outside the sandbox (guest-memory syscalls are denied inside it).
+A fresh 1000-ms headless WordPad startup probe ends at diagnostic code 124,
+in its message loop, with no unresolved imports, window creation failures,
+or guest exceptions in the bounded trace.
+
+This qualifies the selection adapter and preserves startup. The native
+picker UI and WordPad's complete interactive edit/save/reload workflow have
+not been qualified. Filters, default extensions, hooks, multiple selections,
+and the remaining OPENFILENAME flags are not implemented. RichEdit still
+discards imported formatting; structured storage remains in memory.

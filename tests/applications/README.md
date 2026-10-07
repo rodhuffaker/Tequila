@@ -75,3 +75,26 @@ guest teardown. Normal guest completion still returns the guest exit code.
 Rufus 4.15 was rejected as the next qualification target: it is UPX-packed
 and fails PE delay-import validation before guest execution. It also needs
 substantial device support beyond the current runtime's useful GUI scope.
+
+## File-dialog continuation (2026-10-06)
+
+Linux sessions now use Zenity for single-file Open and Save As selection:
+
+```
+target/debug/tequila run --display linux --trace --drive C=/tmp/tequila-wordpad /tmp/tequila-wordpad/wordpad.exe
+```
+
+Install/provide `zenity` on the host PATH. Files must be selected inside a
+mapped drive. The host returns Linux paths; the runtime converts them to
+Windows paths through that namespace. Headless sessions and unavailable
+pickers retain cancellation behavior. Filters/default extensions are not
+implemented yet, so enter the desired extension explicitly for Save As.
+
+All workspace tests pass, including successful ANSI/Unicode selection,
+short output buffers and namespace translation. A fresh bounded headless
+startup probe returned 124 in the message loop with no unresolved imports,
+window-creation failures or guest exceptions in the trace. These checks do
+not establish native-picker UI behavior or durable WordPad saving. The next
+qualification remains selected open, text edit, save to a mapped path, and
+reload in a fresh process; report any first failing behavior before extending
+the runtime.

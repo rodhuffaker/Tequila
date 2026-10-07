@@ -159,6 +159,42 @@ impl HostFile for NullFile {
 }
 
 impl HostFiles for LinuxHost {
+    fn pick_file(&self, request: &tequila_host::FileDialogRequest) -> Option<std::path::PathBuf> {
+        if !self.interactive
+            || (std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none())
+        {
+            return None;
+        }
+        let mut command = std::process::Command::new("zenity");
+        command.arg("--file-selection");
+        if request.save {
+            command.args(["--save", "--confirm-overwrite"]);
+        }
+        if let Some(title) = &request.title {
+            command.arg(format!("--title={title}"));
+        }
+        if let Some(directory) = &request.initial_path {
+            let mut initial = directory.clone();
+            if let Some(name) = &request.initial_name {
+                initial.push(name);
+            } else {
+                initial.push("");
+            }
+            command.arg(format!("--filename={}", initial.display()));
+        }
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        use std::os::unix::ffi::OsStringExt;
+        let mut path = output.stdout;
+        if path.last() == Some(&b'\n') {
+            path.pop();
+        }
+        (!path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
+    }
+
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError> {
         let mut options = OpenOptions::new();
         // The host refuses to create or truncate a file it was not asked to

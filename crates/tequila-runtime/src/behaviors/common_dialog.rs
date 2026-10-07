@@ -1,4 +1,4 @@
-//! Common-dialog printer queries against Tequila's empty printer backend.
+//! Common-file dialogs and printer queries.
 use super::state::ProcessState;
 use crate::{evidence::Evidence, guest_thread, registry::Registry};
 use std::sync::Arc;
@@ -147,12 +147,27 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 let request = tequila_host::FileDialogRequest {
                     save,
-                    initial_path: decode(initial_path),
-                    initial_name: decode(initial_name),
+                    initial_path: decode(initial_path).and_then(|name| {
+                        let cwd = s.cwd.lock().expect("cwd mutex").clone();
+                        let tequila_fs::Parsed::Path(path) = tequila_fs::parse(&name, &cwd).ok()?
+                        else {
+                            return None;
+                        };
+                        tequila_fs::resolve(&s.namespace, s.host, &path)
+                            .ok()
+                            .map(|p| p.host)
+                    }),
+                    initial_name: decode(initial_name)
+                        .map(|name| name.rsplit(['\\', '/']).next().unwrap_or("").to_string()),
                     title: decode(title),
                 };
                 let Some(selected) = s.host.pick_file(&request) else {
                     guest_thread::set_common_dialog_error(0);
+                    call.set_return_u64(0);
+                    return;
+                };
+                let Some(selected) = s.namespace.windows_path(&selected) else {
+                    guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
                     call.set_return_u64(0);
                     return;
                 };
@@ -183,6 +198,17 @@ pub(super) fn register<'h, H: Host + Sync>(
                     encoded.len()
                 };
                 if file_capacity == 0 || required > file_capacity {
+                    // OPENFILENAME reports the required TCHAR count in the
+                    // first WORD when the output buffer is too small.
+                    let writable_bytes = file_capacity.saturating_mul(if wide { 2 } else { 1 });
+                    if writable_bytes >= 2 {
+                        let count = u16::try_from(required).unwrap_or(u16::MAX);
+                        if s.host.write(file_ptr, &count.to_le_bytes()).is_err() {
+                            guest_thread::set_common_dialog_error(2);
+                            call.set_return_u64(0);
+                            return;
+                        }
+                    }
                     guest_thread::set_common_dialog_error(0x3003);
                     call.set_return_u64(0);
                     return;

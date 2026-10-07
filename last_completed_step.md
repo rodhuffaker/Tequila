@@ -1,27 +1,23 @@
-# Last completed step: TQ92 — WordPad command-line RTF load
+# Last completed step: Linux file-selection backend
 
-Repository inspected on 2026-10-03. Latest commit: `a38baf584cc438e751028ee81d24bd6b05c22fd8` — “Support WordPad startup and basic document loading,” committed 2026-10-01. The working tree was clean before these handoff notes were added.
+Continuation performed on 2026-10-06 from commit `c5ec47e` (host-mediated
+file selection). The Linux backend now invokes Zenity in interactive CLI
+sessions, with initial host-directory and title hints and overwrite
+confirmation for save requests. Headless sessions retain cancellation.
 
-The project has reached the real GUI application work in Campaign 2. The latest documented completed milestone is **TQ92**, following TQ90 toolbar support and TQ91 WordPad startup compatibility.
+The host API now accepts/returns host paths. Windows-path translation stays
+in the runtime and filesystem namespace. Selected paths outside mapped
+roots and names that cannot round-trip through Windows parsing are rejected.
+The selected-file guest fixture covers ANSI/Unicode open and save results,
+path offsets and required-size reporting for short buffers.
 
-## What was completed
+Validation: all workspace tests passed outside the sandbox; inside it,
+required guest-memory syscalls failed with EPERM. PE fixtures were rebuilt.
+A bounded headless WordPad startup probe returned 124 in its message loop,
+without unresolved imports, failed window creations or guest exceptions in
+the trace. Logs are in `/tmp/tequila-continue-final.log` and
+`/tmp/tequila-continue-wordpad.log` (temporary, not repository artifacts).
 
-- WordPad creates its main window, bitmap-backed toolbars, ComboBoxEx controls, and RichEdit editor, enumerates fonts, and enters its message loop.
-- With a mapped `C:` drive and an RTF filename argument, WordPad opens and reads the file, streams 33 characters into RichEdit, updates its recent-file menu, and reaches the message loop.
-- Supporting behavior includes basic RichEdit text/RTF streaming, in-memory IStorage/IStream interfaces, toolbar state and commands, font enumeration, and additional CRT, shell, and menu APIs.
-- Open/save dialog imports resolve, but valid requests return cancellation without showing a picker.
-
-## Evidence and limits
-
-The recorded bounded WordPad runs return diagnostic timeout code `124`, with no unresolved imports, window-creation failures, or guest exceptions before timeout. This demonstrates startup and command-line loading, not normal completion or full interactive usability.
-
-The repository contains guest regression fixtures for toolbar behavior, storage streams, RichEdit streaming, and file-dialog cancellation. This inspection did not rerun the tests or application probes.
-
-RichEdit discards imported RTF formatting. Storage streams are held in process memory and do not serialize compound files. Interactive editing, file selection, durable saving, printing, drag/drop, and broader menu behavior remain unqualified.
-
-## Source of truth
-
-- [Application probe history and reproduction instructions](tests/applications/README.md)
-- [Behavior ledger, especially TQ90–TQ92](docs/BEHAVIOR_LEDGER.md)
-- [Guest regression tests](crates/tequila-cli/tests/run.rs)
-- [Overall development plan](TEQUILA_DEVELOPMENT_PLAN_v0.1.md)
+The native picker UI and WordPad's interactive open/edit/save/reload workflow
+remain unqualified. See [application notes](tests/applications/README.md)
+and [behavior ledger](docs/BEHAVIOR_LEDGER.md) for the scope and limitations.

@@ -112,8 +112,8 @@ pub trait HostFile: Send + Sync {
 pub struct FileDialogRequest {
     /// Whether the picker selects an existing file or a save destination.
     pub save: bool,
-    /// Initial Windows path, if the guest supplied one.
-    pub initial_path: Option<String>,
+    /// Initial host directory, translated by the Windows adapter.
+    pub initial_path: Option<std::path::PathBuf>,
     /// Initial filename, if the guest supplied one.
     pub initial_name: Option<String>,
     /// Optional title supplied by the guest.
@@ -122,9 +122,10 @@ pub struct FileDialogRequest {
 
 /// Host filesystem primitives.
 pub trait HostFiles {
-    /// Shows a native file picker. Backends without an interactive picker
+    /// Returns the selected host path from a native file picker.
+    /// Backends without an interactive picker
     /// should return `None`, which the Windows adapter treats as cancellation.
-    fn pick_file(&self, _request: &FileDialogRequest) -> Option<String> {
+    fn pick_file(&self, _request: &FileDialogRequest) -> Option<std::path::PathBuf> {
         None
     }
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError>;

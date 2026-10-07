@@ -1,3 +1,8 @@
-comdlg32.dll iat=0x00002040
+comdlg32.dll iat=0x00003080
   CommDlgExtendedError hint=5
+  GetOpenFileNameA hint=10
   GetOpenFileNameW hint=11
+  GetSaveFileNameA hint=12
+  GetSaveFileNameW hint=13
+KERNEL32.dll iat=0x000030b0
+  lstrcmpA hint=1596

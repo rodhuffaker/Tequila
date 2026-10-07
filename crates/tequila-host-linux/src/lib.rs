@@ -17,14 +17,20 @@ mod files;
 
 /// The Linux host backend: memory through `mmap`, files through the
 /// standard library and `libc`. Reservations are anonymous, private `mmap`
-/// mappings; there is no per-instance state, so constructing one is always
-/// cheap and infallible.
+/// mappings. File pickers are enabled explicitly for interactive sessions.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct LinuxHost;
+pub struct LinuxHost {
+    pub(crate) interactive: bool,
+}
 
 impl LinuxHost {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_file_dialogs(mut self, enabled: bool) -> Self {
+        self.interactive = enabled;
+        self
     }
 }
 

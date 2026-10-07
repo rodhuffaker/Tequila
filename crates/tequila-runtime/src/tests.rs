@@ -111,8 +111,8 @@ impl HostMemory for PickerHost {
 }
 
 impl HostFiles for PickerHost {
-    fn pick_file(&self, _request: &FileDialogRequest) -> Option<String> {
-        Some(self.selected.clone())
+    fn pick_file(&self, _request: &FileDialogRequest) -> Option<std::path::PathBuf> {
+        Some(self.selected.clone().into())
     }
 
     fn open(
@@ -1889,10 +1889,19 @@ fn a_selected_file_dialog_populates_the_full_path_and_offsets() {
     let _guard = serial();
     let host = PickerHost {
         inner: LinuxHost::new(),
-        selected: r"C:\docs\sample.rtf".to_string(),
+        selected: "/tmp/tequila-picker/docs/sample.rtf".to_string(),
     };
     let image = map_image(ENTRY_FILE_DIALOG_SELECTED, &host, None).expect("fixture should map");
-    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', "/tmp/tequila-picker");
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
     assert_eq!(outcome.exit_code, 42, "first failed fixture check");
 }
 

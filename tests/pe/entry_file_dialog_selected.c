@@ -16,5 +16,21 @@ int entry(void) {
         CHECK(file[i] == expected[i]);
     CHECK(ofn.nFileOffset == 8);
     CHECK(ofn.nFileExtension == 15);
+    CHECK(GetSaveFileNameW(&ofn));
+    CHECK(CommDlgExtendedError() == 0);
+    OPENFILENAMEA ansi = {0};
+    char narrow[64] = {0};
+    ansi.lStructSize = sizeof(ansi);
+    ansi.lpstrFile = narrow;
+    ansi.nMaxFile = sizeof(narrow);
+    CHECK(GetOpenFileNameA(&ansi));
+    CHECK(lstrcmpA(narrow, "C:\\docs\\sample.rtf") == 0);
+    CHECK(ansi.nFileOffset == 8 && ansi.nFileExtension == 15);
+    CHECK(GetSaveFileNameA(&ansi));
+    ansi.nMaxFile = 2;
+    narrow[0] = 'x';
+    CHECK(!GetOpenFileNameA(&ansi));
+    CHECK(CommDlgExtendedError() == FNERR_BUFFERTOOSMALL);
+    CHECK(*(WORD *)narrow == 19);
     return 42;
 }
