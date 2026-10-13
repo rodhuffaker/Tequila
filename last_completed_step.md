@@ -1,23 +1,23 @@
-# Last completed step: Linux file-selection backend
+# Last completed step: WordPad new-file basic-RTF Save As
 
-Continuation performed on 2026-10-06 from commit `c5ec47e` (host-mediated
-file selection). The Linux backend now invokes Zenity in interactive CLI
-sessions, with initial host-directory and title hints and overwrite
-confirmation for save requests. Headless sessions retain cancellation.
+A focused freestanding guest now checks `GetSaveFileNameW` and
+`GetSaveFileNameA` when the selected mapped name has no suffix. Tequila
+appends the requested `lpstrDefExt` (`rtf` in Wine WordPad's actual Save As
+request) before writing the guest path and computing its filename/extension
+offsets. The test ran red before implementation and passes now.
 
-The host API now accepts/returns host paths. Windows-path translation stays
-in the runtime and filesystem namespace. Selected paths outside mapped
-roots and names that cannot round-trip through Windows parsing are rejected.
-The selected-file guest fixture covers ANSI/Unicode open and save results,
-path offsets and required-size reporting for short buffers.
+Using real Zenity on isolated Xvfb, a new WordPad document saved as the
+extensionless `tequila-saveas-quick` produced basic RTF at
+`tequila-saveas-quick.rtf`, containing `Second saveas`; WordPad's title changed
+to the new filename and the process exited 0 on close. A fresh process opened
+that file, visibly displayed `Second saveas`, and exited 0 on close. A separate
+native Save As cancellation did not create a file and exited normally. The
+probe RTF files were removed from the repository after verification.
 
-Validation: all workspace tests passed outside the sandbox; inside it,
-required guest-memory syscalls failed with EPERM. PE fixtures were rebuilt.
-A bounded headless WordPad startup probe returned 124 in its message loop,
-without unresolved imports, failed window creations or guest exceptions in
-the trace. Logs are in `/tmp/tequila-continue-final.log` and
-`/tmp/tequila-continue-wordpad.log` (temporary, not repository artifacts).
-
-The native picker UI and WordPad's interactive open/edit/save/reload workflow
-remain unqualified. See [application notes](tests/applications/README.md)
-and [behavior ledger](docs/BEHAVIOR_LEDGER.md) for the scope and limitations.
+`cargo fmt --all --check`, the targeted dialog fixtures, `cargo test --workspace`,
+and `cargo build -p tequila-cli` passed. This qualifies basic-RTF new-file
+Save As and extension insertion, not overwrite safety, picker filter behavior,
+formatting preservation, or arbitrary desktop configurations. GTK's filename
+completion blocked the exploratory overwrite probe until its deadline; the
+existing file was unchanged. See tests/applications/README.md and
+next_step.md for the remaining boundary.

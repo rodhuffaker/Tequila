@@ -98,3 +98,77 @@ not establish native-picker UI behavior or durable WordPad saving. The next
 qualification remains selected open, text edit, save to a mapped path, and
 reload in a fresh process; report any first failing behavior before extending
 the runtime.
+
+## Window-close continuation (unqualified save workflow)
+
+Closing the Linux WordPad window after a command-line RTF load previously
+exited 126 at `user32.dll!GetWindowPlacement` (caller RVA `0x49c4`). The
+runtime now returns the current normal window rectangle in the guest's
+44-byte `WINDOWPLACEMENT` layout and checks its length, handle, and memory.
+Minimize/maximize placement is not modeled: `showCmd` is reported as
+`SW_SHOWNORMAL`. A focused guest fixture exercises initial and moved geometry,
+plus invalid length and window handle. A new Linux close probe loaded the
+mapped RTF and exited 0 after a window-manager close request; its bounded
+trace recorded a `GetWindowPlacement` call and no unresolved imports, failed
+window creations, or guest exceptions. This qualifies the close path; it
+is not an interactive save qualification.
+
+## Headless WordPad workflow qualification
+
+An ignored, opt-in runtime test (`cargo test -p tequila-runtime
+wordpad_selected_open_edit_and_save_probe -- --ignored`) runs the installed
+Wine 9.0 AMD64 WordPad binary against the headless display and a scripted
+host picker; it is not part of portable CI because that binary is not
+vendored. The test cancels the first Open request, checks the document window
+remains, then selects a mapped RTF file through the second Open request,
+injects text keys, invokes Save, verifies new RTF bytes on the mapped host
+path, and starts a second guest process with that saved path. The second
+process reads the file and sends `EM_STREAMIN` to the editor while showing
+the document title and displays the edited `Sample text zq` in a captured
+headless frame (set `TEQUILA_WORDPAD_CAPTURE=/path/to/reloaded.ppm` to save
+one). Both processes handle a headless close request and exit normally with
+code 0. The test checks no unresolved imports, failed window creations, or
+guest exceptions in the bounded event records. This qualifies a basic-RTF
+path through the engine without desktop focus or Xephyr. The headless
+scripted picker does not qualify Zenity's native dialog; RichEdit formatting
+still discards styling.
+
+## Isolated native-picker qualification
+
+The Linux backend was also exercised against real Zenity under a private
+Xvfb display (not Xephyr and not the user's desktop). A standalone Wine AMD64
+WordPad opened `native2.rtf` through Zenity's location entry, accepted the
+keyboard edit `xyzmarker`, saved it with Ctrl+S to the mapped host directory,
+and exited normally on a window close request. The host file contains
+`{\\rtf1\\ansi Fresh text\\par  xyzmarker}`. A fresh WordPad process
+launched with `C:\\native2.rtf` visibly displayed `Fresh text  xyzmarker`
+and exited 0. The bounded traces for both runs have no unresolved imports,
+failed window creations or guest exceptions. A separate native Open-cancel
+probe closed Zenity with Escape, retained WordPad's document window and exited
+0 without those errors. The screenshots are temporary scratch artifacts
+(`tequila-wordpad/xvfb-full.png`, `xvfb-full-reload.png`); no native UI
+automation script is committed. These probes qualify basic RTF text and
+existing-file Save, not Save As, file type filters, extension insertion,
+formatting preservation or arbitrary GTK desktop environments.
+
+## WordPad Save As to a new mapped path
+
+A focused freestanding guest (`entry_file_dialog_extensions.c`) exercises both
+`GetSaveFileNameW` and `GetSaveFileNameA` with a scripted host selection lacking
+an extension. The dialog now appends the requested `lpstrDefExt` to the guest
+path before writing `lpstrFile`, computes offsets on the final path, and
+checks buffer capacity against the extended name. The observed WordPad Save As
+request used flags `0x800806`, filter index 1, and default extension `rtf`.
+
+A separate, manually scripted Wine WordPad run on private Xvfb used real Zenity
+Save As to choose a new name without an extension in a mapped host directory.
+`tequila-saveas-quick.rtf` was created with `Second saveas` in the RTF bytes;
+the document title changed to that filename. The saving process exited 0 on a
+close request, and a fresh process loading `C:\\tequila-saveas-quick.rtf`
+visibly displayed `Second saveas` and exited 0. A native Save As cancellation
+left no new file and the separate cancellation process exited normally. The
+probe files were removed after verification. This qualifies new-file basic-RTF
+Save As and default `.rtf` insertion, not overwrite confirmation after an
+extension is appended, filter choices, or preservation of rich formatting. An
+exploratory overwrite attempt timed out while GTK's filename completion was
+open and did not change the existing file; it is not overwrite qualification.

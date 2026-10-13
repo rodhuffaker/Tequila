@@ -40,6 +40,9 @@ const SWP_SHOWWINDOW: u32 = 0x0040;
 const SWP_HIDEWINDOW: u32 = 0x0080;
 
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOACCESS: u32 = 998;
+const WINDOWPLACEMENT_SIZE: usize = 44;
 
 /// Events from the display host, waiting for a guest thread to act on them.
 pub(crate) type HostEvents = Arc<Mutex<VecDeque<(SurfaceId, DisplayEvent)>>>;
@@ -281,6 +284,44 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // BOOL GetWindowPlacement(HWND, WINDOWPLACEMENT *). The guest ABI uses
+    // the 44-byte layout in its Windows headers; minimize/maximize state is
+    // not modeled yet, so the reported show command is SW_SHOWNORMAL.
+    let s = state.clone();
+    registry.register(
+        WINDOW_PLACE,
+        Evidence::Documented,
+        USER32,
+        "GetWindowPlacement",
+        2,
+        move |call| {
+            let (hwnd, out) = (call.u64(0), call.u64(1));
+            let Some(rect) = s.windows.lock().expect("windows mutex").window_rect(hwnd) else {
+                return fail(&s, call, ERROR_INVALID_WINDOW_HANDLE);
+            };
+            let mut length = [0u8; 4];
+            if out == 0 || s.host.read(out as usize, &mut length).is_err() {
+                return fail(&s, call, ERROR_NOACCESS);
+            }
+            if u32::from_le_bytes(length) as usize != WINDOWPLACEMENT_SIZE {
+                return fail(&s, call, ERROR_INVALID_PARAMETER);
+            }
+            let mut bytes = [0u8; WINDOWPLACEMENT_SIZE];
+            bytes[..4].copy_from_slice(&length);
+            bytes[8..12].copy_from_slice(&1u32.to_le_bytes()); // SW_SHOWNORMAL
+            for (offset, value) in [rect.left, rect.top, rect.right, rect.bottom]
+                .into_iter()
+                .enumerate()
+            {
+                bytes[28 + offset * 4..32 + offset * 4].copy_from_slice(&value.to_le_bytes());
+            }
+            if s.host.write(out as usize, &bytes).is_err() {
+                return fail(&s, call, ERROR_NOACCESS);
+            }
+            call.set_return_u64(1);
+        },
+    );
+
     // BOOL MoveWindow(HWND, int X, int Y, int nWidth, int nHeight, BOOL
     // bRepaint). bRepaint is not honored: what is newly exposed is always
     // invalidated.

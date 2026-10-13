@@ -38,6 +38,8 @@ const ENTRY_WINDOW_THREADS: &[u8] = include_bytes!("../../../tests/pe/entry_wind
 const ENTRY_PAINT: &[u8] = include_bytes!("../../../tests/pe/entry_paint.exe");
 const ENTRY_DRAW: &[u8] = include_bytes!("../../../tests/pe/entry_draw.exe");
 const ENTRY_WINDOW_PLACE: &[u8] = include_bytes!("../../../tests/pe/entry_window_place.exe");
+const ENTRY_WINDOW_PLACEMENT: &[u8] =
+    include_bytes!("../../../tests/pe/entry_window_placement.exe");
 const ENTRY_GUI_HELLO: &[u8] = include_bytes!("../../../tests/pe/entry_gui_hello.exe");
 const ENTRY_INPUT: &[u8] = include_bytes!("../../../tests/pe/entry_input.exe");
 const ENTRY_TIMERS: &[u8] = include_bytes!("../../../tests/pe/entry_timers.exe");
@@ -53,6 +55,8 @@ const ENTRY_LISTS: &[u8] = include_bytes!("../../../tests/pe/entry_lists.exe");
 const ENTRY_GUI_FORM: &[u8] = include_bytes!("../../../tests/pe/entry_gui_form.exe");
 const ENTRY_FILE_DIALOG_SELECTED: &[u8] =
     include_bytes!("../../../tests/pe/entry_file_dialog_selected.exe");
+const ENTRY_FILE_DIALOG_EXTENSIONS: &[u8] =
+    include_bytes!("../../../tests/pe/entry_file_dialog_extensions.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -73,6 +77,8 @@ pub(crate) fn map<'h>(data: &[u8], host: &'h LinuxHostMemory) -> MappedImage<'h,
 struct PickerHost {
     inner: LinuxHost,
     selected: String,
+    cancel_first: bool,
+    picks: std::sync::atomic::AtomicUsize,
 }
 
 impl HostMemory for PickerHost {
@@ -112,7 +118,12 @@ impl HostMemory for PickerHost {
 
 impl HostFiles for PickerHost {
     fn pick_file(&self, _request: &FileDialogRequest) -> Option<std::path::PathBuf> {
-        Some(self.selected.clone().into())
+        let call = self.picks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.cancel_first && call == 0 {
+            None
+        } else {
+            Some(self.selected.clone().into())
+        }
     }
 
     fn open(
@@ -1522,6 +1533,283 @@ fn run_on_headless(
 }
 
 #[test]
+#[ignore = "requires the system Wine 9.0 AMD64 WordPad binary"]
+fn wordpad_selected_open_edit_and_save_probe() {
+    use tequila_host::{DisplayEvent, Key};
+
+    let _guard = serial();
+    let binary = std::fs::read("/usr/lib/x86_64-linux-gnu/wine/x86_64-windows/wordpad.exe")
+        .expect("install the Wine AMD64 WordPad executable");
+    let dir = std::env::temp_dir().join(format!("tequila-wordpad-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sample.rtf");
+    std::fs::write(&path, b"{\\rtf1\\ansi Sample text\\par}\n").unwrap();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: path.to_string_lossy().into_owned(),
+        cancel_first: true,
+        picks: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let image = map_image(&binary, &host, None).expect("WordPad image");
+    let display = std::sync::Arc::new(tequila_display_headless::HeadlessDisplay::new());
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', &dir);
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            command_line: "C:\\wordpad.exe".to_string(),
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let recorder = FlightRecorder::new(4096);
+    let result = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let script = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                let surface = loop {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "WordPad never painted"
+                    );
+                    if let Some((id, s)) = display.surfaces().into_iter().next() {
+                        if s.presents > 0 {
+                            break id;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
+                let key = |key, scancode, pressed, text| DisplayEvent::Key {
+                    key,
+                    scancode,
+                    pressed,
+                    text,
+                };
+                let send = |event| assert!(display.inject(surface, event), "surface disappeared");
+                send(key(Key::Control, 0x1d, true, None));
+                send(key(Key::Letter('O'), 0x18, true, Some('o')));
+                send(key(Key::Letter('O'), 0x18, false, None));
+                send(key(Key::Control, 0x1d, false, None));
+                loop {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "cancelled dialog did not return"
+                    );
+                    if host.picks.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                assert!(
+                    display
+                        .surfaces()
+                        .iter()
+                        .any(|(_, s)| s.title.contains("Document")),
+                    "cancelling open must keep the document window"
+                );
+                send(key(Key::Control, 0x1d, true, None));
+                send(key(Key::Letter('O'), 0x18, true, Some('o')));
+                send(key(Key::Letter('O'), 0x18, false, None));
+                send(key(Key::Control, 0x1d, false, None));
+                loop {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "selected open never loaded"
+                    );
+                    if display
+                        .surfaces()
+                        .iter()
+                        .any(|(_, s)| s.title.contains("sample.rtf"))
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                send(key(Key::Letter('Z'), 0x2c, true, Some('z')));
+                send(key(Key::Letter('Z'), 0x2c, false, None));
+                send(key(Key::Letter('Q'), 0x10, true, Some('q')));
+                send(key(Key::Letter('Q'), 0x10, false, None));
+                send(key(Key::Control, 0x1d, true, None));
+                send(key(Key::Letter('S'), 0x1f, true, Some('s')));
+                send(key(Key::Letter('S'), 0x1f, false, None));
+                send(key(Key::Control, 0x1d, false, None));
+                let saved = loop {
+                    if std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    let bytes = std::fs::read(&path).unwrap();
+                    if bytes.windows(2).any(|b| b == b"zq") {
+                        break Some(bytes);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
+                let closed = if saved.is_some() {
+                    send(DisplayEvent::CloseRequested);
+                    loop {
+                        if recorder
+                            .snapshot()
+                            .iter()
+                            .any(|e| e.behavior == "MESSAGE.QUIT")
+                        {
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                } else {
+                    false
+                };
+                (saved, closed)
+            }));
+            if !script.as_ref().is_ok_and(|(_, closed)| *closed) {
+                registry.abort(HARNESS_ABORT);
+            }
+            script
+        });
+        let outcome = run_entry_point(&image, &host, &registry, Some(&recorder));
+        let (saved, closed) = watcher.join().expect("probe thread").expect("probe script");
+        (outcome, saved, closed)
+    });
+    assert!(result.2, "saved WordPad window did not close");
+    assert_eq!(result.0.expect("first run").exit_code, 0);
+    let saved = result.1.expect("save did not persist edited text");
+    assert!(
+        saved.starts_with(b"{\\rtf1"),
+        "saved file remains basic RTF"
+    );
+    assert_eq!(
+        host.picks.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "cancelled open followed by selected open"
+    );
+    let first_events = recorder.snapshot();
+    assert_eq!(
+        first_events
+            .iter()
+            .filter(|e| e.behavior == "FILE.DIALOG"
+                && e.arguments["symbol"] == "comdlg32.dll!GetOpenFileNameW")
+            .count(),
+        2
+    );
+    assert!(first_events.iter().any(|e| e.behavior == "FILE.WRITE"));
+    assert!(!first_events.iter().any(|e| matches!(
+        e.behavior.as_str(),
+        "IMPORT.UNRESOLVED" | "WINDOW.CREATE.FAILURE" | "GUEST.EXCEPTION"
+    )));
+    drop(registry);
+    drop(image);
+    drop(host);
+
+    // A second guest process reads the bytes the first process actually wrote.
+    let host = LinuxHostMemory::new();
+    let image = map(&binary, &host);
+    let display = std::sync::Arc::new(tequila_display_headless::HeadlessDisplay::new());
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', &dir);
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            command_line: "C:\\wordpad.exe C:\\sample.rtf".to_string(),
+            display: Some(display.clone()),
+            ..Default::default()
+        },
+    );
+    let recorder = FlightRecorder::new(4096);
+    let outcome = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let loaded = loop {
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                if display
+                    .surfaces()
+                    .iter()
+                    .any(|(_, s)| s.title.contains("sample.rtf") && s.presents > 0)
+                {
+                    break true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            if loaded {
+                let id = display.surfaces()[0].0;
+                if let Ok(path) = std::env::var("TEQUILA_WORDPAD_CAPTURE") {
+                    let frame = loop {
+                        let surface = display.surface(id).expect("reload surface");
+                        let streamed = recorder.snapshot().iter().any(|e| {
+                            e.behavior == "MESSAGE.SEND" && e.arguments["arguments"][1] == "0x449"
+                        });
+                        if streamed && surface.presents >= 4 {
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            break display
+                                .surface(id)
+                                .and_then(|s| s.frame)
+                                .expect("reload frame");
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "reload frame not presented: {}",
+                            surface.presents
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    };
+                    let (width, height, bgra) = frame;
+                    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                    for pixel in bgra.chunks_exact(4) {
+                        ppm.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                    }
+                    std::fs::write(path, ppm).expect("write reload screenshot");
+                }
+                display.inject(id, DisplayEvent::CloseRequested);
+            }
+            let closed = loop {
+                if recorder
+                    .snapshot()
+                    .iter()
+                    .any(|e| e.behavior == "MESSAGE.QUIT")
+                {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            if !closed {
+                registry.abort(HARNESS_ABORT);
+            }
+            (loaded, closed)
+        });
+        let outcome = run_entry_point(&image, &host, &registry, Some(&recorder));
+        let (loaded, closed) = watcher.join().expect("reload watcher");
+        (outcome, loaded, closed)
+    });
+    assert!(outcome.1, "fresh process did not show the saved document");
+    assert!(outcome.2, "fresh process did not close");
+    assert_eq!(outcome.0.expect("reload run").exit_code, 0);
+    let events = recorder.snapshot();
+    assert!(events.iter().any(|e| e.behavior == "FILE.READ"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.behavior == "MESSAGE.SEND" && e.arguments["arguments"][1] == "0x449"),
+        "reload must stream RTF into the editor"
+    );
+    assert!(!events.iter().any(|e| e.behavior == "IMPORT.UNRESOLVED"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn window_placement_reports_normal_geometry_and_visibility() {
+    let _guard = serial();
+    run_on_headless(ENTRY_WINDOW_PLACEMENT);
+}
+
+#[test]
 fn a_painting_guest_leaves_exactly_the_pixels_it_drew() {
     let _guard = serial();
     let (display, main) = run_paint();
@@ -1890,8 +2178,33 @@ fn a_selected_file_dialog_populates_the_full_path_and_offsets() {
     let host = PickerHost {
         inner: LinuxHost::new(),
         selected: "/tmp/tequila-picker/docs/sample.rtf".to_string(),
+        cancel_first: false,
+        picks: std::sync::atomic::AtomicUsize::new(0),
     };
     let image = map_image(ENTRY_FILE_DIALOG_SELECTED, &host, None).expect("fixture should map");
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', "/tmp/tequila-picker");
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
+}
+
+#[test]
+fn save_dialog_adds_default_extension_for_ansi_and_wide_paths() {
+    let _guard = serial();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: "/tmp/tequila-picker/docs/new".to_string(),
+        cancel_first: false,
+        picks: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let image = map_image(ENTRY_FILE_DIALOG_EXTENSIONS, &host, None).expect("fixture should map");
     let mut namespace = tequila_fs::Namespace::new();
     namespace.map_drive('C', "/tmp/tequila-picker");
     let registry = crate::builtin_registry_with_options(

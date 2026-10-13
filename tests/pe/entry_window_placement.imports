@@ -1,0 +1,9 @@
+KERNEL32.dll iat=0x00003088
+  GetLastError hint=628
+USER32.dll iat=0x00003098
+  CreateWindowExA hint=115
+  DefWindowProcA hint=164
+  GetWindowPlacement hint=477
+  MoveWindow hint=626
+  RegisterClassExA hint=697
+  ShowWindow hint=865

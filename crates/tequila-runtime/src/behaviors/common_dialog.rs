@@ -145,6 +145,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                         super::guest::read_ansi(s.host, address, 32767).ok()
                     }
                 };
+                let default_extension = decode(read_ptr(104));
                 let request = tequila_host::FileDialogRequest {
                     save,
                     initial_path: decode(initial_path).and_then(|name| {
@@ -166,11 +167,20 @@ pub(super) fn register<'h, H: Host + Sync>(
                     call.set_return_u64(0);
                     return;
                 };
-                let Some(selected) = s.namespace.windows_path(&selected) else {
+                let Some(mut selected) = s.namespace.windows_path(&selected) else {
                     guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
                     call.set_return_u64(0);
                     return;
                 };
+                if save {
+                    if let Some(ext) = default_extension.as_deref().filter(|ext| !ext.is_empty()) {
+                        let file_name = selected.rsplit(['\\', '/']).next().unwrap_or("");
+                        if !file_name.contains('.') {
+                            selected.push('.');
+                            selected.push_str(ext);
+                        }
+                    }
+                }
                 let file_ptr = read_ptr(48);
                 let file_capacity = u32::from_le_bytes(bytes[56..60].try_into().unwrap()) as usize;
                 let Some(file_ptr) = (file_ptr != 0).then_some(file_ptr) else {

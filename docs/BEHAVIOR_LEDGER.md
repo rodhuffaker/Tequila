@@ -1965,3 +1965,57 @@ picker UI and WordPad's complete interactive edit/save/reload workflow have
 not been qualified. Filters, default extensions, hooks, multiple selections,
 and the remaining OPENFILENAME flags are not implemented. RichEdit still
 discards imported formatting; structured storage remains in memory.
+
+### WordPad window-close continuation
+
+A Linux window-manager close request after mapped command-line RTF loading
+previously reached the unresolved `user32.dll!GetWindowPlacement` import.
+`WINDOW.PLACE` now returns the 44-byte guest `WINDOWPLACEMENT` with the
+current normal window rectangle. It validates the handle, structure length,
+and guest memory. Minimize/maximize placement is not modeled, so `showCmd`
+reports `SW_SHOWNORMAL`. A new freestanding guest fixture checks geometry
+before and after a move and failure for invalid length and handle. A bounded
+Linux WordPad close probe reached this import and then exited 0, without
+unresolved imports, failed window creations, or guest exceptions. This does
+not establish interactive open/edit/save/reload or preservation of formatting.
+
+### WordPad headless open/edit/save/reload probe
+
+An opt-in test using the installed Wine 9.0 AMD64 WordPad binary (not vendored)
+uses the headless display's input events and a scripted `HostFiles::pick_file`
+implementation. A cancelled Open leaves the document window, a subsequent
+selected Open loads mapped basic RTF, keyboard editing and Save produce changed
+RTF bytes on the host filesystem, and a fresh runtime process reads that file
+and streams it into RichEdit (`EM_STREAMIN`). Both guest runs handle a
+headless close request and exit normally with code 0. An opt-in headless-frame
+capture was visually inspected: the reloaded editor displays `Sample text zq`.
+This does not qualify the Zenity picker UI or rich formatting preservation.
+
+### Native WordPad basic-RTF session under isolated Xvfb
+
+The real Zenity picker was exercised on an isolated Xvfb display, without
+moving desktop focus. A mapped RTF file was selected through its location
+field, edited in WordPad, saved to its host path and opened in a fresh guest
+process. Host bytes contain the inserted `xyzmarker`; captured first and
+second process frames visibly show `Fresh text  xyzmarker`. Both processes
+exited 0 after close requests. Another process cancelled native Open with
+Escape, retained its window and exited 0. Bounded traces from these runs have
+no unresolved imports, failed window creations or guest exceptions. The
+existing-file basic RTF path is qualified; that probe alone did not establish
+Save As, filters, extension behavior, or formatting preservation.
+
+### WordPad Save As and default extension
+
+The actual Wine WordPad `GetSaveFileNameW` request used flags `0x800806`,
+filter index 1, and `lpstrDefExt = "rtf"`. For a selected new mapped path
+without a suffix, the dialog now appends `.rtf` before writing the ANSI or
+UTF-16 output path and its `nFileOffset`/`nFileExtension`. A freestanding
+guest checks both encodings and `CommDlgExtendedError`. On private Xvfb, real
+Zenity Save As created basic RTF containing `Second saveas` under the
+extension-added name; the saving process closed with code 0, and a fresh
+WordPad process visibly displayed that text and closed with code 0. Native
+Save As cancellation also exited normally without creating a new file.
+The native overwrite attempt remained in GTK filename completion until its
+deadline and did not alter the existing RTF; overwrite behavior (especially
+when the suffix is appended after Zenity), filters, and formatting preservation
+remain unqualified.
