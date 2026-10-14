@@ -2091,3 +2091,22 @@ before implementation and passes now. This models character runs, not
 paragraph formatting, fonts/faces (`\fN`/`fonttbl`), tabs or `CHARFORMAT2`
 extensions; `EM_SETCHARFORMAT` with `SCF_WORD` is treated as a plain selection
 set, and nothing here was compared against a real Windows RichEdit's own RTF.
+
+### RichEdit font faces (CHARFORMAT szFaceName and the RTF font table)
+
+`CharFmt` gained an interned font index (`face: Option<u16>`) into a per-control
+font table (`ControlState::fonts`), keeping `CharFmt` `Copy`. `EM_SETCHARFORMAT`
+with `CFM_FACE` reads `CHARFORMATW::szFaceName` (UTF-16 at offset 26, up to 32
+units), interns the name into `fonts` (deduplicated, never shrinks) and records
+its index on the affected run. `EM_GETCHARFORMAT` reports `CFM_FACE` when the
+range shares one face and writes the name back into `szFaceName` within the
+caller's `cbSize`. `EM_STREAMOUT`/`SF_RTF` now emits a `{\fonttbl{\fN\fnil
+name;}...}` table ahead of the color table and a `\fN` control word wherever a
+run's face changes.
+
+`entry_richedit_font` types `Hi`, sets the whole control to `Courier New`,
+confirms `EM_GETCHARFORMAT` returns `CFM_FACE` with `szFaceName` `Courier New`,
+and that the RTF carries a `\fonttbl`, the face name and `\f0`. It ran red
+before implementation and passes now. Only the face name is modeled — not pitch
+or charset (`\fnil` is emitted for every font), and faces are not matched
+against real installed fonts; nothing was compared against a real RichEdit.

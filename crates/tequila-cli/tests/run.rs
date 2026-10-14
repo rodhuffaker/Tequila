@@ -1695,6 +1695,12 @@ fn richedit_applies_character_formatting_to_rtf_runs() {
 }
 
 #[test]
+fn richedit_applies_font_faces_to_an_rtf_font_table() {
+    let output = run_path(&fixture("entry_richedit_font.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
 fn common_file_dialog_cancel_keeps_the_guest_running() {
     let output = run_path(&fixture("entry_file_dialog_cancel.exe"), &[]);
     assert_eq!(exit_code(&output), 42, "{}", stderr(&output));

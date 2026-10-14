@@ -181,6 +181,9 @@ pub(super) struct CharFmt {
     pub(super) half_points: Option<u32>,
     /// Text color as a `COLORREF` (`0x00bbggrr`), `None` for automatic.
     pub(super) color: Option<u32>,
+    /// Index into the control's `fonts` table (RTF `\fN`), `None` for the
+    /// default face. Interned so `CharFmt` stays `Copy`.
+    pub(super) face: Option<u16>,
 }
 
 /// What a control remembers besides its window.
@@ -209,6 +212,9 @@ pub(super) struct ControlState {
     /// same length as the text by `edit_replace`; empty or mismatched means
     /// "all default", so plain edits need not populate it.
     pub(super) char_fmt: Vec<CharFmt>,
+    /// Font faces referenced by `char_fmt` indices (RTF font table). Interned
+    /// on `EM_SETCHARFORMAT`; never shrinks, so indices stay stable.
+    pub(super) fonts: Vec<String>,
     /// The format the next inserted characters take when the selection is
     /// empty (`EM_SETCHARFORMAT` with `SCF_SELECTION` and no selection).
     pub(super) pending_fmt: Option<CharFmt>,
@@ -251,6 +257,7 @@ impl Default for ControlState {
             modified: false,
             retained_rtf: None,
             char_fmt: Vec::new(),
+            fonts: Vec::new(),
             pending_fmt: None,
             password: 0,
             scroll: 0,

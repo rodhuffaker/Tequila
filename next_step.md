@@ -1,13 +1,13 @@
-# Next step: RichEdit fonts/faces and paragraph formatting, or Save As filter index
+# Next step: RichEdit paragraph formatting, or Save As filter index
 
-Character runs (bold/italic/underline/strikeout, size, color) now round-trip
-through `EM_SET/GETCHARFORMAT` and RTF. Remaining RichEdit / Save As boundaries:
+Character runs (bold/italic/underline/strikeout, size, color, font face) now
+round-trip through `EM_SET/GETCHARFORMAT` and RTF. Remaining boundaries:
 
-1. Fonts and paragraph formatting. `char_fmt` has no font face (`\fN`/`fonttbl`)
-   and the control has no paragraph model (alignment, indents, `\par`-level
-   attributes). Add a font table driven by `CHARFORMAT.szFaceName` and, if an
-   application needs it, `PARAFORMAT`/`EM_SETPARAFORMAT`. Also consider
-   `CHARFORMAT2` fields (back color, weight, etc.) once a guest exercises them.
+1. Paragraph formatting. The control has no paragraph model (alignment, indents,
+   tab stops, `\par`-level attributes). Add `PARAFORMAT`/`PARAFORMAT2` via
+   `EM_SETPARAFORMAT`/`EM_GETPARAFORMAT` carried per paragraph and emitted as
+   `\ql`/`\qc`/`\qr`/`\li`/`\fi` etc. Also consider `CHARFORMAT2` character
+   fields (back color, weight, sub/superscript) once a guest exercises them.
 
 2. Save As filter index. The common dialog still ignores
    `lpstrFilter`/`nFilterIndex`: it neither shows the guest's filters in the

@@ -1,26 +1,20 @@
-# Last completed step: RichEdit per-character formatting
+# Last completed step: RichEdit font faces (fonttbl)
 
-The RichEdit control now carries a per-character formatting run vector
-(`ControlState::char_fmt`) kept aligned with the text by `edit_replace`;
-inserted characters take an empty-selection `EM_SETCHARFORMAT` format
-(`pending_fmt`) or inherit the character to their left. `EM_SETCHARFORMAT`
-applies bold/italic/underline/strikeout, size (twips/10 → half-points) and color
-to the selection (or the whole control without `SCF_SELECTION`); an empty
-selection sets only the insertion format. `EM_GETCHARFORMAT` reports the
-attributes uniform across the selection (a `CFM_*` bit only where every
-character agrees) with effects/yHeight/color written back within the structure's
-cbSize, returning the mask. `EM_STREAMOUT`/`SF_RTF` serializes non-default runs
-with a `\colortbl` and `\b`/`\i`/`\ul`/`\strike`/`\fsN`/`\cfN` toggles; all-
-default text still yields minimal RTF and a loaded-but-unedited document still
-streams back verbatim.
+`CharFmt` gained an interned font index (`face: Option<u16>`) into a per-control
+font table (`ControlState::fonts`), keeping `CharFmt` `Copy`. `EM_SETCHARFORMAT`
+with `CFM_FACE` reads `CHARFORMATW::szFaceName` (UTF-16 at offset 26, up to 32
+units), interns the name (deduplicated, never shrinks) and records its index on
+the run. `EM_GETCHARFORMAT` reports `CFM_FACE` when the range shares one face
+and writes the name back into `szFaceName` within the caller's `cbSize`.
+`EM_STREAMOUT`/`SF_RTF` emits a `{\fonttbl{\fN\fnil name;}...}` ahead of the
+color table and a `\fN` wherever a run's face changes.
 
-A new freestanding guest `entry_richedit_format` makes `Hello` bold+red and
-`world` italic, checks `EM_GETCHARFORMAT` reports italic-not-bold on the italic
-run and no uniform bold/italic across the whole span, and that the RTF carries
-`\b\cf1`, `\i`, a `\colortbl` and `\red255\green0\blue0`. It ran red before
-implementation and passes now.
+A new freestanding guest `entry_richedit_font` types `Hi`, sets the whole
+control to `Courier New`, confirms `EM_GETCHARFORMAT` returns `CFM_FACE` with
+`szFaceName` `Courier New`, and that the RTF carries a `\fonttbl`, the face name
+and `\f0`. It ran red before implementation and passes now.
 
-`cargo fmt --all --check` and `cargo test --workspace` (473 passed, 1 ignored)
-are green. This models character runs only — not paragraph formatting,
-fonts/faces, tabs or `CHARFORMAT2` extensions — and was not compared against a
-real Windows RichEdit's own RTF. See docs/BEHAVIOR_LEDGER.md.
+`cargo fmt --all --check` and `cargo test --workspace` (474 passed, 1 ignored)
+are green. Only the face name is modeled — not pitch/charset (`\fnil` for every
+font), faces are not matched against installed fonts, and nothing was compared
+against a real RichEdit. See docs/BEHAVIOR_LEDGER.md.

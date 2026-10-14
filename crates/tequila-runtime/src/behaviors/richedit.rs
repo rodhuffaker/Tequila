@@ -20,6 +20,7 @@ const CFM_ITALIC: u32 = 0x0000_0002;
 const CFM_UNDERLINE: u32 = 0x0000_0004;
 const CFM_STRIKEOUT: u32 = 0x0000_0008;
 const CFM_COLOR: u32 = 0x4000_0000;
+const CFM_FACE: u32 = 0x2000_0000;
 const CFM_SIZE: u32 = 0x8000_0000;
 const CFE_BOLD: u32 = 0x0000_0001;
 const CFE_ITALIC: u32 = 0x0000_0002;
@@ -71,34 +72,60 @@ fn read_charformat<H: Host>(s: &ProcessState<'_, H>, ptr: u64) -> Option<(u32, u
     ))
 }
 
+/// Reads the `CHARFORMATW::szFaceName` (UTF-16, at offset 26, up to 32 units)
+/// when the mask asks for it. Empty or unreadable yields the default face.
+fn read_face<H: Host>(s: &ProcessState<'_, H>, ptr: u64) -> Option<String> {
+    let mut buf = [0u8; 64];
+    s.host.read(ptr as usize + 26, &mut buf).ok()?;
+    let units: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .take_while(|u| *u != 0)
+        .collect();
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+}
+
 fn set_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lparam: u64) -> u64 {
     let Some((mask, effects, yheight, color)) = read_charformat(s, lparam) else {
         return 0;
     };
-    let apply = move |f: &mut CharFmt| {
-        if mask & CFM_BOLD != 0 {
-            f.bold = effects & CFE_BOLD != 0;
-        }
-        if mask & CFM_ITALIC != 0 {
-            f.italic = effects & CFE_ITALIC != 0;
-        }
-        if mask & CFM_UNDERLINE != 0 {
-            f.underline = effects & CFE_UNDERLINE != 0;
-        }
-        if mask & CFM_STRIKEOUT != 0 {
-            f.strikeout = effects & CFE_STRIKEOUT != 0;
-        }
-        if mask & CFM_SIZE != 0 {
-            // CHARFORMAT yHeight is twips; RTF \fs is half-points (twips / 10).
-            f.half_points = Some((yheight.max(0) as u32) / 10);
-        }
-        if mask & CFM_COLOR != 0 {
-            f.color = (effects & CFE_AUTOCOLOR == 0).then_some(color & 0x00FF_FFFF);
-        }
-    };
+    let face = (mask & CFM_FACE != 0)
+        .then(|| read_face(s, lparam))
+        .flatten();
     let len = text_len(s, hwnd);
     let selection = wparam & SCF_SELECTION != 0;
     controls::with(s, hwnd, |c| {
+        // Intern the requested face into the control's font table.
+        let face_idx = face.as_ref().map(|name| {
+            c.fonts.iter().position(|f| f == name).unwrap_or_else(|| {
+                c.fonts.push(name.clone());
+                c.fonts.len() - 1
+            }) as u16
+        });
+        let apply = |f: &mut CharFmt| {
+            if mask & CFM_BOLD != 0 {
+                f.bold = effects & CFE_BOLD != 0;
+            }
+            if mask & CFM_ITALIC != 0 {
+                f.italic = effects & CFE_ITALIC != 0;
+            }
+            if mask & CFM_UNDERLINE != 0 {
+                f.underline = effects & CFE_UNDERLINE != 0;
+            }
+            if mask & CFM_STRIKEOUT != 0 {
+                f.strikeout = effects & CFE_STRIKEOUT != 0;
+            }
+            if mask & CFM_SIZE != 0 {
+                // CHARFORMAT yHeight is twips; RTF \fs is half-points (twips / 10).
+                f.half_points = Some((yheight.max(0) as u32) / 10);
+            }
+            if mask & CFM_COLOR != 0 {
+                f.color = (effects & CFE_AUTOCOLOR == 0).then_some(color & 0x00FF_FFFF);
+            }
+            if mask & CFM_FACE != 0 {
+                f.face = face_idx;
+            }
+        };
         c.char_fmt.resize(len, CharFmt::default());
         let (start, end) = if selection {
             controls::selection(c)
@@ -133,7 +160,8 @@ fn set_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
 /// bit is set only when every character agrees (and a size only when set).
 fn common_format(fmts: &[CharFmt]) -> (u32, CharFmt) {
     let base = fmts.first().copied().unwrap_or_default();
-    let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_SIZE | CFM_COLOR;
+    let mut mask =
+        CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_SIZE | CFM_COLOR | CFM_FACE;
     for f in fmts {
         if f.bold != base.bold {
             mask &= !CFM_BOLD;
@@ -153,9 +181,15 @@ fn common_format(fmts: &[CharFmt]) -> (u32, CharFmt) {
         if f.color != base.color {
             mask &= !CFM_COLOR;
         }
+        if f.face != base.face {
+            mask &= !CFM_FACE;
+        }
     }
     if base.half_points.is_none() {
         mask &= !CFM_SIZE;
+    }
+    if base.face.is_none() {
+        mask &= !CFM_FACE;
     }
     (mask, base)
 }
@@ -166,7 +200,7 @@ fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
     }
     let len = text_len(s, hwnd);
     let selection = wparam & SCF_SELECTION != 0;
-    let (mask, base) = controls::with(s, hwnd, |c| {
+    let (mask, base, face_name) = controls::with(s, hwnd, |c| {
         c.char_fmt.resize(len, CharFmt::default());
         let (start, end) = if selection {
             controls::selection(c)
@@ -174,7 +208,7 @@ fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
             (0, len)
         };
         let (start, end) = (start.min(len), end.min(len));
-        if start == end {
+        let (mask, base) = if start == end {
             let f = c
                 .pending_fmt
                 .or_else(|| {
@@ -186,7 +220,9 @@ fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
             common_format(std::slice::from_ref(&f))
         } else {
             common_format(&c.char_fmt[start..end])
-        }
+        };
+        let face_name = base.face.and_then(|i| c.fonts.get(i as usize).cloned());
+        (mask, base, face_name)
     });
     let mut effects = 0u32;
     if base.bold {
@@ -219,6 +255,18 @@ fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
     ] {
         if offset + 4 <= cb {
             let _ = s.host.write(lparam as usize + offset, &value.to_le_bytes());
+        }
+    }
+    // szFaceName is at offset 26 (CHARFORMATW, 32 UTF-16 units); write it only
+    // when the whole range shares a face and the field fits.
+    if mask & CFM_FACE != 0 {
+        if let Some(name) = face_name {
+            let mut units: Vec<u16> = name.encode_utf16().take(31).collect();
+            units.push(0);
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            if 26 + bytes.len() <= cb {
+                let _ = s.host.write(lparam as usize + 26, &bytes);
+            }
         }
     }
     u64::from(mask)
@@ -357,7 +405,9 @@ fn stream_out<H: Host>(
         return Ok(0);
     }
     let text = super::window::window_text(s, hwnd).unwrap_or_default();
-    let (retained, fmt) = controls::with(s, hwnd, |c| (c.retained_rtf.clone(), c.char_fmt.clone()));
+    let (retained, fmt, fonts) = controls::with(s, hwnd, |c| {
+        (c.retained_rtf.clone(), c.char_fmt.clone(), c.fonts.clone())
+    });
     let bytes = if matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS) {
         match retained {
             // An unedited loaded document streams back exactly as it came
@@ -366,7 +416,7 @@ fn stream_out<H: Host>(
             None if fmt.len() == text.chars().count()
                 && fmt.iter().any(|f| *f != CharFmt::default()) =>
             {
-                make_rtf_runs(&text, &fmt).into_bytes()
+                make_rtf_runs(&text, &fmt, &fonts).into_bytes()
             }
             None => make_rtf(&text).into_bytes(),
         }
@@ -553,9 +603,9 @@ fn push_escaped(out: &mut String, c: char) {
 }
 
 /// Serializes text with per-character formatting runs into RTF, emitting a
-/// color table and toggling bold/italic/underline/strikeout, size (`\fsN`)
-/// and color (`\cfN`) only where a run changes.
-fn make_rtf_runs(text: &str, fmt: &[CharFmt]) -> String {
+/// font and color table and toggling bold/italic/underline/strikeout, size
+/// (`\fsN`), color (`\cfN`) and face (`\fN`) only where a run changes.
+fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String]) -> String {
     let mut colors: Vec<u32> = Vec::new();
     for f in fmt {
         if let Some(c) = f.color {
@@ -565,6 +615,13 @@ fn make_rtf_runs(text: &str, fmt: &[CharFmt]) -> String {
         }
     }
     let mut out = String::from("{\\rtf1\\ansi");
+    if !fonts.is_empty() {
+        out.push_str("{\\fonttbl");
+        for (i, name) in fonts.iter().enumerate() {
+            out.push_str(&format!("{{\\f{i}\\fnil {name};}}"));
+        }
+        out.push('}');
+    }
     if !colors.is_empty() {
         out.push_str("{\\colortbl ;");
         for c in &colors {
@@ -583,6 +640,9 @@ fn make_rtf_runs(text: &str, fmt: &[CharFmt]) -> String {
         let f = fmt.get(i).copied().unwrap_or_default();
         if f != cur {
             let mut cw = String::new();
+            if f.face != cur.face {
+                cw.push_str(&format!("\\f{}", f.face.unwrap_or(0)));
+            }
             if f.bold != cur.bold {
                 cw.push_str(if f.bold { "\\b" } else { "\\b0" });
             }
