@@ -1,23 +1,21 @@
-# Last completed step: WordPad new-file basic-RTF Save As
+# Last completed step: Save As overwrite safety and OFN_EXTENSIONDIFFERENT
 
-A focused freestanding guest now checks `GetSaveFileNameW` and
-`GetSaveFileNameA` when the selected mapped name has no suffix. Tequila
-appends the requested `lpstrDefExt` (`rtf` in Wine WordPad's actual Save As
-request) before writing the guest path and computing its filename/extension
-offsets. The test ran red before implementation and passes now.
+A Save dialog carrying `OFN_OVERWRITEPROMPT` now re-checks the final mapped
+guest destination after `lpstrDefExt` is appended. If that destination maps to
+an existing host file the picker itself never checked (its own returned path
+differs), the adapter asks the host to confirm replacement via the new
+`HostFiles::confirm_overwrite` (a `--question` Zenity prompt on interactive
+Linux; non-interactive backends refuse). Declining fails the call with no
+common-dialog error and leaves the original bytes untouched.
 
-Using real Zenity on isolated Xvfb, a new WordPad document saved as the
-extensionless `tequila-saveas-quick` produced basic RTF at
-`tequila-saveas-quick.rtf`, containing `Second saveas`; WordPad's title changed
-to the new filename and the process exited 0 on close. A fresh process opened
-that file, visibly displayed `Second saveas`, and exited 0 on close. A separate
-native Save As cancellation did not create a file and exited normally. The
-probe RTF files were removed from the repository after verification.
+Separately, an explicitly typed extension that differs from `lpstrDefExt`
+(case-insensitive) now sets `OFN_EXTENSIONDIFFERENT` (`0x400`) in `Flags`; a
+matching extension clears it. The explicitly chosen suffix is preserved and no
+host overwrite prompt is raised for it.
 
-`cargo fmt --all --check`, the targeted dialog fixtures, `cargo test --workspace`,
-and `cargo build -p tequila-cli` passed. This qualifies basic-RTF new-file
-Save As and extension insertion, not overwrite safety, picker filter behavior,
-formatting preservation, or arbitrary desktop configurations. GTK's filename
-completion blocked the exploratory overwrite probe until its deadline; the
-existing file was unchanged. See tests/applications/README.md and
-next_step.md for the remaining boundary.
+Three freestanding guest fixtures (`entry_file_dialog_overwrite`,
+`entry_file_dialog_explicit`, plus the existing extension-append) ran red on the
+missing behavior and pass now. `cargo fmt --all --check` and
+`cargo test --workspace` (471 passed, 1 ignored) are green. Qualified by
+portable runtime tests only; interactive overwrite against real WordPad on a
+live Zenity picker remains unproven. See docs/BEHAVIOR_LEDGER.md.

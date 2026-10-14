@@ -2019,3 +2019,25 @@ The native overwrite attempt remained in GTK filename completion until its
 deadline and did not alter the existing RTF; overwrite behavior (especially
 when the suffix is appended after Zenity), filters, and formatting preservation
 remain unqualified.
+
+### Save As overwrite safety and OFN_EXTENSIONDIFFERENT
+
+When a Save dialog carries `OFN_OVERWRITEPROMPT` (`0x2`), the picker
+(`--confirm-overwrite` in Zenity) only checks the literal name chosen in the
+GTK widget. A no-suffix selection can map to an already-existing `.rtf` after
+Tequila appends `lpstrDefExt`, which the picker never saw. The adapter now
+resolves the final guest destination, and if it maps to an existing host file
+that differs from the picker's own returned path, it requires a second host
+confirmation (`HostFiles::confirm_overwrite`, a `--question` Zenity prompt on
+interactive Linux; a non-interactive backend refuses) before returning success.
+Declining leaves the original bytes untouched and the call fails with no
+common-dialog error, matching a user who cancels the replace prompt.
+
+Independently, when the user supplies an explicit extension that differs from
+`lpstrDefExt` (case-insensitive), the dialog sets `OFN_EXTENSIONDIFFERENT`
+(`0x400`) in `Flags`; a matching extension clears it. Three freestanding guest
+fixtures cover this: the no-suffix collision (confirmation requested, original
+bytes preserved on decline then replaced on accept), an explicit differing
+extension (preserved verbatim, flag set, no picker re-prompt), and the existing
+extension-append path. Qualified by portable runtime tests only; interactive
+overwrite against real WordPad on a live picker remains unproven.

@@ -195,6 +195,26 @@ impl HostFiles for LinuxHost {
         (!path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
     }
 
+    fn confirm_overwrite(&self, path: &Path) -> bool {
+        if !self.interactive
+            || (std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none())
+        {
+            return false;
+        }
+        std::process::Command::new("zenity")
+            .args([
+                "--question",
+                "--title=Confirm replacement",
+                "--no-markup",
+                "--ok-label=Replace",
+                "--cancel-label=Cancel",
+            ])
+            .arg(format!("--text=Replace existing file?\n{}", path.display()))
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError> {
         let mut options = OpenOptions::new();
         // The host refuses to create or truncate a file it was not asked to

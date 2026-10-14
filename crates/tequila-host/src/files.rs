@@ -128,6 +128,12 @@ pub trait HostFiles {
     fn pick_file(&self, _request: &FileDialogRequest) -> Option<std::path::PathBuf> {
         None
     }
+    /// Confirms replacement of a final mapped host path that the picker did
+    /// not itself check (for example, after a default extension was appended).
+    /// A non-interactive backend refuses rather than silently overwriting.
+    fn confirm_overwrite(&self, _path: &Path) -> bool {
+        false
+    }
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError>;
     fn stat(&self, path: &Path) -> Result<Metadata, FileError>;
     /// The entry names in a directory (not `.` or `..`).

@@ -1,20 +1,18 @@
-# Next step: safe WordPad Save As overwrite and picker filters
+# Next step: Save As filter index and formatting preservation
 
-New-file basic-RTF Save As now works with Zenity on an isolated Xvfb display:
-WordPad selects a mapped host path without an extension, Tequila appends the
-requested `.rtf`, the file persists, and a fresh process visibly reloads it.
-A native Save As cancel also exits normally. The ANSI and Unicode dialog paths
-have a focused guest regression. See [application probes](tests/applications/README.md)
-and the [behavior ledger](docs/BEHAVIOR_LEDGER.md).
+Overwrite safety and `OFN_EXTENSIONDIFFERENT` are implemented and portably
+tested. The remaining Save As boundaries are the filter index / filter-driven
+default extension and RichEdit formatting preservation.
 
-The next boundary is overwrite safety. WordPad requests `OFN_OVERWRITEPROMPT`;
-Zenity's `--confirm-overwrite` checks the raw name chosen in GTK, but Tequila
-may add `.rtf` *after* Zenity returns. A no-suffix selection can therefore map
-to an existing `.rtf` that Zenity did not check. Add a focused guest regression
-for that collision and for explicit extensions, implement confirmation against
-the final mapped path without bypassing host permission, then qualify both
-cancel and accept on the native picker. Carry the selected filter/default
-extension and `OFN_EXTENSIONDIFFERENT` semantics through the adapter as needed.
-Repeat portable tests, the opt-in WordPad probe and an isolated native session;
-verify the original bytes are unchanged on cancellation. RichEdit formatting
-preservation is separate work, not a consequence of basic-RTF Save As.
+1. Carry the selected filter index through the picker so the chosen filter's
+   extension (not only `lpstrDefExt`) drives the appended suffix, and report the
+   index WordPad actually set. Add a focused guest fixture asserting the
+   returned `nFilterIndex` and the suffix chosen from a multi-entry filter.
+2. RichEdit formatting preservation on save/reload is separate work: a basic-RTF
+   round trip does not prove bold/size/color survive. Build a fixture that sets
+   character formatting, streams out via `EM_STREAMOUT`, and reads it back.
+
+Interactive overwrite against real WordPad on a live Zenity picker is still
+unproven (GTK filename completion blocked the earlier exploratory probe). If an
+isolated Xvfb session is available, qualify both decline (original bytes
+unchanged) and accept (new bytes written) on the native picker.

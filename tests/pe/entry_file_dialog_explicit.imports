@@ -1,0 +1,4 @@
+comdlg32.dll iat=0x00003060
+  GetSaveFileNameW hint=13
+KERNEL32.dll iat=0x00003070
+  lstrcmpW hint=1597

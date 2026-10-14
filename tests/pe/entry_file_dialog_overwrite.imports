@@ -1,0 +1,5 @@
+comdlg32.dll iat=0x00003068
+  CommDlgExtendedError hint=5
+  GetSaveFileNameW hint=13
+KERNEL32.dll iat=0x00003080
+  lstrcmpW hint=1597

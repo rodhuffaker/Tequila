@@ -162,12 +162,12 @@ pub(super) fn register<'h, H: Host + Sync>(
                         .map(|name| name.rsplit(['\\', '/']).next().unwrap_or("").to_string()),
                     title: decode(title),
                 };
-                let Some(selected) = s.host.pick_file(&request) else {
+                let Some(selected_host) = s.host.pick_file(&request) else {
                     guest_thread::set_common_dialog_error(0);
                     call.set_return_u64(0);
                     return;
                 };
-                let Some(mut selected) = s.namespace.windows_path(&selected) else {
+                let Some(mut selected) = s.namespace.windows_path(&selected_host) else {
                     guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
                     call.set_return_u64(0);
                     return;
@@ -178,6 +178,56 @@ pub(super) fn register<'h, H: Host + Sync>(
                         if !file_name.contains('.') {
                             selected.push('.');
                             selected.push_str(ext);
+                        } else {
+                            // The user supplied their own extension. Windows sets
+                            // OFN_EXTENSIONDIFFERENT when it does not match the
+                            // default (case-insensitive), so a caller can warn.
+                            let actual = file_name.rsplit('.').next().unwrap_or("");
+                            let mut flags = u32::from_le_bytes(bytes[96..100].try_into().unwrap());
+                            if actual.eq_ignore_ascii_case(ext) {
+                                flags &= !0x0000_0400; // clear OFN_EXTENSIONDIFFERENT
+                            } else {
+                                flags |= 0x0000_0400;
+                            }
+                            if s.host.write(ptr + 96, &flags.to_le_bytes()).is_err() {
+                                guest_thread::set_common_dialog_error(2);
+                                call.set_return_u64(0);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if save && u32::from_le_bytes(bytes[96..100].try_into().unwrap()) & 0x2 != 0 {
+                    // Zenity confirms the literal picker path, not a suffix we
+                    // append afterward (or a case-insensitive Windows match).
+                    // Resolve the actual guest destination before allowing a
+                    // write to an already-existing but unchecked host file.
+                    let cwd = s.cwd.lock().expect("cwd mutex").clone();
+                    let resolution = tequila_fs::parse(&selected, &cwd).ok().and_then(|p| {
+                        if let tequila_fs::Parsed::Path(path) = p {
+                            Some(tequila_fs::resolve(&s.namespace, s.host, &path))
+                        } else {
+                            None
+                        }
+                    });
+                    match resolution {
+                        Some(Ok(resolution)) => {
+                            if resolution.existing.is_some()
+                                && resolution.host != selected_host
+                                && !s.host.confirm_overwrite(&resolution.host)
+                            {
+                                guest_thread::set_common_dialog_error(0);
+                                call.set_return_u64(0);
+                                return;
+                            }
+                        }
+                        // The guest's later CreateFile reports the missing parent.
+                        // No destination exists to overwrite in this case.
+                        Some(Err(tequila_fs::ResolveError::PathNotFound)) => {}
+                        _ => {
+                            guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
+                            call.set_return_u64(0);
+                            return;
                         }
                     }
                 }

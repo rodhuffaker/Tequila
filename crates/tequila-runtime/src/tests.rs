@@ -57,6 +57,10 @@ const ENTRY_FILE_DIALOG_SELECTED: &[u8] =
     include_bytes!("../../../tests/pe/entry_file_dialog_selected.exe");
 const ENTRY_FILE_DIALOG_EXTENSIONS: &[u8] =
     include_bytes!("../../../tests/pe/entry_file_dialog_extensions.exe");
+const ENTRY_FILE_DIALOG_OVERWRITE: &[u8] =
+    include_bytes!("../../../tests/pe/entry_file_dialog_overwrite.exe");
+const ENTRY_FILE_DIALOG_EXPLICIT: &[u8] =
+    include_bytes!("../../../tests/pe/entry_file_dialog_explicit.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -79,6 +83,8 @@ struct PickerHost {
     selected: String,
     cancel_first: bool,
     picks: std::sync::atomic::AtomicUsize,
+    overwrite_accept_after: usize,
+    confirmations: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 
 impl HostMemory for PickerHost {
@@ -124,6 +130,12 @@ impl HostFiles for PickerHost {
         } else {
             Some(self.selected.clone().into())
         }
+    }
+
+    fn confirm_overwrite(&self, path: &std::path::Path) -> bool {
+        let mut confirmations = self.confirmations.lock().unwrap();
+        confirmations.push(path.to_path_buf());
+        confirmations.len() > self.overwrite_accept_after
     }
 
     fn open(
@@ -1549,6 +1561,8 @@ fn wordpad_selected_open_edit_and_save_probe() {
         selected: path.to_string_lossy().into_owned(),
         cancel_first: true,
         picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 0,
+        confirmations: std::sync::Mutex::new(Vec::new()),
     };
     let image = map_image(&binary, &host, None).expect("WordPad image");
     let display = std::sync::Arc::new(tequila_display_headless::HeadlessDisplay::new());
@@ -2180,6 +2194,8 @@ fn a_selected_file_dialog_populates_the_full_path_and_offsets() {
         selected: "/tmp/tequila-picker/docs/sample.rtf".to_string(),
         cancel_first: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 0,
+        confirmations: std::sync::Mutex::new(Vec::new()),
     };
     let image = map_image(ENTRY_FILE_DIALOG_SELECTED, &host, None).expect("fixture should map");
     let mut namespace = tequila_fs::Namespace::new();
@@ -2203,6 +2219,8 @@ fn save_dialog_adds_default_extension_for_ansi_and_wide_paths() {
         selected: "/tmp/tequila-picker/docs/new".to_string(),
         cancel_first: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 0,
+        confirmations: std::sync::Mutex::new(Vec::new()),
     };
     let image = map_image(ENTRY_FILE_DIALOG_EXTENSIONS, &host, None).expect("fixture should map");
     let mut namespace = tequila_fs::Namespace::new();
@@ -2216,6 +2234,75 @@ fn save_dialog_adds_default_extension_for_ansi_and_wide_paths() {
     );
     let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
     assert_eq!(outcome.exit_code, 42, "first failed fixture check");
+}
+
+#[test]
+fn save_dialog_confirms_the_final_extension_added_path_before_overwriting() {
+    let _guard = serial();
+    let root = std::env::temp_dir().join(format!("tequila-overwrite-{}", std::process::id()));
+    let docs = root.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let existing = docs.join("new.rtf");
+    std::fs::write(&existing, b"original").unwrap();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: docs.join("new").to_string_lossy().into_owned(),
+        cancel_first: false,
+        picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 1,
+        confirmations: std::sync::Mutex::new(Vec::new()),
+    };
+    let image = map_image(ENTRY_FILE_DIALOG_OVERWRITE, &host, None).expect("fixture should map");
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', &root);
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
+    assert_eq!(
+        *host.confirmations.lock().unwrap(),
+        [existing.clone(), existing.clone()]
+    );
+    assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn save_dialog_preserves_explicit_extension_without_reprompting_the_picker() {
+    let _guard = serial();
+    let root = std::env::temp_dir().join(format!("tequila-explicit-{}", std::process::id()));
+    let docs = root.join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let existing = docs.join("new.txt");
+    std::fs::write(&existing, b"original").unwrap();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: existing.to_string_lossy().into_owned(),
+        cancel_first: false,
+        picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 0,
+        confirmations: std::sync::Mutex::new(Vec::new()),
+    };
+    let image = map_image(ENTRY_FILE_DIALOG_EXPLICIT, &host, None).expect("fixture should map");
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', &root);
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).expect("run");
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
+    assert!(host.confirmations.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// TQ47's exhibit: a registration form filled in through the display the
