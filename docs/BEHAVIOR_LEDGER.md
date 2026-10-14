@@ -2041,3 +2041,24 @@ bytes preserved on decline then replaced on accept), an explicit differing
 extension (preserved verbatim, flag set, no picker re-prompt), and the existing
 extension-append path. Qualified by portable runtime tests only; interactive
 overwrite against real WordPad on a live picker remains unproven.
+
+### RichEdit RTF retention across an unedited round trip
+
+The RichEdit control models its content as plain text, so a document loaded by
+`EM_STREAMIN` with `SF_RTF` previously lost all formatting: on `EM_STREAMOUT`
+the control reserialized a minimal `{\rtf1\ansi ...}` document from plain text,
+destroying bold/font/color on a plain open-then-save. The control now retains
+the exact bytes of a freshly streamed-in RTF document (`ControlState::
+retained_rtf`) and streams them back verbatim on an unmodified `SF_RTF`
+`EM_STREAMOUT`, so an open/save round trip with no edits preserves formatting
+this model cannot otherwise represent. Any content mutation (`edit_replace`,
+reached by typing, `EM_REPLACESEL`, deletion) and a `WM_SETTEXT` drop the
+retained document; output then falls back to reserialized minimal RTF.
+Non-RTF stream-in (`SF_TEXT`/`SF_UNICODE`) and a stream that ended in error
+retain nothing. `entry_richedit_roundtrip` streams in a bold document, confirms
+the unedited save is byte-identical (still carries `\b` and a `fonttbl`), then
+edits and confirms the next save reserialized without them. This is faithful
+byte retention for the unmodified case, not a character-formatting model: it
+does not track per-run formatting, so edits still collapse the whole document to
+plain RTF, and it was not compared against real WordPad's own reserialized
+output (which would differ byte-for-byte while preserving the same formatting).

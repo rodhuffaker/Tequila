@@ -186,6 +186,11 @@ pub(super) struct ControlState {
     caret: usize,
     limit: usize,
     modified: bool,
+    /// The exact bytes of an RTF document loaded with `EM_STREAMIN` and not
+    /// yet edited. Streamed back out verbatim so an unmodified open/save
+    /// round trip keeps formatting this plain-text model cannot otherwise
+    /// represent; any edit (`edit_replace`) drops it and output reserializes.
+    pub(super) retained_rtf: Option<Vec<u8>>,
     /// `EM_SETPASSWORDCHAR`'s character, 0 for none.
     password: u32,
     /// The first character shown, when the text is wider than the control.
@@ -223,6 +228,7 @@ impl Default for ControlState {
             caret: 0,
             limit: DEFAULT_LIMIT,
             modified: false,
+            retained_rtf: None,
             password: 0,
             scroll: 0,
             bars: Default::default(),
@@ -1118,6 +1124,7 @@ fn edit_replace<H: Host>(
         c.caret = start + insert.len();
         c.anchor = c.caret;
         c.modified = true;
+        c.retained_rtf = None;
     });
     notify(state, hwnd, EN_UPDATE)?;
     paint::invalidate(state, hwnd);
@@ -1201,6 +1208,7 @@ pub(super) fn edit_proc<H: Host>(
                 c.anchor = 0;
                 c.scroll = 0;
                 c.modified = false;
+                c.retained_rtf = None;
             });
             notify(state, hwnd, EN_UPDATE)?;
             notify(state, hwnd, EN_CHANGE)?;

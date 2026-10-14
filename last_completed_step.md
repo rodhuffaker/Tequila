@@ -1,21 +1,24 @@
-# Last completed step: Save As overwrite safety and OFN_EXTENSIONDIFFERENT
+# Last completed step: RichEdit RTF retention across an unedited round trip
 
-A Save dialog carrying `OFN_OVERWRITEPROMPT` now re-checks the final mapped
-guest destination after `lpstrDefExt` is appended. If that destination maps to
-an existing host file the picker itself never checked (its own returned path
-differs), the adapter asks the host to confirm replacement via the new
-`HostFiles::confirm_overwrite` (a `--question` Zenity prompt on interactive
-Linux; non-interactive backends refuse). Declining fails the call with no
-common-dialog error and leaves the original bytes untouched.
+The RichEdit control modelled text as plain characters, so loading an RTF
+document with `EM_STREAMIN`/`SF_RTF` and saving it again destroyed all
+formatting — `EM_STREAMOUT` reserialized a minimal `{\rtf1\ansi ...}` document
+from plain text. The control now retains the exact bytes of a freshly
+streamed-in RTF document (`ControlState::retained_rtf`) and streams them back
+verbatim on an unmodified `SF_RTF` save, so an open/save round trip with no
+edits preserves formatting. Any edit (`edit_replace` via typing, `EM_REPLACESEL`
+or deletion) and `WM_SETTEXT` drop the retained document; output then falls back
+to reserialized minimal RTF. Non-RTF stream-in and streams ending in error
+retain nothing.
 
-Separately, an explicitly typed extension that differs from `lpstrDefExt`
-(case-insensitive) now sets `OFN_EXTENSIONDIFFERENT` (`0x400`) in `Flags`; a
-matching extension clears it. The explicitly chosen suffix is preserved and no
-host overwrite prompt is raised for it.
+A new freestanding guest `entry_richedit_roundtrip` streams in a bold document
+(with a `fonttbl`), confirms the unedited `EM_STREAMOUT` is byte-identical and
+still carries `\b`/`fonttbl`, then edits the text and confirms the next save
+reserialized minimal RTF without them. It ran red before implementation (failed
+the byte-identity check) and passes now.
 
-Three freestanding guest fixtures (`entry_file_dialog_overwrite`,
-`entry_file_dialog_explicit`, plus the existing extension-append) ran red on the
-missing behavior and pass now. `cargo fmt --all --check` and
-`cargo test --workspace` (471 passed, 1 ignored) are green. Qualified by
-portable runtime tests only; interactive overwrite against real WordPad on a
-live Zenity picker remains unproven. See docs/BEHAVIOR_LEDGER.md.
+`cargo fmt --all --check` and `cargo test --workspace` (472 passed, 1 ignored)
+are green. This is faithful byte retention for the unmodified case, not a
+character-formatting model — edits still collapse the whole document to plain
+RTF, and it was not compared against real WordPad's own reserialized output.
+See docs/BEHAVIOR_LEDGER.md.

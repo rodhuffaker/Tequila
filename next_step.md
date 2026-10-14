@@ -1,18 +1,23 @@
-# Next step: Save As filter index and formatting preservation
+# Next step: per-run RichEdit character formatting, or Save As filter index
 
-Overwrite safety and `OFN_EXTENSIONDIFFERENT` are implemented and portably
-tested. The remaining Save As boundaries are the filter index / filter-driven
-default extension and RichEdit formatting preservation.
+Unedited RTF now round-trips verbatim, so a plain open/save preserves
+formatting. The remaining Save As / RichEdit boundaries:
 
-1. Carry the selected filter index through the picker so the chosen filter's
-   extension (not only `lpstrDefExt`) drives the appended suffix, and report the
-   index WordPad actually set. Add a focused guest fixture asserting the
-   returned `nFilterIndex` and the suffix chosen from a multi-entry filter.
-2. RichEdit formatting preservation on save/reload is separate work: a basic-RTF
-   round trip does not prove bold/size/color survive. Build a fixture that sets
-   character formatting, streams out via `EM_STREAMOUT`, and reads it back.
+1. Per-run character formatting. The RichEdit control has no formatting model:
+   once the text is edited, the retained RTF is dropped and output collapses to
+   plain `{\rtf1\ansi ...}`. Real formatting preservation across edits needs
+   `EM_SETCHARFORMAT`/`EM_GETCHARFORMAT` and `CHARFORMAT(2)` runs (bold, italic,
+   size, color) carried in the control state and emitted into RTF. Build a
+   fixture that sets a character format on a selection, streams out, and reads
+   the markup back. This is the larger piece and should be staged (whole-control
+   default format first, then per-selection runs).
+
+2. Save As filter index. The dialog ignores `lpstrFilter`/`nFilterIndex`: it
+   neither shows the guest's filters in the picker nor reports which filter was
+   active on return. Carry the filter list to the host picker and write the
+   selected `nFilterIndex` back. Keep `lpstrDefExt` as the suffix source until a
+   Windows oracle confirms whether the selected filter should drive it.
 
 Interactive overwrite against real WordPad on a live Zenity picker is still
-unproven (GTK filename completion blocked the earlier exploratory probe). If an
-isolated Xvfb session is available, qualify both decline (original bytes
-unchanged) and accept (new bytes written) on the native picker.
+unproven (GTK filename completion blocked the earlier probe). If an isolated
+Xvfb session is available, qualify both decline and accept on the native picker.

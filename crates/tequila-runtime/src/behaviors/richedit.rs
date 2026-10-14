@@ -1,5 +1,7 @@
-//! Plain-text streaming for the RichEdit window class. RTF formatting is
-//! discarded on input; output uses a minimal valid RTF document.
+//! Streaming for the RichEdit window class. The control models text as
+//! plain characters; an RTF document loaded with `EM_STREAMIN` is retained
+//! verbatim so an unmodified `EM_STREAMOUT` preserves its formatting, but any
+//! edit drops it and output falls back to a minimal valid RTF document.
 use tequila_host::Host;
 
 use super::{
@@ -114,6 +116,17 @@ fn stream_in<H: Host>(
     }
     super::window::set_window_text(s, hwnd, out.clone());
     controls::set_edit_selection(s, hwnd, out.chars().count());
+    // Retain the exact RTF of a freshly loaded document so an unmodified
+    // save streams it back verbatim; the plain-text model above would
+    // otherwise discard its formatting. Any other format replaces plain
+    // text, so there is nothing to retain.
+    controls::with(s, hwnd, |c| {
+        c.retained_rtf = if matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS) && stream_error == 0 {
+            Some(bytes.clone())
+        } else {
+            None
+        };
+    });
     let count = out.chars().count() as u64;
     let _ = s.host.write(ptr as usize + 8, &stream_error.to_le_bytes());
     Ok(count)
@@ -147,8 +160,14 @@ fn stream_out<H: Host>(
         return Ok(0);
     }
     let text = super::window::window_text(s, hwnd).unwrap_or_default();
+    let retained = controls::with(s, hwnd, |c| c.retained_rtf.clone());
     let bytes = if matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS) {
-        make_rtf(&text).into_bytes()
+        match retained {
+            // An unedited loaded document streams back exactly as it came
+            // in, keeping formatting the plain-text model cannot represent.
+            Some(rtf) => rtf,
+            None => make_rtf(&text).into_bytes(),
+        }
     } else if format & SF_UNICODE != 0 {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     } else {

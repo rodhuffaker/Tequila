@@ -1683,6 +1683,12 @@ fn richedit_streams_import_and_export_basic_rtf() {
 }
 
 #[test]
+fn richedit_preserves_unedited_rtf_and_reserializes_after_editing() {
+    let output = run_path(&fixture("entry_richedit_roundtrip.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
 fn common_file_dialog_cancel_keeps_the_guest_running() {
     let output = run_path(&fixture("entry_file_dialog_cancel.exe"), &[]);
     assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
