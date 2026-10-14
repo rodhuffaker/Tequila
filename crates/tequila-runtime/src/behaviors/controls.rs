@@ -169,6 +169,20 @@ pub(super) const BOX: i32 = 13;
 
 type State<'h, H> = ProcessState<'h, H>;
 
+/// A RichEdit character's formatting (a `CHARFORMAT` subset). `None` sizes
+/// and colors mean the control's default; booleans off mean plain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct CharFmt {
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
+    pub(super) strikeout: bool,
+    /// Font size in half-points (RTF `\fsN`), `None` for the default.
+    pub(super) half_points: Option<u32>,
+    /// Text color as a `COLORREF` (`0x00bbggrr`), `None` for automatic.
+    pub(super) color: Option<u32>,
+}
+
 /// What a control remembers besides its window.
 #[derive(Debug, Clone)]
 pub(super) struct ControlState {
@@ -185,12 +199,19 @@ pub(super) struct ControlState {
     anchor: usize,
     caret: usize,
     limit: usize,
-    modified: bool,
+    pub(super) modified: bool,
     /// The exact bytes of an RTF document loaded with `EM_STREAMIN` and not
     /// yet edited. Streamed back out verbatim so an unmodified open/save
     /// round trip keeps formatting this plain-text model cannot otherwise
     /// represent; any edit (`edit_replace`) drops it and output reserializes.
     pub(super) retained_rtf: Option<Vec<u8>>,
+    /// One entry per text character (RichEdit character formatting). Kept the
+    /// same length as the text by `edit_replace`; empty or mismatched means
+    /// "all default", so plain edits need not populate it.
+    pub(super) char_fmt: Vec<CharFmt>,
+    /// The format the next inserted characters take when the selection is
+    /// empty (`EM_SETCHARFORMAT` with `SCF_SELECTION` and no selection).
+    pub(super) pending_fmt: Option<CharFmt>,
     /// `EM_SETPASSWORDCHAR`'s character, 0 for none.
     password: u32,
     /// The first character shown, when the text is wider than the control.
@@ -229,6 +250,8 @@ impl Default for ControlState {
             limit: DEFAULT_LIMIT,
             modified: false,
             retained_rtf: None,
+            char_fmt: Vec::new(),
+            pending_fmt: None,
             password: 0,
             scroll: 0,
             bars: Default::default(),
@@ -1090,7 +1113,7 @@ fn edit_chars<H: Host>(state: &State<'_, H>, hwnd: u64) -> Vec<char> {
 }
 
 /// The selection as (start, end), in order.
-fn selection(control: &ControlState) -> (usize, usize) {
+pub(super) fn selection(control: &ControlState) -> (usize, usize) {
     (
         control.anchor.min(control.caret),
         control.anchor.max(control.caret),
@@ -1118,9 +1141,22 @@ fn edit_replace<H: Host>(
     if insert.is_empty() && start == end {
         return Ok(false);
     }
+    let original_len = chars.len();
     chars.splice(start..end, insert.iter().copied());
     set_window_text(state, hwnd, chars.iter().collect());
     with(state, hwnd, |c| {
+        // Keep per-character formatting aligned with the text. Inserted
+        // characters take the pending format (an empty-selection
+        // EM_SETCHARFORMAT) or inherit the character to their left.
+        if !c.char_fmt.is_empty() || c.pending_fmt.is_some() {
+            c.char_fmt.resize(original_len, CharFmt::default());
+            let inherit = c.pending_fmt.take().unwrap_or_else(|| {
+                let at = start.saturating_sub(1);
+                c.char_fmt.get(at).copied().unwrap_or_default()
+            });
+            c.char_fmt
+                .splice(start..end, std::iter::repeat(inherit).take(insert.len()));
+        }
         c.caret = start + insert.len();
         c.anchor = c.caret;
         c.modified = true;
@@ -1209,6 +1245,8 @@ pub(super) fn edit_proc<H: Host>(
                 c.scroll = 0;
                 c.modified = false;
                 c.retained_rtf = None;
+                c.char_fmt.clear();
+                c.pending_fmt = None;
             });
             notify(state, hwnd, EN_UPDATE)?;
             notify(state, hwnd, EN_CHANGE)?;

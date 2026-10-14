@@ -2062,3 +2062,32 @@ byte retention for the unmodified case, not a character-formatting model: it
 does not track per-run formatting, so edits still collapse the whole document to
 plain RTF, and it was not compared against real WordPad's own reserialized
 output (which would differ byte-for-byte while preserving the same formatting).
+
+### RichEdit per-character formatting (EM_SET/GETCHARFORMAT)
+
+The RichEdit control now carries a per-character formatting run vector
+(`ControlState::char_fmt`, one `CharFmt` per text character) kept aligned with
+the text by `edit_replace`: inserted characters take an empty-selection
+`EM_SETCHARFORMAT` format (`pending_fmt`) or inherit the character to their
+left. `EM_SETCHARFORMAT` reads the leading `CHARFORMAT`/`CHARFORMAT2` fields
+(dwMask, dwEffects, yHeight in twips, crTextColor) common to every variant and
+applies bold/italic/underline/strikeout, size (twips/10 → RTF half-points) and
+color (`CFE_AUTOCOLOR` clears it) to the selection, or to the whole control
+without `SCF_SELECTION`; an empty selection sets only the insertion format.
+`EM_GETCHARFORMAT` reports the attributes uniform across the selection: a
+`CFM_*` mask bit is set only when every character in the range agrees, with the
+matching `CFE_*` effect, yHeight and color written back within the structure's
+own cbSize, and returns the mask. On `EM_STREAMOUT` with `SF_RTF`, text with any
+non-default run is serialized with a `\colortbl` and `\b`/`\i`/`\ul`/`\strike`,
+`\fsN`, `\cfN` toggles emitted only where a run changes; all-default text still
+produces the minimal `{\rtf1\ansi ...}` document, and a loaded-but-unedited
+document still streams back verbatim (retention takes precedence).
+
+`entry_richedit_format` types `Hello world`, makes `Hello` bold+red and `world`
+italic, confirms `EM_GETCHARFORMAT` reports italic-not-bold on the italic run
+and no uniform bold/italic across the whole span, and that the streamed RTF
+carries `\b\cf1`, `\i`, a `\colortbl` and `\red255\green0\blue0`. It ran red
+before implementation and passes now. This models character runs, not
+paragraph formatting, fonts/faces (`\fN`/`fonttbl`), tabs or `CHARFORMAT2`
+extensions; `EM_SETCHARFORMAT` with `SCF_WORD` is treated as a plain selection
+set, and nothing here was compared against a real Windows RichEdit's own RTF.

@@ -1689,6 +1689,12 @@ fn richedit_preserves_unedited_rtf_and_reserializes_after_editing() {
 }
 
 #[test]
+fn richedit_applies_character_formatting_to_rtf_runs() {
+    let output = run_path(&fixture("entry_richedit_format.exe"), &[]);
+    assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
+}
+
+#[test]
 fn common_file_dialog_cancel_keeps_the_guest_running() {
     let output = run_path(&fixture("entry_file_dialog_cancel.exe"), &[]);
     assert_eq!(exit_code(&output), 42, "{}", stderr(&output));

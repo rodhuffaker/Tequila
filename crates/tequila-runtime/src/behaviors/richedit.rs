@@ -5,13 +5,27 @@
 use tequila_host::Host;
 
 use super::{
-    controls,
+    controls::{self, CharFmt},
     state::ProcessState,
     window::{call_guest, GuestExit},
 };
 
 const EM_STREAMIN: u32 = 0x0449;
 const EM_STREAMOUT: u32 = 0x044A;
+const EM_GETCHARFORMAT: u32 = 0x043A;
+const EM_SETCHARFORMAT: u32 = 0x0444;
+const SCF_SELECTION: u64 = 0x0001;
+const CFM_BOLD: u32 = 0x0000_0001;
+const CFM_ITALIC: u32 = 0x0000_0002;
+const CFM_UNDERLINE: u32 = 0x0000_0004;
+const CFM_STRIKEOUT: u32 = 0x0000_0008;
+const CFM_COLOR: u32 = 0x4000_0000;
+const CFM_SIZE: u32 = 0x8000_0000;
+const CFE_BOLD: u32 = 0x0000_0001;
+const CFE_ITALIC: u32 = 0x0000_0002;
+const CFE_UNDERLINE: u32 = 0x0000_0004;
+const CFE_STRIKEOUT: u32 = 0x0000_0008;
+const CFE_AUTOCOLOR: u32 = 0x4000_0000;
 const SF_RTF: u64 = 2;
 const SF_RTFNOOBJS: u64 = 3;
 const SF_UNICODE: u64 = 0x10;
@@ -27,8 +41,187 @@ pub(super) fn proc<H: Host>(
     match msg {
         EM_STREAMIN => stream_in(s, hwnd, wp, lp),
         EM_STREAMOUT => stream_out(s, hwnd, wp, lp),
+        EM_SETCHARFORMAT => Ok(set_char_format(s, hwnd, wp, lp)),
+        EM_GETCHARFORMAT => Ok(get_char_format(s, hwnd, wp, lp)),
         _ => controls::edit_proc(s, hwnd, msg, wp, lp),
     }
+}
+
+/// The character count of the control's current text.
+fn text_len<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) -> usize {
+    super::window::window_text(s, hwnd)
+        .unwrap_or_default()
+        .chars()
+        .count()
+}
+
+/// Reads the leading `CHARFORMAT`/`CHARFORMAT2` fields common to every
+/// variant: dwMask, dwEffects, yHeight (twips) and crTextColor.
+fn read_charformat<H: Host>(s: &ProcessState<'_, H>, ptr: u64) -> Option<(u32, u32, i32, u32)> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 24];
+    s.host.read(ptr as usize, &mut buf).ok()?;
+    Some((
+        u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+        u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+        i32::from_le_bytes(buf[12..16].try_into().unwrap()),
+        u32::from_le_bytes(buf[20..24].try_into().unwrap()),
+    ))
+}
+
+fn set_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lparam: u64) -> u64 {
+    let Some((mask, effects, yheight, color)) = read_charformat(s, lparam) else {
+        return 0;
+    };
+    let apply = move |f: &mut CharFmt| {
+        if mask & CFM_BOLD != 0 {
+            f.bold = effects & CFE_BOLD != 0;
+        }
+        if mask & CFM_ITALIC != 0 {
+            f.italic = effects & CFE_ITALIC != 0;
+        }
+        if mask & CFM_UNDERLINE != 0 {
+            f.underline = effects & CFE_UNDERLINE != 0;
+        }
+        if mask & CFM_STRIKEOUT != 0 {
+            f.strikeout = effects & CFE_STRIKEOUT != 0;
+        }
+        if mask & CFM_SIZE != 0 {
+            // CHARFORMAT yHeight is twips; RTF \fs is half-points (twips / 10).
+            f.half_points = Some((yheight.max(0) as u32) / 10);
+        }
+        if mask & CFM_COLOR != 0 {
+            f.color = (effects & CFE_AUTOCOLOR == 0).then_some(color & 0x00FF_FFFF);
+        }
+    };
+    let len = text_len(s, hwnd);
+    let selection = wparam & SCF_SELECTION != 0;
+    controls::with(s, hwnd, |c| {
+        c.char_fmt.resize(len, CharFmt::default());
+        let (start, end) = if selection {
+            controls::selection(c)
+        } else {
+            (0, len)
+        };
+        let (start, end) = (start.min(len), end.min(len));
+        if selection && start == end {
+            // An empty selection sets the format for the next typed run.
+            let mut base = c
+                .pending_fmt
+                .or_else(|| {
+                    start
+                        .checked_sub(1)
+                        .and_then(|i| c.char_fmt.get(i).copied())
+                })
+                .unwrap_or_default();
+            apply(&mut base);
+            c.pending_fmt = Some(base);
+        } else {
+            for f in &mut c.char_fmt[start..end] {
+                apply(f);
+            }
+            c.modified = true;
+            c.retained_rtf = None;
+        }
+    });
+    1
+}
+
+/// The attributes uniform across a run and a representative format: a mask
+/// bit is set only when every character agrees (and a size only when set).
+fn common_format(fmts: &[CharFmt]) -> (u32, CharFmt) {
+    let base = fmts.first().copied().unwrap_or_default();
+    let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_SIZE | CFM_COLOR;
+    for f in fmts {
+        if f.bold != base.bold {
+            mask &= !CFM_BOLD;
+        }
+        if f.italic != base.italic {
+            mask &= !CFM_ITALIC;
+        }
+        if f.underline != base.underline {
+            mask &= !CFM_UNDERLINE;
+        }
+        if f.strikeout != base.strikeout {
+            mask &= !CFM_STRIKEOUT;
+        }
+        if f.half_points != base.half_points {
+            mask &= !CFM_SIZE;
+        }
+        if f.color != base.color {
+            mask &= !CFM_COLOR;
+        }
+    }
+    if base.half_points.is_none() {
+        mask &= !CFM_SIZE;
+    }
+    (mask, base)
+}
+
+fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lparam: u64) -> u64 {
+    if lparam == 0 {
+        return 0;
+    }
+    let len = text_len(s, hwnd);
+    let selection = wparam & SCF_SELECTION != 0;
+    let (mask, base) = controls::with(s, hwnd, |c| {
+        c.char_fmt.resize(len, CharFmt::default());
+        let (start, end) = if selection {
+            controls::selection(c)
+        } else {
+            (0, len)
+        };
+        let (start, end) = (start.min(len), end.min(len));
+        if start == end {
+            let f = c
+                .pending_fmt
+                .or_else(|| {
+                    start
+                        .checked_sub(1)
+                        .and_then(|i| c.char_fmt.get(i).copied())
+                })
+                .unwrap_or_default();
+            common_format(std::slice::from_ref(&f))
+        } else {
+            common_format(&c.char_fmt[start..end])
+        }
+    });
+    let mut effects = 0u32;
+    if base.bold {
+        effects |= CFE_BOLD;
+    }
+    if base.italic {
+        effects |= CFE_ITALIC;
+    }
+    if base.underline {
+        effects |= CFE_UNDERLINE;
+    }
+    if base.strikeout {
+        effects |= CFE_STRIKEOUT;
+    }
+    if base.color.is_none() {
+        effects |= CFE_AUTOCOLOR;
+    }
+    // Read cbSize so a short structure is not overwritten past its end.
+    let mut size = [0u8; 4];
+    if s.host.read(lparam as usize, &mut size).is_err() {
+        return 0;
+    }
+    let cb = u32::from_le_bytes(size) as usize;
+    let yheight = base.half_points.unwrap_or(0) as i32 * 10;
+    for (offset, value) in [
+        (4usize, mask),
+        (8, effects),
+        (12, yheight as u32),
+        (20, base.color.unwrap_or(0)),
+    ] {
+        if offset + 4 <= cb {
+            let _ = s.host.write(lparam as usize + offset, &value.to_le_bytes());
+        }
+    }
+    u64::from(mask)
 }
 
 fn stream_in<H: Host>(
@@ -126,6 +319,10 @@ fn stream_in<H: Host>(
         } else {
             None
         };
+        // The loaded text is modelled as plain; its formatting lives only in
+        // the retained bytes above, so drop any stale per-character runs.
+        c.char_fmt.clear();
+        c.pending_fmt = None;
     });
     let count = out.chars().count() as u64;
     let _ = s.host.write(ptr as usize + 8, &stream_error.to_le_bytes());
@@ -160,12 +357,17 @@ fn stream_out<H: Host>(
         return Ok(0);
     }
     let text = super::window::window_text(s, hwnd).unwrap_or_default();
-    let retained = controls::with(s, hwnd, |c| c.retained_rtf.clone());
+    let (retained, fmt) = controls::with(s, hwnd, |c| (c.retained_rtf.clone(), c.char_fmt.clone()));
     let bytes = if matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS) {
         match retained {
             // An unedited loaded document streams back exactly as it came
             // in, keeping formatting the plain-text model cannot represent.
             Some(rtf) => rtf,
+            None if fmt.len() == text.chars().count()
+                && fmt.iter().any(|f| *f != CharFmt::default()) =>
+            {
+                make_rtf_runs(&text, &fmt).into_bytes()
+            }
             None => make_rtf(&text).into_bytes(),
         }
     } else if format & SF_UNICODE != 0 {
@@ -330,16 +532,86 @@ fn rtf_plain(bytes: &[u8]) -> String {
 fn make_rtf(text: &str) -> String {
     let mut out = String::from("{\\rtf1\\ansi ");
     for c in text.chars() {
-        match c {
-            '{' | '}' | '\\' => {
-                out.push('\\');
-                out.push(c)
-            }
-            '\n' => out.push_str("\\par "),
-            '\t' => out.push_str("\\tab "),
-            c if c.is_ascii() => out.push(c),
-            c => out.push_str(&format!("\\u{}?", c as u32 as i16)),
+        push_escaped(&mut out, c);
+    }
+    out.push('}');
+    out
+}
+
+/// Escapes one character into an RTF body.
+fn push_escaped(out: &mut String, c: char) {
+    match c {
+        '{' | '}' | '\\' => {
+            out.push('\\');
+            out.push(c)
         }
+        '\n' => out.push_str("\\par "),
+        '\t' => out.push_str("\\tab "),
+        c if c.is_ascii() => out.push(c),
+        c => out.push_str(&format!("\\u{}?", c as u32 as i16)),
+    }
+}
+
+/// Serializes text with per-character formatting runs into RTF, emitting a
+/// color table and toggling bold/italic/underline/strikeout, size (`\fsN`)
+/// and color (`\cfN`) only where a run changes.
+fn make_rtf_runs(text: &str, fmt: &[CharFmt]) -> String {
+    let mut colors: Vec<u32> = Vec::new();
+    for f in fmt {
+        if let Some(c) = f.color {
+            if !colors.contains(&c) {
+                colors.push(c);
+            }
+        }
+    }
+    let mut out = String::from("{\\rtf1\\ansi");
+    if !colors.is_empty() {
+        out.push_str("{\\colortbl ;");
+        for c in &colors {
+            out.push_str(&format!(
+                "\\red{}\\green{}\\blue{};",
+                c & 0xFF,
+                (c >> 8) & 0xFF,
+                (c >> 16) & 0xFF
+            ));
+        }
+        out.push('}');
+    }
+    out.push(' ');
+    let mut cur = CharFmt::default();
+    for (i, c) in text.chars().enumerate() {
+        let f = fmt.get(i).copied().unwrap_or_default();
+        if f != cur {
+            let mut cw = String::new();
+            if f.bold != cur.bold {
+                cw.push_str(if f.bold { "\\b" } else { "\\b0" });
+            }
+            if f.italic != cur.italic {
+                cw.push_str(if f.italic { "\\i" } else { "\\i0" });
+            }
+            if f.underline != cur.underline {
+                cw.push_str(if f.underline { "\\ul" } else { "\\ulnone" });
+            }
+            if f.strikeout != cur.strikeout {
+                cw.push_str(if f.strikeout { "\\strike" } else { "\\strike0" });
+            }
+            if f.half_points != cur.half_points {
+                cw.push_str(&format!("\\fs{}", f.half_points.unwrap_or(24)));
+            }
+            if f.color != cur.color {
+                let idx = match f.color {
+                    Some(c) => colors.iter().position(|x| *x == c).map_or(0, |p| p + 1),
+                    None => 0,
+                };
+                cw.push_str(&format!("\\cf{idx}"));
+            }
+            if !cw.is_empty() {
+                out.push_str(&cw);
+                out.push(' ');
+            }
+            cur = f;
+        }
+        push_escaped(&mut out, c);
     }
     out.push('}');
     out
