@@ -462,8 +462,9 @@ fn stream_in<H: Host>(
     if bytes.len() == MAX_STREAM {
         stream_error = 8;
     }
-    let mut out = if matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS) {
-        rtf_plain(&bytes)
+    let imported = matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS).then(|| rtf_import::parse(&bytes));
+    let mut out = if let Some(doc) = &imported {
+        doc.text.clone()
     } else if format & SF_UNICODE != 0 {
         decode_utf16(&bytes)
     } else {
@@ -484,10 +485,14 @@ fn stream_in<H: Host>(
         } else {
             None
         };
-        // The loaded text is modelled as plain; its formatting lives only in
-        // the retained bytes above, so drop any stale per-character runs.
         c.char_fmt.clear();
         c.para_fmt.clear();
+        c.fonts.clear();
+        if let Some(doc) = imported {
+            c.char_fmt = doc.formats;
+            c.para_fmt = doc.paragraphs;
+            c.fonts = doc.fonts;
+        }
         c.pending_fmt = None;
     });
     let count = out.chars().count() as u64;
@@ -620,84 +625,12 @@ fn decode_utf16(bytes: &[u8]) -> String {
         .replace('\r', "\n")
 }
 
+#[path = "rtf_import.rs"]
+mod rtf_import;
+
+#[cfg(test)]
 fn rtf_plain(bytes: &[u8]) -> String {
-    let src = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    let mut chars = src.chars().peekable();
-    let mut depth = 0usize;
-    let mut skip = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '{' => {
-                depth += 1;
-            }
-            '}' => {
-                depth = depth.saturating_sub(1);
-            }
-            '\\' => {
-                let Some(n) = chars.next() else { break };
-                if n == '\\' || n == '{' || n == '}' {
-                    if !skip {
-                        out.push(n);
-                    }
-                } else if n == '\'' {
-                    let a = chars.next().and_then(|x| x.to_digit(16));
-                    let b = chars.next().and_then(|x| x.to_digit(16));
-                    if let (Some(a), Some(b)) = (a, b) {
-                        if !skip {
-                            out.push(char::from_u32(a * 16 + b).unwrap_or('?'));
-                        }
-                    }
-                } else if n.is_ascii_alphabetic() {
-                    let mut word = String::from(n);
-                    while chars.peek().is_some_and(|x| x.is_ascii_alphabetic()) {
-                        word.push(chars.next().unwrap());
-                    }
-                    let mut sign = 1i32;
-                    if chars.peek() == Some(&'-') {
-                        chars.next();
-                        sign = -1;
-                    }
-                    let mut num = String::new();
-                    while chars.peek().is_some_and(|x| x.is_ascii_digit()) {
-                        num.push(chars.next().unwrap());
-                    }
-                    if chars.peek() == Some(&' ') {
-                        chars.next();
-                    }
-                    let val = num.parse::<i32>().unwrap_or(0) * sign;
-                    match word.as_str() {
-                        "par" | "line" => {
-                            if !skip {
-                                out.push('\n');
-                            }
-                        }
-                        "tab" => {
-                            if !skip {
-                                out.push('\t');
-                            }
-                        }
-                        "u" => {
-                            if !skip {
-                                out.push(char::from_u32((val as u16) as u32).unwrap_or('?'));
-                            }
-                        }
-                        "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object"
-                        | "header" | "footer" => skip = true,
-                        _ => {}
-                    }
-                } else if n == '*' {
-                    skip = true;
-                }
-            }
-            _ if depth > 0 && !skip && !c.is_control() => out.push(c),
-            _ => {}
-        }
-        if c == '}' {
-            skip = false;
-        }
-    }
-    out
+    rtf_import::parse(bytes).text
 }
 
 fn make_rtf(text: &str) -> String {
@@ -719,7 +652,11 @@ fn push_escaped(out: &mut String, c: char) {
         '\n' => out.push_str("\\par "),
         '\t' => out.push_str("\\tab "),
         c if c.is_ascii() => out.push(c),
-        c => out.push_str(&format!("\\u{}?", c as u32 as i16)),
+        c => {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{}?", *unit as i16));
+            }
+        }
     }
 }
 
@@ -739,7 +676,11 @@ fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String], paras: &[ParaFmt
     if !fonts.is_empty() {
         out.push_str("{\\fonttbl");
         for (i, name) in fonts.iter().enumerate() {
-            out.push_str(&format!("{{\\f{i}\\fnil {name};}}"));
+            out.push_str(&format!("{{\\f{i}\\fnil "));
+            for c in name.chars().filter(|c| *c != ';') {
+                push_escaped(&mut out, c);
+            }
+            out.push_str(";}");
         }
         out.push('}');
     }
@@ -755,7 +696,7 @@ fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String], paras: &[ParaFmt
         }
         out.push('}');
     }
-    out.push(' ');
+    out.push_str("\\uc1 ");
     let mut cur = CharFmt::default();
     let mut paragraph = 0;
     let mut paragraph_start = true;

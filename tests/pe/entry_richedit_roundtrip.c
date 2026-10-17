@@ -1,5 +1,5 @@
 /* An unedited RTF document streams back out byte-faithfully (formatting
- * preserved); after an edit the control reserializes minimal RTF. */
+ * preserved); after an edit supported formatting survives serialization. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <richedit.h>
@@ -51,6 +51,17 @@ int entry(void) {
     es.pfnCallback = read_stream;
     if (SendMessageW(edit, EM_STREAMIN, SF_RTF, (LPARAM)&es) != 11 || es.dwError != 0) return 102;
 
+    /* Imported runs are observable before an edit. */
+    CHARFORMATW cf = {0};
+    cf.cbSize = sizeof(cf);
+    SendMessageW(edit, EM_SETSEL, 0, 5);
+    SendMessageW(edit, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    CHECK((cf.dwMask & CFM_BOLD) && (cf.dwEffects & CFE_BOLD));
+    CHECK((cf.dwMask & CFM_FACE) && cf.szFaceName[0] == L'A');
+    SendMessageW(edit, EM_SETSEL, 6, 11);
+    SendMessageW(edit, EM_GETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    CHECK((cf.dwMask & CFM_BOLD) && !(cf.dwEffects & CFE_BOLD));
+
     /* Unedited: the full source document comes back verbatim. */
     es.dwError = 0;
     es.pfnCallback = write_stream;
@@ -68,7 +79,7 @@ int entry(void) {
     es.dwError = 0;
     if (SendMessageW(edit, EM_STREAMOUT, SF_RTF, (LPARAM)&es) == 0 || es.dwError != 0) return 106;
     if (output[0] != '{' || output[1] != '\\') return 107;
-    if (contains("fonttbl") || contains("\\b ")) return 108;
+    if (!contains("fonttbl") || !contains("\\b ")) return 108;
     CHECK(contains("world!"));
 
     CHECK(DestroyWindow(edit));

@@ -2171,3 +2171,21 @@ verbatim only until an edit; it does not populate paragraph or character models.
 `entry_richedit_paragraph` covers both layouts, selection boundaries, mixed
 masks, partial updates, split/join inheritance, relative indentation, final
 empty paragraphs, RTF controls, invalid structures/counts and text reset.
+
+### RichEdit scoped formatting import
+
+RTF stream-in populates the common character/paragraph models, with scoped
+format restoration, font/color table lookup, Unicode fallback skipping and
+surrogate-pair decoding. Ignorable and known non-body destinations are skipped
+through nested groups; binary payload lengths prevent braces in data from
+changing parser state. Supported formatting survives subsequent text edits and
+RTF serialization. Exact source retention still applies before editing.
+
+Regression evidence: the independent `entry_richedit_roundtrip` guest queries
+imported bold/font properties and checks retained formatting after replacement;
+parser tests cover nested effects, sparse font IDs, colors, paragraph indents,
+tabs, skipped destinations, Unicode and edited serialization. This is local
+implementation evidence, not Windows-oracle qualification. ANSI bytes retain
+the runtime's Latin-1 subset; code pages, styles, lists, tables, objects and
+extended format controls are not modeled. Unknown properties are ignored;
+unsupported formatting may be lost after editing.

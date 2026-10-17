@@ -1,22 +1,26 @@
-# Last completed step: RichEdit paragraph formatting
+# Last completed step: RichEdit formatting import
 
-Added paragraph alignment, first-line/right indents, subsequent-line offsets,
-relative indent changes and up to 32 plain left tab stops. EM_SETPARAFORMAT
-and EM_GETPARAFORMAT accept PARAFORMAT/PARAFORMAT2's common prefix. Get masks
-mixed attributes; Set updates touched paragraphs with partial masks.
+RTF stream-in now populates the existing character, font and paragraph models.
+The scoped parser restores group state, reads font/color tables, models common
+character effects, sizes, faces, colors, alignment, indents and plain tabs,
+and handles Unicode fallback counts and UTF-16 surrogate pairs. Ignorable and
+known non-body destinations are skipped, including nested groups; binary data
+is consumed by its declared length.
 
-Paragraph properties survive insertion, splitting and joining, including the
-final empty paragraph. RTF output combines paragraph controls with character
-runs. Text replacement and stream-in reset paragraph state. Extended fields,
-numbering, paragraph rendering and imported RTF format modeling remain out of
-scope. Invalid or unsupported setters return zero without mutation.
+Unedited streams retain their exact source bytes. Editing now serializes the
+supported imported formatting. Fixed a serializer leading-space defect after
+tables and supplementary-Unicode output. The independent round-trip guest
+checks imported CHARFORMAT properties and preservation after a real text edit.
+Unit regressions cover nested groups, tables, paragraph state, Unicode and
+parse/serialize stability after appending text.
 
-The independent entry_richedit_paragraph guest checks both layouts, selection
-boundaries, mixed masks, edit inheritance, relative indents, RTF and rejection
-of short structures/excessive tab counts. Behavior is documentation-derived;
-Windows oracle and live WordPad qualification are still outstanding.
+This is a scoped importer: ANSI code pages beyond the existing Latin-1 subset,
+styles, lists, tables, objects and extended format properties remain outside
+the model. Unknown properties are ignored; arbitrary edited RTF fidelity is
+not claimed. Windows-oracle and isolated live WordPad qualification remain
+outstanding.
 
-Validation: `cargo fmt --all --check`, `git diff --check` and
-`cargo test --workspace` passed (477 passed, 1 ignored). All five RichEdit
-guest tests passed again after the final edit-mapping improvement. Guest
-tests ran outside the sandbox because guest-memory access is denied inside it.
+Validation: workspace tests passed (479 passed, 1 ignored); focused parser
+regressions and all five RichEdit guest tests passed after the final changes.
+`cargo fmt --all --check` and `git diff --check` passed. Guest tests require
+execution outside the sandbox because it denies guest-memory access.
