@@ -159,15 +159,70 @@ impl HostFile for NullFile {
 }
 
 impl HostFiles for LinuxHost {
-    fn pick_file(&self, request: &tequila_host::FileDialogRequest) -> Option<std::path::PathBuf> {
+    fn pick_file(
+        &self,
+        request: &tequila_host::FileDialogRequest,
+    ) -> Option<tequila_host::FileDialogSelection> {
         if !self.interactive
             || (std::env::var_os("DISPLAY").is_none()
                 && std::env::var_os("WAYLAND_DISPLAY").is_none())
         {
             return None;
         }
+        // Zenity cannot report the file chooser's active filter. Select the
+        // type explicitly, then offer only that filter in the file chooser.
+        let mut filter_index = request.filter_index;
+        if request.filters.len() > 1 {
+            let mut types = std::process::Command::new("zenity");
+            types.args([
+                "--list",
+                "--radiolist",
+                "--title=File type",
+                "--column=Select",
+                "--column=Index",
+                "--column=File type",
+                "--hide-column=2",
+                "--print-column=2",
+            ]);
+            for (i, filter) in request.filters.iter().enumerate() {
+                types
+                    .arg(if i + 1 == filter_index as usize {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    })
+                    .arg((i + 1).to_string())
+                    .arg(&filter.name);
+            }
+            let output = types.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            filter_index = std::str::from_utf8(&output.stdout)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+        }
         let mut command = std::process::Command::new("zenity");
         command.arg("--file-selection");
+        if let Some(filter) = filter_index
+            .checked_sub(1)
+            .and_then(|i| request.filters.get(i as usize))
+        {
+            // GTK's '*' includes extensionless names; Windows '*.*' does too.
+            let patterns = filter
+                .patterns
+                .iter()
+                .map(|p| if p == "*.*" { "*" } else { p.as_str() })
+                .collect::<Vec<_>>()
+                .join(" ");
+            command.arg(format!(
+                "--file-filter={} | {}",
+                filter.name.replace('|', " "),
+                patterns
+            ));
+        }
         if request.save {
             command.args(["--save", "--confirm-overwrite"]);
         }
@@ -192,7 +247,10 @@ impl HostFiles for LinuxHost {
         if path.last() == Some(&b'\n') {
             path.pop();
         }
-        (!path.is_empty()).then(|| std::ffi::OsString::from_vec(path).into())
+        (!path.is_empty()).then(|| tequila_host::FileDialogSelection {
+            path: std::ffi::OsString::from_vec(path).into(),
+            filter_index,
+        })
     }
 
     fn confirm_overwrite(&self, path: &Path) -> bool {

@@ -123,12 +123,27 @@ impl HostMemory for PickerHost {
 }
 
 impl HostFiles for PickerHost {
-    fn pick_file(&self, _request: &FileDialogRequest) -> Option<std::path::PathBuf> {
+    fn pick_file(&self, request: &FileDialogRequest) -> Option<tequila_host::FileDialogSelection> {
         let call = self.picks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.cancel_first && call == 0 {
             None
         } else {
-            Some(self.selected.clone().into())
+            Some(tequila_host::FileDialogSelection {
+                path: self.selected.clone().into(),
+                filter_index: if request.filters.is_empty() {
+                    request.filter_index
+                } else {
+                    assert_eq!(request.filters[0].name, "Rich text");
+                    assert_eq!(request.filters[0].patterns, ["*.rtf", "*.doc"]);
+                    assert_eq!(request.filters[1].patterns, ["*.*"]);
+                    assert_eq!(request.filter_index, if call == 0 { 2 } else { 1 });
+                    if call == 0 {
+                        1
+                    } else {
+                        2
+                    }
+                },
+            })
         }
     }
 
@@ -3380,4 +3395,34 @@ fn the_milestone_drawing_program_is_used_like_a_person_would() {
         letter('X');
     });
     assert_eq!(outcome.exit_code, 0);
+}
+
+#[test]
+fn file_dialog_filters_reach_the_host_and_return_the_selected_index() {
+    let _guard = serial();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: "/tmp/tequila-picker/docs/new".to_string(),
+        cancel_first: false,
+        picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 0,
+        confirmations: std::sync::Mutex::new(Vec::new()),
+    };
+    let image = map_image(
+        include_bytes!("../../../tests/pe/entry_file_dialog_filters.exe"),
+        &host,
+        None,
+    )
+    .unwrap();
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', "/tmp/tequila-picker");
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).unwrap();
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
 }

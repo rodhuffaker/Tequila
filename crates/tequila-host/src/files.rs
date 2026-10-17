@@ -107,11 +107,27 @@ pub trait HostFile: Send + Sync {
     }
 }
 
+/// A named file type offered by a native picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDialogFilter {
+    pub name: String,
+    pub patterns: Vec<String>,
+}
+
+/// A successful picker selection. Filter indices are one-based; zero means none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDialogSelection {
+    pub path: std::path::PathBuf,
+    pub filter_index: u32,
+}
+
 /// Parameters supplied to a host's native common-file picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDialogRequest {
     /// Whether the picker selects an existing file or a save destination.
     pub save: bool,
+    pub filters: Vec<FileDialogFilter>,
+    pub filter_index: u32,
     /// Initial host directory, translated by the Windows adapter.
     pub initial_path: Option<std::path::PathBuf>,
     /// Initial filename, if the guest supplied one.
@@ -125,7 +141,7 @@ pub trait HostFiles {
     /// Returns the selected host path from a native file picker.
     /// Backends without an interactive picker
     /// should return `None`, which the Windows adapter treats as cancellation.
-    fn pick_file(&self, _request: &FileDialogRequest) -> Option<std::path::PathBuf> {
+    fn pick_file(&self, _request: &FileDialogRequest) -> Option<FileDialogSelection> {
         None
     }
     /// Confirms replacement of a final mapped host path that the picker did

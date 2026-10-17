@@ -1,20 +1,21 @@
-# Last completed step: RichEdit font faces (fonttbl)
+# Last completed step: common-file dialog filter selection
 
-`CharFmt` gained an interned font index (`face: Option<u16>`) into a per-control
-font table (`ControlState::fonts`), keeping `CharFmt` `Copy`. `EM_SETCHARFORMAT`
-with `CFM_FACE` reads `CHARFORMATW::szFaceName` (UTF-16 at offset 26, up to 32
-units), interns the name (deduplicated, never shrinks) and records its index on
-the run. `EM_GETCHARFORMAT` reports `CFM_FACE` when the range shares one face
-and writes the name back into `szFaceName` within the caller's `cbSize`.
-`EM_STREAMOUT`/`SF_RTF` emits a `{\fonttbl{\fN\fnil name;}...}` ahead of the
-color table and a `\fN` wherever a run's face changes.
+File dialogs now carry ANSI/UTF-16 `lpstrFilter` names and semicolon-separated
+patterns to the host and write back its selected one-based `nFilterIndex`.
+Zero/out-of-range input defaults to the first available type; no filters use
+zero. Reads are bounded and malformed input fails diagnostically.
+`lpstrDefExt` remains the suffix source.
 
-A new freestanding guest `entry_richedit_font` types `Hi`, sets the whole
-control to `Courier New`, confirms `EM_GETCHARFORMAT` returns `CFM_FACE` with
-`szFaceName` `Courier New`, and that the RTF carries a `\fonttbl`, the face name
-and `\f0`. It ran red before implementation and passes now.
+The Linux Zenity backend presents a type radiolist before the file picker
+when multiple types exist, then applies the chosen filter. This extra dialog
+is necessary because Zenity does not report its active picker filter.
 
-`cargo fmt --all --check` and `cargo test --workspace` (474 passed, 1 ignored)
-are green. Only the face name is modeled — not pitch/charset (`\fnil` for every
-font), faces are not matched against installed fonts, and nothing was compared
-against a real RichEdit. See docs/BEHAVIOR_LEDGER.md.
+`entry_file_dialog_filters` verifies request decoding, input index handling,
+changed selection writeback, A/W paths and suffix independence. A boundary
+unit test rejects incomplete/unreadable lists. See docs/BEHAVIOR_LEDGER.md for
+source provenance and remaining limitations. Live Zenity and Windows oracle
+qualification remain unproven.
+
+`cargo fmt --all --check`, `git diff --check` and `cargo test --workspace`
+passed (476 tests passed, 1 ignored). Tests required execution outside
+the sandbox because guest-memory access was denied inside it.

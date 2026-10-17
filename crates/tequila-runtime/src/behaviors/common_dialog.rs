@@ -35,13 +35,74 @@ fn path_offsets(path: &str, wide: bool) -> (u16, u16) {
 
 #[cfg(test)]
 mod tests {
-    use super::path_offsets;
+    use super::{path_offsets, read_filters};
+    use tequila_host::{HostMemory, Protection};
+    use tequila_host_linux::LinuxHost;
+
+    #[test]
+    fn filter_input_is_bounded_and_rejects_unreadable_or_incomplete_pairs() {
+        let host = LinuxHost::new();
+        let base = host.reserve(4096, None).unwrap();
+        host.protect(base, 4096, Protection::READ_WRITE).unwrap();
+        host.write(base + 4096 - 7, b"Text\0*\0").unwrap();
+        // The final list terminator would be in an unmapped page.
+        assert!(read_filters(&host, base + 4096 - 7, false).is_err());
+        host.write(base, b"Text\0\0").unwrap();
+        assert!(read_filters(&host, base, false).is_err());
+        assert_eq!(read_filters(&host, 0, true).unwrap(), []);
+        unsafe {
+            host.release(base, 4096).unwrap();
+        }
+    }
 
     #[test]
     fn selected_path_offsets_are_tchar_indices() {
         assert_eq!(path_offsets(r"C:\docs\sample.rtf", true), (8, 15));
         assert_eq!(path_offsets("/tmp/é.txt", true), (5, 7));
         assert_eq!(path_offsets("plain", false), (0, 0));
+    }
+}
+
+// Bound both the total input and each string; never scan arbitrary guest memory.
+fn read_filters<H: tequila_host::HostMemory>(
+    host: &H,
+    mut address: usize,
+    wide: bool,
+) -> Result<Vec<tequila_host::FileDialogFilter>, ()> {
+    let mut filters = Vec::new();
+    if address == 0 {
+        return Ok(filters);
+    }
+    let unit = if wide { 2 } else { 1 };
+    let mut remaining = 32768;
+    loop {
+        let mut pair = Vec::new();
+        for _ in 0..2 {
+            let text = if wide {
+                super::guest::read_wide(host, address, remaining)
+            } else {
+                super::guest::read_ansi(host, address, remaining)
+            }
+            .map_err(|_| ())?;
+            let count = if wide {
+                text.encode_utf16().count()
+            } else {
+                text.chars().count()
+            } + 1;
+            remaining = remaining.checked_sub(count).ok_or(())?;
+            address = address.checked_add(count * unit).ok_or(())?;
+            if pair.is_empty() && text.is_empty() {
+                return Ok(filters);
+            }
+            if text.is_empty() {
+                return Err(());
+            }
+            pair.push(text);
+        }
+        filters.push(tequila_host::FileDialogFilter {
+            name: pair.remove(0),
+            patterns: pair.remove(0).split(';').map(str::to_owned).collect(),
+        });
     }
 }
 
@@ -146,7 +207,22 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                 };
                 let default_extension = decode(read_ptr(104));
+                let Ok(filters) = read_filters(s.host, read_ptr(24), wide) else {
+                    guest_thread::set_common_dialog_error(2);
+                    call.set_return_u64(0);
+                    return;
+                };
+                let index = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+                let filter_index = if filters.is_empty() {
+                    0
+                } else if index == 0 || index as usize > filters.len() {
+                    1
+                } else {
+                    index
+                };
                 let request = tequila_host::FileDialogRequest {
+                    filters,
+                    filter_index,
                     save,
                     initial_path: decode(initial_path).and_then(|name| {
                         let cwd = s.cwd.lock().expect("cwd mutex").clone();
@@ -162,11 +238,19 @@ pub(super) fn register<'h, H: Host + Sync>(
                         .map(|name| name.rsplit(['\\', '/']).next().unwrap_or("").to_string()),
                     title: decode(title),
                 };
-                let Some(selected_host) = s.host.pick_file(&request) else {
+                let Some(selection) = s.host.pick_file(&request) else {
                     guest_thread::set_common_dialog_error(0);
                     call.set_return_u64(0);
                     return;
                 };
+                let selected_host = selection.path;
+                if selection.filter_index as usize > request.filters.len()
+                    || (!request.filters.is_empty() && selection.filter_index == 0)
+                {
+                    guest_thread::set_common_dialog_error(2);
+                    call.set_return_u64(0);
+                    return;
+                }
                 let Some(mut selected) = s.namespace.windows_path(&selected_host) else {
                     guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
                     call.set_return_u64(0);
@@ -273,7 +357,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                     call.set_return_u64(0);
                     return;
                 }
-                if s.host.write(file_ptr, &encoded).is_err()
+                if s.host
+                    .write(ptr + 44, &selection.filter_index.to_le_bytes())
+                    .is_err()
+                    || s.host.write(file_ptr, &encoded).is_err()
                     || s.host.write(ptr + 100, &offsets.0.to_le_bytes()).is_err()
                     || s.host.write(ptr + 102, &offsets.1.to_le_bytes()).is_err()
                 {

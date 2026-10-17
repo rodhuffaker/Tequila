@@ -2110,3 +2110,32 @@ and that the RTF carries a `\fonttbl`, the face name and `\f0`. It ran red
 before implementation and passes now. Only the face name is modeled — not pitch
 or charset (`\fnil` is emitted for every font), and faces are not matched
 against real installed fonts; nothing was compared against a real RichEdit.
+
+### Common-file dialog filter lists and selected type
+
+`GetOpenFileNameA/W` and `GetSaveFileNameA/W` decode `lpstrFilter` as
+NUL-terminated display-name/pattern pairs, split semicolon-separated patterns,
+and pass them in order to `HostFiles::pick_file`. Reads are bounded to 32768
+TCHARs; unreadable, unterminated or incomplete lists return false with
+`CDERR_INITIALIZATION` (Tequila's inferred invalid-input policy). With a
+nonempty list, zero or out-of-range `nFilterIndex` defaults to one. A successful
+host selection returns a one-based filter index, written to `nFilterIndex` on
+success. With no filters the host uses index zero. Cancellation leaves the
+index unchanged. `lpstrDefExt` remains the suffix source independently of type.
+
+The layout, paired strings, semicolon patterns and one-based indices follow
+[Microsoft's OPENFILENAME documentation](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-openfilenamea).
+The host abstraction uses named pattern lists rather than Windows structures.
+Zenity does not return its active filter: Linux first presents a file-type
+radiolist when multiple types exist, then a picker with that single filter.
+Canceling either stage cancels the operation. `*.*` maps to GTK `*` to include
+extensionless files. This is a two-dialog UI, not an in-picker type switch.
+Custom filters (`lpstrCustomFilter`), Windows wildcard/case matching parity,
+and interactive Zenity/WordPad qualification remain unsupported or unproven.
+
+`entry_file_dialog_filters` exercises ANSI and UTF-16 lists, multiple patterns,
+initial type two, zero/out-of-range fallback, a different host-selected type,
+and suffix independence for Save As; it also exercises Open. The test host
+checks the decoded request and the guest checks index/path writeback. A unit
+test rejects incomplete and page-boundary unterminated lists. These are local
+regressions, not Windows-oracle comparisons.

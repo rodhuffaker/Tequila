@@ -27,8 +27,8 @@ pub use display::{
 pub use error::HostError;
 pub use faults::{FaultFrame, FaultKind, HostFaults, ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE};
 pub use files::{
-    EntryKind, FileDialogRequest, FileError, FileErrorKind, FileKind, HostFile, HostFiles,
-    Metadata, OpenMode, Stdio,
+    EntryKind, FileDialogFilter, FileDialogRequest, FileDialogSelection, FileError, FileErrorKind,
+    FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,
 };
 pub use protection::Protection;
 
