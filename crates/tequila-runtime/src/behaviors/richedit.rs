@@ -1,17 +1,18 @@
-//! Streaming for the RichEdit window class. The control models text as
-//! plain characters; an RTF document loaded with `EM_STREAMIN` is retained
-//! verbatim so an unmodified `EM_STREAMOUT` preserves its formatting, but any
-//! edit drops it and output falls back to a minimal valid RTF document.
+//! RichEdit text streaming and character/paragraph format models.
+//! Loaded RTF is retained verbatim until edited; formatting messages update
+//! the model used when serializing edited text.
 use tequila_host::Host;
 
 use super::{
-    controls::{self, CharFmt},
+    controls::{self, CharFmt, ParaFmt},
     state::ProcessState,
     window::{call_guest, GuestExit},
 };
 
 const EM_STREAMIN: u32 = 0x0449;
 const EM_STREAMOUT: u32 = 0x044A;
+const EM_SETPARAFORMAT: u32 = 0x0447;
+const EM_GETPARAFORMAT: u32 = 0x043D;
 const EM_GETCHARFORMAT: u32 = 0x043A;
 const EM_SETCHARFORMAT: u32 = 0x0444;
 const SCF_SELECTION: u64 = 0x0001;
@@ -40,12 +41,128 @@ pub(super) fn proc<H: Host>(
     lp: u64,
 ) -> Result<u64, GuestExit> {
     match msg {
+        EM_SETPARAFORMAT => Ok(para_format(s, hwnd, lp, true)),
+        EM_GETPARAFORMAT => Ok(para_format(s, hwnd, lp, false)),
         EM_STREAMIN => stream_in(s, hwnd, wp, lp),
         EM_STREAMOUT => stream_out(s, hwnd, wp, lp),
         EM_SETCHARFORMAT => Ok(set_char_format(s, hwnd, wp, lp)),
         EM_GETCHARFORMAT => Ok(get_char_format(s, hwnd, wp, lp)),
         _ => controls::edit_proc(s, hwnd, msg, wp, lp),
     }
+}
+
+// Supported PFM_* fields in the common 156-byte PARAFORMAT prefix.
+const PARA_MASK: u32 = 0x1f;
+fn para_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, ptr: u64, set: bool) -> u64 {
+    let mut size = [0; 4];
+    if ptr == 0 || s.host.read(ptr as usize, &mut size).is_err() {
+        return 0;
+    }
+    let cb = u32::from_le_bytes(size);
+    if cb != 156 && cb != 188 {
+        return 0;
+    }
+    let mut bytes = [0u8; 156];
+    if s.host.read(ptr as usize, &mut bytes).is_err() {
+        return 0;
+    }
+    let word = |at| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    let long = |at| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mask = long(4) as u32;
+    let tabs = word(26) as usize;
+    // Reject unsupported fields rather than claiming to have applied them.
+    if set
+        && (mask & !(PARA_MASK | 0x8000_0000) != 0
+            || mask & 8 != 0 && !(1..=3).contains(&word(24))
+            || mask & 16 != 0
+                && (tabs > 32
+                    || (0..tabs).any(|i| {
+                        long(28 + i * 4) < 0 || long(28 + i * 4) as u32 & 0xff00_0000 != 0
+                    })))
+    {
+        return 0;
+    }
+    let text: Vec<char> = super::window::window_text(s, hwnd)
+        .unwrap_or_default()
+        .chars()
+        .collect();
+    let (result, base) = controls::with(s, hwnd, |c| {
+        c.para_fmt.resize(
+            text.iter().filter(|ch| **ch == '\n').count() + 1,
+            ParaFmt::default(),
+        );
+        let (start, end) = controls::selection(c);
+        let first = text[..start.min(text.len())]
+            .iter()
+            .filter(|ch| **ch == '\n')
+            .count();
+        let last_at = if end > start { end - 1 } else { end };
+        let last = text[..last_at.min(text.len())]
+            .iter()
+            .filter(|ch| **ch == '\n')
+            .count();
+        if set {
+            for f in &mut c.para_fmt[first..=last] {
+                if mask & 0x8000_0000 != 0 {
+                    f.start = f.start.saturating_add(long(12));
+                } else if mask & 1 != 0 {
+                    f.start = long(12);
+                }
+                if mask & 2 != 0 {
+                    f.right = long(16);
+                }
+                if mask & 4 != 0 {
+                    f.offset = long(20);
+                }
+                if mask & 8 != 0 {
+                    f.alignment = word(24);
+                }
+                if mask & 16 != 0 {
+                    f.tabs = (0..tabs).map(|i| long(28 + i * 4)).collect();
+                }
+            }
+            c.modified = true;
+            c.retained_rtf = None;
+            (1, c.para_fmt[first].clone())
+        } else {
+            let base = c.para_fmt[first].clone();
+            let mut common = PARA_MASK;
+            for f in &c.para_fmt[first..=last] {
+                if f.start != base.start {
+                    common &= !1;
+                }
+                if f.right != base.right {
+                    common &= !2;
+                }
+                if f.offset != base.offset {
+                    common &= !4;
+                }
+                if f.alignment != base.alignment {
+                    common &= !8;
+                }
+                if f.tabs != base.tabs {
+                    common &= !16;
+                }
+            }
+            (common as u64, base)
+        }
+    });
+    if set {
+        return result;
+    }
+    bytes[4..8].copy_from_slice(&(result as u32).to_le_bytes());
+    bytes[12..16].copy_from_slice(&base.start.to_le_bytes());
+    bytes[16..20].copy_from_slice(&base.right.to_le_bytes());
+    bytes[20..24].copy_from_slice(&base.offset.to_le_bytes());
+    bytes[24..26].copy_from_slice(&base.alignment.to_le_bytes());
+    bytes[26..28].copy_from_slice(&(base.tabs.len() as u16).to_le_bytes());
+    for (i, tab) in base.tabs.iter().enumerate() {
+        bytes[28 + i * 4..32 + i * 4].copy_from_slice(&tab.to_le_bytes());
+    }
+    if s.host.write(ptr as usize, &bytes).is_err() {
+        return 0;
+    }
+    result
 }
 
 /// The character count of the control's current text.
@@ -370,6 +487,7 @@ fn stream_in<H: Host>(
         // The loaded text is modelled as plain; its formatting lives only in
         // the retained bytes above, so drop any stale per-character runs.
         c.char_fmt.clear();
+        c.para_fmt.clear();
         c.pending_fmt = None;
     });
     let count = out.chars().count() as u64;
@@ -405,18 +523,21 @@ fn stream_out<H: Host>(
         return Ok(0);
     }
     let text = super::window::window_text(s, hwnd).unwrap_or_default();
-    let (retained, fmt, fonts) = controls::with(s, hwnd, |c| {
-        (c.retained_rtf.clone(), c.char_fmt.clone(), c.fonts.clone())
+    let (retained, fmt, fonts, paras) = controls::with(s, hwnd, |c| {
+        (
+            c.retained_rtf.clone(),
+            c.char_fmt.clone(),
+            c.fonts.clone(),
+            c.para_fmt.clone(),
+        )
     });
     let bytes = if matches!(format & 0xf, SF_RTF | SF_RTFNOOBJS) {
         match retained {
             // An unedited loaded document streams back exactly as it came
             // in, keeping formatting the plain-text model cannot represent.
             Some(rtf) => rtf,
-            None if fmt.len() == text.chars().count()
-                && fmt.iter().any(|f| *f != CharFmt::default()) =>
-            {
-                make_rtf_runs(&text, &fmt, &fonts).into_bytes()
+            None if !paras.is_empty() || fmt.iter().any(|f| *f != CharFmt::default()) => {
+                make_rtf_runs(&text, &fmt, &fonts, &paras).into_bytes()
             }
             None => make_rtf(&text).into_bytes(),
         }
@@ -605,7 +726,7 @@ fn push_escaped(out: &mut String, c: char) {
 /// Serializes text with per-character formatting runs into RTF, emitting a
 /// font and color table and toggling bold/italic/underline/strikeout, size
 /// (`\fsN`), color (`\cfN`) and face (`\fN`) only where a run changes.
-fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String]) -> String {
+fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String], paras: &[ParaFmt]) -> String {
     let mut colors: Vec<u32> = Vec::new();
     for f in fmt {
         if let Some(c) = f.color {
@@ -636,7 +757,19 @@ fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String]) -> String {
     }
     out.push(' ');
     let mut cur = CharFmt::default();
+    let mut paragraph = 0;
+    let mut paragraph_start = true;
     for (i, c) in text.chars().enumerate() {
+        if paragraph_start {
+            if let Some(p) = paras.get(paragraph) {
+                push_paragraph(&mut out, p);
+            }
+            paragraph_start = false;
+        }
+        if c == '\n' {
+            paragraph += 1;
+            paragraph_start = true;
+        }
         let f = fmt.get(i).copied().unwrap_or_default();
         if f != cur {
             let mut cw = String::new();
@@ -673,8 +806,31 @@ fn make_rtf_runs(text: &str, fmt: &[CharFmt], fonts: &[String]) -> String {
         }
         push_escaped(&mut out, c);
     }
+    if paragraph_start {
+        if let Some(p) = paras.get(paragraph) {
+            push_paragraph(&mut out, p);
+        }
+    }
     out.push('}');
     out
+}
+
+fn push_paragraph(out: &mut String, p: &ParaFmt) {
+    let align = match p.alignment {
+        2 => "qr",
+        3 => "qc",
+        _ => "ql",
+    };
+    out.push_str(&format!(
+        "\\pard\\{align}\\li{}\\ri{}\\fi{}",
+        i64::from(p.start) + i64::from(p.offset),
+        p.right,
+        -i64::from(p.offset)
+    ));
+    for tab in &p.tabs {
+        out.push_str(&format!("\\tx{tab}"));
+    }
+    out.push(' ');
 }
 
 #[cfg(test)]

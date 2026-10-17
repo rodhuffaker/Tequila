@@ -1705,3 +1705,9 @@ fn common_file_dialog_cancel_keeps_the_guest_running() {
     let output = run_path(&fixture("entry_file_dialog_cancel.exe"), &[]);
     assert_eq!(exit_code(&output), 42, "{}", stderr(&output));
 }
+
+#[test]
+fn richedit_paragraph_selection_edits_and_rtf() {
+    let output = run_path(&fixture("entry_richedit_paragraph.exe"), &[]);
+    assert_eq!(output.status.code(), Some(42), "{output:?}");
+}

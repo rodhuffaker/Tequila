@@ -2139,3 +2139,35 @@ and suffix independence for Save As; it also exercises Open. The test host
 checks the decoded request and the guest checks index/path writeback. A unit
 test rejects incomplete and page-boundary unterminated lists. These are local
 regressions, not Windows-oracle comparisons.
+
+### RichEdit paragraph format model
+
+`EM_SETPARAFORMAT` and `EM_GETPARAFORMAT` accept the 156-byte PARAFORMAT
+and 188-byte PARAFORMAT2 layouts. The common subset models left/right/center
+alignment, first-line and right indents, subsequent-line offset, relative
+start-indent changes, and up to 32 plain left tab stops (twips). Set applies
+to every paragraph touched by the selection, including an empty caret's
+paragraph; an exclusive end at the next paragraph's start leaves it alone.
+Get returns the first paragraph's properties and masks out mixed attributes.
+An empty final paragraph has independent properties. Inserted paragraph breaks
+inherit the source paragraph; joins retain the first paragraph's properties.
+WM_SETTEXT and stream-in reset the model. Formatting drops retained source RTF.
+
+RTF serialization emits paragraph resets, `\ql`/`\qr`/`\qc`, `\li`, `\ri`,
+`\fi` and `\tx`, alongside existing character runs. Since dxStartIndent is
+the first-line position and dxOffset is subsequent lines relative to it,
+RTF left indent is their sum and first-line indent is negative dxOffset.
+
+Structure and mask semantics follow Microsoft's
+[PARAFORMAT](https://learn.microsoft.com/en-us/windows/win32/api/richedit/ns-richedit-paraformat)
+and [EM_GETPARAFORMAT](https://learn.microsoft.com/en-us/windows/win32/controls/em-getparaformat)
+documentation. This is documentation-derived behavior, not Windows-observed.
+Invalid sizes/counts, unsupported set masks and encoded non-left tab stops
+return zero without mutation (an inferred failure policy). PARAFORMAT2 extra
+fields, numbering, paragraph rendering, RTF formatting import and UTF-16
+selection-index parity remain unsupported. Imported RTF is still retained
+verbatim only until an edit; it does not populate paragraph or character models.
+
+`entry_richedit_paragraph` covers both layouts, selection boundaries, mixed
+masks, partial updates, split/join inheritance, relative indentation, final
+empty paragraphs, RTF controls, invalid structures/counts and text reset.

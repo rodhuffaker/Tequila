@@ -132,3 +132,7 @@ A fixture can tell it is being driven by a word on its command line
 
 The milestone program is in `lab/corpus/tqdraw`, not here; its test is
 `the_milestone_drawing_program_is_used_like_a_person_would`.
+
+`entry_richedit_paragraph` checks PARAFORMAT/PARAFORMAT2 alignment, indents,
+tab stops, mixed selections, paragraph split/join inheritance, RTF output,
+empty final paragraphs and malformed structure rejection.

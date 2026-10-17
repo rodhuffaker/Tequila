@@ -186,6 +186,27 @@ pub(super) struct CharFmt {
     pub(super) face: Option<u16>,
 }
 
+/// Paragraph properties shared by PARAFORMAT and PARAFORMAT2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParaFmt {
+    pub(super) start: i32,
+    pub(super) right: i32,
+    pub(super) offset: i32,
+    pub(super) alignment: u16,
+    pub(super) tabs: Vec<i32>,
+}
+impl Default for ParaFmt {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            right: 0,
+            offset: 0,
+            alignment: 1,
+            tabs: Vec::new(),
+        }
+    }
+}
+
 /// What a control remembers besides its window.
 #[derive(Debug, Clone)]
 pub(super) struct ControlState {
@@ -212,6 +233,7 @@ pub(super) struct ControlState {
     /// same length as the text by `edit_replace`; empty or mismatched means
     /// "all default", so plain edits need not populate it.
     pub(super) char_fmt: Vec<CharFmt>,
+    pub(super) para_fmt: Vec<ParaFmt>,
     /// Font faces referenced by `char_fmt` indices (RTF font table). Interned
     /// on `EM_SETCHARFORMAT`; never shrinks, so indices stay stable.
     pub(super) fonts: Vec<String>,
@@ -257,6 +279,7 @@ impl Default for ControlState {
             modified: false,
             retained_rtf: None,
             char_fmt: Vec::new(),
+            para_fmt: Vec::new(),
             fonts: Vec::new(),
             pending_fmt: None,
             password: 0,
@@ -1149,6 +1172,14 @@ fn edit_replace<H: Host>(
         return Ok(false);
     }
     let original_len = chars.len();
+    let old_paragraph_starts: Vec<usize> = std::iter::once(0)
+        .chain(
+            chars
+                .iter()
+                .enumerate()
+                .filter_map(|(i, ch)| (*ch == '\n').then_some(i + 1)),
+        )
+        .collect();
     chars.splice(start..end, insert.iter().copied());
     set_window_text(state, hwnd, chars.iter().collect());
     with(state, hwnd, |c| {
@@ -1163,6 +1194,27 @@ fn edit_replace<H: Host>(
             });
             c.char_fmt
                 .splice(start..end, std::iter::repeat(inherit).take(insert.len()));
+        }
+        if !c.para_fmt.is_empty() {
+            let mut formats = Vec::new();
+            for at in std::iter::once(0).chain(
+                chars
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, ch)| (*ch == '\n').then_some(i + 1)),
+            ) {
+                let old_at = if at <= start {
+                    at
+                } else if at <= start + insert.len() {
+                    start
+                } else {
+                    at - insert.len() + end - start
+                };
+                let paragraph =
+                    old_paragraph_starts.partition_point(|at| *at <= old_at.min(original_len)) - 1;
+                formats.push(c.para_fmt.get(paragraph).cloned().unwrap_or_default());
+            }
+            c.para_fmt = formats;
         }
         c.caret = start + insert.len();
         c.anchor = c.caret;
@@ -1253,6 +1305,7 @@ pub(super) fn edit_proc<H: Host>(
                 c.modified = false;
                 c.retained_rtf = None;
                 c.char_fmt.clear();
+                c.para_fmt.clear();
                 c.pending_fmt = None;
             });
             notify(state, hwnd, EN_UPDATE)?;

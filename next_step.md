@@ -1,19 +1,16 @@
-# Next step: RichEdit paragraph formatting
+# Next step: RichEdit formatting import
 
-Character runs (bold/italic/underline/strikeout, size, color, font face) now
-round-trip through `EM_SET/GETCHARFORMAT` and RTF. Common-file dialogs now
-carry named filters and selected indices through the host picker.
+Paragraph alignment, indents and plain tab stops now join character formatting
+in the RichEdit model and RTF serializer. Both PARAFORMAT layouts expose the
+common supported subset through EM_SET/GETPARAFORMAT.
 
-Add a paragraph model (alignment, indents, tab stops) and
-`PARAFORMAT`/`PARAFORMAT2` via `EM_SETPARAFORMAT`/`EM_GETPARAFORMAT`, carried
-per paragraph and emitted as `\ql`/`\qc`/`\qr`/`\li`/`\fi` etc. Also consider
-`CHARFORMAT2` fields once a guest exercises them.
+The largest formatting gap is RTF import: stream-in retains source bytes but
+only extracts plain text. Add a scoped RTF parser that populates character
+and paragraph models, respecting group state, font/color tables and Unicode
+fallbacks. Prove formatting survives a text edit followed by serialization.
+Keep unsupported destinations and controls explicit; avoid claiming arbitrary
+RTF round-trip fidelity. Add CHARFORMAT2/PARAFORMAT2 extensions when exercised.
 
-Remaining file-dialog work: replace the two-stage Zenity type/picker UI with
-a backend that reports filter changes in the picker, support custom filters,
-and qualify wildcard/case behavior against Windows. Keep `lpstrDefExt` as the
-suffix source until a Windows oracle settles selected-filter interaction.
-
-Still unproven without a Windows oracle: every RichEdit RTF detail here is our
-own serialization. Live WordPad/Zenity overwrite and filter selection should
-be qualified on isolated Xvfb if available.
+Remaining file-dialog work: in-picker filter changes, custom filters and
+Windows wildcard/case qualification. Windows-oracle RichEdit and isolated
+live WordPad/Zenity qualification remain outstanding.

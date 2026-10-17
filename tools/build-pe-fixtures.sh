@@ -29,7 +29,7 @@ for src in "$root"/tests/pe/entry_*.c; do
             extra=("$root/target/$name.o" -lkernel32 -luser32 -lgdi32) ;;
         entry_toolbar | entry_rebar | entry_statusbar) extra=(-lkernel32 -luser32 -lgdi32 -lcomctl32) ;;
         entry_storage) extra=(-lole32 -lkernel32) ;;
-        entry_richedit_stream | entry_richedit_roundtrip | entry_richedit_format | entry_richedit_font) extra=(-lkernel32 -luser32) ;;
+        entry_richedit_stream | entry_richedit_roundtrip | entry_richedit_format | entry_richedit_font | entry_richedit_paragraph) extra=(-lkernel32 -luser32) ;;
         entry_timeout | entry_timeout_spin) extra=(-lkernel32) ;;
         entry_printing) extra=(-lkernel32 -lcomdlg32) ;;
         entry_file_dialog_cancel | entry_file_dialog_selected | entry_file_dialog_extensions | entry_file_dialog_overwrite | entry_file_dialog_explicit | entry_file_dialog_filters) extra=(-lkernel32 -lcomdlg32) ;;
