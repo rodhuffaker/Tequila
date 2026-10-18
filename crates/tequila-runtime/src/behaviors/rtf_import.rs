@@ -1,6 +1,7 @@
 //! Scoped RTF import. Unknown properties are ignored; known non-body and
 //! ignorable destinations are skipped with their entire nested contents.
-//! ANSI bytes currently use the runtime's Latin-1 subset; code pages, objects,
+//! ANSI bytes default to CP1252; explicit CP1252 and Latin-1 are supported.
+//! Other code pages retain the legacy byte mapping; objects,
 //! styles, lists, tables and extended paragraph/character properties are not modeled.
 use super::{CharFmt, ParaFmt};
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ struct State {
     fmt: CharFmt,
     para: ParaFmt,
     uc: usize,
+    code_page: i32,
     skip: bool,
     table: u8,
     font: i32,
@@ -31,6 +33,7 @@ pub(super) fn parse(bytes: &[u8]) -> Document {
     };
     let mut state = State {
         uc: 1,
+        code_page: 1252,
         ..State::default()
     };
     let mut stack = Vec::new();
@@ -62,7 +65,7 @@ pub(super) fn parse(bytes: &[u8]) -> Document {
         let mut literal = None;
         let mut unicode_literal = false;
         if b != b'\\' {
-            literal = Some(b as u16);
+            literal = Some(decode_byte(b, state.code_page));
         } else if i < bytes.len() {
             let c = bytes[i];
             i += 1;
@@ -72,7 +75,8 @@ pub(super) fn parse(bytes: &[u8]) -> Document {
                     if i + 2 <= bytes.len() {
                         literal = std::str::from_utf8(&bytes[i..i + 2])
                             .ok()
-                            .and_then(|s| u16::from_str_radix(s, 16).ok());
+                            .and_then(|s| u8::from_str_radix(s, 16).ok())
+                            .map(|b| decode_byte(b, state.code_page));
                         i += 2;
                     }
                 }
@@ -110,6 +114,8 @@ pub(super) fn parse(bytes: &[u8]) -> Document {
                         continue;
                     }
                     match word {
+                        b"ansi" => state.code_page = 1252,
+                        b"ansicpg" => state.code_page = n,
                         b"deff" => default_font = Some(n),
                         b"fonttbl" => state.table = 1,
                         b"colortbl" => state.table = 2,
@@ -248,10 +254,38 @@ pub(super) fn parse(bytes: &[u8]) -> Document {
     doc
 }
 
+// Undefined CP1252 positions preserve their C1 values, as the runtime's
+// existing byte mapping did. Decode raw and hex-escaped bytes identically.
+fn decode_byte(byte: u8, code_page: i32) -> u16 {
+    const CP1252: [u16; 32] = [
+        0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x008d, 0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022,
+        0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
+    ];
+    if code_page == 1252 && (0x80..=0x9f).contains(&byte) {
+        CP1252[(byte - 0x80) as usize]
+    } else {
+        byte as u16
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{make_rtf, make_rtf_runs};
     use super::*;
+
+    #[test]
+    fn ansi_decoding_scopes_code_pages_and_skips_unicode_fallback_bytes() {
+        let doc = parse(
+            b"{\\rtf1\\ansi\\ansicpg1252 \x93raw\x94 \\'80{\\ansicpg28591 \\'80}\\u945\\'e1\\'97}",
+        );
+        assert_eq!(doc.text, "“raw” €\u{80}α—");
+        assert_eq!(parse(br"{\rtf1\ansi \'91x\'92}").text, "‘x’");
+        let font = parse(br"{\rtf1\ansi{\fonttbl{\f0 Caf\'e9 \'96 Serif;}}\f0 X}");
+        assert_eq!(font.fonts, ["Café – Serif"]);
+        let serialized = make_rtf_runs(&doc.text, &doc.formats, &doc.fonts, &doc.paragraphs);
+        assert_eq!(parse(serialized.as_bytes()).text, doc.text);
+    }
 
     #[test]
     fn scoped_format_tables_paragraphs_and_edited_serialization() {

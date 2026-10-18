@@ -136,3 +136,9 @@ The milestone program is in `lab/corpus/tqdraw`, not here; its test is
 `entry_richedit_paragraph` checks PARAFORMAT/PARAFORMAT2 alignment, indents,
 tab stops, mixed selections, paragraph split/join inheritance, RTF output,
 empty final paragraphs and malformed structure rejection.
+
+
+`entry_richedit_roundtrip` checks imported bold/font and paragraph properties,
+mixed CP1252/Unicode input, byte retention before editing, dirty-state/default
+format separation, and supported text/format preservation after edit/save and
+reopening the saved bytes in a fresh control.

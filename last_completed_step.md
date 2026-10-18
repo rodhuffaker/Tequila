@@ -1,26 +1,24 @@
-# Last completed step: RichEdit formatting import
+# Last completed step: RichEdit CP1252 and headless WordPad qualification
 
-RTF stream-in now populates the existing character, font and paragraph models.
-The scoped parser restores group state, reads font/color tables, models common
-character effects, sizes, faces, colors, alignment, indents and plain tabs,
-and handles Unicode fallback counts and UTF-16 surrogate pairs. Ignorable and
-known non-body destinations are skipped, including nested groups; binary data
-is consumed by its declared length.
+RTF import decodes raw/hex CP1252 bytes, honors scoped ANSI code-page
+declarations and skips Unicode fallback bytes. Explicit Latin-1 is supported;
+other code pages retain the legacy byte mapping and remain unqualified.
 
-Unedited streams retain their exact source bytes. Editing now serializes the
-supported imported formatting. Fixed a serializer leading-space defect after
-tables and supplementary-Unicode output. The independent round-trip guest
-checks imported CHARFORMAT properties and preservation after a real text edit.
-Unit regressions cover nested groups, tables, paragraph state, Unicode and
-parse/serialize stability after appending text.
+The independent round-trip guest now checks imported paragraph properties,
+mixed CP1252/Unicode text, supported formatting after edit/save/reopen, and
+separation of default character formatting from existing runs. WordPad's
+post-save default-font update exposed an incorrect all-text mutation; default
+formats now have their own state and preserve the saved document's dirty flag
+and retained RTF. Unchanged supported format requests preserve state too.
 
-This is a scoped importer: ANSI code pages beyond the existing Latin-1 subset,
-styles, lists, tables, objects and extended format properties remain outside
-the model. Unknown properties are ignored; arbitrary edited RTF fidelity is
-not claimed. Windows-oracle and isolated live WordPad qualification remain
-outstanding.
+The installed Wine WordPad executable passed the opt-in headless scripted
+cancel/open/edit/save/fresh-process-reopen/normal-close session with bold,
+centered indented text, tabs, smart quotes, Greek alpha and euro. Native
+Zenity/Xvfb and Windows-oracle qualification remain outstanding. Xvfb and
+xdotool are unavailable in this environment.
 
-Validation: workspace tests passed (479 passed, 1 ignored); focused parser
-regressions and all five RichEdit guest tests passed after the final changes.
-`cargo fmt --all --check` and `git diff --check` passed. Guest tests require
-execution outside the sandbox because it denies guest-memory access.
+Recovery validation (2026-10-17): the full workspace suite passed again
+(480 tests passed, one opt-in test ignored). The opt-in WordPad probe also
+passed separately using the workspace build. Formatting and diff checks passed.
+Logs: `/tmp/tequila-recovery-tests.log` and
+`/tmp/tequila-recovery-wordpad.log`. Xvfb and xdotool remain unavailable.

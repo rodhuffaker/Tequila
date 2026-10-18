@@ -240,6 +240,7 @@ pub(super) struct ControlState {
     /// The format the next inserted characters take when the selection is
     /// empty (`EM_SETCHARFORMAT` with `SCF_SELECTION` and no selection).
     pub(super) pending_fmt: Option<CharFmt>,
+    pub(super) default_fmt: CharFmt,
     /// `EM_SETPASSWORDCHAR`'s character, 0 for none.
     password: u32,
     /// The first character shown, when the text is wider than the control.
@@ -282,6 +283,7 @@ impl Default for ControlState {
             para_fmt: Vec::new(),
             fonts: Vec::new(),
             pending_fmt: None,
+            default_fmt: CharFmt::default(),
             password: 0,
             scroll: 0,
             bars: Default::default(),
@@ -1186,11 +1188,12 @@ fn edit_replace<H: Host>(
         // Keep per-character formatting aligned with the text. Inserted
         // characters take the pending format (an empty-selection
         // EM_SETCHARFORMAT) or inherit the character to their left.
-        if !c.char_fmt.is_empty() || c.pending_fmt.is_some() {
-            c.char_fmt.resize(original_len, CharFmt::default());
+        if !c.char_fmt.is_empty() || c.pending_fmt.is_some() || c.default_fmt != CharFmt::default()
+        {
+            c.char_fmt.resize(original_len, c.default_fmt);
             let inherit = c.pending_fmt.take().unwrap_or_else(|| {
                 let at = start.saturating_sub(1);
-                c.char_fmt.get(at).copied().unwrap_or_default()
+                c.char_fmt.get(at).copied().unwrap_or(c.default_fmt)
             });
             c.char_fmt
                 .splice(start..end, std::iter::repeat(inherit).take(insert.len()));

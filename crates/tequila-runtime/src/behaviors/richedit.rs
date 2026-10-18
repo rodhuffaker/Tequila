@@ -102,6 +102,7 @@ fn para_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, ptr: u64, set: bool)
             .filter(|ch| **ch == '\n')
             .count();
         if set {
+            let before = c.para_fmt[first..=last].to_vec();
             for f in &mut c.para_fmt[first..=last] {
                 if mask & 0x8000_0000 != 0 {
                     f.start = f.start.saturating_add(long(12));
@@ -121,8 +122,10 @@ fn para_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, ptr: u64, set: bool)
                     f.tabs = (0..tabs).map(|i| long(28 + i * 4)).collect();
                 }
             }
-            c.modified = true;
-            c.retained_rtf = None;
+            if c.para_fmt[first..=last] != before {
+                c.modified = true;
+                c.retained_rtf = None;
+            }
             (1, c.para_fmt[first].clone())
         } else {
             let base = c.para_fmt[first].clone();
@@ -243,7 +246,11 @@ fn set_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
                 f.face = face_idx;
             }
         };
-        c.char_fmt.resize(len, CharFmt::default());
+        if wparam & (SCF_SELECTION | 4) == 0 {
+            apply(&mut c.default_fmt);
+            return;
+        }
+        c.char_fmt.resize(len, c.default_fmt);
         let (start, end) = if selection {
             controls::selection(c)
         } else {
@@ -259,15 +266,20 @@ fn set_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
                         .checked_sub(1)
                         .and_then(|i| c.char_fmt.get(i).copied())
                 })
-                .unwrap_or_default();
+                .unwrap_or(c.default_fmt);
             apply(&mut base);
             c.pending_fmt = Some(base);
         } else {
+            let mut changed = false;
             for f in &mut c.char_fmt[start..end] {
+                let before = *f;
                 apply(f);
+                changed |= *f != before;
             }
-            c.modified = true;
-            c.retained_rtf = None;
+            if changed {
+                c.modified = true;
+                c.retained_rtf = None;
+            }
         }
     });
     1
@@ -318,14 +330,16 @@ fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
     let len = text_len(s, hwnd);
     let selection = wparam & SCF_SELECTION != 0;
     let (mask, base, face_name) = controls::with(s, hwnd, |c| {
-        c.char_fmt.resize(len, CharFmt::default());
+        c.char_fmt.resize(len, c.default_fmt);
         let (start, end) = if selection {
             controls::selection(c)
         } else {
             (0, len)
         };
         let (start, end) = (start.min(len), end.min(len));
-        let (mask, base) = if start == end {
+        let (mask, base) = if !selection {
+            common_format(std::slice::from_ref(&c.default_fmt))
+        } else if start == end {
             let f = c
                 .pending_fmt
                 .or_else(|| {
@@ -333,7 +347,7 @@ fn get_char_format<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, wparam: u64, lpa
                         .checked_sub(1)
                         .and_then(|i| c.char_fmt.get(i).copied())
                 })
-                .unwrap_or_default();
+                .unwrap_or(c.default_fmt);
             common_format(std::slice::from_ref(&f))
         } else {
             common_format(&c.char_fmt[start..end])
@@ -485,6 +499,10 @@ fn stream_in<H: Host>(
         } else {
             None
         };
+        let default_face = c
+            .default_fmt
+            .face
+            .and_then(|i| c.fonts.get(i as usize).cloned());
         c.char_fmt.clear();
         c.para_fmt.clear();
         c.fonts.clear();
@@ -493,6 +511,12 @@ fn stream_in<H: Host>(
             c.para_fmt = doc.paragraphs;
             c.fonts = doc.fonts;
         }
+        c.default_fmt.face = default_face.map(|name| {
+            c.fonts.iter().position(|f| *f == name).unwrap_or_else(|| {
+                c.fonts.push(name);
+                c.fonts.len() - 1
+            }) as u16
+        });
         c.pending_fmt = None;
     });
     let count = out.chars().count() as u64;

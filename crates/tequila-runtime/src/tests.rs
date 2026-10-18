@@ -82,6 +82,7 @@ struct PickerHost {
     inner: LinuxHost,
     selected: String,
     cancel_first: bool,
+    validate_filters: bool,
     picks: std::sync::atomic::AtomicUsize,
     overwrite_accept_after: usize,
     confirmations: std::sync::Mutex<Vec<std::path::PathBuf>>,
@@ -130,7 +131,7 @@ impl HostFiles for PickerHost {
         } else {
             Some(tequila_host::FileDialogSelection {
                 path: self.selected.clone().into(),
-                filter_index: if request.filters.is_empty() {
+                filter_index: if !self.validate_filters || request.filters.is_empty() {
                     request.filter_index
                 } else {
                     assert_eq!(request.filters[0].name, "Rich text");
@@ -1570,11 +1571,12 @@ fn wordpad_selected_open_edit_and_save_probe() {
     let dir = std::env::temp_dir().join(format!("tequila-wordpad-probe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("sample.rtf");
-    std::fs::write(&path, b"{\\rtf1\\ansi Sample text\\par}\n").unwrap();
+    std::fs::write(&path, b"{\\rtf1\\ansi\\ansicpg1252\\qc\\li720\\fi-120\\tx900\\b Sample text\\b0 \\'93\\u945?\\'94 \\'80\\par}\n").unwrap();
     let host = PickerHost {
         inner: LinuxHost::new(),
         selected: path.to_string_lossy().into_owned(),
         cancel_first: true,
+        validate_filters: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
         overwrite_accept_after: 0,
         confirmations: std::sync::Mutex::new(Vec::new()),
@@ -1709,6 +1711,21 @@ fn wordpad_selected_open_edit_and_save_probe() {
         saved.starts_with(b"{\\rtf1"),
         "saved file remains basic RTF"
     );
+    let saved_rtf = String::from_utf8_lossy(&saved);
+    assert!(
+        saved_rtf.contains("\\b "),
+        "imported bold lost: {saved_rtf}"
+    );
+    assert!(
+        saved_rtf.contains("\\qc\\li720\\ri0\\fi-120\\tx900"),
+        "imported paragraph lost: {saved_rtf}"
+    );
+    for control in ["\\u8220?", "\\u945?", "\\u8221?", "\\u8364?"] {
+        assert!(
+            saved_rtf.contains(control),
+            "imported text lost {control}: {saved_rtf}"
+        );
+    }
     assert_eq!(
         host.picks.load(std::sync::atomic::Ordering::SeqCst),
         2,
@@ -2208,6 +2225,7 @@ fn a_selected_file_dialog_populates_the_full_path_and_offsets() {
         inner: LinuxHost::new(),
         selected: "/tmp/tequila-picker/docs/sample.rtf".to_string(),
         cancel_first: false,
+        validate_filters: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
         overwrite_accept_after: 0,
         confirmations: std::sync::Mutex::new(Vec::new()),
@@ -2233,6 +2251,7 @@ fn save_dialog_adds_default_extension_for_ansi_and_wide_paths() {
         inner: LinuxHost::new(),
         selected: "/tmp/tequila-picker/docs/new".to_string(),
         cancel_first: false,
+        validate_filters: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
         overwrite_accept_after: 0,
         confirmations: std::sync::Mutex::new(Vec::new()),
@@ -2263,6 +2282,7 @@ fn save_dialog_confirms_the_final_extension_added_path_before_overwriting() {
         inner: LinuxHost::new(),
         selected: docs.join("new").to_string_lossy().into_owned(),
         cancel_first: false,
+        validate_filters: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
         overwrite_accept_after: 1,
         confirmations: std::sync::Mutex::new(Vec::new()),
@@ -2299,6 +2319,7 @@ fn save_dialog_preserves_explicit_extension_without_reprompting_the_picker() {
         inner: LinuxHost::new(),
         selected: existing.to_string_lossy().into_owned(),
         cancel_first: false,
+        validate_filters: false,
         picks: std::sync::atomic::AtomicUsize::new(0),
         overwrite_accept_after: 0,
         confirmations: std::sync::Mutex::new(Vec::new()),
@@ -3404,6 +3425,7 @@ fn file_dialog_filters_reach_the_host_and_return_the_selected_index() {
         inner: LinuxHost::new(),
         selected: "/tmp/tequila-picker/docs/new".to_string(),
         cancel_first: false,
+        validate_filters: true,
         picks: std::sync::atomic::AtomicUsize::new(0),
         overwrite_accept_after: 0,
         confirmations: std::sync::Mutex::new(Vec::new()),

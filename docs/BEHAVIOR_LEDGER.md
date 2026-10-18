@@ -2189,3 +2189,39 @@ implementation evidence, not Windows-oracle qualification. ANSI bytes retain
 the runtime's Latin-1 subset; code pages, styles, lists, tables, objects and
 extended format controls are not modeled. Unknown properties are ignored;
 unsupported formatting may be lost after editing.
+
+
+### RichEdit CP1252 import and WordPad formatting qualification
+
+RTF raw bytes and hex escapes now use CP1252 by default and honor scoped
+`\ansi` / `\ansicpg1252` declarations. Smart punctuation, euro and accented
+font names decode alongside `\uN` text and skipped fallback bytes. Explicit
+Latin-1 (`\ansicpg28591`) retains its byte mapping. Other code pages still use
+the legacy byte mapping; font-specific charset/code-page overrides, multibyte
+encodings and arbitrary RTF fidelity remain unsupported.
+
+The independent round-trip guest now queries imported alignment, first-line
+and right indents, offset and tabs, checks mixed CP1252/Unicode text, edits,
+streams out and reopens those saved bytes in a fresh control. It verifies text,
+bold and paragraph properties after reopening, exact source retention before
+editing, and dirty-state handling for unchanged format requests.
+
+The installed Wine 9.0 AMD64 WordPad executable passed the opt-in headless
+cancel/open/edit/save/fresh-process-reopen/close session with bold, centered
+indented text, a tab stop, smart quotes, Greek alpha and euro. Saved host bytes
+retain those supported controls and Unicode characters. This probe uses
+scripted host selection, not a native Zenity picker or a Windows oracle.
+
+That session exposed a general default-format bug: WordPad's post-save
+`EM_SETCHARFORMAT` with wParam zero reformatted all existing text and marked
+it dirty again. Default formats now have separate state, are returned by
+`EM_GETCHARFORMAT` without SCF_SELECTION, and supply formatting when inserting
+into an empty control. SCF_ALL still applies to existing text. Updating the
+default leaves existing runs and retained RTF intact; unchanged supported
+character/paragraph requests also preserve retention and dirty state.
+Default font references survive imported font-table replacement.
+The distinction between default, selection and all-text formatting follows
+[Microsoft's EM_SETCHARFORMAT documentation](https://learn.microsoft.com/en-us/windows/win32/controls/em-setcharformat).
+Other flags such as SCF_WORD and extended format properties remain outside
+this model. Native isolated WordPad/Zenity and Windows-observed RichEdit
+qualification remain outstanding.
