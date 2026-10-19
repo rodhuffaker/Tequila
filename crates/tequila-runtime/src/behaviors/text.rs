@@ -196,6 +196,32 @@ pub(super) fn register<'h, H: Host + Sync>(
         |call| call.set_return_u64(1),
     );
 
+    registry.register(
+        "TEXT.INPUT_CONTEXT.IS_IME",
+        Evidence::Documented,
+        &["imm32.dll"],
+        "ImmIsIME",
+        1,
+        |call| call.set_return_u64(0),
+    );
+
+    let s = state.clone();
+    registry.register(
+        "TEXT.INPUT_CONTEXT.DESTROY",
+        Evidence::Documented,
+        &["imm32.dll"],
+        "ImmDestroyContext",
+        1,
+        move |call| {
+            let context = call.u64(0);
+            s.imm_contexts
+                .lock()
+                .expect("IME context mutex")
+                .retain(|_, associated| *associated != context);
+            call.set_return_u64(1);
+        },
+    );
+
     let s = state.clone();
     registry.register(
         "TEXT.INPUT_CONTEXT.ASSOCIATE",
