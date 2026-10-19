@@ -18,8 +18,10 @@ unverified. Windows-oracle RichEdit evidence is outstanding. Keep unsupported
 RTF destinations/controls and
 non-CP1252 code pages explicit; font-specific encodings and extended format
 properties should follow exercised application needs. Default formatting now
-has separate state, but SCF_WORD and UTF-16 selection-index parity remain
-outside the model.
+has separate state, but SCF_WORD remains outside the model. RichEdit
+EM_SETSEL/EM_GETSEL and EM_EXSETSEL/EM_EXGETSEL now convert between UTF-16
+offsets and the scalar-based edit model; offsets inside a surrogate pair
+clamp to its preceding boundary.
 
 The common-dialog adapter now fills `lpstrFileTitle` with the selected leaf
 name for A/W calls when the optional caller buffer is large enough. A too-small

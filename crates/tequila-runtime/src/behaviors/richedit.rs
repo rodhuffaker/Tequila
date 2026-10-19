@@ -15,6 +15,10 @@ const EM_SETPARAFORMAT: u32 = 0x0447;
 const EM_GETPARAFORMAT: u32 = 0x043D;
 const EM_GETCHARFORMAT: u32 = 0x043A;
 const EM_SETCHARFORMAT: u32 = 0x0444;
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const EM_EXGETSEL: u32 = 0x0434;
+const EM_EXSETSEL: u32 = 0x0437;
 const SCF_SELECTION: u64 = 0x0001;
 const CFM_BOLD: u32 = 0x0000_0001;
 const CFM_ITALIC: u32 = 0x0000_0002;
@@ -41,6 +45,13 @@ pub(super) fn proc<H: Host>(
     lp: u64,
 ) -> Result<u64, GuestExit> {
     match msg {
+        EM_GETSEL => Ok(get_selection(s, hwnd, wp, lp)),
+        EM_SETSEL => set_selection(s, hwnd, wp as u32 as i32, lp as u32 as i32),
+        EM_EXGETSEL => {
+            ex_get_selection(s, hwnd, lp);
+            Ok(0)
+        }
+        EM_EXSETSEL => ex_set_selection(s, hwnd, lp),
         EM_SETPARAFORMAT => Ok(para_format(s, hwnd, lp, true)),
         EM_GETPARAFORMAT => Ok(para_format(s, hwnd, lp, false)),
         EM_STREAMIN => stream_in(s, hwnd, wp, lp),
@@ -49,6 +60,87 @@ pub(super) fn proc<H: Host>(
         EM_GETCHARFORMAT => Ok(get_char_format(s, hwnd, wp, lp)),
         _ => controls::edit_proc(s, hwnd, msg, wp, lp),
     }
+}
+
+/// RichEdit positions are UTF-16 code-unit offsets. The control's shared edit
+/// model stores Unicode scalar positions, so offsets inside a surrogate pair
+/// are clamped to the preceding scalar boundary.
+fn utf16_to_scalar(text: &str, offset: i32) -> i32 {
+    if offset < 0 {
+        return offset;
+    }
+    let target = offset as usize;
+    let mut units = 0;
+    let mut scalars = 0;
+    for ch in text.chars() {
+        let next = units + ch.len_utf16();
+        if target < next {
+            return scalars;
+        }
+        units = next;
+        scalars += 1;
+    }
+    scalars
+}
+
+fn scalar_to_utf16(text: &str, offset: usize) -> usize {
+    text.chars().take(offset).map(char::len_utf16).sum()
+}
+
+fn set_selection<H: Host>(
+    s: &ProcessState<'_, H>,
+    hwnd: u64,
+    start: i32,
+    end: i32,
+) -> Result<u64, GuestExit> {
+    let text = super::window::window_text(s, hwnd).unwrap_or_default();
+    let start = utf16_to_scalar(&text, start);
+    let end = utf16_to_scalar(&text, end);
+    controls::edit_proc(s, hwnd, EM_SETSEL, start as u32 as u64, end as u32 as u64).map(|_| 0)
+}
+
+fn get_selection<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, start_ptr: u64, end_ptr: u64) -> u64 {
+    let text = super::window::window_text(s, hwnd).unwrap_or_default();
+    let (start, end) = controls::with(s, hwnd, |control| controls::selection(control));
+    let (start, end) = (scalar_to_utf16(&text, start), scalar_to_utf16(&text, end));
+    for (ptr, value) in [(start_ptr, start), (end_ptr, end)] {
+        if ptr != 0 {
+            let _ = s.host.write(ptr as usize, &(value as u32).to_le_bytes());
+        }
+    }
+    if start > 0xFFFF || end > 0xFFFF {
+        u32::MAX.into()
+    } else {
+        (start as u64) | ((end as u64) << 16)
+    }
+}
+
+fn ex_get_selection<H: Host>(s: &ProcessState<'_, H>, hwnd: u64, range_ptr: u64) {
+    if range_ptr == 0 {
+        return;
+    }
+    let text = super::window::window_text(s, hwnd).unwrap_or_default();
+    let (start, end) = controls::with(s, hwnd, |control| controls::selection(control));
+    let start = scalar_to_utf16(&text, start) as i32;
+    let end = scalar_to_utf16(&text, end) as i32;
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&start.to_le_bytes());
+    bytes[4..].copy_from_slice(&end.to_le_bytes());
+    let _ = s.host.write(range_ptr as usize, &bytes);
+}
+
+fn ex_set_selection<H: Host>(
+    s: &ProcessState<'_, H>,
+    hwnd: u64,
+    range_ptr: u64,
+) -> Result<u64, GuestExit> {
+    let mut bytes = [0; 8];
+    if range_ptr == 0 || s.host.read(range_ptr as usize, &mut bytes).is_err() {
+        return Ok(0);
+    }
+    let start = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let end = i32::from_le_bytes(bytes[4..].try_into().unwrap());
+    set_selection(s, hwnd, start, end)
 }
 
 // Supported PFM_* fields in the common 156-byte PARAFORMAT prefix.

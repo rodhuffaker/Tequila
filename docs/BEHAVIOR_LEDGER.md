@@ -2191,13 +2191,26 @@ and [EM_GETPARAFORMAT](https://learn.microsoft.com/en-us/windows/win32/controls/
 documentation. This is documentation-derived behavior, not Windows-observed.
 Invalid sizes/counts, unsupported set masks and encoded non-left tab stops
 return zero without mutation (an inferred failure policy). PARAFORMAT2 extra
-fields, numbering, paragraph rendering, RTF formatting import and UTF-16
-selection-index parity remain unsupported. Imported RTF is still retained
+fields, numbering and paragraph rendering remain unsupported. Imported RTF is still retained
 verbatim only until an edit; it does not populate paragraph or character models.
 
 `entry_richedit_paragraph` covers both layouts, selection boundaries, mixed
 masks, partial updates, split/join inheritance, relative indentation, final
 empty paragraphs, RTF controls, invalid structures/counts and text reset.
+
+### RichEdit selection offsets
+
+`EM_SETSEL` and `EM_GETSEL` accept and report UTF-16 code-unit offsets;
+`EM_EXSETSEL` and `EM_EXGETSEL` use the same offsets in `CHARRANGE`. The shared
+edit model stores Unicode scalar indexes, so offsets inside a surrogate pair
+clamp to the scalar's preceding boundary. `EM_GETSEL` writes full 32-bit
+positions through its optional pointers and returns `-1` if either position
+exceeds 65535. These semantics follow Microsoft's
+[EM_GETSEL](https://learn.microsoft.com/en-us/windows/win32/controls/em-getsel),
+[EM_SETSEL](https://learn.microsoft.com/en-us/windows/win32/controls/em-setsel),
+[EM_EXGETSEL](https://learn.microsoft.com/en-us/windows/win32/controls/em-exgetsel),
+and [EM_EXSETSEL](https://learn.microsoft.com/en-us/windows/win32/controls/em-exsetsel)
+documentation; they have not been checked against Windows.
 
 ### RichEdit scoped formatting import
 
