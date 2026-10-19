@@ -242,10 +242,16 @@ impl Bitmap {
     /// (`OPAQUE`) or left alone (`TRANSPARENT`).
     pub fn text(&mut self, x: i32, y: i32, text: &str, clip: &Rect, fg: u32, bg: Option<u32>) {
         for (i, c) in text.chars().enumerate() {
-            let left = x + GLYPH_WIDTH * i as i32;
+            let left =
+                x.saturating_add(GLYPH_WIDTH.saturating_mul(i.min(i32::MAX as usize) as i32));
             if let Some(bg) = bg {
                 self.fill(
-                    &Rect::new(left, y, left + GLYPH_WIDTH, y + GLYPH_HEIGHT),
+                    &Rect::new(
+                        left,
+                        y,
+                        left.saturating_add(GLYPH_WIDTH),
+                        y.saturating_add(GLYPH_HEIGHT),
+                    ),
                     clip,
                     bg,
                 );
@@ -253,7 +259,12 @@ impl Bitmap {
             for (row, bits) in glyph(c).iter().enumerate() {
                 for col in 0..8 {
                     if bits & (1 << col) != 0 {
-                        self.set_pixel(left + col, y + row as i32, clip, fg);
+                        self.set_pixel(
+                            left.saturating_add(col),
+                            y.saturating_add(row as i32),
+                            clip,
+                            fg,
+                        );
                     }
                 }
             }

@@ -84,12 +84,15 @@ impl Font {
     ) -> Self {
         let cell = match height {
             0 => 16,
-            h if h < 0 => (-h * 6 + 2) / 5,
-            h => h,
-        }
-        .clamp(4, 512);
+            h if h < 0 => ((-i64::from(h) * 6 + 2) / 5).clamp(4, 512) as i32,
+            h => h.clamp(4, 512),
+        };
         let bold = weight >= BOLD_WEIGHT;
-        let base = if width > 0 { width } else { (cell / 2).max(3) };
+        let base = if width > 0 {
+            width.clamp(2, 512)
+        } else {
+            (cell / 2).max(3)
+        };
         Self {
             height: cell,
             // Bold is a little wider, as heavier faces are.
@@ -143,7 +146,8 @@ impl Font {
 
     /// How wide `text` is drawn on one line.
     pub fn text_width(&self, text: &str) -> i32 {
-        self.advance * text.chars().count() as i32
+        self.advance
+            .saturating_mul(text.chars().count().min(i32::MAX as usize) as i32)
     }
 }
 
@@ -164,7 +168,14 @@ impl Bitmap {
     ) {
         if font.native {
             self.text(x, y, text, clip, fg, bg);
-            self.decorate(font, x, y, text.chars().count() as i32, clip, fg);
+            self.decorate(
+                font,
+                x,
+                y,
+                text.chars().count().min(i32::MAX as usize) as i32,
+                clip,
+                fg,
+            );
             return;
         }
         let (w, h) = (font.advance, font.height);
@@ -173,9 +184,13 @@ impl Bitmap {
         // extra and the italic's slant.
         let gw = if bold { w - (h / 16).max(1) } else { w }.max(1);
         for (i, c) in text.chars().enumerate() {
-            let left = x + w * i as i32;
+            let left = x.saturating_add(w.saturating_mul(i.min(i32::MAX as usize) as i32));
             if let Some(bg) = bg {
-                self.fill(&Rect::new(left, y, left + w, y + h), clip, bg);
+                self.fill(
+                    &Rect::new(left, y, left.saturating_add(w), y.saturating_add(h)),
+                    clip,
+                    bg,
+                );
             }
             let rows = glyph(c);
             for py in 0..h {
@@ -184,28 +199,55 @@ impl Bitmap {
                 for px in 0..gw {
                     let col = px * GLYPH_WIDTH / gw;
                     if row & (1 << col) != 0 {
-                        self.set_pixel(left + px + slant, y + py, clip, fg);
+                        self.set_pixel(
+                            left.saturating_add(px).saturating_add(slant),
+                            y.saturating_add(py),
+                            clip,
+                            fg,
+                        );
                         if bold {
-                            self.set_pixel(left + px + slant + 1, y + py, clip, fg);
+                            self.set_pixel(
+                                left.saturating_add(px)
+                                    .saturating_add(slant)
+                                    .saturating_add(1),
+                                y.saturating_add(py),
+                                clip,
+                                fg,
+                            );
                         }
                     }
                 }
             }
         }
-        self.decorate(font, x, y, text.chars().count() as i32, clip, fg);
+        self.decorate(
+            font,
+            x,
+            y,
+            text.chars().count().min(i32::MAX as usize) as i32,
+            clip,
+            fg,
+        );
     }
 
     /// The underline and strike-out lines under `count` characters.
     fn decorate(&mut self, font: &Font, x: i32, y: i32, count: i32, clip: &Rect, fg: u32) {
-        let width = font.advance * count;
+        let width = font.advance.saturating_mul(count);
         let thick = (font.height / 16).max(1);
         if font.underline {
-            let at = y + font.ascent() + 1;
-            self.fill(&Rect::new(x, at, x + width, at + thick), clip, fg);
+            let at = y.saturating_add(font.ascent()).saturating_add(1);
+            self.fill(
+                &Rect::new(x, at, x.saturating_add(width), at.saturating_add(thick)),
+                clip,
+                fg,
+            );
         }
         if font.strike_out {
-            let at = y + font.height / 2;
-            self.fill(&Rect::new(x, at, x + width, at + thick), clip, fg);
+            let at = y.saturating_add(font.height / 2);
+            self.fill(
+                &Rect::new(x, at, x.saturating_add(width), at.saturating_add(thick)),
+                clip,
+                fg,
+            );
         }
     }
 }
