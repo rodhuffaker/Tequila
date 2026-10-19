@@ -50,7 +50,9 @@ pub(super) fn register<'h, H: Host + Sync>(
         {
             let s = state.clone();
             move |call| {
-                if call.u64(0) != 32 {
+                // RootsMagic requests its D3D9 interface with the SDK marker
+                // in the high bit (0x80000020), as well as the standard 32.
+                if !matches!(call.u64(0), 32 | 0x8000_0020) {
                     return call.set_return_u64(0);
                 }
                 call.set_return_u64(d3d9_factory(&s).unwrap_or(0) as u64);
@@ -284,7 +286,10 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
             }
         }
     });
-    let check_device_type = d3d9_entry(state, base, &mut code, 6, |call| call.set_return_u64(0));
+    let check_device_type = d3d9_entry(state, base, &mut code, 6, |call| {
+        // Do not advertise a device that Tequila cannot actually create.
+        call.set_return_u64(0x8876_086a); // D3DERR_NOTAVAILABLE
+    });
     let check_device_format = d3d9_entry(state, base, &mut code, 7, |call| call.set_return_u64(0));
     let create_device = d3d9_entry(state, base, &mut code, 7, {
         let weak = Arc::downgrade(state);
@@ -498,9 +503,9 @@ fn initialize_objects<'h, H: Host + Sync>(
     factory_vtable[1] = add_ref;
     factory_vtable[2] = add_ref;
     factory_vtable[4] = get_dpi;
-    // The app first asks for a window render target. The DC and DXGI paths
-    // share the same window-backed software target until those paths exist.
-    factory_vtable[13] = create_hwnd_target;
+    // ID2D1Factory slots 13 and 14 are CreateWicBitmapRenderTarget and
+    // CreateHwndRenderTarget respectively.
+    factory_vtable[14] = create_hwnd_target;
     let weak = Arc::downgrade(state);
     let create_wic_target = graphics_entry(state, base, &mut code, 4, move |call| {
         let Some(state) = weak.upgrade() else { return };
@@ -538,10 +543,10 @@ fn initialize_objects<'h, H: Host + Sync>(
         let _ = state.host.write(output, &(target as u64).to_le_bytes());
         call.set_return_u64(0);
     });
-    factory_vtable[12] = create_wic_target;
-    factory_vtable[14] = add_code_stub(&mut code, base, output_object_stub(3, 0, 0x887A_0004));
+    factory_vtable[13] = create_wic_target;
+    factory_vtable[15] = add_code_stub(&mut code, base, output_object_stub(3, 0, 0x887A_0004));
     let create_dc_target = add_code_stub(&mut code, base, output_object_stub(2, dc_target, 0));
-    factory_vtable[15] = create_dc_target;
+    factory_vtable[16] = create_dc_target;
     for table in [
         base + FACTORY_VTABLE,
         base + TARGET_VTABLE,
