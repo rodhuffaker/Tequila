@@ -202,7 +202,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Guest address of Tequila's minimal software Direct2D/DirectWrite COM
     /// objects. The backing pages belong to `space` for the process lifetime.
     pub(crate) graphics_objects: Mutex<Option<usize>>,
-    /// Stable host dispatch entries used by the Direct2D COM vtables.
+    /// Guest-side IDirect3D9 object used by RootsMagic's renderer probes.
+    pub(crate) d3d9_object: Mutex<Option<usize>>,
+    /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
     /// Input method contexts associated with top-level windows.
@@ -373,6 +375,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             initialized_once: Mutex::new(std::collections::HashSet::new()),
             condition_variables: Mutex::new(HashMap::new()),
             graphics_objects: Mutex::new(None),
+            d3d9_object: Mutex::new(None),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
             imm_contexts: Mutex::new(HashMap::new()),

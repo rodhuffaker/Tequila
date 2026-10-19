@@ -736,11 +736,12 @@ pub(super) fn register<'h, H: Host + Sync>(
             3,
             move |call| {
                 let (handle, cb, buffer) = (call.u64(0), call.u64(1) as i32, call.u64(2));
-                let (fonts, bitmap, object, pattern) = {
+                let (fonts, bitmap, dib, object, pattern) = {
                     let gdi = s.gdi.lock().expect("gdi mutex");
                     (
                         gdi.fonts.get(&handle).cloned(),
                         gdi.bitmaps.get(&handle).map(|b| (b.width(), b.height())),
+                        gdi.dibs.get(&handle).cloned(),
                         gdi.objects.get(&handle).copied(),
                         gdi.patterns.get(&handle).cloned(),
                     )
@@ -760,6 +761,20 @@ pub(super) fn register<'h, H: Host + Sync>(
                     let room = if wide { 62 } else { 31 };
                     let n = face.len().min(room);
                     b[28..28 + n].copy_from_slice(&face[..n]);
+                    b
+                } else if let Some(dib) = dib {
+                    // A DIB section returns DIBSECTION (104 bytes), which
+                    // starts with the ordinary 32-byte BITMAP followed by
+                    // its BITMAPINFOHEADER and section fields.
+                    let (w, h) = bitmap.unwrap_or((dib.info.width, dib.info.height));
+                    let mut b = vec![0u8; 104];
+                    b[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+                    b[8..12].copy_from_slice(&(if dib.info.top_down { -(h as i32) } else { h as i32 }).to_le_bytes());
+                    b[12..16].copy_from_slice(&(dib.info.stride() as i32).to_le_bytes());
+                    b[16..18].copy_from_slice(&1u16.to_le_bytes());
+                    b[18..20].copy_from_slice(&(dib.info.bits as u16).to_le_bytes());
+                    b[24..32].copy_from_slice(&dib.pointer.to_le_bytes());
+                    b[32..72].copy_from_slice(&dib.header);
                     b
                 } else if let Some((w, h)) = bitmap {
                     let mut b = vec![0u8; 32];

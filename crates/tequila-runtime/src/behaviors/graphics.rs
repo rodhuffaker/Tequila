@@ -47,7 +47,15 @@ pub(super) fn register<'h, H: Host + Sync>(
         &["d3d9.dll"],
         "Direct3DCreate9",
         1,
-        |call| call.set_return_u64(0),
+        {
+            let s = state.clone();
+            move |call| {
+                if call.u64(0) != 32 {
+                    return call.set_return_u64(0);
+                }
+                call.set_return_u64(d3d9_factory(&s).unwrap_or(0) as u64);
+            }
+        },
     );
     let state_for_factory = state.clone();
     registry.register(
@@ -220,6 +228,113 @@ pub(super) fn register<'h, H: Host + Sync>(
         0,
         0,
     );
+}
+
+/// Build the small IDirect3D9 surface used while RootsMagic probes whether
+/// the host can display a 32-bit windowed surface. Device creation remains
+/// unsupported until Tequila has a D3D9 renderer.
+fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<usize> {
+    let mut stored = state.d3d9_object.lock().ok()?;
+    if let Some(object) = *stored {
+        return Some(object);
+    }
+    let reservation = state.space.reserve(None, PAGE_SIZE * 2).ok()?;
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, reservation.size, Protection::READ_WRITE_EXECUTE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+
+    let object = base + 0x100;
+    let vtable = base + 0x200;
+    let mut code = vec![0x31, 0xc0, 0xc3]; // xor eax,eax; ret (S_OK)
+    let mut methods = vec![base + PAGE_SIZE; 17];
+    let query = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(2) as usize;
+            if output == 0 || state.host.write(output, &(object as u64).to_le_bytes()).is_err() {
+                call.set_return_u64(0x8000_4002); // E_NOINTERFACE
+            } else {
+                call.set_return_u64(0);
+            }
+        }
+    });
+    let count = d3d9_entry(state, base, &mut code, 1, |call| call.set_return_u64(1));
+    let display_mode = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(2) as usize;
+            // D3DDISPLAYMODE: width, height, refresh rate, D3DFORMAT.
+            let mut mode = [0u8; 16];
+            mode[0..4].copy_from_slice(&1920u32.to_le_bytes());
+            mode[4..8].copy_from_slice(&1080u32.to_le_bytes());
+            mode[8..12].copy_from_slice(&60u32.to_le_bytes());
+            mode[12..16].copy_from_slice(&22u32.to_le_bytes()); // X8R8G8B8
+            if output == 0 || state.host.write(output, &mode).is_err() {
+                call.set_return_u64(0x8007_0057); // E_INVALIDARG
+            } else {
+                call.set_return_u64(0);
+            }
+        }
+    });
+    let check_device_type = d3d9_entry(state, base, &mut code, 6, |call| call.set_return_u64(0));
+    let check_device_format = d3d9_entry(state, base, &mut code, 7, |call| call.set_return_u64(0));
+    let create_device = d3d9_entry(state, base, &mut code, 7, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            if let Some(state) = weak.upgrade() {
+                let output = call.u64(6) as usize;
+                if output != 0 {
+                    let _ = state.host.write(output, &0u64.to_le_bytes());
+                }
+            }
+            call.set_return_u64(0x8876_086a); // D3DERR_NOTAVAILABLE
+        }
+    });
+    methods[0] = query;
+    methods[1] = count;
+    methods[2] = count;
+    methods[4] = count; // GetAdapterCount
+    methods[8] = display_mode;
+    methods[9] = check_device_type;
+    methods[10] = check_device_format;
+    methods[16] = create_device;
+
+    let vtable_bytes: Vec<u8> = methods.iter().flat_map(|p| (*p as u64).to_le_bytes()).collect();
+    if state.host.write(object, &(vtable as u64).to_le_bytes()).is_err()
+        || state.host.write(vtable, &vtable_bytes).is_err()
+        || state.host.write(base + PAGE_SIZE, &code).is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    *stored = Some(object);
+    Some(object)
+}
+
+fn d3d9_entry<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    base: usize,
+    code: &mut Vec<u8>,
+    arity: usize,
+    handler: impl Fn(&mut ImportCall) + Send + Sync + 'h,
+) -> usize {
+    let entry = Box::new(ImportEntry::new(arity, handler));
+    let address = base + PAGE_SIZE + code.len();
+    code.extend_from_slice(&entry.stub());
+    state
+        .graphics_entries
+        .lock()
+        .expect("graphics entries mutex")
+        .push(entry);
+    address
 }
 
 const D2D_FACTORY_IID: [u8; 16] = [

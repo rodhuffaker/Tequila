@@ -49,6 +49,7 @@ fn fail<H: Host>(s: &State<'_, H>, call: &mut tequila_abi::ImportCall, result: u
 pub(crate) struct DibSection {
     pub(crate) pointer: u64,
     pub(crate) info: DibInfo,
+    pub(crate) header: [u8; 40],
 }
 
 /// Loads `bitmap` (which is the DIB section `handle`, if it is one) from its
@@ -1142,6 +1143,9 @@ pub(super) fn register<'h, H: Host + Sync>(
             let Some((info, _)) = read_info(&s, call.u64(1)) else {
                 return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
             };
+            let Some(header) = read_bytes(&s, call.u64(1), 40) else {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            };
             if !matches!(info.bits, 24 | 32) || call.u64(4) != 0 {
                 return fail(&s, call, 0, ERROR_NOT_SUPPORTED);
             }
@@ -1171,6 +1175,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 DibSection {
                     pointer: pointer as u64,
                     info,
+                    header: header.try_into().expect("40-byte DIB header"),
                 },
             );
             call.set_return_u64(handle);
