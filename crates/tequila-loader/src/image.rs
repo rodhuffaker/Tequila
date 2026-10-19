@@ -10,6 +10,9 @@ use crate::error::LoaderError;
 use crate::relocate;
 
 const PAGE_SIZE: usize = 0x1000;
+/// Refuse images that could consume an unreasonable amount of host address
+/// space even when their headers are internally consistent.
+const MAX_IMAGE_SIZE: u32 = 512 * 1024 * 1024;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
@@ -268,13 +271,14 @@ fn mapped_size(section: &SectionHeader) -> u32 {
 /// `size_of_image`, so mapping can copy each section's bytes without one
 /// clobbering another.
 fn validate_layout(sections: &[&SectionHeader], size_of_image: u32) -> Result<(), LoaderError> {
-    let mut spans: Vec<(u32, u32)> = sections
-        .iter()
-        .map(|s| {
-            let end = s.virtual_address.saturating_add(mapped_size(s));
-            (s.virtual_address, end)
-        })
-        .collect();
+    let mut spans = Vec::with_capacity(sections.len());
+    for section in sections {
+        let end = section
+            .virtual_address
+            .checked_add(mapped_size(section))
+            .ok_or(LoaderError::Malformed("section extent overflows"))?;
+        spans.push((section.virtual_address, end));
+    }
     spans.sort_by_key(|&(start, _)| start);
 
     for span in &spans {
@@ -311,6 +315,9 @@ pub fn map_image<'h, H: HostMemory>(
 
     if opt.size_of_image == 0 {
         return Err(LoaderError::Malformed("SizeOfImage is zero"));
+    }
+    if opt.size_of_image > MAX_IMAGE_SIZE {
+        return Err(LoaderError::Malformed("SizeOfImage exceeds loader limit"));
     }
     if opt.size_of_headers > opt.size_of_image {
         return Err(LoaderError::Malformed("SizeOfHeaders exceeds SizeOfImage"));

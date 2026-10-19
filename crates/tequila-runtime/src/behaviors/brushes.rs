@@ -206,8 +206,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                 s.set_last_error(ERROR_INVALID_PARAMETER);
                 return call.set_return_u64(0);
             };
-            let size = info.bits_offset() + info.stride() * info.height as usize;
-            let image = read_bytes_pub(&s, call.u64(0), size.min(64 << 20))
+            let size = info
+                .stride()
+                .checked_mul(info.height as usize)
+                .and_then(|bits| info.bits_offset().checked_add(bits));
+            let image = size
+                .filter(|&size| size <= 64 << 20)
+                .and_then(|size| read_bytes_pub(&s, call.u64(0), size))
                 .and_then(|b| Bitmap::from_dib(&b));
             match image {
                 Some(image) => call.set_return_u64(new_pattern(&s, image, None)),
