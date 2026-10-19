@@ -75,9 +75,10 @@ impl Bitmap {
     }
 
     pub fn pixel(&self, x: i32, y: i32) -> Option<u32> {
-        self.bounds()
-            .contains(&Rect::new(x, y, x + 1, y + 1))
-            .then(|| self.pixels[y as usize * self.width as usize + x as usize])
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return None;
+        }
+        Some(self.pixels[y as usize * self.width as usize + x as usize])
     }
 
     /// Changes the size, keeping what overlaps and filling the rest with

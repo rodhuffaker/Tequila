@@ -65,7 +65,10 @@ impl Bitmap {
                     continue;
                 }
                 let p = image
-                    .pixel((x - origin.0).rem_euclid(w), (y - origin.1).rem_euclid(h))
+                    .pixel(
+                        (i64::from(x) - i64::from(origin.0)).rem_euclid(i64::from(w)) as i32,
+                        (i64::from(y) - i64::from(origin.1)).rem_euclid(i64::from(h)) as i32,
+                    )
                     .unwrap_or(0);
                 let shown = if p >> 24 == 0 { background } else { Some(p) };
                 if let Some(pixel) = shown {

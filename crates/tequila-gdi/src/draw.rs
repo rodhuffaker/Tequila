@@ -26,7 +26,10 @@ pub(crate) fn glyph(c: char) -> [u8; 8] {
 
 /// How big `text` is when drawn: `GetTextExtentPoint32`'s answer.
 pub fn text_extent(chars: usize) -> (i32, i32) {
-    (GLYPH_WIDTH * chars as i32, GLYPH_HEIGHT)
+    (
+        GLYPH_WIDTH.saturating_mul(chars.min(i32::MAX as usize) as i32),
+        GLYPH_HEIGHT,
+    )
 }
 
 /// A raster operation: how `BitBlt` combines the source, the destination
