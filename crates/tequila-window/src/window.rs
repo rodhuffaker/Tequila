@@ -35,10 +35,9 @@ pub struct Window {
     /// and the only one allowed to destroy it.
     pub thread: u32,
     pub parent: u64,
-    /// The window that owns this one, for a pop-up made with a parent
-    /// (`WS_POPUP` and a non-NULL `hWndParent`): it is not a child, but it
-    /// is destroyed with its owner and `GetParent`/`GetWindow(GW_OWNER)`
-    /// name it. Zero otherwise.
+    /// The window that owns this one when `hWndParent` was supplied without
+    /// `WS_CHILD`: it is not a child, but it is destroyed with its owner and
+    /// `GetParent`/`GetWindow(GW_OWNER)` name it. Zero otherwise.
     pub owner: u64,
     pub style: u32,
     pub ex_style: u32,

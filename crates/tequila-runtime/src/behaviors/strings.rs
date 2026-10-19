@@ -253,6 +253,35 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    let s = state.clone();
+    registry.register(
+        "STRING.NEXT.CHAR",
+        Evidence::Documented,
+        USER32,
+        "CharNextW",
+        1,
+        move |call| {
+            let ptr = call.u64(0) as usize;
+            if ptr == 0 {
+                return call.set_return_u64(0);
+            }
+            let mut first = [0u8; 2];
+            if s.host.read(ptr, &mut first).is_err() {
+                return call.set_return_u64(ptr as u64);
+            }
+            let unit = u16::from_le_bytes(first);
+            let mut step = 2usize;
+            if (0xd800..=0xdbff).contains(&unit) {
+                let mut second = [0u8; 2];
+                if s.host.read(ptr + 2, &mut second).is_ok()
+                    && (0xdc00..=0xdfff).contains(&u16::from_le_bytes(second))
+                {
+                    step = 4;
+                }
+            }
+            call.set_return_u64((ptr + if unit == 0 { 0 } else { step }) as u64);
+        },
+    );
     // int lstrlenA/W(LPCSTR): the length, 0 for NULL (or an unreadable
     // string, which Windows survives by catching the fault).
     for (function, wide) in [("lstrlenA", false), ("lstrlenW", true)] {

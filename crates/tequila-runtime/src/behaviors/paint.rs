@@ -18,7 +18,7 @@ use tequila_abi::ImportCall;
 use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect, Rop};
 use tequila_host::{Frame, Host, SurfaceId, SurfaceSpec};
 use tequila_window::metrics;
-use tequila_window::ClassKey;
+use tequila_window::{ClassKey, DESKTOP_WINDOW};
 
 use super::state::ProcessState;
 use super::win32::*;
@@ -1030,6 +1030,10 @@ pub(super) fn default_paint<H: Host>(
 /// Screen-coordinate `RECT` of a window; client-coordinate `RECT` of its
 /// client area.
 fn window_rects<H: Host>(state: &State<'_, H>, hwnd: u64, client: bool) -> Option<Rect> {
+    if hwnd == DESKTOP_WINDOW {
+        let (width, height) = state.display.screen_size();
+        return Some(Rect::new(0, 0, width as i32, height as i32));
+    }
     let ws = state.windows.lock().expect("windows mutex");
     if client {
         ws.client_rect(hwnd)
@@ -1412,6 +1416,51 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    let s = state.clone();
+    registry.register(
+        "WINDOW.UPDATE.REGION.GET",
+        Evidence::Documented,
+        USER32,
+        "GetUpdateRgn",
+        3,
+        move |call| {
+            let hwnd = call.u64(0);
+            let windows = s.windows.lock().expect("windows mutex");
+            if hwnd == DESKTOP_WINDOW || windows.window(hwnd).is_some() {
+                call.set_return_u64(1); // NULLREGION
+            } else {
+                fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            }
+        },
+    );
+
+    // HWND WindowFromPoint(POINT): POINT is passed by value in one packed
+    // register on x64. Return the deepest visible window at that screen
+    // position, or the desktop when no top-level window covers it.
+    let s = state.clone();
+    registry.register(
+        "WINDOW.POINT.QUERY",
+        Evidence::Documented,
+        USER32,
+        "WindowFromPoint",
+        1,
+        move |call| {
+            let packed = call.u64(0);
+            let (x, y) = (packed as u32 as i32, (packed >> 32) as u32 as i32);
+            let found = {
+                let windows = s.windows.lock().expect("windows mutex");
+                windows.top_levels_z().into_iter().find_map(|top| {
+                    windows
+                        .is_visible(top)
+                        .then(|| windows.window_rect(top))
+                        .flatten()
+                        .filter(|rect| rect.contains(&Rect::new(x, y, x + 1, y + 1)))
+                        .map(|_| windows.window_at(top, x, y))
+                })
+            };
+            call.set_return_u64(found.unwrap_or(DESKTOP_WINDOW));
+        },
+    );
 
     // BOOL IsWindowVisible(HWND)
     let s = state.clone();
@@ -1430,6 +1479,25 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(u64::from(visible));
         },
     );
+    for (name, style_bit) in [("IsZoomed", 0x0100_0000u32), ("IsIconic", 0x2000_0000)] {
+        let s = state.clone();
+        registry.register(
+            "WINDOW.STATE.QUERY",
+            Evidence::Documented,
+            USER32,
+            name,
+            1,
+            move |call| {
+                let zoomed = s
+                    .windows
+                    .lock()
+                    .expect("windows mutex")
+                    .window(call.u64(0))
+                    .is_some_and(|window| window.style & style_bit != 0);
+                call.set_return_u64(u64::from(zoomed));
+            },
+        );
+    }
 
     // BOOL AdjustWindowRect(LPRECT, DWORD dwStyle, BOOL bMenu), and the Ex
     // form with dwExStyle: grows a client rectangle to the window

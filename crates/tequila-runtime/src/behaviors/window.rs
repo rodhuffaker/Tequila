@@ -27,7 +27,7 @@ use tequila_host::Host;
 use tequila_objects::{Poll, WaitOutcome, Waitable};
 use tequila_window::{
     Class, ClassKey, Filter, Message, Next, Placement, Sent, WindowError, WindowFilter, WindowSpec,
-    WindowSystem,
+    WindowSystem, DESKTOP_WINDOW,
 };
 
 use super::guest::{read_ansi, read_wide};
@@ -1660,6 +1660,107 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    for (name, wide, operation) in [
+        ("GetPropA", false, 0u8),
+        ("GetPropW", true, 0),
+        ("SetPropA", false, 1),
+        ("SetPropW", true, 1),
+        ("RemovePropA", false, 2),
+        ("RemovePropW", true, 2),
+    ] {
+        let s = state.clone();
+        let (behavior, argc) = match operation {
+            0 => ("WINDOW.PROPERTY.GET", 2),
+            1 => ("WINDOW.PROPERTY.SET", 3),
+            _ => ("WINDOW.PROPERTY.REMOVE", 2),
+        };
+        registry.register(
+            behavior,
+            Evidence::Documented,
+            DLLS,
+            name,
+            argc,
+            move |call| {
+                let hwnd = call.u64(0);
+                let name_ptr = call.u64(1);
+                let property = if name_ptr >> 16 == 0 {
+                    format!("#{:04x}", name_ptr as u16)
+                } else if wide {
+                    match read_wide(s.host, name_ptr as usize, 32_767) {
+                        Ok(value) => value,
+                        Err(_) => return call.set_return_u64(0),
+                    }
+                } else {
+                    match read_ansi(s.host, name_ptr as usize, 32_767) {
+                        Ok(value) => value,
+                        Err(_) => return call.set_return_u64(0),
+                    }
+                };
+                if !s.windows.lock().expect("windows mutex").is_window(hwnd) {
+                    return call.set_return_u64(0);
+                }
+                let key = (hwnd, property);
+                let result = match operation {
+                    0 => *s
+                        .window_properties
+                        .lock()
+                        .expect("window properties mutex")
+                        .get(&key)
+                        .unwrap_or(&0),
+                    1 => {
+                        let value = call.u64(2);
+                        s.window_properties
+                            .lock()
+                            .expect("window properties mutex")
+                            .insert(key, value);
+                        1
+                    }
+                    _ => s
+                        .window_properties
+                        .lock()
+                        .expect("window properties mutex")
+                        .remove(&key)
+                        .unwrap_or(0),
+                };
+                call.set_return_u64(result);
+            },
+        );
+    }
+    for (name, argc) in [
+        ("ChangeWindowMessageFilterEx", 4),
+        ("ChangeWindowMessageFilter", 3),
+    ] {
+        registry.register(
+            "WINDOW.MESSAGE.FILTER",
+            Evidence::Documented,
+            DLLS,
+            name,
+            argc,
+            |call| call.set_return_u64(1),
+        );
+    }
+    for (name, argc) in [
+        ("DwmSetWindowAttribute", 4),
+        ("DwmGetWindowAttribute", 4),
+        ("DwmFlush", 0),
+    ] {
+        registry.register(
+            "WINDOW.COMPOSITION.DWM",
+            Evidence::Inferred,
+            &["dwmapi.dll"],
+            name,
+            argc,
+            |call| call.set_return_u64(0),
+        );
+    }
+    registry.register(
+        "WINDOW.DESKTOP.GET",
+        Evidence::Documented,
+        DLLS,
+        "GetDesktopWindow",
+        0,
+        |call| call.set_return_u64(DESKTOP_WINDOW),
+    );
     // void DragAcceptFiles(HWND, BOOL): accepts the shell's drop enablement
     // request. Tequila has no host file-drop event source yet.
     let s = state.clone();
@@ -1877,11 +1978,11 @@ pub(super) fn register<'h, H: Host + Sync>(
         "IsWindow",
         1,
         move |call| {
-            let exists = s
-                .windows
-                .lock()
-                .expect("windows mutex")
-                .is_window(call.u64(0));
+            let exists = call.u64(0) == DESKTOP_WINDOW
+                || s.windows
+                    .lock()
+                    .expect("windows mutex")
+                    .is_window(call.u64(0));
             call.set_return_u64(u64::from(exists));
         },
     );

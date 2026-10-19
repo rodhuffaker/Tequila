@@ -41,7 +41,7 @@ use std::collections::HashMap;
 
 use tequila_gdi::Rect;
 
-use metrics::{WS_CHILD, WS_CLIPCHILDREN, WS_POPUP, WS_VISIBLE};
+use metrics::{WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE};
 
 use queue::Queue;
 
@@ -82,7 +82,9 @@ const FIRST_ATOM: u16 = 0xC000;
 /// are opaque, small, and never kernel handles; these are arbitrary but
 /// fixed, so runs are repeatable (Tequila-specific; see
 /// docs/BEHAVIOR_LEDGER.md).
-const FIRST_HWND: u64 = 0x0001_0010;
+/// Stable pseudo-handle returned by `GetDesktopWindow`.
+pub const DESKTOP_WINDOW: u64 = 0x0001_0010;
+const FIRST_HWND: u64 = 0x0001_0018;
 const HWND_STEP: u64 = 4;
 
 #[derive(Default)]
@@ -231,8 +233,10 @@ impl WindowSystem {
             self.screen,
             self.cascade.saturating_sub(1),
         );
-        // A pop-up made with a parent is owned by it, not a child of it.
-        let (parent, owner) = if style & (WS_CHILD | WS_POPUP) == WS_POPUP {
+        // hWndParent is a parent only for WS_CHILD windows. For every
+        // other window style it is the owner, so overlapped windows remain
+        // top-level and get their own display surface.
+        let (parent, owner) = if style & WS_CHILD == 0 && spec.parent != 0 {
             (0, spec.parent)
         } else {
             (spec.parent, 0)
@@ -266,7 +270,7 @@ impl WindowSystem {
     }
 
     pub fn is_window(&self, hwnd: u64) -> bool {
-        self.windows.contains_key(&hwnd)
+        hwnd == DESKTOP_WINDOW || self.windows.contains_key(&hwnd)
     }
 
     pub fn window(&self, hwnd: u64) -> Option<&Window> {

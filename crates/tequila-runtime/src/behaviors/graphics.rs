@@ -15,10 +15,16 @@ const FACTORY_OBJECT: usize = 0x100;
 const TARGET_OBJECT: usize = 0x120;
 const RESOURCE_OBJECT: usize = 0x130;
 const WRITE_FACTORY_OBJECT: usize = 0x140;
+const FALLBACK_BUILDER_OBJECT: usize = 0x150;
+const FONT_COLLECTION_OBJECT: usize = 0x160;
+const FONT_FAMILY_OBJECT: usize = 0x170;
 const FACTORY_VTABLE: usize = 0x200;
 const TARGET_VTABLE: usize = 0x300;
 const RESOURCE_VTABLE: usize = 0x500;
 const WRITE_FACTORY_VTABLE: usize = 0x600;
+const FALLBACK_BUILDER_VTABLE: usize = 0x700;
+const FONT_COLLECTION_VTABLE: usize = 0x800;
+const FONT_FAMILY_VTABLE: usize = 0x900;
 const CODE_OFFSET: usize = PAGE_SIZE;
 
 #[derive(Clone, Copy)]
@@ -31,6 +37,14 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    registry.register(
+        "GRAPHICS.D3D9.CREATE",
+        Evidence::Documented,
+        &["d3d9.dll"],
+        "Direct3DCreate9",
+        1,
+        |call| call.set_return_u64(0),
+    );
     let state_for_factory = state.clone();
     registry.register(
         "GRAPHICS.D2D.FACTORY",
@@ -203,6 +217,9 @@ fn initialize_objects<'h, H: Host + Sync>(
     let target = base + TARGET_OBJECT;
     let resource = base + RESOURCE_OBJECT;
     let write_factory = base + WRITE_FACTORY_OBJECT;
+    let fallback_builder = base + FALLBACK_BUILDER_OBJECT;
+    let font_collection = base + FONT_COLLECTION_OBJECT;
+    let font_family = base + FONT_FAMILY_OBJECT;
     let mut code = Vec::new();
 
     let mut add_stub = |bytes: Vec<u8>| {
@@ -216,11 +233,19 @@ fn initialize_objects<'h, H: Host + Sync>(
     let qi_target = add_stub(output_object_stub(2, target, 0));
     let qi_resource = add_stub(output_object_stub(2, resource, 0));
     let qi_write_factory = add_stub(output_object_stub(2, write_factory, 0));
+    let qi_fallback_builder = add_stub(output_object_stub(2, fallback_builder, 0));
+    let qi_font_collection = add_stub(output_object_stub(2, font_collection, 0));
+    let qi_font_family = add_stub(output_object_stub(2, font_family, 0));
     let get_factory = add_stub(output_object_stub(1, factory, 0));
     let create_target = add_stub(output_object_stub(3, target, 0));
     let create_text_format = add_stub(output_object_stub(8, resource, 0));
     let create_text_layout = add_stub(output_object_stub(6, resource, 0));
     let create_gdi_text_layout = add_stub(output_object_stub(9, resource, 0));
+    let get_font_family = add_stub(output_object_stub(2, font_family, 0));
+    let get_font_collection = add_stub(output_object_stub(1, font_collection, 0));
+    let get_font = add_stub(output_object_stub(2, resource, 0));
+    let get_first_matching_font = add_stub(output_object_stub(4, resource, 0));
+    let get_one = add_stub(vec![0xb8, 1, 0, 0, 0, 0xc3]);
     let get_dpi = add_stub(vec![
         0xc7, 0x02, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [rdx], 96.0f
         0x41, 0xc7, 0x00, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [r8], 96.0f
@@ -290,6 +315,9 @@ fn initialize_objects<'h, H: Host + Sync>(
         base + TARGET_VTABLE,
         base + RESOURCE_VTABLE,
         base + WRITE_FACTORY_VTABLE,
+        base + FALLBACK_BUILDER_VTABLE,
+        base + FONT_COLLECTION_VTABLE,
+        base + FONT_FAMILY_VTABLE,
     ] {
         // Delphi's interface cleanup helper calls the fourth negative vtable
         // slot with a release flag. Keep that private slot valid alongside
@@ -345,20 +373,62 @@ fn initialize_objects<'h, H: Host + Sync>(
 
     // IDWriteTextFormat and IDWriteTextLayout share a harmless IUnknown
     // object here; the software render target currently discards text draws.
-    let mut write_factory_vtable = vec![no_op; 24];
+    // IDWriteFactory2 extends the original factory through slot 28. Skia
+    // uses slot 26 (CreateFontFallbackBuilder) during startup.
+    let mut write_factory_vtable = vec![no_op; 32];
     write_factory_vtable[0] = qi_write_factory;
     write_factory_vtable[1] = add_ref;
     write_factory_vtable[2] = add_ref;
+    write_factory_vtable[3] = add_stub(output_object_stub(1, 0, 0x8000_4001));
     write_factory_vtable[15] = create_text_format;
     write_factory_vtable[18] = create_text_layout;
     write_factory_vtable[19] = create_gdi_text_layout;
+    let create_fallback_builder = add_stub(output_object_stub(1, fallback_builder, 0));
+    write_factory_vtable[26] = create_fallback_builder;
     put_vtable(state, base + WRITE_FACTORY_VTABLE, &write_factory_vtable)?;
+
+    let mut fallback_builder_vtable = vec![no_op; 8];
+    fallback_builder_vtable[0] = qi_fallback_builder;
+    fallback_builder_vtable[1] = add_ref;
+    fallback_builder_vtable[2] = add_ref;
+    fallback_builder_vtable[5] = add_stub(output_object_stub(1, resource, 0));
+    put_vtable(
+        state,
+        base + FALLBACK_BUILDER_VTABLE,
+        &fallback_builder_vtable,
+    )?;
+
+    let mut font_collection_vtable = vec![no_op; 8];
+    font_collection_vtable[0] = qi_font_collection;
+    font_collection_vtable[1] = add_ref;
+    font_collection_vtable[2] = add_ref;
+    font_collection_vtable[3] = get_one;
+    font_collection_vtable[4] = get_font_family;
+    put_vtable(
+        state,
+        base + FONT_COLLECTION_VTABLE,
+        &font_collection_vtable,
+    )?;
+
+    let mut font_family_vtable = vec![no_op; 9];
+    font_family_vtable[0] = qi_font_family;
+    font_family_vtable[1] = add_ref;
+    font_family_vtable[2] = add_ref;
+    font_family_vtable[3] = get_font_collection;
+    font_family_vtable[4] = get_one;
+    font_family_vtable[5] = get_font;
+    font_family_vtable[6] = add_stub(output_object_stub(1, resource, 0));
+    font_family_vtable[7] = get_first_matching_font;
+    put_vtable(state, base + FONT_FAMILY_VTABLE, &font_family_vtable)?;
 
     for (object, table) in [
         (factory, base + FACTORY_VTABLE),
         (target, base + TARGET_VTABLE),
         (resource, base + RESOURCE_VTABLE),
         (write_factory, base + WRITE_FACTORY_VTABLE),
+        (fallback_builder, base + FALLBACK_BUILDER_VTABLE),
+        (font_collection, base + FONT_COLLECTION_VTABLE),
+        (font_family, base + FONT_FAMILY_VTABLE),
     ] {
         state
             .host

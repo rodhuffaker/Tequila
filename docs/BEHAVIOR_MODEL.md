@@ -507,9 +507,9 @@ Geometry: dialog units convert at Tequila's fixed base units of 8 by 16
 the window is that plus the non-client insets its style needs, placed
 relative to its owner's client area (or centered with `DS_CENTER`).
 
-A pop-up made with a parent is now *owned* by it, not its child
+A non-child window made with a parent is *owned* by it, not its child
 (`Window::owner`): `GetParent` and `GetWindow(GW_OWNER)` name the owner,
-destroying the owner destroys what it owns first, and the pop-up is a
+destroying the owner destroys what it owns first, and the window remains a
 top-level window with a surface of its own. `EnableWindow` and
 `WS_DISABLED` exist: a disabled window (or one under a disabled window)
 gets no keyboard or mouse messages, loses the focus and capture when it

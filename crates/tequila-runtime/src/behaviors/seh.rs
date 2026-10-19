@@ -660,6 +660,16 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    for name in ["RtlCaptureStackBackTrace", "CaptureStackBackTrace"] {
+        registry.register(
+            "STACK.BACKTRACE.CAPTURE",
+            Evidence::Inferred,
+            DLLS,
+            name,
+            4,
+            |call| call.set_return_u64(0),
+        );
+    }
     // void RtlCaptureContext(CONTEXT *): the caller's state, as it will be
     // when this returns.
     let s = state.clone();
@@ -1093,6 +1103,43 @@ pub(super) fn register<'h, H: Host + Sync>(
             // Safety: `FaultFrame` is plain integers, and `bytes` is exactly its size.
             let frame: FaultFrame =
                 unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const FaultFrame) };
+            let stack = read_bytes(&s, frame.gpr[4], 128).map(|bytes| {
+                bytes
+                    .chunks_exact(8)
+                    .map(|word| {
+                        format!("{:#x}", u64::from_le_bytes(word.try_into().expect("qword")))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let bad_object = read_bytes(&s, frame.gpr[1], 32).map(|bytes| {
+                bytes
+                    .chunks_exact(8)
+                    .map(|word| {
+                        format!("{:#x}", u64::from_le_bytes(word.try_into().expect("qword")))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            s.emit(
+                "EXCEPTION.FAULT.DETAIL",
+                None,
+                serde_json::json!({
+                    "rip": format!("{:#x}", frame.rip),
+                    "address": format!("{:#x}", frame.address),
+                    "kind": frame.kind,
+                    "access": frame.access,
+                    "rax": format!("{:#x}", frame.gpr[0]),
+                    "rcx": format!("{:#x}", frame.gpr[1]),
+                    "rdx": format!("{:#x}", frame.gpr[2]),
+                    "rbx": format!("{:#x}", frame.gpr[3]),
+                    "rsp": format!("{:#x}", frame.gpr[4]),
+                    "rbp": format!("{:#x}", frame.gpr[5]),
+                    "rsi": format!("{:#x}", frame.gpr[6]),
+                    "rdi": format!("{:#x}", frame.gpr[7]),
+                    "stack": stack,
+                    "object": bad_object,
+                }),
+                serde_json::json!({}),
+            );
             let (code, address, parameters): (u32, u64, Vec<u64>) =
                 match FaultKind::from_u32(frame.kind) {
                     Some(FaultKind::AccessViolation) => (

@@ -112,6 +112,9 @@ pub(crate) struct ModuleInfo {
     /// Its `.pdata`, for `RtlLookupFunctionEntry`, and where the table is.
     pub(crate) functions: Vec<tequila_unwind::RuntimeFunction>,
     pub(crate) function_table_rva: u32,
+    /// The mapped page ranges and their current host protections. This lets
+    /// memory behaviors operate on PE image pages as well as VirtualAlloc.
+    pub(crate) sections: Vec<tequila_loader::MappedSection>,
 }
 
 /// A structured record a behavior's supporting layers produced while it

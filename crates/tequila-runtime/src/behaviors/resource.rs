@@ -1,6 +1,7 @@
 //! Resources are borrowed from mapped modules; no allocation or DLL emulation.
 use super::{
     state::ProcessState,
+    win32::ERROR_NOACCESS,
     window::{fail, read_text},
 };
 use crate::{
@@ -218,6 +219,93 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return fail(&s, call, 0, 998);
                 }
                 call.set_return_u64(count as u64);
+            },
+        );
+    }
+    for (function, wide) in [("FormatMessageA", false), ("FormatMessageW", true)] {
+        let s = state.clone();
+        registry.register(
+            "MESSAGE.FORMAT",
+            Evidence::Documented,
+            DLLS,
+            function,
+            7,
+            move |call| {
+                const ALLOCATE_BUFFER: u32 = 0x0000_0100;
+                const FROM_STRING: u32 = 0x0000_0400;
+                const FROM_SYSTEM: u32 = 0x0000_1000;
+                let (flags, source, message_id, output, capacity) = (
+                    call.u64(0) as u32,
+                    call.u64(1) as usize,
+                    call.u64(2) as u32,
+                    call.u64(4) as usize,
+                    call.u64(5) as usize,
+                );
+                let text = if flags & FROM_STRING != 0 {
+                    read_text(&s, wide, source as u64)
+                } else if flags & FROM_SYSTEM != 0 {
+                    Some(
+                        match message_id {
+                            2 => "The system cannot find the file specified.",
+                            3 => "The system cannot find the path specified.",
+                            5 => "Access is denied.",
+                            6 => "The handle is invalid.",
+                            87 => "The parameter is incorrect.",
+                            122 => "The data area passed to a system call is too small.",
+                            1812 => "The specified image file did not contain a resource section.",
+                            0x8004_0154 => "Class not registered.",
+                            _ => return call.set_return_u64(0),
+                        }
+                        .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                let Some(mut text) = text else {
+                    s.set_last_error(1815);
+                    return call.set_return_u64(0);
+                };
+                if text.ends_with("\r\n") {
+                    text.truncate(text.len() - 2);
+                }
+                let mut bytes = super::window::encode(&text, wide);
+                let unit = if wide { 2 } else { 1 };
+                let length = bytes.len() / unit;
+                bytes.extend(std::iter::repeat_n(0, unit));
+                if output == 0 {
+                    s.set_last_error(ERROR_NOACCESS);
+                    return call.set_return_u64(0);
+                }
+                if flags & ALLOCATE_BUFFER != 0 {
+                    let Ok(heap) = s.heaps.process_heap() else {
+                        return call.set_return_u64(0);
+                    };
+                    let Ok(buffer) = s.heaps.alloc(heap, bytes.len(), false) else {
+                        return call.set_return_u64(0);
+                    };
+                    if s.host.write(buffer, &bytes).is_err()
+                        || s.host
+                            .write(output, &(buffer as u64).to_le_bytes())
+                            .is_err()
+                    {
+                        let _ = s.heaps.free(heap, buffer);
+                        s.set_last_error(ERROR_NOACCESS);
+                        return call.set_return_u64(0);
+                    }
+                } else {
+                    if capacity == 0 {
+                        return call.set_return_u64(0);
+                    }
+                    bytes.truncate(capacity.saturating_sub(1).saturating_mul(unit));
+                    let copied = bytes.len() / unit;
+                    bytes.extend(std::iter::repeat_n(0, unit));
+                    if s.host.write(output, &bytes).is_err() {
+                        s.set_last_error(ERROR_NOACCESS);
+                        return call.set_return_u64(0);
+                    }
+                    return call.set_return_u64(copied as u64);
+                }
+                call.set_return_u64(length as u64);
             },
         );
     }
@@ -471,6 +559,7 @@ mod tests {
             exports: Vec::new(),
             functions: Vec::new(),
             function_table_rva: 0,
+            sections: Vec::new(),
         };
         assert_eq!(
             find(&module, &ResourceId::Id(10), &ResourceId::Id(101), 0),
@@ -518,6 +607,7 @@ mod tests {
             exports: Vec::new(),
             functions: Vec::new(),
             function_table_rva: 0,
+            sections: Vec::new(),
         };
         let chosen = |m: &ModuleInfo, language| {
             find(m, &ResourceId::Id(4), &ResourceId::Id(1), language).map(|d| d.data_rva)

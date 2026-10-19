@@ -64,6 +64,8 @@ mod version;
 mod win32;
 mod winbars;
 mod window;
+mod winhttp;
+mod winsock;
 
 use std::sync::Arc;
 
@@ -333,6 +335,8 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     accelerator::register(&mut registry, &state);
     graphics::register(&mut registry, &state);
     version::register(&mut registry, &state);
+    winhttp::register(&mut registry, &state);
+    winsock::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();

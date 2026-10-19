@@ -111,6 +111,7 @@ pub fn run_image<'a, H: HostMemory>(
         exports: image.exports().to_vec(),
         functions: functions_of(image),
         function_table_rva: image.exception_table().1,
+        sections: image.sections().to_vec(),
     }];
     infos.extend(set.modules.iter().map(|m| crate::registry::ModuleInfo {
         name: m.name.clone(),
@@ -122,6 +123,7 @@ pub fn run_image<'a, H: HostMemory>(
         exports: m.image.exports().to_vec(),
         functions: functions_of(&m.image),
         function_table_rva: m.image.exception_table().1,
+        sections: m.image.sections().to_vec(),
     }));
 
     let mut views = vec![View { name: "exe", image }];

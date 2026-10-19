@@ -562,6 +562,25 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // LPARAM GetMessageExtraInfo: the modeled input path carries no extra
+    // device metadata.
+    registry.register(
+        "INPUT.MESSAGE.EXTRA.INFO",
+        Evidence::Documented,
+        USER32,
+        "GetMessageExtraInfo",
+        0,
+        |call| call.set_return_u64(0),
+    );
+    registry.register(
+        "INPUT.MOUSE.TRACK",
+        Evidence::Inferred,
+        USER32,
+        "TrackMouseEvent",
+        1,
+        |call| call.set_return_u64(u64::from(call.u64(0) != 0)),
+    );
+
     // HWND GetFocus(void), GetActiveWindow(void), GetForegroundWindow(void)
     for (function, active) in [
         ("GetFocus", false),

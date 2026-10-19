@@ -150,6 +150,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// dispatcher's is taken first.
     pub(crate) windows: Mutex<WindowSystem>,
     pub(crate) registered_messages: Mutex<(HashMap<String, u32>, u32)>,
+    pub(crate) window_properties: Mutex<HashMap<(u64, String), u64>>,
     pub(crate) accelerators: Mutex<super::accelerator::Tables>,
     pub(crate) menus: Mutex<tequila_window::Menus>,
     pub(crate) menu_ui: Mutex<std::collections::HashMap<u64, super::menu_ui::Interaction>>,
@@ -201,6 +202,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// objects. The backing pages belong to `space` for the process lifetime.
     pub(crate) graphics_objects: Mutex<Option<usize>>,
     pub(crate) global_atoms: Mutex<GlobalAtoms>,
+    pub(crate) clipboard_formats: Mutex<ClipboardFormats>,
     pub(crate) file_mappings: Mutex<HashMap<u64, usize>>,
     pub(crate) mapped_views: Mutex<HashMap<usize, (usize, usize)>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
@@ -232,6 +234,13 @@ pub(crate) struct GuestConditionVariable {
 pub(crate) struct GlobalAtoms {
     pub(crate) by_name: HashMap<String, u16>,
     pub(crate) by_atom: HashMap<u16, (String, u16)>,
+    pub(crate) next: u16,
+}
+
+#[derive(Default)]
+pub(crate) struct ClipboardFormats {
+    pub(crate) by_name: HashMap<String, u16>,
+    pub(crate) by_format: HashMap<u16, String>,
     pub(crate) next: u16,
 }
 
@@ -344,6 +353,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             }),
             host_events,
             registered_messages: Mutex::new((HashMap::new(), 0xC000)),
+            window_properties: Mutex::new(HashMap::new()),
             cursor: Mutex::new(super::query::FIRST_CURSOR),
             modules: Mutex::new(Vec::new()),
             provider,
@@ -360,6 +370,11 @@ impl<'h, H: Host> ProcessState<'h, H> {
             global_atoms: Mutex::new(GlobalAtoms {
                 by_name: HashMap::new(),
                 by_atom: HashMap::new(),
+                next: 0xC000,
+            }),
+            clipboard_formats: Mutex::new(ClipboardFormats {
+                by_name: HashMap::new(),
+                by_format: HashMap::new(),
                 next: 0xC000,
             }),
             file_mappings: Mutex::new(HashMap::new()),

@@ -211,6 +211,50 @@ pub(super) fn register<'h, H: Host + Sync>(
             move |call| create_file(&s, call, text),
         );
     }
+    for (function, text) in [
+        ("GetLongPathNameA", Text::Ansi),
+        ("GetLongPathNameW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "DIRECTORY.LONG_PATH.GET",
+            Evidence::Documented,
+            DLLS,
+            function,
+            3,
+            move |call| {
+                let input = match read_path(&s, text, call.u64(0) as usize) {
+                    Ok(value) => value,
+                    Err(_) => return fail(&s, call, 0, ERROR_INVALID_PARAMETER),
+                };
+                let encoded = match text {
+                    Text::Ansi => input.as_bytes().to_vec(),
+                    Text::Wide => input.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                };
+                let char_len = if matches!(text, Text::Wide) {
+                    encoded.len() / 2
+                } else {
+                    encoded.len()
+                };
+                if call.u64(2) as usize <= char_len {
+                    return call.set_return_u64((char_len + 1) as u64);
+                }
+                let output = call.u64(1) as usize;
+                if output == 0 {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                }
+                let mut bytes = encoded;
+                bytes.resize(
+                    bytes.len() + if matches!(text, Text::Wide) { 2 } else { 1 },
+                    0,
+                );
+                if s.host.write(output, &bytes).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+                call.set_return_u64(char_len as u64);
+            },
+        );
+    }
     let s = state.clone();
     registry.register(
         FILE_READ,
@@ -520,6 +564,43 @@ pub(super) fn register<'h, H: Host + Sync>(
             );
         }
     }
+    let s = state.clone();
+    registry.register(
+        "DIRECTORY.TEMP.GET",
+        Evidence::Documented,
+        &["kernel32.dll", "kernelbase.dll"],
+        "GetTempPathW",
+        2,
+        move |call| {
+            let capacity = call.u64(0) as usize;
+            let output = call.u64(1) as usize;
+            let mut path = s
+                .env_get("TMP")
+                .filter(|value| !value.is_empty())
+                .or_else(|| s.env_get("TEMP").filter(|value| !value.is_empty()))
+                .unwrap_or_else(|| "C:\\Temp\\".to_string());
+            if !path.ends_with(['\\', '/']) {
+                path.push('\\');
+            }
+            let units: Vec<u16> = path.encode_utf16().collect();
+            if capacity <= units.len() {
+                return call.set_return_u64((units.len() + 1) as u64);
+            }
+            if output == 0 {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let bytes: Vec<u8> = units
+                .iter()
+                .copied()
+                .flat_map(u16::to_le_bytes)
+                .chain([0, 0])
+                .collect();
+            if s.host.write(output, &bytes).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(units.len() as u64);
+        },
+    );
     let s = state.clone();
     registry.register(
         STDIO_GET,

@@ -266,7 +266,7 @@ pub fn run(args: &[String]) -> i32 {
         _ => None, // a fresh headless display
     };
     let host = LinuxHost::new().with_file_dialogs(options.display == "linux");
-    let recorder = FlightRecorder::new(1024);
+    let recorder = FlightRecorder::new(32_768);
     let command_line = build_command_line(path, &options.guest_args);
     let image_path = image_path_in_namespace(Path::new(path), &namespace).unwrap_or_default();
     let mut provider = DirectoryModules::new(dir);

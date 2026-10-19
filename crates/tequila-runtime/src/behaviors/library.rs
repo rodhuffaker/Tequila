@@ -21,6 +21,7 @@
 //! than deferring failure until first call, as the static loader can do.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use tequila_abi::{call as abi_call, call_on_stack, Arg};
@@ -391,7 +392,7 @@ fn resolve_forwarder<H: Host + Sync>(
 /// system symbol has no stub for, or an application module does not export,
 /// fails the whole batch (see the module doc's first simplification) rather
 /// than being deferred to first call.
-fn bind_batch<H: Host + Sync>(s: &State<'_, H>, batch: &DynBatch<'_, H>) -> Result<(), ()> {
+fn bind_batch<H: Host + Sync>(s: &State<'_, H>, batch: &DynBatch<'_, H>) -> Result<(), String> {
     for loaded in &batch.order {
         for module in loaded.image.imports() {
             let dll = normalize_dll(&module.name);
@@ -401,26 +402,28 @@ fn bind_batch<H: Host + Sync>(s: &State<'_, H>, batch: &DynBatch<'_, H>) -> Resu
                     (None, Some(ordinal)) => ExportKey::Ordinal(u32::from(ordinal)),
                     (None, None) => continue,
                 };
-                let address = match resolve_dyn(s, batch, &dll, key, 0)? {
+                let address = match resolve_dyn(s, batch, &dll, key, 0)
+                    .map_err(|_| format!("{}!{}", dll, label_of(key)))?
+                {
                     ResolveOutcome::Guest(address) => address as u64,
                     ResolveOutcome::Host(host_dll, label) => {
                         // Only imports by name can be looked up: an ordinal
                         // system import is never resolvable, matching the
                         // static loader's own rule (`imports.rs`).
                         if label.starts_with('#') {
-                            return Err(());
+                            return Err(format!("{}!{}", dll, label));
                         }
                         let key = (host_dll, label);
                         match s.symbols.lock().expect("symbols mutex").get(&key).copied() {
                             Some(address) => address,
-                            None => return Err(()),
+                            None => return Err(format!("{}!{}", key.0, key.1)),
                         }
                     }
                 };
                 loaded
                     .image
                     .write_u64(function.iat_rva, address)
-                    .map_err(|_| ())?;
+                    .map_err(|_| format!("{}!{} IAT write", dll, label_of(key)))?;
             }
         }
     }
@@ -587,12 +590,24 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
         index: HashMap::new(),
     };
     if map_closure(s, requested, &mut batch).is_err() {
+        s.emit(
+            "MODULE.LOAD.FAIL",
+            guest_thread::call_event(),
+            serde_json::json!({ "module": requested, "stage": "map" }),
+            serde_json::json!(null),
+        );
         return LoadOutcome::NotLoadable;
     }
     if batch.order.is_empty() {
         return LoadOutcome::NotFound;
     }
-    if bind_batch(s, &batch).is_err() {
+    if let Err(import) = bind_batch(s, &batch) {
+        s.emit(
+            "MODULE.LOAD.FAIL",
+            guest_thread::call_event(),
+            serde_json::json!({ "module": requested, "stage": "bind", "import": import }),
+            serde_json::json!(null),
+        );
         return LoadOutcome::Unresolved;
     }
 
@@ -610,6 +625,7 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
             exports: m.image.exports().to_vec(),
             functions: crate::entry::functions_of(&m.image),
             function_table_rva: m.image.exception_table().1,
+            sections: m.image.sections().to_vec(),
         })
         .collect();
     let bases: Vec<u64> = infos.iter().map(|m| m.base).collect();
@@ -692,6 +708,50 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
                 return LoadOutcome::InitFailed;
             }
             Ok(_) => attached.push(i),
+        }
+    }
+
+    // VirtualProtect may have changed a DLL page while its DllMain was
+    // running. Bring the MappedImage's section bookkeeping into sync before
+    // publishing the images for later writes and unloads.
+    let protected_sections: HashMap<u64, Vec<tequila_loader::MappedSection>> = s
+        .modules
+        .lock()
+        .expect("modules mutex")
+        .iter()
+        .map(|module| (module.base, module.sections.clone()))
+        .collect();
+    for module in &mut batch.order {
+        let base = module.image.base();
+        let Some(sections) = protected_sections.get(&(base as u64)) else {
+            continue;
+        };
+        for section in sections {
+            let changed = module
+                .image
+                .sections()
+                .iter()
+                .find(|mapped| mapped.rva == section.rva)
+                .is_some_and(|mapped| mapped.protection != section.protection);
+            if changed
+                && module
+                    .image
+                    .protect_pages(
+                        base + section.rva as usize,
+                        section.size as usize,
+                        section.protection,
+                    )
+                    .is_err()
+            {
+                detach(s, &batch, &attached, &tls, &initialized_tls);
+                s.remove_dynamic_tls(&bases);
+                s.remove_modules(&bases);
+                s.module_lifetimes
+                    .lock()
+                    .expect("module lifetimes mutex")
+                    .remove(&bases);
+                return LoadOutcome::NotLoadable;
+            }
         }
     }
 
@@ -896,6 +956,45 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    static UUID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let s = state.clone();
+    registry.register(
+        "RPC.UUID.CREATE",
+        Evidence::Inferred,
+        &["rpcrt4.dll"],
+        "UuidCreate",
+        1,
+        move |call| {
+            let output = call.u64(0) as usize;
+            if output == 0 {
+                return call.set_return_u64(87); // RPC_S_INVALID_ARG
+            }
+            let sequence = UUID_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let mut uuid = (time ^ (u128::from(std::process::id()) << 64) ^ u128::from(sequence))
+                .to_be_bytes();
+            uuid[6] = (uuid[6] & 0x0f) | 0x40;
+            uuid[8] = (uuid[8] & 0x3f) | 0x80;
+            let mut guid = [0u8; 16];
+            guid[0..4].copy_from_slice(
+                &u32::from_be_bytes(uuid[0..4].try_into().expect("Data1")).to_le_bytes(),
+            );
+            guid[4..6].copy_from_slice(
+                &u16::from_be_bytes(uuid[4..6].try_into().expect("Data2")).to_le_bytes(),
+            );
+            guid[6..8].copy_from_slice(
+                &u16::from_be_bytes(uuid[6..8].try_into().expect("Data3")).to_le_bytes(),
+            );
+            guid[8..16].copy_from_slice(&uuid[8..16]);
+            if s.host.write(output, &guid).is_err() {
+                return call.set_return_u64(87);
+            }
+            call.set_return_u64(0); // RPC_S_OK
+        },
+    );
     for (function, wide) in [("GetModuleFileNameA", false), ("GetModuleFileNameW", true)] {
         let s = state.clone();
         registry.register(

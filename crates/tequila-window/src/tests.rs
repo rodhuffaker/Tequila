@@ -13,7 +13,7 @@ fn class(name: &str) -> Class {
 fn spec(class: ClassKey<'_>, parent: u64) -> WindowSpec<'_> {
     WindowSpec {
         class,
-        style: 0,
+        style: if parent == 0 { 0 } else { metrics::WS_CHILD },
         ex_style: 0,
         placement: Placement::default(),
         parent,

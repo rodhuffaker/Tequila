@@ -66,6 +66,24 @@ pub(super) fn register<'h, H: Host + Sync>(
 ) {
     let s = state.clone();
     registry.register(
+        "OLE.VARIANT.COPY",
+        Evidence::Documented,
+        DLLS,
+        "VariantCopy",
+        2,
+        move |call| variant_copy(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        "OLE.VARIANT.CLEAR",
+        Evidence::Documented,
+        DLLS,
+        "VariantClear",
+        1,
+        move |call| variant_clear(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
         "OLE.VARIANT.CHANGE_TYPE",
         Evidence::Documented,
         DLLS,
@@ -156,6 +174,74 @@ pub(super) fn register<'h, H: Host + Sync>(
             4,
             move |call| scalar_to_bstr(&s, call, kind),
         );
+    }
+}
+
+fn variant_copy<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (destination, source) = (call.u64(0) as usize, call.u64(1) as usize);
+    if destination == 0 || source == 0 {
+        return call.set_return_u64(0x8000_4003);
+    }
+    let mut value = [0u8; 24];
+    if state.host.read(source, &mut value).is_err() {
+        return call.set_return_u64(0x8000_4003);
+    }
+    if u16::from_le_bytes([value[0], value[1]]) == 8 {
+        let source_bstr = u64::from_le_bytes(value[8..16].try_into().unwrap()) as usize;
+        if source_bstr != 0 {
+            let mut length = [0u8; 4];
+            if source_bstr < 4 || state.host.read(source_bstr - 4, &mut length).is_err() {
+                return call.set_return_u64(0x8000_4003);
+            }
+            let length = u32::from_le_bytes(length) as usize;
+            let Some(total) = length.checked_add(6) else {
+                return call.set_return_u64(DISP_E_OVERFLOW);
+            };
+            let Some(heap) = state.heaps.process_heap().ok() else {
+                return call.set_return_u64(DISP_E_OVERFLOW);
+            };
+            let Some(base) = state.heaps.alloc(heap, total, true).ok() else {
+                return call.set_return_u64(DISP_E_OVERFLOW);
+            };
+            let mut bytes = vec![0u8; total];
+            if state.host.read(source_bstr - 4, &mut bytes).is_err()
+                || state.host.write(base, &bytes).is_err()
+            {
+                let _ = state.heaps.free(heap, base);
+                return call.set_return_u64(0x8000_4003);
+            }
+            value[8..16].copy_from_slice(&((base + 4) as u64).to_le_bytes());
+        }
+    }
+    if state.host.write(destination, &value).is_err() {
+        call.set_return_u64(0x8000_4003);
+    } else {
+        call.set_return_u64(S_OK);
+    }
+}
+
+fn variant_clear<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let variant = call.u64(0) as usize;
+    if variant == 0 {
+        return call.set_return_u64(0x8000_4003);
+    }
+    let mut header = [0u8; 16];
+    if state.host.read(variant, &mut header).is_err() {
+        return call.set_return_u64(0x8000_4003);
+    }
+    if u16::from_le_bytes([header[0], header[1]]) == 8 {
+        let bstr = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
+        if bstr != 0 && bstr >= 4 {
+            if let Ok(heap) = state.heaps.process_heap() {
+                let _ = state.heaps.free(heap, bstr - 4);
+            }
+        }
+    }
+    let empty = [0u8; 24];
+    if state.host.write(variant, &empty).is_err() {
+        call.set_return_u64(0x8000_4003);
+    } else {
+        call.set_return_u64(S_OK);
     }
 }
 

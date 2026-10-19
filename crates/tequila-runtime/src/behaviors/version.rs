@@ -11,6 +11,7 @@ use super::{
     window::{read_bytes, u32_at},
 };
 use crate::{evidence::Evidence, registry::Registry};
+use tequila_pe::ResourceId;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 const VERIFY: &str = "VERSION.VERIFY";
@@ -27,10 +28,177 @@ const ERROR_OLD_WIN_VERSION: u32 = 1150;
 // Tequila currently presents a Windows 10 workstation environment.
 const GUEST_VERSION: [u32; 8] = [0, 10, 19045, 2, 0, 0, 0, 1];
 
+fn version_resource<H: Host>(s: &ProcessState<'_, H>, filename: &str) -> Option<Vec<u8>> {
+    let normalize = |path: &str| path.replace('/', "\\").to_lowercase();
+    let target = normalize(filename);
+    let target_name = target.rsplit('\\').next().unwrap_or(&target);
+    let modules = s.modules.lock().expect("modules mutex");
+    let module = modules.iter().find(|module| {
+        module.path.as_deref().is_some_and(|path| {
+            let path = normalize(path);
+            path == target || path.rsplit('\\').next() == Some(target_name)
+        })
+    })?;
+    let data =
+        super::resource::find(module, &ResourceId::Id(16), &ResourceId::Id(1), 0x0409).ok()?;
+    let mut bytes = vec![0; data.size as usize];
+    s.host
+        .read(
+            (module.base + u64::from(data.data_rva)) as usize,
+            &mut bytes,
+        )
+        .ok()?;
+    Some(bytes)
+}
+
+fn fixed_file_info_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 6 || u16::from_le_bytes(bytes[0..2].try_into().ok()?) as usize > bytes.len() {
+        return None;
+    }
+    let mut at = 6usize;
+    loop {
+        let unit = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+        at += 2;
+        if unit == 0 {
+            break;
+        }
+    }
+    let value_at = (at + 3) & !3;
+    let value_len = u16::from_le_bytes(bytes[2..4].try_into().ok()?) as usize;
+    (value_len >= 52 && value_at.checked_add(52)? <= bytes.len()).then_some(value_at)
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    for (name, wide) in [
+        ("GetFileVersionInfoSizeW", true),
+        ("GetFileVersionInfoSizeA", false),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "VERSION.FILE.INFO.SIZE",
+            Evidence::Documented,
+            &["version.dll"],
+            name,
+            2,
+            move |call| {
+                let filename = if wide {
+                    super::guest::read_wide(s.host, call.u64(0) as usize, 32_767)
+                } else {
+                    super::guest::read_ansi(s.host, call.u64(0) as usize, 32_767)
+                };
+                let Ok(filename) = filename else {
+                    s.set_last_error(ERROR_NOACCESS);
+                    return call.set_return_u64(0);
+                };
+                if call.u64(1) != 0
+                    && s.host
+                        .write(call.u64(1) as usize, &0u32.to_le_bytes())
+                        .is_err()
+                {
+                    s.set_last_error(ERROR_NOACCESS);
+                    return call.set_return_u64(0);
+                }
+                let Some(bytes) = version_resource(&s, &filename) else {
+                    s.set_last_error(1812); // ERROR_RESOURCE_DATA_NOT_FOUND
+                    return call.set_return_u64(0);
+                };
+                call.set_return_u64(bytes.len() as u64);
+            },
+        );
+    }
+    for (name, wide) in [("VerQueryValueW", true), ("VerQueryValueA", false)] {
+        let s = state.clone();
+        registry.register(
+            "VERSION.QUERY.VALUE",
+            Evidence::Documented,
+            &["version.dll"],
+            name,
+            4,
+            move |call| {
+                let (block, query, output, length) = (
+                    call.u64(0),
+                    call.u64(1) as usize,
+                    call.u64(2) as usize,
+                    call.u64(3) as usize,
+                );
+                let subblock = if wide {
+                    super::guest::read_wide(s.host, query, 32_767)
+                } else {
+                    super::guest::read_ansi(s.host, query, 32_767)
+                };
+                let Ok(subblock) = subblock else {
+                    return call.set_return_u64(0);
+                };
+                if subblock != "\\" || block == 0 || output == 0 || length == 0 {
+                    return call.set_return_u64(0);
+                }
+                let Some(header) = read_bytes(&s, block, 6) else {
+                    return call.set_return_u64(0);
+                };
+                let size = u16::from_le_bytes([header[0], header[1]]) as usize;
+                if size < 6 || size > 1_048_576 {
+                    return call.set_return_u64(0);
+                }
+                let Some(bytes) = read_bytes(&s, block, size) else {
+                    return call.set_return_u64(0);
+                };
+                let Some(value_at) = fixed_file_info_offset(&bytes) else {
+                    return call.set_return_u64(0);
+                };
+                let mut outputs = Vec::with_capacity(12);
+                outputs.extend_from_slice(&(block + value_at as u64).to_le_bytes());
+                outputs.extend_from_slice(&52u32.to_le_bytes());
+                if s.host.write(output, &outputs[..8]).is_err()
+                    || s.host.write(length, &outputs[8..]).is_err()
+                {
+                    s.set_last_error(ERROR_NOACCESS);
+                    return call.set_return_u64(0);
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
+    for (name, wide) in [
+        ("GetFileVersionInfoW", true),
+        ("GetFileVersionInfoA", false),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "VERSION.FILE.INFO.GET",
+            Evidence::Documented,
+            &["version.dll"],
+            name,
+            4,
+            move |call| {
+                let filename = if wide {
+                    super::guest::read_wide(s.host, call.u64(0) as usize, 32_767)
+                } else {
+                    super::guest::read_ansi(s.host, call.u64(0) as usize, 32_767)
+                };
+                let Ok(filename) = filename else {
+                    s.set_last_error(ERROR_NOACCESS);
+                    return call.set_return_u64(0);
+                };
+                let Some(bytes) = version_resource(&s, &filename) else {
+                    s.set_last_error(1812);
+                    return call.set_return_u64(0);
+                };
+                let length = call.u64(2) as usize;
+                if length < bytes.len() {
+                    s.set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+                    return call.set_return_u64(0);
+                }
+                if s.host.write(call.u64(3) as usize, &bytes).is_err() {
+                    s.set_last_error(ERROR_NOACCESS);
+                    return call.set_return_u64(0);
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
     for (name, wide) in [("EnumSystemLocalesW", true), ("EnumSystemLocalesA", false)] {
         let s = state.clone();
         registry.register(
@@ -327,6 +495,35 @@ pub(super) fn register<'h, H: Host + Sync>(
     }
     let s = state.clone();
     registry.register(
+        "VERSION.LOCALE.NAME_TO_LCID",
+        Evidence::Documented,
+        DLLS,
+        "LocaleNameToLCID",
+        2,
+        move |call| {
+            let pointer = call.u64(0) as usize;
+            let name = if pointer == 0 {
+                Some("en-us".to_string())
+            } else {
+                super::guest::read_wide(s.host, pointer, 85).ok()
+            };
+            let lcid = match name.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("") | Some("invariant") => Some(0x007f),
+                Some("en-us") | Some("en_us") => Some(0x0409),
+                Some("en") => Some(0x0009),
+                _ => None,
+            };
+            if let Some(lcid) = lcid {
+                s.set_last_error(0);
+                call.set_return_u64(lcid);
+            } else {
+                s.set_last_error(ERROR_INVALID_PARAMETER);
+                call.set_return_u64(0);
+            }
+        },
+    );
+    let s = state.clone();
+    registry.register(
         "VERSION.LOCALE.INFO",
         Evidence::Documented,
         DLLS,
@@ -515,7 +712,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let code_page = call.u64(0) as u32;
-            if !matches!(code_page, 0 | 437 | 1252 | 65001) {
+            if !matches!(code_page, 0 | 437 | 1252 | 28591 | 65001) {
                 s.set_last_error(ERROR_INVALID_PARAMETER);
                 return call.set_return_u64(0);
             }
@@ -573,6 +770,17 @@ pub(super) fn register<'h, H: Host + Sync>(
             name,
             2,
             move |call| case_buffer(&s, call, wide, upper),
+        );
+    }
+    for (name, upper) in [("CharUpperW", true), ("CharLowerW", false)] {
+        let s = state.clone();
+        registry.register(
+            "TEXT.CASE.POINTER",
+            Evidence::Documented,
+            &["user32.dll"],
+            name,
+            1,
+            move |call| case_pointer(&s, call, upper),
         );
     }
     let s = state.clone();
@@ -786,6 +994,383 @@ pub(super) fn register<'h, H: Host + Sync>(
         "GdiplusShutdown",
         1,
         |_| {},
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.MEMORY.ALLOC",
+        Evidence::Documented,
+        &["gdiplus.dll"],
+        "GdipAlloc",
+        1,
+        move |call| {
+            let size = call.u64(0) as usize;
+            let pointer = s
+                .heaps
+                .process_heap()
+                .ok()
+                .and_then(|heap| s.heaps.alloc(heap, size, false).ok())
+                .unwrap_or(0);
+            call.set_return_u64(pointer as u64);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.MEMORY.FREE",
+        Evidence::Documented,
+        &["gdiplus.dll"],
+        "GdipFree",
+        1,
+        move |call| {
+            let pointer = call.u64(0) as usize;
+            if pointer != 0 {
+                if let Ok(heap) = s.heaps.process_heap() {
+                    let _ = s.heaps.free(heap, pointer);
+                }
+            }
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.BITMAP.CREATE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipCreateBitmapFromScan0",
+        6,
+        move |call| {
+            let (width, height, stride, format, pixels, output) = (
+                call.u64(0) as i32,
+                call.u64(1) as i32,
+                call.u64(2) as i32,
+                call.u64(3) as u32,
+                call.u64(4) as usize,
+                call.u64(5) as usize,
+            );
+            if width <= 0 || height <= 0 || output == 0 {
+                return call.set_return_u64(2); // InvalidParameter
+            }
+            let row_bytes = (width as usize).checked_mul(4);
+            let Some(row_bytes) = row_bytes else {
+                return call.set_return_u64(2);
+            };
+            let stride = if stride == 0 {
+                row_bytes
+            } else {
+                stride.unsigned_abs() as usize
+            };
+            let Some(pixel_bytes) = stride.checked_mul(height as usize) else {
+                return call.set_return_u64(2);
+            };
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(3); // OutOfMemory
+            };
+            let mut owns_pixels = false;
+            let pixel_address = if pixels != 0 {
+                pixels
+            } else {
+                let Ok(address) = s.heaps.alloc(heap, pixel_bytes.max(1), true) else {
+                    return call.set_return_u64(3);
+                };
+                owns_pixels = true;
+                address
+            };
+            let Ok(bitmap) = s.heaps.alloc(heap, 40, true) else {
+                if owns_pixels {
+                    let _ = s.heaps.free(heap, pixel_address);
+                }
+                return call.set_return_u64(3);
+            };
+            let mut object = [0u8; 40];
+            object[0..8].copy_from_slice(&0x5445_5155_494c_4147u64.to_le_bytes());
+            object[8..12].copy_from_slice(&(width as u32).to_le_bytes());
+            object[12..16].copy_from_slice(&(height as u32).to_le_bytes());
+            object[16..20].copy_from_slice(&(stride as u32).to_le_bytes());
+            object[20..24].copy_from_slice(&format.to_le_bytes());
+            object[24..32].copy_from_slice(&(pixel_address as u64).to_le_bytes());
+            object[32..36].copy_from_slice(&u32::from(owns_pixels).to_le_bytes());
+            if s.host.write(bitmap, &object).is_err()
+                || s.host
+                    .write(output, &(bitmap as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, bitmap);
+                if owns_pixels {
+                    let _ = s.heaps.free(heap, pixel_address);
+                }
+                return call.set_return_u64(2);
+            }
+            call.set_return_u64(0); // Ok
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.BITMAP.DISPOSE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipDisposeImage",
+        1,
+        move |call| {
+            let bitmap = call.u64(0) as usize;
+            if bitmap == 0 {
+                return call.set_return_u64(2);
+            }
+            let mut object = [0u8; 40];
+            if s.host.read(bitmap, &mut object).is_err()
+                || u64::from_le_bytes(object[0..8].try_into().expect("magic"))
+                    != 0x5445_5155_494c_4147
+            {
+                return call.set_return_u64(2);
+            }
+            let pixels = u64::from_le_bytes(object[24..32].try_into().expect("pixels")) as usize;
+            let owns_pixels =
+                u32::from_le_bytes(object[32..36].try_into().expect("ownership")) != 0;
+            if let Ok(heap) = s.heaps.process_heap() {
+                if owns_pixels {
+                    let _ = s.heaps.free(heap, pixels);
+                }
+                let _ = s.heaps.free(heap, bitmap);
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.GRAPHICS.CREATE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipGetImageGraphicsContext",
+        2,
+        move |call| {
+            let (image, output) = (call.u64(0) as usize, call.u64(1) as usize);
+            if image == 0 || output == 0 {
+                return call.set_return_u64(2);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(3);
+            };
+            let Ok(graphics) = s.heaps.alloc(heap, 16, true) else {
+                return call.set_return_u64(3);
+            };
+            let mut object = [0u8; 16];
+            object[0..8].copy_from_slice(&0x5445_5155_494c_4752u64.to_le_bytes());
+            object[8..16].copy_from_slice(&(image as u64).to_le_bytes());
+            if s.host.write(graphics, &object).is_err()
+                || s.host
+                    .write(output, &(graphics as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, graphics);
+                return call.set_return_u64(2);
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.GRAPHICS.DISPOSE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipDeleteGraphics",
+        1,
+        move |call| {
+            let graphics = call.u64(0) as usize;
+            if graphics != 0 {
+                if let Ok(heap) = s.heaps.process_heap() {
+                    let _ = s.heaps.free(heap, graphics);
+                }
+            }
+            call.set_return_u64(0);
+        },
+    );
+    for (name, argc) in [
+        ("GdipSetSmoothingMode", 2),
+        ("GdipSetPixelOffsetMode", 2),
+        ("GdipSetCompositingMode", 2),
+        ("GdipSetCompositingQuality", 2),
+        ("GdipSetInterpolationMode", 2),
+        ("GdipSetPageUnit", 2),
+        ("GdipSetPageScale", 2),
+        ("GdipSetTextRenderingHint", 2),
+        ("GdipSetTextContrast", 2),
+        ("GdipSetWorldTransform", 2),
+        ("GdipTranslateWorldTransform", 4),
+        ("GdipScaleWorldTransform", 4),
+        ("GdipResetWorldTransform", 1),
+        ("GdipResetClip", 1),
+        ("GdipSetStringFormatTrimming", 2),
+        ("GdipSetStringFormatAlign", 2),
+        ("GdipSetStringFormatLineAlign", 2),
+        ("GdipSetStringFormatFlags", 2),
+        ("GdipSetStringFormatHotkeyPrefix", 2),
+        ("GdipSetStringFormatMeasurableCharacterRanges", 3),
+    ] {
+        registry.register(
+            "GDI.PLUS.GRAPHICS.SETTING",
+            Evidence::Inferred,
+            &["gdiplus.dll"],
+            name,
+            argc,
+            |call| call.set_return_u64(0),
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.STRING_FORMAT.CREATE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipCreateStringFormat",
+        3,
+        move |call| {
+            let output = call.u64(2) as usize;
+            if output == 0 {
+                return call.set_return_u64(2);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(3);
+            };
+            let Ok(format) = s.heaps.alloc(heap, 16, true) else {
+                return call.set_return_u64(3);
+            };
+            if s.host
+                .write(format, &0x5445_5155_494c_5346u64.to_le_bytes())
+                .is_err()
+                || s.host
+                    .write(output, &(format as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, format);
+                return call.set_return_u64(2);
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.STRING_FORMAT.DISPOSE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipDeleteStringFormat",
+        1,
+        move |call| {
+            let format = call.u64(0) as usize;
+            if format != 0 {
+                if let Ok(heap) = s.heaps.process_heap() {
+                    let _ = s.heaps.free(heap, format);
+                }
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.STRING_FORMAT.DEFAULT",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipStringFormatGetGenericTypographic",
+        1,
+        move |call| {
+            let output = call.u64(0) as usize;
+            if output == 0 {
+                return call.set_return_u64(2);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(3);
+            };
+            let Ok(format) = s.heaps.alloc(heap, 16, true) else {
+                return call.set_return_u64(3);
+            };
+            if s.host
+                .write(format, &0x5445_5155_494c_5346u64.to_le_bytes())
+                .is_err()
+                || s.host
+                    .write(output, &(format as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, format);
+                return call.set_return_u64(2);
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.STRING_FORMAT.CLONE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipCloneStringFormat",
+        2,
+        move |call| {
+            let (source, output) = (call.u64(0) as usize, call.u64(1) as usize);
+            if source == 0 || output == 0 {
+                return call.set_return_u64(2);
+            }
+            let mut object = [0u8; 16];
+            if s.host.read(source, &mut object).is_err() {
+                return call.set_return_u64(2);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(3);
+            };
+            let Ok(format) = s.heaps.alloc(heap, object.len(), true) else {
+                return call.set_return_u64(3);
+            };
+            if s.host.write(format, &object).is_err()
+                || s.host
+                    .write(output, &(format as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, format);
+                return call.set_return_u64(2);
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.REGION.CREATE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipCreateRegion",
+        1,
+        move |call| {
+            let output = call.u64(0) as usize;
+            if output == 0 {
+                return call.set_return_u64(2);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(3);
+            };
+            let Ok(region) = s.heaps.alloc(heap, 16, true) else {
+                return call.set_return_u64(3);
+            };
+            if s.host
+                .write(region, &0x5445_5155_494c_5247u64.to_le_bytes())
+                .is_err()
+                || s.host
+                    .write(output, &(region as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, region);
+                return call.set_return_u64(2);
+            }
+            call.set_return_u64(0);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.REGION.DISPOSE",
+        Evidence::Inferred,
+        &["gdiplus.dll"],
+        "GdipDeleteRegion",
+        1,
+        move |call| {
+            let region = call.u64(0) as usize;
+            if region != 0 {
+                if let Ok(heap) = s.heaps.process_heap() {
+                    let _ = s.heaps.free(heap, region);
+                }
+            }
+            call.set_return_u64(0);
+        },
     );
     for (name, wide) in [("GetVersionExW", true), ("GetVersionExA", false)] {
         let s = state.clone();
@@ -1027,6 +1612,56 @@ fn case_buffer<H: Host>(
     call.set_return_u64(count as u64);
 }
 
+fn case_pointer<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, upper: bool) {
+    let value = call.u64(0);
+    if value >> 16 == 0 {
+        let Some(ch) = char::from_u32((value & 0xffff) as u32) else {
+            return call.set_return_u64(value & 0xffff);
+        };
+        let mapped = if upper {
+            ch.to_uppercase().next().unwrap_or(ch)
+        } else {
+            ch.to_lowercase().next().unwrap_or(ch)
+        };
+        let mut units = [0u16; 2];
+        let encoded = mapped.encode_utf16(&mut units);
+        return call.set_return_u64(u64::from(encoded.first().copied().unwrap_or(ch as u16)));
+    }
+    let pointer = value as usize;
+    let Ok(text) = super::guest::read_wide(state.host, pointer, 32_767) else {
+        state.set_last_error(ERROR_NOACCESS);
+        return call.set_return_u64(0);
+    };
+    let mut units = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let mapped = if upper {
+            ch.to_uppercase().next().unwrap_or(ch)
+        } else {
+            ch.to_lowercase().next().unwrap_or(ch)
+        };
+        let mut encoded = [0u16; 2];
+        let mapped_units = mapped.encode_utf16(&mut encoded);
+        let mut original = [0u16; 2];
+        let original_units = ch.encode_utf16(&mut original);
+        if mapped_units.len() == original_units.len() {
+            units.extend_from_slice(mapped_units);
+        } else {
+            units.extend_from_slice(original_units);
+        }
+    }
+    let bytes: Vec<u8> = units
+        .iter()
+        .copied()
+        .flat_map(u16::to_le_bytes)
+        .chain([0, 0])
+        .collect();
+    if state.host.write(pointer, &bytes).is_err() {
+        state.set_last_error(ERROR_NOACCESS);
+        return call.set_return_u64(0);
+    }
+    call.set_return_u64(value);
+}
+
 fn write_wide_field(field: &mut [u8], value: &str) {
     for (slot, unit) in field.chunks_exact_mut(2).zip(value.encode_utf16()) {
         slot.copy_from_slice(&unit.to_le_bytes());
@@ -1125,6 +1760,64 @@ fn register_bstr<'h, H: Host + Sync>(
                 }
             }
             call.set_return_u64((base + 4) as u64);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "OLE.BSTR.REALLOC",
+        Evidence::Documented,
+        &["oleaut32.dll"],
+        "SysReAllocStringLen",
+        3,
+        move |call| {
+            let destination = call.u64(0) as usize;
+            let source = call.u64(1);
+            let length = call.u64(2) as usize;
+            let Some(byte_length) = length.checked_mul(2) else {
+                return call.set_return_u64(0);
+            };
+            let Some(allocation_size) = byte_length
+                .checked_add(6)
+                .filter(|_| byte_length <= u32::MAX as usize)
+            else {
+                return call.set_return_u64(0);
+            };
+            if destination == 0 {
+                return call.set_return_u64(0);
+            }
+            let mut old_bytes = [0u8; 8];
+            if s.host.read(destination, &mut old_bytes).is_err() {
+                return call.set_return_u64(0);
+            }
+            let old = u64::from_le_bytes(old_bytes);
+            let text = if source == 0 || byte_length == 0 {
+                Vec::new()
+            } else {
+                let Some(text) = read_bytes(&s, source, byte_length) else {
+                    return call.set_return_u64(0);
+                };
+                text
+            };
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(0);
+            };
+            let Ok(base) = s.heaps.alloc(heap, allocation_size, true) else {
+                return call.set_return_u64(0);
+            };
+            let prefix = (byte_length as u32).to_le_bytes();
+            if s.host.write(base, &prefix).is_err()
+                || (!text.is_empty() && s.host.write(base + 4, &text).is_err())
+                || s.host
+                    .write(destination, &((base + 4) as u64).to_le_bytes())
+                    .is_err()
+            {
+                let _ = s.heaps.free(heap, base);
+                return call.set_return_u64(0);
+            }
+            if old >= 4 {
+                let _ = s.heaps.free(heap, (old - 4) as usize);
+            }
+            call.set_return_u64(1);
         },
     );
     for (name, bytes) in [("SysStringLen", false), ("SysStringByteLen", true)] {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tequila_abi::ImportCall;
-use tequila_host::Host;
+use tequila_host::{Host, Protection};
 use tequila_memory::{SpaceError, PAGE_SIZE};
 
 use super::state::ProcessState;
@@ -26,6 +26,43 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    let s = state.clone();
+    registry.register(
+        "MEMORY.LOCAL.ALLOC",
+        Evidence::Documented,
+        DLLS,
+        "LocalAlloc",
+        2,
+        move |call| {
+            let size = call.u64(1) as usize;
+            let pointer = s
+                .heaps
+                .process_heap()
+                .ok()
+                .and_then(|heap| s.heaps.alloc(heap, size, call.u64(0) & 0x40 != 0).ok())
+                .unwrap_or(0);
+            call.set_return_u64(pointer as u64);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "MEMORY.LOCAL.FREE",
+        Evidence::Documented,
+        DLLS,
+        "LocalFree",
+        1,
+        move |call| {
+            let pointer = call.u64(0) as usize;
+            if pointer == 0 {
+                return call.set_return_u64(0);
+            }
+            let freed = s
+                .heaps
+                .process_heap()
+                .and_then(|heap| s.heaps.free(heap, pointer));
+            call.set_return_u64(if freed.is_ok() { 0 } else { pointer as u64 });
+        },
+    );
     let s = state.clone();
     registry.register(
         "MEMORY.HEAP.QUERY",
@@ -237,6 +274,47 @@ fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, code: u32) 
     call.set_return_u64(0);
 }
 
+fn page_protection_of(protection: Protection) -> u32 {
+    match (protection.read, protection.write, protection.execute) {
+        (false, false, false) => PAGE_NOACCESS,
+        (true, false, false) => PAGE_READONLY,
+        (true, true, false) => PAGE_READWRITE,
+        (false, false, true) => PAGE_EXECUTE,
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (true, true, true) => PAGE_EXECUTE_READWRITE,
+        // This permission set has no Windows PAGE_* representation.
+        (false, true, _) => PAGE_NOACCESS,
+    }
+}
+
+fn protect_image_pages<H: Host>(
+    state: &ProcessState<'_, H>,
+    address: usize,
+    size: usize,
+    protection: Protection,
+) -> Option<u32> {
+    let end = address.checked_add(size).filter(|_| size != 0)?;
+    let start = address & !(PAGE_SIZE - 1);
+    let end = end.checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
+    let mut modules = state.modules.lock().expect("modules mutex");
+    let module = modules.iter_mut().find(|module| {
+        let base = module.base as usize;
+        start >= base && end <= base.saturating_add(module.size)
+    })?;
+    let offset = start.checked_sub(module.base as usize)?;
+    let offset_end = end.checked_sub(module.base as usize)?;
+    let section = module.sections.iter_mut().find(|section| {
+        let section_start = section.rva as usize & !(PAGE_SIZE - 1);
+        let section_end =
+            (section.rva as usize + section.size as usize).next_multiple_of(PAGE_SIZE);
+        offset >= section_start && offset_end <= section_end
+    })?;
+    let old = page_protection_of(section.protection);
+    state.host.protect(start, end - start, protection).ok()?;
+    section.protection = protection;
+    Some(old)
+}
+
 fn virtual_alloc<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     let address = call.u64(0) as usize;
     let size = call.u64(1) as usize;
@@ -329,12 +407,25 @@ fn virtual_protect<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) 
         return fail(state, call, ERROR_NOACCESS);
     }
 
-    match state.space.protect(address, size, protection, page) {
+    let old_protection = match state.space.protect(address, size, protection, page) {
+        Ok(old) => Ok(old),
+        Err(space_error) => {
+            // Image pages are owned by MappedImage rather than VirtualSpace.
+            // Module metadata also covers DLLs during DllMain, before the
+            // dynamic loader publishes their MappedImage owners.
+            match protect_image_pages(state, address, size, protection) {
+                Some(old) => Ok(old),
+                None => Err(error_of_space(&space_error)),
+            }
+        }
+    };
+
+    match old_protection {
         Ok(old) => {
             // Cannot fail: probed above.
             let _ = state.host.write(old_out, &old.to_le_bytes());
             call.set_return_u64(1);
         }
-        Err(e) => fail(state, call, error_of_space(&e)),
+        Err(code) => fail(state, call, code),
     }
 }

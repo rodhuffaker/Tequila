@@ -137,6 +137,44 @@ impl<'h, H: HostMemory> MappedImage<'h, H> {
         &self.traits
     }
 
+    /// Changes protection on pages owned by one mapped section. Windows
+    /// `VirtualProtect` uses page granularity even when the requested byte
+    /// range is smaller than a page.
+    pub fn protect_pages(
+        &mut self,
+        address: usize,
+        size: usize,
+        protection: Protection,
+    ) -> Result<Protection, ()> {
+        if size == 0 {
+            return Err(());
+        }
+        let end = address.checked_add(size).ok_or(())?;
+        let start = address & !(PAGE_SIZE - 1);
+        let end = end.checked_add(PAGE_SIZE - 1).ok_or(())? & !(PAGE_SIZE - 1);
+        let offset = start.checked_sub(self.region.base()).ok_or(())?;
+        let offset_end = end.checked_sub(self.region.base()).ok_or(())?;
+        if offset_end > self.region.len() {
+            return Err(());
+        }
+        let section = self
+            .sections
+            .iter_mut()
+            .find(|section| {
+                let section_start = section.rva as usize & !(PAGE_SIZE - 1);
+                let section_end =
+                    (section.rva as usize + section.size as usize).next_multiple_of(PAGE_SIZE);
+                offset >= section_start && offset_end <= section_end
+            })
+            .ok_or(())?;
+        let old = section.protection;
+        self.region
+            .protect(offset, offset_end - offset, protection)
+            .map_err(|_| ())?;
+        section.protection = protection;
+        Ok(old)
+    }
+
     /// The modules and functions this image imports, with the location of
     /// each function's Import Address Table slot. The loader has not
     /// filled those slots: until something writes each one (see

@@ -158,4 +158,73 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(0);
         },
     );
+
+    for (register_name, get_name, wide) in [
+        ("RegisterClipboardFormatW", "GetClipboardFormatNameW", true),
+        ("RegisterClipboardFormatA", "GetClipboardFormatNameA", false),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "CLIPBOARD.FORMAT.REGISTER",
+            Evidence::Documented,
+            &["user32.dll"],
+            register_name,
+            1,
+            move |call| {
+                let Some(name) = read_text(&s, wide, call.u64(0)) else {
+                    return call.set_return_u64(0);
+                };
+                let key = name.to_lowercase();
+                let mut formats = s.clipboard_formats.lock().expect("clipboard formats mutex");
+                if let Some(format) = formats.by_name.get(&key) {
+                    return call.set_return_u64(u64::from(*format));
+                }
+                let start = formats.next.max(0xC000);
+                let mut format = start;
+                loop {
+                    if !formats.by_format.contains_key(&format) {
+                        break;
+                    }
+                    format = if format == 0xFFFF { 0xC000 } else { format + 1 };
+                    if format == start {
+                        return call.set_return_u64(0);
+                    }
+                }
+                formats.next = if format == 0xFFFF { 0xC000 } else { format + 1 };
+                formats.by_name.insert(key, format);
+                formats.by_format.insert(format, name);
+                call.set_return_u64(u64::from(format));
+            },
+        );
+
+        let s = state.clone();
+        registry.register(
+            "CLIPBOARD.FORMAT.NAME",
+            Evidence::Documented,
+            &["user32.dll"],
+            get_name,
+            3,
+            move |call| {
+                let format = call.u64(0) as u16;
+                let buffer = call.u64(1) as usize;
+                let capacity = call.u64(2) as usize;
+                if buffer == 0 || capacity == 0 {
+                    return call.set_return_u64(0);
+                }
+                let formats = s.clipboard_formats.lock().expect("clipboard formats mutex");
+                let Some(name) = formats.by_format.get(&format) else {
+                    return call.set_return_u64(0);
+                };
+                let mut bytes = super::window::encode(name, wide);
+                let unit = if wide { 2 } else { 1 };
+                bytes.truncate(capacity.saturating_sub(1).saturating_mul(unit));
+                let length = bytes.len() / unit;
+                bytes.resize(bytes.len() + unit, 0);
+                if s.host.write(buffer, &bytes).is_err() {
+                    return call.set_return_u64(0);
+                }
+                call.set_return_u64(length as u64);
+            },
+        );
+    }
 }
