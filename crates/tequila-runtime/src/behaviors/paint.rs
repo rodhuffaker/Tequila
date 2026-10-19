@@ -1962,7 +1962,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                         return fail(&s, call, 0, ERROR_MOD_NOT_FOUND);
                     };
                     match super::resource::find(module, &tequila_pe::ResourceId::Id(2), &name, 0) {
-                        Ok(entry) => (module.base + u64::from(entry.data_rva), entry.size as usize),
+                        Ok(entry) if entry.size <= 128 << 20 => {
+                            (module.base + u64::from(entry.data_rva), entry.size as usize)
+                        }
+                        Ok(_) => return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY),
                         Err(code) => return fail(&s, call, 0, code),
                     }
                 };

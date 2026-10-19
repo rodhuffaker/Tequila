@@ -427,7 +427,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                     &resource,
                     0,
                 ) {
-                    Ok(entry) => (module.base + u64::from(entry.data_rva), entry.size as usize),
+                    Ok(entry) if entry.size <= 128 << 20 => {
+                        (module.base + u64::from(entry.data_rva), entry.size as usize)
+                    }
+                    Ok(_) => return window::fail(&s, call, 0, 8),
                     Err(code) => return window::fail(&s, call, 0, code),
                 };
                 let Some(bytes) = window::read_bytes(&s, entry.0, entry.1) else {
