@@ -68,6 +68,7 @@ const PAINTSTRUCT_SIZE: usize = 72;
 /// What an unpainted surface shows: opaque black (Tequila-specific; see
 /// docs/BEHAVIOR_LEDGER.md).
 const UNPAINTED: u32 = 0xFF00_0000;
+const MAX_BITMAP_PIXELS: u64 = 32 * 1024 * 1024;
 
 /// The first device-context and brush handle values, and the step between
 /// them. GDI handles are their own space on Windows, apart from kernel
@@ -292,6 +293,12 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             return;
         };
         let size = (client.width() as u32, client.height() as u32);
+        if size.0 > 16_384
+            || size.1 > 16_384
+            || u64::from(size.0) * u64::from(size.1) > MAX_BITMAP_PIXELS
+        {
+            return;
+        }
         let (bars_w, bars_h) = super::winbars::extra_of(w.style);
         let spec = SurfaceSpec {
             x,
@@ -374,6 +381,10 @@ pub(super) fn resize_surface<H: Host>(
     height: u32,
     from_host: bool,
 ) {
+    if width > 16_384 || height > 16_384 || u64::from(width) * u64::from(height) > MAX_BITMAP_PIXELS
+    {
+        return;
+    }
     let id = {
         let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
         let Some(s) = surfaces.get_mut(&hwnd) else {
@@ -1911,7 +1922,10 @@ pub(super) fn register<'h, H: Host + Sync>(
             if dc_of(&s, hdc).is_none() {
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             }
-            if !(1..=16_384).contains(&w) || !(1..=16_384).contains(&h) {
+            if !(1..=16_384).contains(&w)
+                || !(1..=16_384).contains(&h)
+                || w as u64 * h as u64 > MAX_BITMAP_PIXELS
+            {
                 return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
             }
             let handle = insert_object(&s, Object::Bitmap);
