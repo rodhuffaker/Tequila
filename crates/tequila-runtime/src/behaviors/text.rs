@@ -769,7 +769,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                     let (w, h) = bitmap.unwrap_or((dib.info.width, dib.info.height));
                     let mut b = vec![0u8; 104];
                     b[4..8].copy_from_slice(&(w as i32).to_le_bytes());
-                    b[8..12].copy_from_slice(&(if dib.info.top_down { -(h as i32) } else { h as i32 }).to_le_bytes());
+                    // BITMAP.bmHeight is always a positive pixel count. The
+                    // top-down sign belongs to DIBSECTION.dsBmih.biHeight,
+                    // which is copied below from the original DIB header.
+                    b[8..12].copy_from_slice(&(h as i32).to_le_bytes());
                     b[12..16].copy_from_slice(&(dib.info.stride() as i32).to_le_bytes());
                     b[16..18].copy_from_slice(&1u16.to_le_bytes());
                     b[18..20].copy_from_slice(&(dib.info.bits as u16).to_le_bytes());
