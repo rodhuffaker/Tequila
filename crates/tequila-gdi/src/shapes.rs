@@ -2,6 +2,8 @@
 
 use crate::{Bitmap, Rect, Region, Rop};
 
+const MAX_ARC_POINTS: usize = 65_536;
+
 /// Which figure an elliptical arc makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArcKind {
@@ -34,7 +36,7 @@ pub fn arc_points(rect: &Rect, start: (i32, i32), end: (i32, i32)) -> Vec<(i32, 
         sweep = std::f64::consts::TAU;
     }
     // About a step a pixel along the longer axis.
-    let steps = ((a.max(b) * sweep).ceil() as usize).max(8);
+    let steps = ((a.max(b) * sweep).ceil() as usize).clamp(8, MAX_ARC_POINTS);
     (0..=steps)
         .map(|i| {
             let t = t0 + sweep * i as f64 / steps as f64;

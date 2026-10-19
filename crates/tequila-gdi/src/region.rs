@@ -10,6 +10,7 @@ use crate::{Bitmap, Rect};
 /// Limit polygon rasterization work to keep extreme coordinates from making
 /// each region operation scan billions of rows and vertices.
 const MAX_POLYGON_SCAN_WORK: u64 = 16 * 1024 * 1024;
+const MAX_REGION_ROWS: i64 = 16_384;
 
 /// How `CombineRgn` combines two regions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,7 +124,7 @@ impl Region {
     /// `r` with its corners rounded by ellipses `ew` wide and `eh` high
     /// (`CreateRoundRectRgn`); with the full width and height, an ellipse.
     pub fn rounded(r: &Rect, ew: i32, eh: i32) -> Self {
-        if r.is_empty() {
+        if r.is_empty() || i64::from(r.bottom) - i64::from(r.top) > MAX_REGION_ROWS {
             return Self::empty();
         }
         let (a, b) = (
