@@ -119,6 +119,9 @@ const MSG_SIZE: usize = 48;
 /// Longest string read from the guest: `UNICODE_STRING`'s limit, as for
 /// paths and environment variables.
 const MAX_CHARS: usize = 32_767;
+/// Maximum single guest-memory copy; keeps malformed lengths from allocating
+/// arbitrarily large temporary host buffers.
+const MAX_GUEST_READ_BYTES: usize = 128 << 20;
 /// A guard on `cbClsExtra`/`cbWndExtra`, not a Windows limit.
 const MAX_EXTRA: i32 = 0x1_0000;
 
@@ -162,6 +165,9 @@ pub(super) fn error_code(e: WindowError) -> u32 {
 // ---- guest memory -------------------------------------------------------------
 
 pub(super) fn read_bytes<H: Host>(state: &State<'_, H>, ptr: u64, len: usize) -> Option<Vec<u8>> {
+    if len > MAX_GUEST_READ_BYTES {
+        return None;
+    }
     let mut bytes = vec![0u8; len];
     (ptr != 0 && state.host.read(ptr as usize, &mut bytes).is_ok()).then_some(bytes)
 }
