@@ -267,6 +267,20 @@ pub(super) fn register<'h, H: Host + Sync>(
         |call| call.set_return_u64(1),
     );
 
+    // BOOL ImmSetCompositionStringA/W(HIMC, DWORD, LPCVOID, DWORD,
+    // LPCVOID, DWORD): this host has no active IME, so no composition can
+    // be set.
+    for function in ["ImmSetCompositionStringA", "ImmSetCompositionStringW"] {
+        registry.register(
+            "TEXT.INPUT_CONTEXT.COMPOSITION.SET",
+            Evidence::Documented,
+            &["imm32.dll"],
+            function,
+            6,
+            |call| call.set_return_u64(0),
+        );
+    }
+
     // HFONT CreateFontA/W(height, width, escapement, orientation, weight,
     // italic, underline, strikeout, charset, out precision, clip precision,
     // quality, pitch and family, face)
