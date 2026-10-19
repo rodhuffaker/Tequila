@@ -55,6 +55,7 @@ mod text;
 mod thread;
 mod time;
 mod toolbar;
+mod version;
 mod win32;
 mod winbars;
 mod window;
@@ -321,6 +322,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     scrollbar::register(&mut registry, &state);
     winbars::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);
+    version::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.
     let s = state.clone();
