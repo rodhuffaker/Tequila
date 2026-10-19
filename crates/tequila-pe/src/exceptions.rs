@@ -4,6 +4,7 @@ use crate::reader::read_u32;
 use crate::sections::SectionTable;
 
 const RUNTIME_FUNCTION_SIZE: u32 = 12;
+const MAX_RUNTIME_FUNCTIONS: u32 = 1_000_000;
 
 /// `IMAGE_RUNTIME_FUNCTION_ENTRY`: one per unwindable x86-64 function,
 /// forming the `.pdata` exception directory. This is the foundation SEH
@@ -29,10 +30,20 @@ pub fn parse_exception_table(
         ));
     }
     let count = dir.size / RUNTIME_FUNCTION_SIZE;
+    if count > MAX_RUNTIME_FUNCTIONS {
+        return Err(PeError::Malformed(
+            "exception directory exceeds entry limit",
+        ));
+    }
 
     let mut entries = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let offset = base + i * RUNTIME_FUNCTION_SIZE;
+        let offset = base
+            .checked_add(
+                i.checked_mul(RUNTIME_FUNCTION_SIZE)
+                    .ok_or(PeError::Malformed("exception directory offset overflows"))?,
+            )
+            .ok_or(PeError::Malformed("exception directory offset overflows"))?;
         entries.push(RuntimeFunction {
             begin_address: read_u32(data, offset as usize, "RUNTIME_FUNCTION BeginAddress")?,
             end_address: read_u32(data, offset as usize + 4, "RUNTIME_FUNCTION EndAddress")?,

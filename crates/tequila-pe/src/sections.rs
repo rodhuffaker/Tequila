@@ -55,7 +55,11 @@ impl SectionHeader {
     }
 
     fn contains_rva(&self, rva: u32) -> bool {
-        rva >= self.virtual_address && rva < self.virtual_address.saturating_add(self.mapped_size())
+        rva >= self.virtual_address
+            && self
+                .virtual_address
+                .checked_add(self.mapped_size())
+                .is_some_and(|end| rva < end)
     }
 }
 
@@ -84,6 +88,6 @@ impl SectionTable {
         if delta >= section.size_of_raw_data {
             return None;
         }
-        Some(section.pointer_to_raw_data + delta)
+        section.pointer_to_raw_data.checked_add(delta)
     }
 }
