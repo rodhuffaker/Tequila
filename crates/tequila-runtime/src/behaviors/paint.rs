@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tequila_abi::ImportCall;
-use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect, Rop};
+use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect, Region, Rop};
 use tequila_host::{Frame, Host, SurfaceId, SurfaceSpec};
 use tequila_window::metrics;
 use tequila_window::{ClassKey, DESKTOP_WINDOW};
@@ -1425,12 +1425,28 @@ pub(super) fn register<'h, H: Host + Sync>(
         3,
         move |call| {
             let hwnd = call.u64(0);
-            let windows = s.windows.lock().expect("windows mutex");
-            if hwnd == DESKTOP_WINDOW || windows.window(hwnd).is_some() {
-                call.set_return_u64(1); // NULLREGION
+            let hrgn = call.u64(1);
+            let update = {
+                let windows = s.windows.lock().expect("windows mutex");
+                if hwnd == DESKTOP_WINDOW {
+                    Rect::default()
+                } else if let Some(window) = windows.window(hwnd) {
+                    window.update
+                } else {
+                    return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+                }
+            };
+            let region = if update.is_empty() {
+                Region::empty()
             } else {
-                fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
-            }
+                Region::from_rect(&update)
+            };
+            let mut gdi = s.gdi.lock().expect("gdi mutex");
+            let Some(destination) = gdi.regions.get_mut(&hrgn) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            *destination = region;
+            call.set_return_u64(if update.is_empty() { 1 } else { 2 });
         },
     );
 

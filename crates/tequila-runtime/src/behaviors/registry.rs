@@ -400,6 +400,101 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // LSTATUS RegGetValueW(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID,
+    //     LPDWORD). WebView2Loader uses this to locate the installed Edge
+    // WebView runtime. The registry view is the same one used by the other
+    // registry APIs above.
+    let s = state.clone();
+    registry.register(
+        REGISTRY_VALUE_GET,
+        Evidence::Documented,
+        DLLS,
+        "RegGetValueW",
+        7,
+        move |call| {
+            let (hkey, subkey_ptr, name_ptr, flags, type_out, data_out, size_ptr) = (
+                call.u64(0),
+                call.u64(1),
+                call.u64(2),
+                call.u64(3) as u32,
+                call.u64(4) as usize,
+                call.u64(5) as usize,
+                call.u64(6) as usize,
+            );
+            let result = (|| -> Result<(u32, Vec<u8>), u32> {
+                let base = key_of(&s, hkey)?;
+                let subkey = read_name(&s, true, subkey_ptr)?;
+                let key = if subkey.is_empty() {
+                    base
+                } else {
+                    base.open(&subkey).map_err(|_| ERROR_FILE_NOT_FOUND)?
+                };
+                let name = read_name(&s, true, name_ptr)?;
+                let value = key.value(&name).ok_or(ERROR_FILE_NOT_FOUND)?;
+                let (type_code, bytes) = encode_value(&value, true);
+                let requested = flags & 0xFFFF;
+                if requested != 0 && requested != 0xFFFF {
+                    let bit = match type_code {
+                        REG_NONE => 0x01,
+                        REG_SZ => 0x02,
+                        REG_EXPAND_SZ => 0x04,
+                        REG_BINARY => 0x08,
+                        REG_DWORD => 0x10,
+                        REG_MULTI_SZ => 0x20,
+                        REG_QWORD => 0x40,
+                        _ => 0,
+                    };
+                    let dword_ok = type_code == REG_BINARY && bytes.len() == 4;
+                    let qword_ok = type_code == REG_BINARY && bytes.len() == 8;
+                    let allowed = requested & bit != 0
+                        || (dword_ok && requested & 0x10 != 0)
+                        || (qword_ok && requested & 0x40 != 0);
+                    if !allowed {
+                        return Err(1630); // ERROR_UNSUPPORTED_TYPE
+                    }
+                }
+                Ok((type_code, bytes))
+            })();
+            let (type_code, bytes) = match result {
+                Ok(value) => value,
+                Err(code) => return call.set_return_u64(u64::from(code)),
+            };
+            if type_out != 0 && s.host.write(type_out, &type_code.to_le_bytes()).is_err() {
+                return call.set_return_u64(u64::from(ERROR_NOACCESS));
+            }
+            let mut capacity = if size_ptr != 0 {
+                let mut raw = [0u8; 4];
+                if s.host.read(size_ptr, &mut raw).is_err() {
+                    return call.set_return_u64(u64::from(ERROR_NOACCESS));
+                }
+                u32::from_le_bytes(raw) as usize
+            } else {
+                0
+            };
+            if data_out == 0 {
+                capacity = 0;
+            }
+            if data_out != 0 && size_ptr == 0 {
+                return call.set_return_u64(u64::from(ERROR_INVALID_PARAMETER));
+            }
+            if data_out != 0 && capacity < bytes.len() {
+                let _ = s.host.write(size_ptr, &(bytes.len() as u32).to_le_bytes());
+                return call.set_return_u64(u64::from(ERROR_MORE_DATA));
+            }
+            if data_out != 0 && s.host.write(data_out, &bytes).is_err() {
+                return call.set_return_u64(u64::from(ERROR_NOACCESS));
+            }
+            if size_ptr != 0
+                && s.host
+                    .write(size_ptr, &(bytes.len() as u32).to_le_bytes())
+                    .is_err()
+            {
+                return call.set_return_u64(u64::from(ERROR_NOACCESS));
+            }
+            call.set_return_u64(0);
+        },
+    );
+
     // LSTATUS RegSetValueExA(HKEY, LPCSTR, DWORD, DWORD, const BYTE *, DWORD)
     for (function, wide) in [("RegSetValueExA", false), ("RegSetValueExW", true)] {
         let s = state.clone();

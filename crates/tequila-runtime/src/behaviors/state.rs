@@ -205,6 +205,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Stable host dispatch entries used by the Direct2D COM vtables.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
+    /// Input method contexts associated with top-level windows.
+    pub(crate) imm_contexts: Mutex<HashMap<u64, u64>>,
     pub(crate) global_atoms: Mutex<GlobalAtoms>,
     pub(crate) clipboard_formats: Mutex<ClipboardFormats>,
     pub(crate) file_mappings: Mutex<HashMap<u64, usize>>,
@@ -373,6 +375,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_objects: Mutex::new(None),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
+            imm_contexts: Mutex::new(HashMap::new()),
             global_atoms: Mutex::new(GlobalAtoms {
                 by_name: HashMap::new(),
                 by_atom: HashMap::new(),

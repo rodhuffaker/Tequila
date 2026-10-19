@@ -122,6 +122,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
     for (name, argc, outputs) in [
+        ("D3D11CreateDevice", 10, (1 << 7) | (1 << 8) | (1 << 9)),
         ("D3D10CreateDevice", 6, 1 << 5),
         ("D3D10CreateDevice1", 7, 1 << 6),
         ("D3D10CreateDeviceAndSwapChain", 8, (1 << 6) | (1 << 7)),
@@ -178,6 +179,46 @@ pub(super) fn register<'h, H: Host + Sync>(
         "wglGetProcAddress",
         1,
         |call| call.set_return_u64(0),
+    );
+    for (name, argc) in [
+        ("wglGetCurrentDC", 0usize),
+        ("wglShareLists", 2),
+        ("wglCreateContext", 1),
+        ("wglMakeCurrent", 2),
+        ("wglDeleteContext", 1),
+    ] {
+        registry.register(
+            "GRAPHICS.OPENGL.UNAVAILABLE",
+            Evidence::Inferred,
+            &["opengl32.dll"],
+            name,
+            argc,
+            |call| call.set_return_u64(0),
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        "GRAPHICS.OPENGL.UNAVAILABLE",
+        Evidence::Inferred,
+        &["opengl32.dll"],
+        "glGetIntegerv",
+        2,
+        move |call| {
+            let output = call.u64(1) as usize;
+            if output != 0 {
+                let _ = s.host.write(output, &0u32.to_le_bytes());
+            }
+            call.set_return_u64(0);
+        },
+    );
+    register_failure(
+        registry,
+        state,
+        "gdi32.dll",
+        "SwapBuffers",
+        1,
+        0,
+        0,
     );
 }
 
@@ -344,7 +385,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     factory_vtable[4] = get_dpi;
     // The app first asks for a window render target. The DC and DXGI paths
     // share the same window-backed software target until those paths exist.
-    factory_vtable[14] = create_hwnd_target;
+    factory_vtable[13] = create_hwnd_target;
     let weak = Arc::downgrade(state);
     let create_wic_target = graphics_entry(state, base, &mut code, 4, move |call| {
         let Some(state) = weak.upgrade() else { return };
@@ -382,10 +423,10 @@ fn initialize_objects<'h, H: Host + Sync>(
         let _ = state.host.write(output, &(target as u64).to_le_bytes());
         call.set_return_u64(0);
     });
-    factory_vtable[13] = create_wic_target;
-    factory_vtable[15] = add_code_stub(&mut code, base, output_object_stub(3, 0, 0x887A_0004));
-    let create_dc_target = add_code_stub(&mut code, base, output_object_stub(3, dc_target, 0));
-    factory_vtable[16] = create_dc_target;
+    factory_vtable[12] = create_wic_target;
+    factory_vtable[14] = add_code_stub(&mut code, base, output_object_stub(3, 0, 0x887A_0004));
+    let create_dc_target = add_code_stub(&mut code, base, output_object_stub(2, dc_target, 0));
+    factory_vtable[15] = create_dc_target;
     for table in [
         base + FACTORY_VTABLE,
         base + TARGET_VTABLE,
@@ -423,11 +464,11 @@ fn initialize_objects<'h, H: Host + Sync>(
         target_vtable[slot] =
             add_code_stub(&mut code, base, output_object_stub(out_index, resource, 0));
     }
-    target_vtable[29] = get_transform;
-    target_vtable[31] = get_zero_u32;
+    target_vtable[31] = get_transform;
     target_vtable[33] = get_zero_u32;
-    target_vtable[35] = add_code_stub(&mut code, base, output_object_stub(1, 0, 0));
-    target_vtable[37] = get_tags;
+    target_vtable[35] = get_zero_u32;
+    target_vtable[37] = add_code_stub(&mut code, base, output_object_stub(1, 0, 0));
+    target_vtable[39] = get_tags;
     let weak = Arc::downgrade(state);
     let clear = graphics_entry(state, base, &mut code, 2, move |call| {
         let Some(state) = weak.upgrade() else { return };
@@ -489,17 +530,17 @@ fn initialize_objects<'h, H: Host + Sync>(
         call.set_return_u64(0);
     });
     target_vtable[17] = fill_rect;
-    target_vtable[45] = clear;
-    target_vtable[46] = begin_draw;
-    target_vtable[47] = end_draw;
-    target_vtable[48] = get_pixel_format;
-    target_vtable[50] = get_dpi;
-    target_vtable[51] = get_size;
-    target_vtable[52] = get_pixel_size;
-    target_vtable[53] = get_max_bitmap_size;
-    target_vtable[55] = get_zero_u32; // CheckWindowState
-    target_vtable[56] = resize;
-    target_vtable[57] = get_target_hwnd;
+    target_vtable[47] = clear;
+    target_vtable[48] = begin_draw;
+    target_vtable[49] = end_draw;
+    target_vtable[50] = get_pixel_format;
+    target_vtable[52] = get_dpi;
+    target_vtable[53] = get_size;
+    target_vtable[54] = get_pixel_size;
+    target_vtable[55] = get_max_bitmap_size;
+    target_vtable[57] = get_zero_u32; // CheckWindowState
+    target_vtable[58] = resize;
+    target_vtable[59] = get_target_hwnd;
     put_vtable(state, base + TARGET_VTABLE, &target_vtable)?;
 
     let bind_dc = graphics_entry(state, base, &mut code, 3, {

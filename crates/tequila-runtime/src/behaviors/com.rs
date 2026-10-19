@@ -222,6 +222,53 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // CoTaskMem is the allocator WebView2Loader uses for COM-owned
+    // buffers. Tequila's guest heap provides the same process lifetime and
+    // pointer ownership contract needed by this loader.
+    let s = state.clone();
+    registry.register(
+        "COM.TASKMEM.ALLOCATE",
+        Evidence::Documented,
+        DLLS,
+        "CoTaskMemAlloc",
+        1,
+        move |call| {
+            let size = (call.u64(0) as usize).max(1);
+            let ptr = s
+                .heaps
+                .process_heap()
+                .ok()
+                .and_then(|heap| s.heaps.alloc(heap, size, false).ok());
+            call.set_return_u64(ptr.unwrap_or(0) as u64);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "COM.TASKMEM.REALLOCATE",
+        Evidence::Documented,
+        DLLS,
+        "CoTaskMemRealloc",
+        2,
+        move |call| {
+            let (ptr, size) = (call.u64(0) as usize, call.u64(1) as usize);
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(0);
+            };
+            if size == 0 {
+                if ptr != 0 {
+                    let _ = s.heaps.free(heap, ptr);
+                }
+                return call.set_return_u64(0);
+            }
+            let result = if ptr == 0 {
+                s.heaps.alloc(heap, size, false)
+            } else {
+                s.heaps.realloc(heap, ptr, size, false, false)
+            };
+            call.set_return_u64(result.unwrap_or(0) as u64);
+        },
+    );
+
     let s = state.clone();
     registry.register(
         "COM.TASKMEM.FREE",

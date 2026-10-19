@@ -139,6 +139,48 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // DWORD GetRegionData(HRGN, DWORD byte_count, LPRGNDATA). RGNDATA has
+    // a 32-byte header followed by an array of RECTs.
+    let s = state.clone();
+    registry.register(
+        REGION_QUERY,
+        Evidence::Documented,
+        GDI32,
+        "GetRegionData",
+        3,
+        move |call| {
+            let Some(region) = region_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let rects = region.rects();
+            let Some(data_size) = rects.len().checked_mul(16).and_then(|n| n.checked_add(32)) else {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            };
+            let capacity = call.u64(1) as usize;
+            let output = call.u64(2);
+            if output == 0 || capacity < data_size {
+                call.set_return_u64(data_size as u64);
+                return;
+            }
+            let mut bytes = vec![0u8; data_size];
+            bytes[0..4].copy_from_slice(&32u32.to_le_bytes());
+            bytes[4..8].copy_from_slice(&1u32.to_le_bytes()); // RDH_RECTANGLES
+            bytes[8..12].copy_from_slice(&(rects.len() as u32).to_le_bytes());
+            bytes[12..16].copy_from_slice(&((rects.len() * 16) as u32).to_le_bytes());
+            for (index, rect) in rects.iter().enumerate() {
+                let offset = 32 + index * 16;
+                for (field, value) in [rect.left, rect.top, rect.right, rect.bottom].into_iter().enumerate() {
+                    bytes[offset + field * 4..offset + field * 4 + 4]
+                        .copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            if s.host.write(output as usize, &bytes).is_err() {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(data_size as u64);
+        },
+    );
+
     // HRGN CreateRectRgn(l, t, r, b); CreateRectRgnIndirect(const RECT *);
     // CreateEllipticRgn(l, t, r, b); CreateEllipticRgnIndirect(const RECT *);
     // CreateRoundRectRgn(l, t, r, b, ellipse width, ellipse height)

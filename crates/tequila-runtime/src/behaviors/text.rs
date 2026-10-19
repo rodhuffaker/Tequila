@@ -196,6 +196,51 @@ pub(super) fn register<'h, H: Host + Sync>(
         |call| call.set_return_u64(1),
     );
 
+    let s = state.clone();
+    registry.register(
+        "TEXT.INPUT_CONTEXT.ASSOCIATE",
+        Evidence::Documented,
+        &["imm32.dll"],
+        "ImmAssociateContext",
+        2,
+        move |call| {
+            let (hwnd, context) = (call.u64(0), call.u64(1));
+            let mut contexts = s.imm_contexts.lock().expect("IME context mutex");
+            let previous = contexts.get(&hwnd).copied().unwrap_or(1);
+            contexts.insert(hwnd, context);
+            call.set_return_u64(previous);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "TEXT.INPUT_CONTEXT.GET",
+        Evidence::Documented,
+        &["imm32.dll"],
+        "ImmGetContext",
+        1,
+        move |call| {
+            let hwnd = call.u64(0);
+            let context = s
+                .imm_contexts
+                .lock()
+                .expect("IME context mutex")
+                .get(&hwnd)
+                .copied()
+                .unwrap_or(1);
+            call.set_return_u64(context);
+        },
+    );
+
+    registry.register(
+        "TEXT.INPUT_CONTEXT.RELEASE",
+        Evidence::Documented,
+        &["imm32.dll"],
+        "ImmReleaseContext",
+        2,
+        |call| call.set_return_u64(1),
+    );
+
     // HFONT CreateFontA/W(height, width, escapement, orientation, weight,
     // italic, underline, strikeout, charset, out precision, clip precision,
     // quality, pitch and family, face)

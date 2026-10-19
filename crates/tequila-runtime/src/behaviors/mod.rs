@@ -24,10 +24,12 @@ mod crt;
 mod dialog;
 mod environment;
 mod error;
+mod etw;
 mod event;
 mod figures;
 mod file;
 mod graphics;
+mod gdiplus;
 mod guest;
 mod handle;
 mod heap;
@@ -297,6 +299,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     heap::register(&mut registry, &state);
     handle::register(&mut registry, &state);
     event::register(&mut registry, &state);
+    etw::register(&mut registry, &state);
     file::register(&mut registry, &state);
     thread::register(&mut registry, &state);
     sync::register(&mut registry, &state);
@@ -334,6 +337,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     winbars::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);
     graphics::register(&mut registry, &state);
+    gdiplus::register(&mut registry, &state);
     version::register(&mut registry, &state);
     winhttp::register(&mut registry, &state);
     winsock::register(&mut registry, &state);

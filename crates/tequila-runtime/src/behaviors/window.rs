@@ -1660,6 +1660,25 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    for (name, argc) in [("RegisterTouchWindow", 2usize), ("UnregisterTouchWindow", 1)] {
+        let s = state.clone();
+        registry.register(
+            "WINDOW.TOUCH.REGISTER",
+            Evidence::Documented,
+            DLLS,
+            name,
+            argc,
+            move |call| {
+                if !s.windows.lock().expect("windows mutex").is_window(call.u64(0)) {
+                    return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+                }
+                // Tequila has no touch input backend; keep the API's
+                // registration lifecycle successful for apps that probe it.
+                call.set_return_u64(1);
+            },
+        );
+    }
+
     for (name, wide, operation) in [
         ("GetPropA", false, 0u8),
         ("GetPropW", true, 0),
