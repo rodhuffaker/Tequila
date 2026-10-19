@@ -167,6 +167,13 @@ pub(super) fn register<'h, H: Host + Sync>(
             bytes[4..8].copy_from_slice(&1u32.to_le_bytes()); // RDH_RECTANGLES
             bytes[8..12].copy_from_slice(&(rects.len() as u32).to_le_bytes());
             bytes[12..16].copy_from_slice(&((rects.len() * 16) as u32).to_le_bytes());
+            let bounds = region.bounds();
+            for (field, value) in [bounds.left, bounds.top, bounds.right, bounds.bottom]
+                .into_iter()
+                .enumerate()
+            {
+                bytes[16 + field * 4..20 + field * 4].copy_from_slice(&value.to_le_bytes());
+            }
             for (index, rect) in rects.iter().enumerate() {
                 let offset = 32 + index * 16;
                 for (field, value) in [rect.left, rect.top, rect.right, rect.bottom].into_iter().enumerate() {
