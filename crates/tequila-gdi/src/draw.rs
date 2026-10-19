@@ -4,6 +4,9 @@ use font8x8::{UnicodeFonts, BASIC_FONTS, LATIN_FONTS};
 
 use crate::{Bitmap, Rect};
 
+/// Avoid unbounded raster loops when a guest supplies extreme line endpoints.
+const MAX_LINE_STEPS: i64 = 1_000_000;
+
 /// Every glyph of Tequila's font is this big. The font is Tequila's own
 /// (an 8x8 bitmap face, `font8x8`), not a Windows font: text lands in the
 /// right place with the right colors, but its shapes and metrics are not
@@ -201,24 +204,34 @@ impl Bitmap {
         pixel: u32,
         width: i32,
     ) {
-        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let dx64 = (i64::from(x1) - i64::from(x0)).abs();
+        let dy64 = (i64::from(y1) - i64::from(y0)).abs();
+        if dx64.max(dy64) > MAX_LINE_STEPS {
+            return;
+        }
+        let (dx, dy) = (dx64 as i32, -(dy64 as i32));
         let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
-        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        let (mut x, mut y, mut err) = (x0, y0, i64::from(dx) + i64::from(dy));
         let width = width.max(1);
         let half = (width - 1) / 2;
         while (x, y) != (x1, y1) {
             self.fill(
-                &Rect::new(x - half, y - half, x - half + width, y - half + width),
+                &Rect::new(
+                    x.saturating_sub(half),
+                    y.saturating_sub(half),
+                    x.saturating_sub(half).saturating_add(width),
+                    y.saturating_sub(half).saturating_add(width),
+                ),
                 clip,
                 pixel,
             );
             let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
+            if e2 >= i64::from(dy) {
+                err += i64::from(dy);
                 x += sx;
             }
-            if e2 <= dx {
-                err += dx;
+            if e2 <= i64::from(dx) {
+                err += i64::from(dx);
                 y += sy;
             }
         }
