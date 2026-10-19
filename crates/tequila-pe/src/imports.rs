@@ -51,8 +51,10 @@ fn read_thunk_chain(
                 "import thunk chain exceeds sanity limit",
             ));
         }
-        let thunk_rva = thunk_table_rva as usize + i * THUNK_SIZE;
-        let thunk_offset = rva_to_offset(sections, thunk_rva as u32, "import thunk entry")?;
+        let thunk_rva = thunk_table_rva
+            .checked_add((i * THUNK_SIZE) as u32)
+            .ok_or(PeError::Malformed("import thunk RVA overflow"))?;
+        let thunk_offset = rva_to_offset(sections, thunk_rva, "import thunk entry")?;
         let thunk = read_u64(data, thunk_offset as usize, "import thunk value")?;
         if thunk == 0 {
             break;
@@ -95,20 +97,29 @@ pub fn parse_imports(
 ) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
     let mut i = 0usize;
+    let directory_end = dir
+        .virtual_address
+        .checked_add(dir.size)
+        .ok_or(PeError::Malformed("import directory range overflow"))?;
     loop {
         if i >= MAX_MODULES {
             return Err(PeError::Malformed("import directory exceeds sanity limit"));
         }
-        let descriptor_rva = dir.virtual_address as usize + i * IMPORT_DESCRIPTOR_SIZE;
+        let descriptor_rva = dir
+            .virtual_address
+            .checked_add((i * IMPORT_DESCRIPTOR_SIZE) as u32)
+            .ok_or(PeError::Malformed("import descriptor RVA overflow"))?;
+        let descriptor_end = descriptor_rva
+            .checked_add(IMPORT_DESCRIPTOR_SIZE as u32)
+            .ok_or(PeError::Malformed("import descriptor range overflow"))?;
         // The import directory table is terminated by a null descriptor;
         // running past its declared size before finding one is malformed.
-        if descriptor_rva as u32 >= dir.virtual_address + dir.size {
+        if descriptor_end > directory_end {
             return Err(PeError::Malformed(
                 "import directory missing null terminator",
             ));
         }
-        let descriptor_offset =
-            rva_to_offset(sections, descriptor_rva as u32, "import descriptor")?;
+        let descriptor_offset = rva_to_offset(sections, descriptor_rva, "import descriptor")?;
 
         let original_first_thunk =
             crate::reader::read_u32(data, descriptor_offset as usize, "OriginalFirstThunk")?;
@@ -156,12 +167,25 @@ pub fn parse_delay_imports(
     dir: DataDirectory,
 ) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
+    let directory_end = dir
+        .virtual_address
+        .checked_add(dir.size)
+        .ok_or(PeError::Malformed("delay import directory range overflow"))?;
     for i in 0..MAX_MODULES {
-        let at = dir.virtual_address as usize + i * DELAY_DESCRIPTOR_SIZE;
-        if at as u32 >= dir.virtual_address.saturating_add(dir.size) {
+        let at = dir
+            .virtual_address
+            .checked_add((i * DELAY_DESCRIPTOR_SIZE) as u32)
+            .ok_or(PeError::Malformed("delay import descriptor RVA overflow"))?;
+        if at >= directory_end {
             break; // the directory's size ended without a terminator; accept it
         }
-        let offset = rva_to_offset(sections, at as u32, "delay import descriptor")? as usize;
+        let descriptor_end = at
+            .checked_add(DELAY_DESCRIPTOR_SIZE as u32)
+            .ok_or(PeError::Malformed("delay import descriptor range overflow"))?;
+        if descriptor_end > directory_end {
+            return Err(PeError::Malformed("partial delay import descriptor"));
+        }
+        let offset = rva_to_offset(sections, at, "delay import descriptor")? as usize;
         let attributes = crate::reader::read_u32(data, offset, "delay import attributes")?;
         let name_rva = crate::reader::read_u32(data, offset + 4, "delay import name")?;
         let iat_rva = crate::reader::read_u32(data, offset + 12, "delay import address table")?;

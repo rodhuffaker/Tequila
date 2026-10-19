@@ -30,6 +30,10 @@ pub fn parse_exports(
     dir: DataDirectory,
 ) -> Result<Vec<ExportedFunction>, PeError> {
     let base = rva_to_offset(sections, dir.virtual_address, "export directory")?;
+    let directory_end = dir
+        .virtual_address
+        .checked_add(dir.size)
+        .ok_or(PeError::Malformed("export directory range overflow"))?;
 
     let base_ordinal = read_u32(data, base as usize + 16, "export Base")?;
     let number_of_functions =
@@ -80,12 +84,14 @@ pub fn parse_exports(
             if rva == 0 {
                 continue;
             }
-            let ordinal = base_ordinal + i as u32;
+            let ordinal = base_ordinal
+                .checked_add(i as u32)
+                .ok_or(PeError::Malformed("export ordinal overflow"))?;
             let name = names_by_index.get(&(i as u16)).cloned();
 
             // A forwarder RVA points back inside the export directory
             // itself; anything else is a real code address.
-            let is_forwarder = rva >= dir.virtual_address && rva < dir.virtual_address + dir.size;
+            let is_forwarder = rva >= dir.virtual_address && rva < directory_end;
             let (rva, forwarder) = if is_forwarder {
                 let fwd_offset = rva_to_offset(sections, rva, "export forwarder string")?;
                 (

@@ -286,6 +286,11 @@ and its linked resource APIs; no Windows oracle observation yet. The guest
 fixture `entry_resources` checks resource bytes, names, language selection,
 size, module handles, and failure paths through the actual import boundary.
 
+The PE resource parser caps expanded resource trees at 65,536 entries and
+1,048,576 total UTF-16 name units, in addition to its recursion-depth limit.
+Import and delay-import descriptor ranges and thunk RVAs reject 32-bit
+overflow before mapping file offsets.
+
 Limitations: language zero chooses a neutral entry or the first entry;
 nonzero languages require an exact match. This deterministic policy does not
 implement Windows thread/user/system locale fallback or MUI satellite files.

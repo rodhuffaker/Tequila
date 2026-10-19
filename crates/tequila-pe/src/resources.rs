@@ -10,6 +10,34 @@ const NAME_FLAG: u32 = 0x8000_0000;
 /// deeper only happens via a hostile self-referential offset; bail out
 /// rather than recursing indefinitely.
 const MAX_DEPTH: u32 = 8;
+/// Bound total work and allocations across the entire expanded tree. Resource
+/// directory offsets may alias or form cycles, so per-directory limits alone
+/// do not constrain a hostile image.
+const MAX_RESOURCE_ENTRIES: usize = 65_536;
+const MAX_RESOURCE_NAME_UNITS: usize = 1_048_576;
+
+struct ParseBudget {
+    entries: usize,
+    name_units: usize,
+}
+
+impl ParseBudget {
+    fn entries(&mut self, count: usize) -> Result<(), PeError> {
+        self.entries = self
+            .entries
+            .checked_sub(count)
+            .ok_or(PeError::Malformed("resource tree exceeds entry limit"))?;
+        Ok(())
+    }
+
+    fn name_units(&mut self, count: usize) -> Result<(), PeError> {
+        self.name_units = self
+            .name_units
+            .checked_sub(count)
+            .ok_or(PeError::Malformed("resource names exceed size limit"))?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceId {
@@ -53,6 +81,7 @@ fn parse_directory(
     section_base: u32,
     rel_offset: u32,
     depth: u32,
+    budget: &mut ParseBudget,
 ) -> Result<ResourceDirectory, PeError> {
     if depth > MAX_DEPTH {
         return Err(PeError::Malformed(
@@ -68,6 +97,7 @@ fn parse_directory(
     let number_of_named_entries = read_u16(data, abs + 12, "resource NumberOfNamedEntries")?;
     let number_of_id_entries = read_u16(data, abs + 14, "resource NumberOfIdEntries")?;
     let total_entries = number_of_named_entries as u32 + number_of_id_entries as u32;
+    budget.entries(total_entries as usize)?;
 
     let mut entries = Vec::with_capacity(total_entries as usize);
     for i in 0..total_entries {
@@ -84,6 +114,7 @@ fn parse_directory(
             let string_rel = name_field & 0x7fff_ffff;
             let string_abs = section_base as usize + string_rel as usize;
             let len = read_u16(data, string_abs, "resource name length")? as usize;
+            budget.name_units(len)?;
             ResourceId::Name(read_utf16_fixed(
                 data,
                 string_abs + 2,
@@ -96,7 +127,13 @@ fn parse_directory(
 
         let node = if offset_field & NAME_FLAG != 0 {
             let subdir_rel = offset_field & 0x7fff_ffff;
-            ResourceNode::Directory(parse_directory(data, section_base, subdir_rel, depth + 1)?)
+            ResourceNode::Directory(parse_directory(
+                data,
+                section_base,
+                subdir_rel,
+                depth + 1,
+                budget,
+            )?)
         } else {
             let data_abs = section_base as usize + offset_field as usize;
             ResourceNode::Data(ResourceDataEntry {
@@ -126,5 +163,9 @@ pub fn parse_resources(
     let section_base = sections
         .rva_to_offset(dir.virtual_address)
         .ok_or(PeError::Malformed("resource directory"))?;
-    parse_directory(data, section_base, 0, 0)
+    let mut budget = ParseBudget {
+        entries: MAX_RESOURCE_ENTRIES,
+        name_units: MAX_RESOURCE_NAME_UNITS,
+    };
+    parse_directory(data, section_base, 0, 0, &mut budget)
 }
