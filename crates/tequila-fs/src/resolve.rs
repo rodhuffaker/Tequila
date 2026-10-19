@@ -34,8 +34,10 @@ pub enum ResolveError {
 /// host's spelling. An exact match wins; among several case variants the
 /// first in name order is taken, so the answer is deterministic.
 fn find(files: &dyn HostFiles, dir: &Path, name: &str) -> Result<Option<String>, FileError> {
-    if files.stat(&dir.join(name)).is_ok() {
-        return Ok(Some(name.to_string()));
+    match files.stat(&dir.join(name)) {
+        Ok(_) => return Ok(Some(name.to_string())),
+        Err(error) if error.kind == tequila_host::FileErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     let wanted = name.to_lowercase();
     Ok(files
