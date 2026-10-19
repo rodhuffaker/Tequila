@@ -137,4 +137,19 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(1); // successful end of the empty response
         },
     );
+    let s = state.clone();
+    registry.register(
+        "WINHTTP.DATA.WRITE",
+        Evidence::Inferred,
+        DLLS,
+        "WinHttpWriteData",
+        4,
+        move |call| {
+            let written = call.u64(3) as usize;
+            if written != 0 {
+                let _ = s.host.write(written, &(call.u64(2) as u32).to_le_bytes());
+            }
+            call.set_return_u64(1); // accept request bytes; no host network is used
+        },
+    );
 }

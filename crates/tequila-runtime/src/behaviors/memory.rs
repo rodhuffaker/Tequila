@@ -65,6 +65,25 @@ pub(super) fn register<'h, H: Host + Sync>(
     );
     let s = state.clone();
     registry.register(
+        "MEMORY.LOCAL.FREE",
+        Evidence::Documented,
+        DLLS,
+        "GlobalFree",
+        1,
+        move |call| {
+            let pointer = call.u64(0) as usize;
+            if pointer == 0 {
+                return call.set_return_u64(0);
+            }
+            let freed = s
+                .heaps
+                .process_heap()
+                .and_then(|heap| s.heaps.free(heap, pointer));
+            call.set_return_u64(if freed.is_ok() { 0 } else { pointer as u64 });
+        },
+    );
+    let s = state.clone();
+    registry.register(
         "MEMORY.HEAP.QUERY",
         Evidence::Documented,
         DLLS,

@@ -17,6 +17,9 @@ fn get_folder<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall) {
     }
     let path = match c.u64(1) as u32 & 0xff {
         5 => s.cwd.lock().expect("cwd mutex").to_windows(),
+        // CSIDL_COMMON_APPDATA: RootsMagic keeps its registration record in
+        // ProgramData\RootsMagic\Version N\RootsMagicApp.xml.
+        0x23 => "C:\\ProgramData".to_owned(),
         0x1a | 0x1c => {
             let profile = s
                 .namespace

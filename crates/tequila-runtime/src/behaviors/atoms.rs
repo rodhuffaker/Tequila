@@ -227,4 +227,16 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+
+    // No host or guest clipboard contents are exposed to the process yet.
+    // Report that the requested format is unavailable instead of stopping
+    // applications that probe the clipboard during startup.
+    registry.register(
+        "CLIPBOARD.FORMAT.QUERY",
+        Evidence::Documented,
+        &["user32.dll"],
+        "IsClipboardFormatAvailable",
+        1,
+        |call| call.set_return_u64(0),
+    );
 }
