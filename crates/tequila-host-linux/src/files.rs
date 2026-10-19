@@ -389,14 +389,28 @@ fn gtk_pick_file(
 }
 
 /// GTK filename patterns are case-sensitive. Expand ordinary ASCII letters
-/// into case variants to approximate Windows filename-filter behavior. If
-/// expansion would exceed 256 patterns, replace literal ASCII letters with
-/// `?`: this can show extra entries but will not hide a case variant.
+/// into case variants to approximate Windows filename-filter behavior. For
+/// non-ASCII letters, use `*`: Rust's Unicode case mappings do not model
+/// Windows' filename comparison rules, and some mappings expand to multiple
+/// characters. This deliberately broadens the Zenity fallback rather than
+/// hiding files with a case variant. If expansion would exceed 256 patterns,
+/// replace literal ASCII letters with `?` for the same reason.
 fn gtk_patterns(patterns: &[String]) -> Vec<String> {
     const MAX_VARIANTS: usize = 256;
     let mut result = Vec::new();
     for pattern in patterns {
         let pattern = if pattern == "*.*" { "*" } else { pattern };
+        let pattern = pattern
+            .chars()
+            .map(|c| {
+                if !c.is_ascii() && (c.is_lowercase() || c.is_uppercase()) {
+                    '*'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>();
+        let pattern = pattern.as_str();
         let letters = pattern.bytes().filter(u8::is_ascii_alphabetic).count();
         if letters > MAX_VARIANTS.trailing_zeros() as usize {
             result.push(

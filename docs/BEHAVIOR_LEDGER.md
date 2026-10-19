@@ -1944,10 +1944,11 @@ its interface. The runtime translates the initial directory through the
 process namespace and converts selected paths back to mapped drive letters.
 The most specific mapped root wins. Selections outside mapped drives or
 with unrepresentable Windows names report FNERR_INVALIDFILENAME; they do
-not create new drive mappings. The Linux backend uses Zenity for single-file
-Open and Save As dialogs when explicitly enabled (`tequila run --display
-linux`). Cancellation, missing Zenity, and headless sessions return FALSE
-with no common-dialog error. Save requests ask Zenity to confirm overwrite.
+not create new drive mappings. The Linux backend uses an embedded GTK3 picker,
+with a Zenity fallback, for single-file Open and Save As dialogs when explicitly
+enabled (`tequila run --display linux`). Cancellation, missing picker support,
+and headless sessions return FALSE with no common-dialog error. Save requests
+ask the picker to confirm overwrite.
 
 The selection fixture checks ANSI and Unicode open/save paths and offsets.
 A short output buffer reports FNERR_BUFFERTOOSMALL and, where two bytes are
@@ -1962,9 +1963,10 @@ or guest exceptions in the bounded trace.
 
 This qualifies the selection adapter and preserves startup. The native
 picker UI and WordPad's complete interactive edit/save/reload workflow have
-not been qualified. Filters, default extensions, hooks, multiple selections,
-and the remaining OPENFILENAME flags are not implemented. RichEdit still
-discards imported formatting; structured storage remains in memory.
+not been qualified. Default extensions are implemented separately from the
+selected filter. Hooks, multiple selections, and the remaining OPENFILENAME
+flags are not implemented. RichEdit still discards imported formatting;
+structured storage remains in memory.
 
 ### WordPad window-close continuation
 
@@ -2140,11 +2142,19 @@ uses a case-insensitive Windows-style `*`/`?` matcher, and returns the active
 filter index. GTK save dialogs request native overwrite confirmation. If
 Python GTK3 introspection is unavailable, the backend falls back to Zenity,
 which uses a separate type-selection step and the active type's file filter.
-The fallback maps `*.*` to `*`; it expands up to eight ASCII letters into
-case variants and broadens longer patterns with `?` to avoid hiding mixed-case
-names. These are local backend semantics; non-ASCII case folding, exact
-Windows wildcard behavior, and native overwrite interaction remain unverified
-against Windows. See [Microsoft's filter rules](https://learn.microsoft.com/en-us/windows/win32/dlgbox/open-and-save-as-dialog-boxes).
+The fallback maps `*.*` to `*`, expands ASCII letters into case variants,
+broadens non-ASCII letters to `*`, and broadens very long patterns with `?` to
+avoid hiding mixed-case names. These are local backend semantics; exact
+Windows wildcard behavior, non-ASCII case folding, and native overwrite
+interaction remain unverified against Windows. See [Microsoft's filter
+rules](https://learn.microsoft.com/en-us/windows/win32/dlgbox/open-and-save-as-dialog-boxes).
+
+For A entry points, input and output strings use the Windows-1252 mapping,
+including punctuation in byte range 0x80–0x9F. Other active ANSI code pages
+are unsupported. The selected leaf name is copied to `lpstrFileTitle` when its
+optional buffer is large enough; a too-small title buffer is left untouched.
+The title-buffer edge behavior and character mapping have not been checked
+against a Windows oracle.
 
 `entry_file_dialog_filters` exercises ANSI and UTF-16 lists, multiple patterns,
 initial type two, zero/out-of-range fallback, a different host-selected type,

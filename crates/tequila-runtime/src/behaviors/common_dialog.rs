@@ -4,6 +4,13 @@ use crate::{evidence::Evidence, guest_thread, registry::Registry};
 use std::sync::Arc;
 use tequila_host::Host;
 
+const CP1252_HIGH: [char; 32] = [
+    '\u{20ac}', '\u{0081}', '\u{201a}', '\u{0192}', '\u{201e}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02c6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008d}', '\u{017d}', '\u{008f}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02dc}', '\u{2122}', '\u{0161}', '\u{203a}', '\u{0153}', '\u{009d}', '\u{017e}', '\u{0178}',
+];
+
 fn path_offsets(path: &str, wide: bool) -> (u16, u16) {
     let filename_byte = path
         .char_indices()
@@ -31,6 +38,46 @@ fn path_offsets(path: &str, wide: bool) -> (u16, u16) {
             u16::try_from(units(&path[..extension_byte])).unwrap_or(0)
         },
     )
+}
+
+fn encode_dialog_text(text: &str, wide: bool) -> Vec<u8> {
+    if wide {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .chain([0, 0])
+            .collect()
+    } else {
+        text.chars().map(encode_cp1252).chain([0]).collect()
+    }
+}
+
+fn encode_cp1252(c: char) -> u8 {
+    let scalar = c as u32;
+    if scalar <= 0x7f || (0xa0..=0xff).contains(&scalar) {
+        return scalar as u8;
+    }
+    CP1252_HIGH
+        .iter()
+        .position(|mapped| *mapped == c)
+        .map(|index| index as u8 + 0x80)
+        .unwrap_or(b'?')
+}
+
+fn decode_cp1252_byte(byte: u8) -> char {
+    if (0x80..=0x9f).contains(&byte) {
+        CP1252_HIGH[(byte - 0x80) as usize]
+    } else {
+        char::from(byte)
+    }
+}
+
+fn read_dialog_ansi<H: tequila_host::HostMemory>(
+    host: &H,
+    address: usize,
+    max_chars: usize,
+) -> Result<String, super::guest::StringError> {
+    super::guest::read_ansi(host, address, max_chars)
+        .map(|text| text.chars().map(|c| decode_cp1252_byte(c as u8)).collect())
 }
 
 #[cfg(test)]
@@ -81,7 +128,7 @@ fn read_filters<H: tequila_host::HostMemory>(
             let text = if wide {
                 super::guest::read_wide(host, address, remaining)
             } else {
-                super::guest::read_ansi(host, address, remaining)
+                read_dialog_ansi(host, address, remaining)
             }
             .map_err(|_| ())?;
             let count = if wide {
@@ -120,7 +167,7 @@ fn read_custom_filter<H: tequila_host::HostMemory>(
         if wide {
             super::guest::read_wide(host, ptr, max).map_err(|_| ())
         } else {
-            super::guest::read_ansi(host, ptr, max).map_err(|_| ())
+            read_dialog_ansi(host, ptr, max).map_err(|_| ())
         }
     };
     let name = decode(address, capacity)?;
@@ -174,7 +221,7 @@ fn write_custom_pattern<H: tequila_host::HostMemory>(
     } else {
         pattern
             .chars()
-            .map(|c| u16::from(if c as u32 <= 255 { c as u8 } else { b'?' }))
+            .map(|c| u16::from(encode_cp1252(c)))
             .collect()
     };
     let count = encoded.len().min(available.saturating_sub(1));
@@ -289,7 +336,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     } else if wide {
                         super::guest::read_wide(s.host, address, 32767).ok()
                     } else {
-                        super::guest::read_ansi(s.host, address, 32767).ok()
+                        read_dialog_ansi(s.host, address, 32767).ok()
                     }
                 };
                 let default_extension = decode(read_ptr(104));
@@ -437,19 +484,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return;
                 };
                 let offsets = path_offsets(&selected, wide);
-                let encoded = if wide {
-                    selected
-                        .encode_utf16()
-                        .flat_map(u16::to_le_bytes)
-                        .chain([0, 0])
-                        .collect::<Vec<_>>()
-                } else {
-                    selected
-                        .chars()
-                        .map(|c| if c as u32 <= 255 { c as u8 } else { b'?' })
-                        .chain([0])
-                        .collect()
-                };
+                let encoded = encode_dialog_text(&selected, wide);
                 let required = if wide {
                     encoded.len() / 2
                 } else {
@@ -470,6 +505,30 @@ pub(super) fn register<'h, H: Host + Sync>(
                     guest_thread::set_common_dialog_error(0x3003);
                     call.set_return_u64(0);
                     return;
+                }
+                // OPENFILENAME can return the leaf name separately from the
+                // full path. This buffer is optional, and its size is in
+                // TCHARs (bytes for A, UTF-16 units for W).
+                let file_title_ptr = read_ptr(64);
+                let file_title_capacity =
+                    u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize;
+                if file_title_ptr != 0 && file_title_capacity != 0 {
+                    let file_title = selected.rsplit(['\\', '/']).next().unwrap_or("");
+                    let encoded_title = encode_dialog_text(file_title, wide);
+                    let title_required = if wide {
+                        encoded_title.len() / 2
+                    } else {
+                        encoded_title.len()
+                    };
+                    // The title buffer is auxiliary. Avoid an out-of-bounds
+                    // guest write if the caller provided too little space.
+                    if title_required <= file_title_capacity
+                        && s.host.write(file_title_ptr, &encoded_title).is_err()
+                    {
+                        guest_thread::set_common_dialog_error(2);
+                        call.set_return_u64(0);
+                        return;
+                    }
                 }
                 let guest_filter_index = if custom_filter.is_some() {
                     if selection.filter_index == 1 {
