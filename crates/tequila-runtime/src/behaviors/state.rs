@@ -207,6 +207,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
+    /// Number of DirectWrite text format objects allocated in the graphics arena.
+    pub(crate) graphics_text_format_count: AtomicU32,
+    /// Number of DirectWrite text layout objects allocated in the graphics arena.
+    pub(crate) graphics_text_layout_count: AtomicU32,
     /// Input method contexts associated with top-level windows.
     pub(crate) imm_contexts: Mutex<HashMap<u64, u64>>,
     pub(crate) global_atoms: Mutex<GlobalAtoms>,
@@ -378,6 +382,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             d3d9_object: Mutex::new(None),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
+            graphics_text_format_count: AtomicU32::new(0),
+            graphics_text_layout_count: AtomicU32::new(0),
             imm_contexts: Mutex::new(HashMap::new()),
             global_atoms: Mutex::new(GlobalAtoms {
                 by_name: HashMap::new(),

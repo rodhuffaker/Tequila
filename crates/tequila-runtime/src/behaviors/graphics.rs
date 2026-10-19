@@ -11,7 +11,7 @@ use super::state::ProcessState;
 use crate::{evidence::Evidence, registry::Registry};
 
 const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
-const PAGE_COUNT: usize = 4;
+const PAGE_COUNT: usize = 64;
 const FACTORY_OBJECT: usize = 0x100;
 const TARGET_OBJECT: usize = 0x120;
 const DC_TARGET_OBJECT: usize = 0x1a0;
@@ -29,6 +29,8 @@ const FALLBACK_BUILDER_VTABLE: usize = 0x700;
 const FONT_COLLECTION_VTABLE: usize = 0x800;
 const FONT_FAMILY_VTABLE: usize = 0x900;
 const BRUSHES_OFFSET: usize = 0xB00;
+const TEXT_FORMATS_OFFSET: usize = 0x10000;
+const TEXT_LAYOUTS_OFFSET: usize = 0x12000;
 const CODE_OFFSET: usize = PAGE_SIZE;
 
 #[derive(Clone, Copy)]
@@ -221,15 +223,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(0);
         },
     );
-    register_failure(
-        registry,
-        state,
-        "gdi32.dll",
-        "SwapBuffers",
-        1,
-        0,
-        0,
-    );
+    register_failure(registry, state, "gdi32.dll", "SwapBuffers", 1, 0, 0);
 }
 
 /// Build the small IDirect3D9 surface used while RootsMagic probes whether
@@ -260,7 +254,12 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
         move |call| {
             let Some(state) = weak.upgrade() else { return };
             let output = call.u64(2) as usize;
-            if output == 0 || state.host.write(output, &(object as u64).to_le_bytes()).is_err() {
+            if output == 0
+                || state
+                    .host
+                    .write(output, &(object as u64).to_le_bytes())
+                    .is_err()
+            {
                 call.set_return_u64(0x8000_4002); // E_NOINTERFACE
             } else {
                 call.set_return_u64(0);
@@ -312,8 +311,14 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     methods[10] = check_device_format;
     methods[16] = create_device;
 
-    let vtable_bytes: Vec<u8> = methods.iter().flat_map(|p| (*p as u64).to_le_bytes()).collect();
-    if state.host.write(object, &(vtable as u64).to_le_bytes()).is_err()
+    let vtable_bytes: Vec<u8> = methods
+        .iter()
+        .flat_map(|p| (*p as u64).to_le_bytes())
+        .collect();
+    if state
+        .host
+        .write(object, &(vtable as u64).to_le_bytes())
+        .is_err()
         || state.host.write(vtable, &vtable_bytes).is_err()
         || state.host.write(base + PAGE_SIZE, &code).is_err()
     {
@@ -400,9 +405,41 @@ fn initialize_objects<'h, H: Host + Sync>(
         add_code_stub(&mut code, base, output_object_stub(2, font_collection, 0));
     let qi_font_family = add_code_stub(&mut code, base, output_object_stub(2, font_family, 0));
     let get_factory = add_code_stub(&mut code, base, output_object_stub(1, factory, 0));
-    let create_text_format = add_code_stub(&mut code, base, output_object_stub(8, resource, 0));
-    let create_text_layout = add_code_stub(&mut code, base, output_object_stub(6, resource, 0));
-    let create_gdi_text_layout = add_code_stub(&mut code, base, output_object_stub(9, resource, 0));
+    let create_text_format = graphics_entry(state, base, &mut code, 9, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(8) as usize;
+            if output == 0 {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+            let index = state
+                .graphics_text_format_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                as usize;
+            if index >= 128 {
+                call.set_return_u64(0x8007_000E);
+                return;
+            }
+            let object = base + TEXT_FORMATS_OFFSET + index * 32;
+            let size = call.f32(6).clamp(1.0, 256.0);
+            let _ = state
+                .host
+                .write(object, &((base + RESOURCE_VTABLE) as u64).to_le_bytes());
+            let _ = state.host.write(object + 8, &size.to_le_bytes());
+            let _ = state
+                .host
+                .write(object + 12, &(call.u64(3) as u32).to_le_bytes());
+            let _ = state
+                .host
+                .write(object + 16, &(call.u64(4) as u32).to_le_bytes());
+            let _ = state.host.write(output, &(object as u64).to_le_bytes());
+            call.set_return_u64(0);
+        }
+    });
+    let create_text_layout = text_layout_entry(state, base, &mut code, false);
+    let create_gdi_text_layout = text_layout_entry(state, base, &mut code, true);
     let get_font_family = add_code_stub(&mut code, base, output_object_stub(2, font_family, 0));
     let get_font_collection =
         add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
@@ -639,6 +676,35 @@ fn initialize_objects<'h, H: Host + Sync>(
             }
         }
     });
+    let draw_text = graphics_entry(state, base, &mut code, 8, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            draw_dwrite_text(
+                &state,
+                call.u64(0) as usize,
+                call.u64(1) as usize,
+                call.u64(2) as usize,
+                call.u64(3) as usize,
+                call.u64(4) as usize,
+                call.u64(5) as usize,
+            );
+        }
+    });
+    let draw_text_layout = graphics_entry(state, base, &mut code, 5, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let point = call.u64(1);
+            draw_dwrite_layout(
+                &state,
+                call.u64(0) as usize,
+                point,
+                call.u64(2) as usize,
+                call.u64(3) as usize,
+            );
+        }
+    });
     let begin_draw = add_code_stub(&mut code, base, vec![0xc3]);
     let weak = Arc::downgrade(state);
     let end_draw = graphics_entry(state, base, &mut code, 1, move |call| {
@@ -650,6 +716,8 @@ fn initialize_objects<'h, H: Host + Sync>(
         call.set_return_u64(0);
     });
     target_vtable[17] = fill_rect;
+    target_vtable[27] = draw_text;
+    target_vtable[28] = draw_text_layout;
     target_vtable[47] = clear;
     target_vtable[48] = begin_draw;
     target_vtable[49] = end_draw;
@@ -735,8 +803,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     resource_vtable[19] = create_gdi_text_layout;
     put_vtable(state, base + RESOURCE_VTABLE, &resource_vtable)?;
 
-    // IDWriteTextFormat and IDWriteTextLayout share a harmless IUnknown
-    // object here; the software render target currently discards text draws.
+    // Text format and layout objects store the small subset of DirectWrite
+    // metadata needed by the software render target.
     // IDWriteFactory2 extends the original factory through slot 28. Skia
     // uses slot 26 (CreateFontFallbackBuilder) during startup.
     let mut write_factory_vtable = vec![no_op; 32];
@@ -824,6 +892,209 @@ fn graphics_entry<'h, H: Host + Sync>(
         .expect("graphics entries mutex")
         .push(entry);
     address
+}
+
+fn text_layout_entry<'h, H: Host + Sync>(
+    state: &Arc<ProcessState<'h, H>>,
+    base: usize,
+    code: &mut Vec<u8>,
+    gdi_compatible: bool,
+) -> usize {
+    let arity = if gdi_compatible { 10 } else { 7 };
+    let output_index = if gdi_compatible { 9 } else { 6 };
+    graphics_entry(state, base, code, arity, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(output_index) as usize;
+            if output == 0 {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+            let index = state
+                .graphics_text_layout_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                as usize;
+            if index >= 32 {
+                call.set_return_u64(0x8007_000E);
+                return;
+            }
+            let object = base + TEXT_LAYOUTS_OFFSET + index * 4096;
+            let text_ptr = call.u64(1) as usize;
+            let length = (call.u64(2) as usize).min(2000);
+            let Some(bytes) = read_utf16(&state, text_ptr, length) else {
+                call.set_return_u64(0x8007_0057);
+                return;
+            };
+            let max_width = call.f32(4).max(0.0);
+            let max_height = call.f32(5).max(0.0);
+            let _ = state
+                .host
+                .write(object, &((base + RESOURCE_VTABLE) as u64).to_le_bytes());
+            let _ = state.host.write(object + 8, &call.u64(3).to_le_bytes());
+            let _ = state.host.write(object + 16, &max_width.to_le_bytes());
+            let _ = state.host.write(object + 20, &max_height.to_le_bytes());
+            let _ = state
+                .host
+                .write(object + 24, &(length as u32).to_le_bytes());
+            let _ = state.host.write(object + 32, &bytes);
+            let _ = state.host.write(output, &(object as u64).to_le_bytes());
+            call.set_return_u64(0);
+        }
+    })
+}
+
+fn read_utf16<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    ptr: usize,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; len.checked_mul(2)?];
+    if ptr == 0 || state.host.read(ptr, &mut bytes).is_err() {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn dwrite_font<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    format: usize,
+) -> tequila_gdi::Font {
+    let mut data = [0u8; 12];
+    let _ = state.host.read(format.saturating_add(8), &mut data);
+    let size = f32::from_le_bytes(data[0..4].try_into().unwrap()).clamp(6.0, 96.0) as i32;
+    let weight = u32::from_le_bytes(data[4..8].try_into().unwrap()) as i32;
+    let style = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    tequila_gdi::Font::create(-size, 0, weight, style != 0, false, false, 0, "Segoe UI")
+}
+
+fn render_text<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    target: usize,
+    text: &str,
+    format: usize,
+    rect: tequila_gdi::Rect,
+    brush: usize,
+) {
+    let Some(hwnd) = target_hwnd(state, target) else {
+        return;
+    };
+    let font = dwrite_font(state, format);
+    let color = read_color(state, brush).unwrap_or(0xff00_0000);
+    let lines = tequila_gdi::layout(
+        &font,
+        text,
+        rect.width().max(0),
+        tequila_gdi::LayoutFlags {
+            word_break: true,
+            no_prefix: true,
+            ..Default::default()
+        },
+    );
+    if let Ok(mut surfaces) = state.surfaces.lock() {
+        if let Some(surface) = surfaces.get_mut(&hwnd) {
+            let bounds = surface.bitmap.bounds();
+            let clip = tequila_gdi::Rect::new(
+                rect.left.max(bounds.left),
+                rect.top.max(bounds.top),
+                rect.right.min(bounds.right),
+                rect.bottom.min(bounds.bottom),
+            );
+            let mut y = rect.top;
+            for line in lines {
+                if y >= rect.bottom {
+                    break;
+                }
+                surface
+                    .bitmap
+                    .text_in(&font, rect.left, y, &line.text, &clip, color, None);
+                y = y.saturating_add(font.height);
+            }
+            surface.last_presented_hash = None;
+        }
+    }
+}
+
+fn draw_dwrite_text<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    target: usize,
+    text_ptr: usize,
+    length: usize,
+    format: usize,
+    rect_ptr: usize,
+    brush: usize,
+) {
+    if text_ptr == 0 || format == 0 || rect_ptr == 0 {
+        return;
+    }
+    let length = length.min(2000);
+    let Some(bytes) = read_utf16(state, text_ptr, length) else {
+        return;
+    };
+    let text = String::from_utf16_lossy(
+        &bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect::<Vec<_>>(),
+    );
+    let mut raw = [0u8; 16];
+    if state.host.read(rect_ptr, &mut raw).is_err() {
+        return;
+    }
+    let v: [f32; 4] =
+        std::array::from_fn(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+    render_text(
+        state,
+        target,
+        &text,
+        format,
+        tequila_gdi::Rect::new(
+            v[0].floor() as i32,
+            v[1].floor() as i32,
+            v[2].ceil() as i32,
+            v[3].ceil() as i32,
+        ),
+        brush,
+    );
+}
+
+fn draw_dwrite_layout<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    target: usize,
+    point: u64,
+    layout: usize,
+    brush: usize,
+) {
+    if layout == 0 {
+        return;
+    }
+    let mut raw = [0u8; 32];
+    if state.host.read(layout + 8, &mut raw).is_err() {
+        return;
+    }
+    let format = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+    let width = f32::from_le_bytes(raw[8..12].try_into().unwrap()).ceil() as i32;
+    let height = f32::from_le_bytes(raw[12..16].try_into().unwrap()).ceil() as i32;
+    let len = (u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize).min(2000);
+    let x = f32::from_bits(point as u32).floor() as i32;
+    let y = f32::from_bits((point >> 32) as u32).floor() as i32;
+    let Some(bytes) = read_utf16(state, layout + 32, len) else {
+        return;
+    };
+    let text = String::from_utf16_lossy(
+        &bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect::<Vec<_>>(),
+    );
+    render_text(
+        state,
+        target,
+        &text,
+        format,
+        tequila_gdi::Rect::new(x, y, x.saturating_add(width), y.saturating_add(height)),
+        brush,
+    );
 }
 
 fn add_code_stub(code: &mut Vec<u8>, base: usize, bytes: Vec<u8>) -> usize {
