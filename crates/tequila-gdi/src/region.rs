@@ -7,6 +7,10 @@
 
 use crate::{Bitmap, Rect};
 
+/// Limit polygon rasterization work to keep extreme coordinates from making
+/// each region operation scan billions of rows and vertices.
+const MAX_POLYGON_SCAN_WORK: u64 = 16 * 1024 * 1024;
+
 /// How `CombineRgn` combines two regions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CombineMode {
@@ -172,6 +176,10 @@ impl Region {
         }
         let top = points.iter().map(|p| p.1).min().expect("some points");
         let bottom = points.iter().map(|p| p.1).max().expect("some points");
+        let rows = (i64::from(bottom) - i64::from(top)) as u64;
+        if rows.saturating_mul(points.len() as u64) > MAX_POLYGON_SCAN_WORK {
+            return Self::empty();
+        }
         let mut rows = Vec::new();
         for y in top..bottom {
             let cy = f64::from(y) + 0.5;
@@ -181,7 +189,8 @@ impl Region {
                 let (p, q) = (points[i], points[(i + 1) % points.len()]);
                 let (y0, y1) = (f64::from(p.1), f64::from(q.1));
                 if (y0 <= cy) != (y1 <= cy) {
-                    let x = f64::from(p.0) + (cy - y0) / (y1 - y0) * f64::from(q.0 - p.0);
+                    let x =
+                        f64::from(p.0) + (cy - y0) / (y1 - y0) * (f64::from(q.0) - f64::from(p.0));
                     crossings.push((x, if y1 > y0 { 1 } else { -1 }));
                 }
             }
