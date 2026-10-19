@@ -2,6 +2,8 @@
 
 use crate::{Bitmap, Rect};
 
+const MAX_LINE_STEPS: i64 = 1_000_000;
+
 /// `HS_*`: the hatch styles a `CreateHatchBrush` takes.
 pub const HS_HORIZONTAL: u32 = 0;
 pub const HS_VERTICAL: u32 = 1;
@@ -88,13 +90,20 @@ impl Bitmap {
         dash: &[i32],
         phase: &mut i32,
     ) {
-        let period: i32 = dash.iter().sum();
-        if dash.is_empty() || period <= 0 {
+        let Some(period) = dash.iter().copied().try_fold(0i32, i32::checked_add) else {
+            return;
+        };
+        if dash.is_empty() || dash.iter().any(|&len| len <= 0) || period <= 0 {
             return self.line(x0, y0, x1, y1, clip, pixel, width);
         }
-        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let dx64 = (i64::from(x1) - i64::from(x0)).abs();
+        let dy64 = (i64::from(y1) - i64::from(y0)).abs();
+        if dx64.max(dy64) > MAX_LINE_STEPS {
+            return;
+        }
+        let (dx, dy) = (dx64 as i32, -(dy64 as i32));
         let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
-        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        let (mut x, mut y, mut err) = (x0, y0, i64::from(dx) + i64::from(dy));
         let width = width.max(1);
         let half = (width - 1) / 2;
         while (x, y) != (x1, y1) {
@@ -110,19 +119,24 @@ impl Bitmap {
             }
             if drawn {
                 self.fill(
-                    &Rect::new(x - half, y - half, x - half + width, y - half + width),
+                    &Rect::new(
+                        x.saturating_sub(half),
+                        y.saturating_sub(half),
+                        x.saturating_sub(half).saturating_add(width),
+                        y.saturating_sub(half).saturating_add(width),
+                    ),
                     clip,
                     pixel,
                 );
             }
-            *phase += 1;
+            *phase = phase.saturating_add(1);
             let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
+            if e2 >= i64::from(dy) {
+                err += i64::from(dy);
                 x += sx;
             }
-            if e2 <= dx {
-                err += dx;
+            if e2 <= i64::from(dx) {
+                err += i64::from(dx);
                 y += sy;
             }
         }
