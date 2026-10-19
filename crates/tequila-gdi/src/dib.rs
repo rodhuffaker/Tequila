@@ -6,6 +6,8 @@ use crate::Bitmap;
 
 /// The largest side accepted, so a hostile header cannot ask for gigabytes.
 const MAX_SIDE: u32 = 16_384;
+/// Keep decoded pixel buffers at or below 128 MiB (four bytes per pixel).
+const MAX_PIXELS: u64 = 32 * 1024 * 1024;
 
 /// What a `BITMAPINFOHEADER` says of the bits that follow it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +47,10 @@ impl DibInfo {
             return None;
         }
         let (width, height) = (width as u32, raw_height.unsigned_abs());
-        if width > MAX_SIDE || height > MAX_SIDE {
+        if width > MAX_SIDE
+            || height > MAX_SIDE
+            || u64::from(width) * u64::from(height) > MAX_PIXELS
+        {
             return None;
         }
         Some(DibInfo {

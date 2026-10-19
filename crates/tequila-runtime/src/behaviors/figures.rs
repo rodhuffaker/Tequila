@@ -1052,6 +1052,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             );
             if !(1..=16_384).contains(&w)
                 || !(1..=16_384).contains(&h)
+                || w as u64 * h as u64 > 32 * 1024 * 1024
                 || !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32)
             {
                 return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
@@ -1059,8 +1060,16 @@ pub(super) fn register<'h, H: Host + Sync>(
             let mut image = Bitmap::new(w as u32, h as u32, 0xFF00_0000);
             if bits != 0 && matches!(bpp, 1 | 24 | 32) {
                 // A DDB's rows are word-aligned and run top to bottom.
-                let stride = ((w as usize * bpp as usize).div_ceil(16)) * 2;
-                let Some(data) = read_bytes(&s, bits, stride * h as usize) else {
+                let Some(stride) = (w as usize)
+                    .checked_mul(bpp as usize)
+                    .map(|bits| bits.div_ceil(16) * 2)
+                else {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                };
+                let Some(size) = stride.checked_mul(h as usize) else {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                };
+                let Some(data) = read_bytes(&s, bits, size) else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
                 for y in 0..h as usize {
