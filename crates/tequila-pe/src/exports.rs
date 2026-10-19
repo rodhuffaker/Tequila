@@ -6,6 +6,7 @@ use crate::reader::{read_cstr, read_u16, read_u32};
 use crate::sections::SectionTable;
 
 const MAX_EXPORTS: usize = 65_536;
+const MAX_TOTAL_NAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportedFunction {
@@ -51,6 +52,7 @@ pub fn parse_exports(
     // Map each name back to the ordinal-table index it names, via the
     // parallel AddressOfNames / AddressOfNameOrdinals arrays.
     let mut names_by_index: HashMap<u16, String> = HashMap::with_capacity(number_of_names);
+    let mut total_name_bytes = 0usize;
     if number_of_names > 0 {
         let names_offset = rva_to_offset(sections, address_of_names, "export name table")?;
         let ordinals_offset = rva_to_offset(
@@ -67,6 +69,10 @@ pub fn parse_exports(
             )?;
             let name_str_offset = rva_to_offset(sections, name_rva, "export name string")?;
             let name = read_cstr(data, name_str_offset as usize, "export name string")?;
+            total_name_bytes = total_name_bytes
+                .checked_add(name.len())
+                .filter(|&bytes| bytes <= MAX_TOTAL_NAME_BYTES)
+                .ok_or(PeError::Malformed("export names exceed total size limit"))?;
             names_by_index.insert(index, name);
         }
     }
@@ -94,14 +100,12 @@ pub fn parse_exports(
             let is_forwarder = rva >= dir.virtual_address && rva < directory_end;
             let (rva, forwarder) = if is_forwarder {
                 let fwd_offset = rva_to_offset(sections, rva, "export forwarder string")?;
-                (
-                    None,
-                    Some(read_cstr(
-                        data,
-                        fwd_offset as usize,
-                        "export forwarder string",
-                    )?),
-                )
+                let forwarder = read_cstr(data, fwd_offset as usize, "export forwarder string")?;
+                total_name_bytes = total_name_bytes
+                    .checked_add(forwarder.len())
+                    .filter(|&bytes| bytes <= MAX_TOTAL_NAME_BYTES)
+                    .ok_or(PeError::Malformed("export names exceed total size limit"))?;
+                (None, Some(forwarder))
             } else {
                 (Some(rva), None)
             };

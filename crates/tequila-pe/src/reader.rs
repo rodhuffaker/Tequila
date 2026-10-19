@@ -1,5 +1,7 @@
 use crate::error::PeError;
 
+const MAX_CSTRING_LENGTH: usize = 4096;
+
 /// Bounds-checked byte access. Every read validates the requested range
 /// against the buffer length before touching it; there is no unchecked
 /// indexing anywhere in the parser.
@@ -45,9 +47,9 @@ pub fn read_bytes<'a>(
     slice(data, offset, len, context)
 }
 
-/// Reads a NUL-terminated byte string starting at `offset` and decodes it
-/// as lossy UTF-8, as Windows import/export/resource names are ASCII in
-/// practice but are not guaranteed to be.
+/// Reads a NUL-terminated byte string starting at `offset`, with a 4096-byte
+/// limit, and decodes it as lossy UTF-8. Windows import/export names are
+/// ASCII in practice but are not guaranteed to be.
 pub fn read_cstr(data: &[u8], offset: usize, context: &'static str) -> Result<String, PeError> {
     if offset > data.len() {
         return Err(PeError::Truncated {
@@ -57,14 +59,21 @@ pub fn read_cstr(data: &[u8], offset: usize, context: &'static str) -> Result<St
         });
     }
     let rest = &data[offset..];
-    let end = rest
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or(PeError::Truncated {
-            needed: offset + rest.len() + 1,
-            available: data.len(),
-            context,
-        })?;
+    let scan = &rest[..rest.len().min(MAX_CSTRING_LENGTH + 1)];
+    let end = scan.iter().position(|&b| b == 0).ok_or_else(|| {
+        if rest.len() > MAX_CSTRING_LENGTH {
+            PeError::Malformed("PE string exceeds sanity limit")
+        } else {
+            PeError::Truncated {
+                needed: offset + rest.len() + 1,
+                available: data.len(),
+                context,
+            }
+        }
+    })?;
+    if end > MAX_CSTRING_LENGTH {
+        return Err(PeError::Malformed("PE string exceeds sanity limit"));
+    }
     Ok(String::from_utf8_lossy(&rest[..end]).into_owned())
 }
 

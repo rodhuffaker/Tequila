@@ -288,8 +288,10 @@ size, module handles, and failure paths through the actual import boundary.
 
 The PE resource parser caps expanded resource trees at 65,536 entries and
 1,048,576 total UTF-16 name units, in addition to its recursion-depth limit.
-Import and delay-import descriptor ranges and thunk RVAs reject 32-bit
-overflow before mapping file offsets.
+PE strings are limited to 4096 bytes; import and delay-import expansions cap
+at 262,144 functions and 16 MiB of names each. Export names and forwarders
+share a 16 MiB budget. Import/export descriptor ranges, ordinals, and thunk
+RVAs reject 32-bit overflow before mapping file offsets.
 
 Limitations: language zero chooses a neutral entry or the first entry;
 nonzero languages require an exact match. This deterministic policy does not

@@ -10,6 +10,36 @@ const ORDINAL_FLAG: u64 = 0x8000_0000_0000_0000;
 /// unbounded thunk chain.
 const MAX_FUNCTIONS_PER_MODULE: usize = 16_384;
 const MAX_MODULES: usize = 4_096;
+const MAX_TOTAL_FUNCTIONS: usize = 262_144;
+const MAX_TOTAL_NAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct ImportBudget {
+    functions: usize,
+    name_bytes: usize,
+}
+
+impl ImportBudget {
+    fn add_function(&mut self) -> Result<(), PeError> {
+        self.functions = self
+            .functions
+            .checked_add(1)
+            .filter(|&count| count <= MAX_TOTAL_FUNCTIONS)
+            .ok_or(PeError::Malformed(
+                "import table exceeds total function limit",
+            ))?;
+        Ok(())
+    }
+
+    fn add_name(&mut self, name: &str) -> Result<(), PeError> {
+        self.name_bytes = self
+            .name_bytes
+            .checked_add(name.len())
+            .filter(|&bytes| bytes <= MAX_TOTAL_NAME_BYTES)
+            .ok_or(PeError::Malformed("import names exceed total size limit"))?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedFunction {
@@ -42,6 +72,7 @@ fn read_thunk_chain(
     sections: &SectionTable,
     thunk_table_rva: u32,
     iat_rva: u32,
+    budget: &mut ImportBudget,
 ) -> Result<Vec<ImportedFunction>, PeError> {
     let mut functions = Vec::new();
     let mut i = 0usize;
@@ -59,6 +90,7 @@ fn read_thunk_chain(
         if thunk == 0 {
             break;
         }
+        budget.add_function()?;
 
         let iat_rva = iat_rva
             .checked_add((i * THUNK_SIZE) as u32)
@@ -78,6 +110,7 @@ fn read_thunk_chain(
             let ibn_offset = rva_to_offset(sections, ibn_rva, "IMAGE_IMPORT_BY_NAME")?;
             let hint = read_u16(data, ibn_offset as usize, "import hint")?;
             let name = read_cstr(data, ibn_offset as usize + 2, "import name")?;
+            budget.add_name(&name)?;
             functions.push(ImportedFunction {
                 name: Some(name),
                 ordinal: None,
@@ -97,6 +130,7 @@ pub fn parse_imports(
 ) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
     let mut i = 0usize;
+    let mut budget = ImportBudget::default();
     let directory_end = dir
         .virtual_address
         .checked_add(dir.size)
@@ -134,13 +168,15 @@ pub fn parse_imports(
 
         let name_offset = rva_to_offset(sections, name_rva, "import module name")?;
         let name = read_cstr(data, name_offset as usize, "import module name")?;
+        budget.add_name(&name)?;
 
         let thunk_table_rva = if original_first_thunk != 0 {
             original_first_thunk
         } else {
             first_thunk
         };
-        let functions = read_thunk_chain(data, sections, thunk_table_rva, first_thunk)?;
+        let functions =
+            read_thunk_chain(data, sections, thunk_table_rva, first_thunk, &mut budget)?;
 
         modules.push(ImportedModule {
             name,
@@ -167,6 +203,7 @@ pub fn parse_delay_imports(
     dir: DataDirectory,
 ) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
+    let mut budget = ImportBudget::default();
     let directory_end = dir
         .virtual_address
         .checked_add(dir.size)
@@ -200,7 +237,8 @@ pub fn parse_delay_imports(
         }
         let name_offset = rva_to_offset(sections, name_rva, "delay import module name")?;
         let name = read_cstr(data, name_offset as usize, "delay import module name")?;
-        let functions = read_thunk_chain(data, sections, int_rva, iat_rva)?;
+        budget.add_name(&name)?;
+        let functions = read_thunk_chain(data, sections, int_rva, iat_rva, &mut budget)?;
         modules.push(ImportedModule {
             name,
             iat_rva,
