@@ -68,8 +68,11 @@ pub(crate) fn collect_from<H: HostMemory>(
     let mut modules = Vec::new();
     for image in images.iter().copied() {
         let Some(t) = image.tls() else { continue };
-        let inside =
-            |a: u64| (image.base() as u64..(image.base() + image.size()) as u64).contains(&a);
+        let image_start = image.base() as u64;
+        let Some(image_end) = image_start.checked_add(image.size() as u64) else {
+            return Err(RuntimeError::MalformedTls);
+        };
+        let inside = |a: u64| (image_start..image_end).contains(&a);
         let sound = t.raw_start <= t.raw_end
             && (t.raw_end - t.raw_start)
                 .checked_add(u64::from(t.zero_fill))
@@ -93,8 +96,16 @@ pub(crate) fn collect_from<H: HostMemory>(
         if t.callbacks_address != 0 {
             let mut terminated = false;
             for i in 0..MAX_CALLBACKS {
-                let address = t.callbacks_address + (i * 8) as u64;
-                if !inside(address) || !inside(address + 7) {
+                let Some(offset) = (i as u64).checked_mul(8) else {
+                    return Err(RuntimeError::MalformedTls);
+                };
+                let Some(address) = t.callbacks_address.checked_add(offset) else {
+                    return Err(RuntimeError::MalformedTls);
+                };
+                let Some(last_byte) = address.checked_add(7) else {
+                    return Err(RuntimeError::MalformedTls);
+                };
+                if !inside(address) || !inside(last_byte) {
                     return Err(RuntimeError::MalformedTls);
                 }
                 let mut word = [0u8; 8];

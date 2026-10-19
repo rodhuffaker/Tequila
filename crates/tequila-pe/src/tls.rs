@@ -21,6 +21,11 @@ pub fn parse_tls(
     sections: &SectionTable,
     dir: DataDirectory,
 ) -> Result<TlsDirectory, PeError> {
+    if dir.size < 40 {
+        return Err(PeError::Malformed(
+            "TLS directory is smaller than its structure",
+        ));
+    }
     let offset = sections
         .rva_to_offset(dir.virtual_address)
         .ok_or(PeError::Malformed("TLS directory"))?;
