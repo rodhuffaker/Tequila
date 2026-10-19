@@ -381,8 +381,14 @@ fn deliver<H: Host>(
             if length as i64 <= 0 && length != 0 {
                 return Ok(length);
             }
+            if length > MAX_CHARS as u64 {
+                return Ok(u64::MAX);
+            }
             let unit = if unicode { 2 } else { 1 };
-            let Ok(buffer) = Scratch::new(state, &vec![0; (length as usize + 1) * unit]) else {
+            let Some(buffer_size) = (length as usize + 1).checked_mul(unit) else {
+                return Ok(u64::MAX);
+            };
+            let Ok(buffer) = Scratch::new(state, &vec![0; buffer_size]) else {
                 return Ok(u64::MAX);
             };
             call_proc(state, proc, hwnd, message, wparam, buffer.addr())?;
