@@ -142,3 +142,7 @@ empty final paragraphs and malformed structure rejection.
 mixed CP1252/Unicode input, byte retention before editing, dirty-state/default
 format separation, and supported text/format preservation after edit/save and
 reopening the saved bytes in a fresh control.
+
+`entry_file_dialog_custom` verifies `OPENFILENAMEW` custom filters: the
+zero-valued custom index, standard-filter index mapping, custom pattern
+writeback, and selecting the updated custom filter in a second dialog call.

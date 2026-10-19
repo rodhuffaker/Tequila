@@ -172,3 +172,16 @@ Save As and default `.rtf` insertion, not overwrite confirmation after an
 extension is appended, filter choices, or preservation of rich formatting. An
 exploratory overwrite attempt timed out while GTK's filename completion was
 open and did not change the existing file; it is not overwrite qualification.
+
+## Isolated native workflow requalification (Xephyr)
+
+With Xvfb and xdotool unavailable, the basic native workflow was repeated in a
+private Xephyr display with Zenity and an XTest keyboard driver. WordPad opened
+`native.rtf` through the real picker, accepted typed text, saved the RTF, and
+closed with exit code 0. A fresh WordPad process opened the saved file; its
+Xephyr frame visibly showed `Fresh text xyzmarker`, and it also closed with
+exit code 0. The saved host RTF contains the edited text. The picker trace had
+no unresolved imports, failed window creations, or guest exceptions. This
+requalifies selected Open, edit, existing-file Save, and fresh-process reopen
+on this host. It does not qualify in-picker filter changes or native overwrite
+confirmation.

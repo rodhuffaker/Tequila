@@ -106,6 +106,92 @@ fn read_filters<H: tequila_host::HostMemory>(
     }
 }
 
+fn read_custom_filter<H: tequila_host::HostMemory>(
+    host: &H,
+    address: usize,
+    capacity: usize,
+    wide: bool,
+) -> Result<Option<tequila_host::FileDialogFilter>, ()> {
+    if address == 0 || capacity == 0 {
+        return Ok(None);
+    }
+    let capacity = capacity.min(32768);
+    let decode = |ptr, max| {
+        if wide {
+            super::guest::read_wide(host, ptr, max).map_err(|_| ())
+        } else {
+            super::guest::read_ansi(host, ptr, max).map_err(|_| ())
+        }
+    };
+    let name = decode(address, capacity)?;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let unit = if wide { 2 } else { 1 };
+    let name_units = if wide {
+        name.encode_utf16().count()
+    } else {
+        name.chars().count()
+    };
+    let pattern_ptr = address.checked_add((name_units + 1) * unit).ok_or(())?;
+    let remaining = capacity.checked_sub(name_units + 1).ok_or(())?;
+    if remaining == 0 {
+        return Err(());
+    }
+    let pattern = decode(pattern_ptr, remaining)?;
+    Ok(Some(tequila_host::FileDialogFilter {
+        name,
+        patterns: if pattern.is_empty() {
+            vec!["*.*".to_string()]
+        } else {
+            pattern.split(';').map(str::to_owned).collect()
+        },
+    }))
+}
+
+fn write_custom_pattern<H: tequila_host::HostMemory>(
+    host: &H,
+    address: usize,
+    capacity: usize,
+    wide: bool,
+    name: &str,
+    pattern: &str,
+) -> Result<(), ()> {
+    let capacity = capacity.min(32768);
+    let unit = if wide { 2 } else { 1 };
+    let name_units = if wide {
+        name.encode_utf16().count()
+    } else {
+        name.chars().count()
+    };
+    let used = name_units.checked_add(1).ok_or(())?;
+    let available = capacity.checked_sub(used).ok_or(())?;
+    if available == 0 {
+        return Ok(());
+    }
+    let encoded = if wide {
+        pattern.encode_utf16().collect::<Vec<_>>()
+    } else {
+        pattern
+            .chars()
+            .map(|c| u16::from(if c as u32 <= 255 { c as u8 } else { b'?' }))
+            .collect()
+    };
+    let count = encoded.len().min(available.saturating_sub(1));
+    let mut bytes = Vec::with_capacity((count + 1) * unit);
+    if wide {
+        bytes.extend(encoded[..count].iter().flat_map(|c| c.to_le_bytes()));
+        bytes.extend([0, 0]);
+    } else {
+        bytes.extend(encoded[..count].iter().map(|c| *c as u8));
+        bytes.push(0);
+    }
+    let pattern_address = address
+        .checked_add(used.checked_mul(unit).ok_or(())?)
+        .ok_or(())?;
+    host.write(pattern_address, &bytes).map_err(|_| ())
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -207,15 +293,43 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                 };
                 let default_extension = decode(read_ptr(104));
-                let Ok(filters) = read_filters(s.host, read_ptr(24), wide) else {
+                let Ok(mut filters) = read_filters(s.host, read_ptr(24), wide) else {
                     guest_thread::set_common_dialog_error(2);
                     call.set_return_u64(0);
                     return;
                 };
+                let custom_ptr = read_ptr(32);
+                let custom_capacity =
+                    u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+                let custom_filter =
+                    match read_custom_filter(s.host, custom_ptr, custom_capacity, wide) {
+                        Ok(filter) => filter,
+                        Err(()) => {
+                            guest_thread::set_common_dialog_error(2);
+                            call.set_return_u64(0);
+                            return;
+                        }
+                    };
                 let index = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
-                let filter_index = if filters.is_empty() {
+                let guest_filter_count = filters.len();
+                if let Some(custom) = custom_filter.clone() {
+                    filters.insert(0, custom);
+                }
+                let filter_index = if custom_filter.is_some() && index == 0 {
+                    1
+                } else if custom_filter.is_some() {
+                    if index as usize > guest_filter_count {
+                        if guest_filter_count == 0 {
+                            1
+                        } else {
+                            2
+                        }
+                    } else {
+                        index.saturating_add(1)
+                    }
+                } else if filters.is_empty() {
                     0
-                } else if index == 0 || index as usize > filters.len() {
+                } else if index == 0 || index as usize > guest_filter_count {
                     1
                 } else {
                     index
@@ -357,8 +471,34 @@ pub(super) fn register<'h, H: Host + Sync>(
                     call.set_return_u64(0);
                     return;
                 }
+                let guest_filter_index = if custom_filter.is_some() {
+                    if selection.filter_index == 1 {
+                        0
+                    } else {
+                        selection.filter_index - 1
+                    }
+                } else {
+                    selection.filter_index
+                };
+                if let Some(custom) = custom_filter.as_ref() {
+                    let selected_filter = &request.filters[selection.filter_index as usize - 1];
+                    if write_custom_pattern(
+                        s.host,
+                        custom_ptr,
+                        custom_capacity,
+                        wide,
+                        &custom.name,
+                        &selected_filter.patterns.join(";"),
+                    )
+                    .is_err()
+                    {
+                        guest_thread::set_common_dialog_error(2);
+                        call.set_return_u64(0);
+                        return;
+                    }
+                }
                 if s.host
-                    .write(ptr + 44, &selection.filter_index.to_le_bytes())
+                    .write(ptr + 44, &guest_filter_index.to_le_bytes())
                     .is_err()
                     || s.host.write(file_ptr, &encoded).is_err()
                     || s.host.write(ptr + 100, &offsets.0.to_le_bytes()).is_err()

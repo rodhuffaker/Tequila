@@ -61,6 +61,8 @@ const ENTRY_FILE_DIALOG_OVERWRITE: &[u8] =
     include_bytes!("../../../tests/pe/entry_file_dialog_overwrite.exe");
 const ENTRY_FILE_DIALOG_EXPLICIT: &[u8] =
     include_bytes!("../../../tests/pe/entry_file_dialog_explicit.exe");
+const ENTRY_FILE_DIALOG_CUSTOM: &[u8] =
+    include_bytes!("../../../tests/pe/entry_file_dialog_custom.exe");
 
 /// Every fixture shares one preferred ImageBase, and a mapping either gets
 /// it or is rebased (or, with no `.reloc`, refused). Tests that map
@@ -131,7 +133,24 @@ impl HostFiles for PickerHost {
         } else {
             Some(tequila_host::FileDialogSelection {
                 path: self.selected.clone().into(),
-                filter_index: if !self.validate_filters || request.filters.is_empty() {
+                filter_index: if request
+                    .filters
+                    .first()
+                    .is_some_and(|filter| filter.name == "Custom files")
+                {
+                    assert_eq!(
+                        request.filters[0].patterns[0],
+                        if call % 2 == 0 { "*.cst" } else { "*.*" }
+                    );
+                    assert_eq!(request.filters[1].name, "Text files");
+                    assert_eq!(request.filters[2].patterns, ["*.*"]);
+                    assert_eq!(request.filter_index, 1);
+                    if call % 2 == 0 {
+                        3
+                    } else {
+                        1
+                    }
+                } else if !self.validate_filters || request.filters.is_empty() {
                     request.filter_index
                 } else {
                     assert_eq!(request.filters[0].name, "Rich text");
@@ -3436,6 +3455,32 @@ fn file_dialog_filters_reach_the_host_and_return_the_selected_index() {
         None,
     )
     .unwrap();
+    let mut namespace = tequila_fs::Namespace::new();
+    namespace.map_drive('C', "/tmp/tequila-picker");
+    let registry = crate::builtin_registry_with_options(
+        &host,
+        crate::ProcessOptions {
+            namespace,
+            ..Default::default()
+        },
+    );
+    let outcome = run_entry_point(&image, &host, &registry, None).unwrap();
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
+}
+
+#[test]
+fn custom_file_dialog_filter_uses_zero_index_and_preserves_the_selected_pattern() {
+    let _guard = serial();
+    let host = PickerHost {
+        inner: LinuxHost::new(),
+        selected: "/tmp/tequila-picker/docs/custom.txt".to_string(),
+        cancel_first: false,
+        validate_filters: false,
+        picks: std::sync::atomic::AtomicUsize::new(0),
+        overwrite_accept_after: 0,
+        confirmations: std::sync::Mutex::new(Vec::new()),
+    };
+    let image = map_image(ENTRY_FILE_DIALOG_CUSTOM, &host, None).unwrap();
     let mut namespace = tequila_fs::Namespace::new();
     namespace.map_drive('C', "/tmp/tequila-picker");
     let registry = crate::builtin_registry_with_options(

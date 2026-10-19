@@ -169,6 +169,9 @@ impl HostFiles for LinuxHost {
         {
             return None;
         }
+        if let Ok(selection) = gtk_pick_file(request) {
+            return selection;
+        }
         // Zenity cannot report the file chooser's active filter. Select the
         // type explicitly, then offer only that filter in the file chooser.
         let mut filter_index = request.filter_index;
@@ -210,13 +213,7 @@ impl HostFiles for LinuxHost {
             .checked_sub(1)
             .and_then(|i| request.filters.get(i as usize))
         {
-            // GTK's '*' includes extensionless names; Windows '*.*' does too.
-            let patterns = filter
-                .patterns
-                .iter()
-                .map(|p| if p == "*.*" { "*" } else { p.as_str() })
-                .collect::<Vec<_>>()
-                .join(" ");
+            let patterns = gtk_patterns(&filter.patterns).join(" ");
             command.arg(format!(
                 "--file-filter={} | {}",
                 filter.name.replace('|', " "),
@@ -344,9 +341,121 @@ impl HostFiles for LinuxHost {
     }
 }
 
+fn gtk_pick_file(
+    request: &tequila_host::FileDialogRequest,
+) -> Result<Option<tequila_host::FileDialogSelection>, ()> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let payload = serde_json::json!({
+        "save": request.save,
+        "filters": request.filters.iter().map(|filter| serde_json::json!({
+            "name": filter.name,
+            "patterns": filter.patterns,
+        })).collect::<Vec<_>>(),
+        "filter_index": request.filter_index,
+        "initial_path": request.initial_path.as_ref().and_then(|path| path.to_str()),
+        "initial_name": request.initial_name,
+        "title": request.title,
+    });
+    let mut child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(include_str!("../../../tools/tequila-file-dialog.py"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    child
+        .stdin
+        .take()
+        .ok_or(())?
+        .write_all(&serde_json::to_vec(&payload).map_err(|_| ())?)
+        .map_err(|_| ())?;
+    let output = child.wait_with_output().map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    if output.stdout.is_empty() {
+        return Ok(None);
+    }
+    let selected: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| ())?;
+    let path = selected["path"].as_str().ok_or(())?;
+    let filter_index = selected["filter_index"].as_u64().ok_or(())? as u32;
+    Ok(Some(tequila_host::FileDialogSelection {
+        path: path.into(),
+        filter_index,
+    }))
+}
+
+/// GTK filename patterns are case-sensitive. Expand ordinary ASCII letters
+/// into case variants to approximate Windows filename-filter behavior. If
+/// expansion would exceed 256 patterns, replace literal ASCII letters with
+/// `?`: this can show extra entries but will not hide a case variant.
+fn gtk_patterns(patterns: &[String]) -> Vec<String> {
+    const MAX_VARIANTS: usize = 256;
+    let mut result = Vec::new();
+    for pattern in patterns {
+        let pattern = if pattern == "*.*" { "*" } else { pattern };
+        let letters = pattern.bytes().filter(u8::is_ascii_alphabetic).count();
+        if letters > MAX_VARIANTS.trailing_zeros() as usize {
+            result.push(
+                pattern
+                    .chars()
+                    .map(|c| if c.is_ascii_alphabetic() { '?' } else { c })
+                    .collect(),
+            );
+            continue;
+        }
+        let mut variants = vec![String::new()];
+        for c in pattern.chars() {
+            let choices = if c.is_ascii_alphabetic() {
+                [c.to_ascii_lowercase(), c.to_ascii_uppercase()]
+            } else {
+                [c, c]
+            };
+            if choices[0] == choices[1] {
+                for variant in &mut variants {
+                    variant.push(c);
+                }
+            } else {
+                let mut expanded = Vec::with_capacity(variants.len() * 2);
+                for variant in variants {
+                    let mut lower = variant.clone();
+                    lower.push(choices[0]);
+                    let mut upper = variant;
+                    upper.push(choices[1]);
+                    expanded.push(lower);
+                    expanded.push(upper);
+                }
+                variants = expanded;
+            }
+        }
+        result.extend(variants);
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_filter_case_variants_and_dot_star_are_mapped_for_gtk() {
+        let patterns = gtk_patterns(&["*.rTf".into(), "*.*".into()]);
+        assert_eq!(patterns.len(), 9);
+        assert!(patterns.contains(&"*.rtf".to_string()));
+        assert!(patterns.contains(&"*.RTF".to_string()));
+        assert!(patterns.contains(&"*.RtF".to_string()));
+        assert!(patterns.contains(&"*".to_string()));
+    }
+
+    #[test]
+    fn long_filter_patterns_use_a_case_insensitive_superset() {
+        assert_eq!(gtk_patterns(&["*abcdefghij".into()]), ["*??????????"]);
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir =

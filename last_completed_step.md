@@ -1,4 +1,48 @@
-# Last completed step: RichEdit CP1252 and headless WordPad qualification
+# Last completed step: Custom filters and native WordPad workflow
+
+Implemented `lpstrCustomFilter` for A/W common-file dialogs: the zero index
+selects the custom entry, regular filter indices remain one-based, and the
+selected pattern is copied back to the bounded custom buffer. A new independent
+guest fixture covers custom and standard selections for both A and W calls.
+Linux now uses an embedded GTK3 chooser helper so all filters are selectable
+in one picker, with case-insensitive Windows-style `*`/`?` matching, active
+filter index return, and GTK's save overwrite confirmation. If GTK3 Python
+bindings are unavailable, the existing Zenity fallback maps `*.*` to `*`,
+expands ASCII case variants, and broadens unusually long patterns with `?`.
+That fallback may show extra names; neither backend establishes Windows
+wildcard parity.
+
+Requalified WordPad selected Open, edit, existing-file Save, and fresh-process
+reopen through real Zenity in a private Xephyr display. Both WordPad processes
+closed with exit code 0; the reopened frame showed the saved text. The bounded
+trace had no unresolved imports, failed window creations, or guest exceptions.
+This is Linux/Wine qualification, not a Windows-oracle observation.
+
+The GTK chooser was opened from native WordPad in Xephyr; the single picker and
+filter selector were visible. Filter switching and overwrite confirmation have
+not been exercised end to end. Focused checks passed before the GTK helper
+integration: custom filter guest (1), file-dialog guest regressions (3),
+save-dialog extension/overwrite regressions (3), GTK fallback pattern mapping
+(2), and `git diff --check`. Windows-oracle evidence and non-ASCII case parity
+remain outstanding.
+
+## Previous completed step: RichEdit and file-dialog requalification
+
+Re-ran the scripted Wine WordPad open/edit/save/fresh-process-reopen probe
+successfully (1 passed). Re-ran the file-dialog filter/index guest probe
+(1 passed), selected-path checks (2 passed), and Save/Save As default-extension,
+overwrite-confirmation and explicit-extension checks (3 passed). Zenity is
+installed, but this session has no Xvfb, xdotool, or active graphical display,
+so native picker interaction cannot be repeated here. There is no Windows
+oracle available in this environment; these results are Tequila/Wine
+qualification, not Windows observations.
+
+The remaining next-step work is interactive native WordPad/Zenity
+open/edit/save/reopen and Windows-oracle RichEdit evidence. File-filter
+changes within the picker, custom filters, Windows wildcard/case behavior and
+native overwrite confirmation remain explicitly unqualified.
+
+## Previous completed step: RichEdit CP1252 and headless WordPad qualification
 
 RTF import decodes raw/hex CP1252 bytes, honors scoped ANSI code-page
 declarations and skips Unicode fallback bytes. Explicit Latin-1 is supported;

@@ -2123,15 +2123,28 @@ host selection returns a one-based filter index, written to `nFilterIndex` on
 success. With no filters the host uses index zero. Cancellation leaves the
 index unchanged. `lpstrDefExt` remains the suffix source independently of type.
 
+When `lpstrCustomFilter` points to a bounded pair of strings, the runtime adds
+that custom name and pattern to the host filter list before the `lpstrFilter`
+entries. `nFilterIndex == 0` selects the custom filter; when the host returns
+it, the guest index remains zero. Selecting a standard filter returns its
+original one-based index. On success, the current selection's patterns are
+copied into the custom buffer's second string, truncated to the smaller of the
+declared capacity and 32768 TCHARs, then NUL-terminated. This models the
+persistent custom pattern, not patterns typed interactively into the picker.
+
 The layout, paired strings, semicolon patterns and one-based indices follow
 [Microsoft's OPENFILENAME documentation](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-openfilenamea).
 The host abstraction uses named pattern lists rather than Windows structures.
-Zenity does not return its active filter: Linux first presents a file-type
-radiolist when multiple types exist, then a picker with that single filter.
-Canceling either stage cancels the operation. `*.*` maps to GTK `*` to include
-extensionless files. This is a two-dialog UI, not an in-picker type switch.
-Custom filters (`lpstrCustomFilter`), Windows wildcard/case matching parity,
-and interactive Zenity/WordPad qualification remain unsupported or unproven.
+On Linux, the embedded GTK3 chooser helper displays all filters in one picker,
+uses a case-insensitive Windows-style `*`/`?` matcher, and returns the active
+filter index. GTK save dialogs request native overwrite confirmation. If
+Python GTK3 introspection is unavailable, the backend falls back to Zenity,
+which uses a separate type-selection step and the active type's file filter.
+The fallback maps `*.*` to `*`; it expands up to eight ASCII letters into
+case variants and broadens longer patterns with `?` to avoid hiding mixed-case
+names. These are local backend semantics; non-ASCII case folding, exact
+Windows wildcard behavior, and native overwrite interaction remain unverified
+against Windows. See [Microsoft's filter rules](https://learn.microsoft.com/en-us/windows/win32/dlgbox/open-and-save-as-dialog-boxes).
 
 `entry_file_dialog_filters` exercises ANSI and UTF-16 lists, multiple patterns,
 initial type two, zero/out-of-range fallback, a different host-selected type,
@@ -2139,6 +2152,10 @@ and suffix independence for Save As; it also exercises Open. The test host
 checks the decoded request and the guest checks index/path writeback. A unit
 test rejects incomplete and page-boundary unterminated lists. These are local
 regressions, not Windows-oracle comparisons.
+
+`entry_file_dialog_custom` exercises UTF-16 custom-filter input, index zero,
+selection of a regular filter, writeback to the custom pattern buffer, then
+selection of the custom filter again with index zero preserved.
 
 ### RichEdit paragraph format model
 

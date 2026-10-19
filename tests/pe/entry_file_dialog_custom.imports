@@ -1,0 +1,6 @@
+comdlg32.dll iat=0x00003070
+  GetOpenFileNameA hint=10
+  GetOpenFileNameW hint=11
+KERNEL32.dll iat=0x00003088
+  lstrcmpA hint=1596
+  lstrcmpW hint=1597
