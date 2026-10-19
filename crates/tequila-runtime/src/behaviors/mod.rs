@@ -155,12 +155,17 @@ pub use window::{
 };
 
 /// `count` `POINT`s at a guest address.
+const MAX_GUEST_POINTS: usize = 1_000_000;
+
 pub(super) fn region_points<H: Host>(
     s: &state::ProcessState<'_, H>,
     ptr: u64,
     count: usize,
 ) -> Option<Vec<(i32, i32)>> {
-    let bytes = window::read_bytes(s, ptr, count * 8)?;
+    if count > MAX_GUEST_POINTS {
+        return None;
+    }
+    let bytes = window::read_bytes(s, ptr, count.checked_mul(8)?)?;
     Some(
         bytes
             .chunks_exact(8)

@@ -548,7 +548,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .chunks_exact(4)
                 .map(|c| i32::from_le_bytes(c.try_into().expect("4 bytes")).max(0) as usize)
                 .collect();
-            let Some(all) = super::region_points(&s, call.u64(1), counts.iter().sum()) else {
+            let Some(point_count) = counts
+                .iter()
+                .try_fold(0usize, |total, &n| total.checked_add(n))
+                .filter(|&total| total <= 1_000_000)
+            else {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            };
+            let Some(all) = super::region_points(&s, call.u64(1), point_count) else {
                 return fail(&s, call, 0, ERROR_NOACCESS);
             };
             let pen = pen_of(&s, &dc);

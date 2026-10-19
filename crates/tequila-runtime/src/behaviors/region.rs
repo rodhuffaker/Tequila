@@ -111,7 +111,10 @@ fn set_clip<H: Host>(s: &State<'_, H>, hdc: u64, region: Option<Region>) {
 }
 
 fn read_points<H: Host>(s: &State<'_, H>, ptr: u64, count: usize) -> Option<Vec<(i32, i32)>> {
-    let bytes = read_bytes(s, ptr, count * 8)?;
+    if count > 1_000_000 {
+        return None;
+    }
+    let bytes = read_bytes(s, ptr, count.checked_mul(8)?)?;
     Some(
         bytes
             .chunks_exact(8)
