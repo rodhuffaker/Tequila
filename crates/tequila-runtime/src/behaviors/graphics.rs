@@ -423,11 +423,11 @@ fn initialize_objects<'h, H: Host + Sync>(
         target_vtable[slot] =
             add_code_stub(&mut code, base, output_object_stub(out_index, resource, 0));
     }
-    target_vtable[31] = get_transform;
+    target_vtable[29] = get_transform;
+    target_vtable[31] = get_zero_u32;
     target_vtable[33] = get_zero_u32;
-    target_vtable[35] = get_zero_u32;
-    target_vtable[39] = get_tags;
-    target_vtable[42] = get_tags;
+    target_vtable[35] = add_code_stub(&mut code, base, output_object_stub(1, 0, 0));
+    target_vtable[37] = get_tags;
     let weak = Arc::downgrade(state);
     let clear = graphics_entry(state, base, &mut code, 2, move |call| {
         let Some(state) = weak.upgrade() else { return };
@@ -489,17 +489,17 @@ fn initialize_objects<'h, H: Host + Sync>(
         call.set_return_u64(0);
     });
     target_vtable[17] = fill_rect;
-    target_vtable[47] = clear;
-    target_vtable[48] = begin_draw;
-    target_vtable[49] = end_draw;
-    target_vtable[50] = get_pixel_format;
-    target_vtable[52] = get_dpi;
-    target_vtable[53] = get_size;
-    target_vtable[54] = get_pixel_size;
-    target_vtable[55] = get_max_bitmap_size;
-    target_vtable[57] = get_zero_u32; // CheckWindowState
-    target_vtable[58] = resize;
-    target_vtable[59] = get_target_hwnd;
+    target_vtable[45] = clear;
+    target_vtable[46] = begin_draw;
+    target_vtable[47] = end_draw;
+    target_vtable[48] = get_pixel_format;
+    target_vtable[50] = get_dpi;
+    target_vtable[51] = get_size;
+    target_vtable[52] = get_pixel_size;
+    target_vtable[53] = get_max_bitmap_size;
+    target_vtable[55] = get_zero_u32; // CheckWindowState
+    target_vtable[56] = resize;
+    target_vtable[57] = get_target_hwnd;
     put_vtable(state, base + TARGET_VTABLE, &target_vtable)?;
 
     let bind_dc = graphics_entry(state, base, &mut code, 3, {

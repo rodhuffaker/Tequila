@@ -187,6 +187,15 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    registry.register(
+        "TEXT.INPUT_CONTEXT",
+        Evidence::Inferred,
+        &["imm32.dll"],
+        "ImmCreateContext",
+        0,
+        |call| call.set_return_u64(1),
+    );
+
     // HFONT CreateFontA/W(height, width, escapement, orientation, weight,
     // italic, underline, strikeout, charset, out precision, clip precision,
     // quality, pitch and family, face)

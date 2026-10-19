@@ -666,6 +666,7 @@ fn guest_exit_restores_the_hosts_callee_saved_registers() {
         frame: 0,
         exited: 0,
         outer: std::ptr::null_mut(),
+        separate_stack: 0,
     };
     // Register the frame as `call` does, so the exit knows where to unwind.
     let outer = ACTIVE.replace(&mut out);

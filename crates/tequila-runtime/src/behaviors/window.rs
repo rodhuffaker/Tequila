@@ -1739,6 +1739,21 @@ pub(super) fn register<'h, H: Host + Sync>(
             |call| call.set_return_u64(1),
         );
     }
+    let s = state.clone();
+    registry.register(
+        "WINDOW.COMPOSITION.DWM",
+        Evidence::Documented,
+        &["dwmapi.dll"],
+        "DwmIsCompositionEnabled",
+        1,
+        move |call| {
+            let output = call.u64(0) as usize;
+            if output == 0 || s.host.write(output, &1u32.to_le_bytes()).is_err() {
+                return call.set_return_u64(0x8007_0057);
+            }
+            call.set_return_u64(0);
+        },
+    );
     for (name, argc) in [
         ("DwmSetWindowAttribute", 4),
         ("DwmGetWindowAttribute", 4),

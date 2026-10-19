@@ -19,6 +19,10 @@ pub(crate) struct RawReturn {
     pub(crate) exited: u64,
     /// The call this one is nested in, if any (not touched by the assembly).
     pub(crate) outer: *mut RawReturn,
+    /// `call_on_stack` keeps its trampoline frame on the host stack while
+    /// the guest runs on a separate allocation. Its frame cannot be
+    /// compared with a guest RSP during longjmp recovery.
+    pub(crate) separate_stack: u64,
 }
 
 thread_local! {
@@ -103,6 +107,7 @@ unsafe fn invoke(stack_top: usize, target: usize, args: &[Arg]) -> Result<Return
         frame: 0,
         exited: 0,
         outer: std::ptr::null_mut(),
+        separate_stack: u64::from(stack_top != 0),
     };
     let outer = ACTIVE.replace(&mut out);
     out.outer = outer;
@@ -128,8 +133,23 @@ pub(crate) fn abandon_calls_below(stack_pointer: u64) {
     // this thread's stack (a call that is abandoned is removed here, before
     // it can be read again).
     unsafe {
-        while !active.is_null() && (*active).frame != 0 && ((*active).frame) < stack_pointer {
-            active = (*active).outer;
+        let mut previous: *mut RawReturn = std::ptr::null_mut();
+        let mut current = active;
+        while !current.is_null() {
+            let outer = (*current).outer;
+            if (*current).separate_stack == 0
+                && (*current).frame != 0
+                && (*current).frame < stack_pointer
+            {
+                if previous.is_null() {
+                    active = outer;
+                } else {
+                    (*previous).outer = outer;
+                }
+            } else {
+                previous = current;
+            }
+            current = outer;
         }
     }
     ACTIVE.set(active);
