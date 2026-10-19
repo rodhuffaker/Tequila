@@ -166,7 +166,7 @@ const SYS_COLOR_BRUSH_LIMIT: u64 = 32;
 pub(crate) struct TopSurface {
     pub(crate) id: SurfaceId,
     pub(crate) bitmap: Bitmap,
-    last_presented_hash: Option<u64>,
+    pub(super) last_presented_hash: Option<u64>,
 }
 
 /// A device context: where drawing through it lands, and where it may.

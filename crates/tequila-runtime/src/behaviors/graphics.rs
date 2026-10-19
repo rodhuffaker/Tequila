@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use tequila_abi::{ImportCall, ImportEntry};
 use tequila_host::{Host, Protection};
 use tequila_memory::PAGE_SIZE;
 
@@ -13,6 +14,7 @@ const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
 const PAGE_COUNT: usize = 4;
 const FACTORY_OBJECT: usize = 0x100;
 const TARGET_OBJECT: usize = 0x120;
+const DC_TARGET_OBJECT: usize = 0x1a0;
 const RESOURCE_OBJECT: usize = 0x130;
 const WRITE_FACTORY_OBJECT: usize = 0x140;
 const FALLBACK_BUILDER_OBJECT: usize = 0x150;
@@ -20,11 +22,13 @@ const FONT_COLLECTION_OBJECT: usize = 0x160;
 const FONT_FAMILY_OBJECT: usize = 0x170;
 const FACTORY_VTABLE: usize = 0x200;
 const TARGET_VTABLE: usize = 0x300;
+const DC_TARGET_VTABLE: usize = 0xa00;
 const RESOURCE_VTABLE: usize = 0x500;
 const WRITE_FACTORY_VTABLE: usize = 0x600;
 const FALLBACK_BUILDER_VTABLE: usize = 0x700;
 const FONT_COLLECTION_VTABLE: usize = 0x800;
 const FONT_FAMILY_VTABLE: usize = 0x900;
+const BRUSHES_OFFSET: usize = 0xB00;
 const CODE_OFFSET: usize = PAGE_SIZE;
 
 #[derive(Clone, Copy)]
@@ -181,7 +185,7 @@ const D2D_FACTORY_IID: [u8; 16] = [
     0x47, 0x22, 0x15, 0x06, 0x50, 0x6f, 0x5a, 0x46, 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07,
 ];
 
-fn guest_objects<'h, H: Host + Sync>(state: &ProcessState<'h, H>) -> Option<GuestObjects> {
+fn guest_objects<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<GuestObjects> {
     let mut stored = state.graphics_objects.lock().ok()?;
     let base = if let Some(base) = *stored {
         base
@@ -210,11 +214,12 @@ fn guest_objects<'h, H: Host + Sync>(state: &ProcessState<'h, H>) -> Option<Gues
 }
 
 fn initialize_objects<'h, H: Host + Sync>(
-    state: &ProcessState<'h, H>,
+    state: &Arc<ProcessState<'h, H>>,
     base: usize,
 ) -> Result<(), ()> {
     let factory = base + FACTORY_OBJECT;
     let target = base + TARGET_OBJECT;
+    let dc_target = base + DC_TARGET_OBJECT;
     let resource = base + RESOURCE_OBJECT;
     let write_factory = base + WRITE_FACTORY_OBJECT;
     let fallback_builder = base + FALLBACK_BUILDER_OBJECT;
@@ -222,83 +227,115 @@ fn initialize_objects<'h, H: Host + Sync>(
     let font_family = base + FONT_FAMILY_OBJECT;
     let mut code = Vec::new();
 
-    let mut add_stub = |bytes: Vec<u8>| {
-        let address = base + CODE_OFFSET + code.len();
-        code.extend(bytes);
-        address
-    };
-    let no_op = add_stub(vec![0x31, 0xc0, 0xc3]); // xor eax,eax; ret
-    let add_ref = add_stub(vec![0xb8, 1, 0, 0, 0, 0xc3]);
-    let qi_factory = add_stub(output_object_stub(2, factory, 0));
-    let qi_target = add_stub(output_object_stub(2, target, 0));
-    let qi_resource = add_stub(output_object_stub(2, resource, 0));
-    let qi_write_factory = add_stub(output_object_stub(2, write_factory, 0));
-    let qi_fallback_builder = add_stub(output_object_stub(2, fallback_builder, 0));
-    let qi_font_collection = add_stub(output_object_stub(2, font_collection, 0));
-    let qi_font_family = add_stub(output_object_stub(2, font_family, 0));
-    let get_factory = add_stub(output_object_stub(1, factory, 0));
-    let create_target = add_stub(output_object_stub(3, target, 0));
-    let create_text_format = add_stub(output_object_stub(8, resource, 0));
-    let create_text_layout = add_stub(output_object_stub(6, resource, 0));
-    let create_gdi_text_layout = add_stub(output_object_stub(9, resource, 0));
-    let get_font_family = add_stub(output_object_stub(2, font_family, 0));
-    let get_font_collection = add_stub(output_object_stub(1, font_collection, 0));
-    let get_font = add_stub(output_object_stub(2, resource, 0));
-    let get_first_matching_font = add_stub(output_object_stub(4, resource, 0));
-    let get_one = add_stub(vec![0xb8, 1, 0, 0, 0, 0xc3]);
-    let get_dpi = add_stub(vec![
-        0xc7, 0x02, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [rdx], 96.0f
-        0x41, 0xc7, 0x00, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [r8], 96.0f
-        0xc3,
-    ]);
-    let get_target_hwnd = add_stub(vec![0x48, 0x8b, 0x41, 0x08, 0xc3]);
-    let get_pixel_size = add_stub(vec![
-        0x48, 0xb8, 0x20, 0x03, 0x00, 0x00, 0x58, 0x02, 0x00, 0x00, 0xc3,
-    ]); // 800 x 600
-    let get_size = add_stub(vec![
-        0x48, 0xb8, 0x00, 0x00, 0x48, 0x44, 0x00, 0x00, 0x16, 0x44, 0xc3,
-    ]); // 800.0f x 600.0f
-    let get_pixel_format = add_stub(vec![
-        0x48, 0xb8, 0x57, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc3,
-    ]);
-    let get_max_bitmap_size = add_stub(vec![0xb8, 0x00, 0x40, 0x00, 0x00, 0xc3]);
-    let get_transform = add_stub(vec![
-        0xc7, 0x02, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x42, 0x04, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x42,
-        0x08, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x42, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x42, 0x10,
-        0x00, 0x00, 0x80, 0x3f, 0xc7, 0x42, 0x14, 0x00, 0x00, 0x00, 0x00, 0xc3,
-    ]);
-    let get_zero_u32 = add_stub(vec![0x31, 0xc0, 0xc3]);
-    let get_tags = add_stub(vec![
-        0x48, 0x85, 0xd2, 0x74, 0x04, 0x48, 0x89, 0x02, 0x4d, 0x85, 0xc0, 0x74, 0x04, 0x49, 0x89,
-        0x00, 0xc3,
-    ]);
-    let end_draw = add_stub(vec![0x31, 0xc0, 0xc3]); // S_OK
-    let resize = add_stub(vec![0x31, 0xc0, 0xc3]); // S_OK
-    let create_hwnd_target = add_stub(vec![
-        0x48,
-        0xb8, // mov rax, target
-        (target as u64).to_le_bytes()[0],
-        (target as u64).to_le_bytes()[1],
-        (target as u64).to_le_bytes()[2],
-        (target as u64).to_le_bytes()[3],
-        (target as u64).to_le_bytes()[4],
-        (target as u64).to_le_bytes()[5],
-        (target as u64).to_le_bytes()[6],
-        (target as u64).to_le_bytes()[7],
-        0x4d,
-        0x8b,
-        0x10, // r10 = hwnd properties' hwnd
-        0x4c,
-        0x89,
-        0x50,
-        0x08, // [target+8] = hwnd
-        0x49,
-        0x89,
-        0x01, // [r9] = target
-        0x31,
-        0xc0,
-        0xc3,
-    ]);
+    let no_op = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]); // xor eax,eax; ret
+    let add_ref = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
+    let qi_factory = add_code_stub(&mut code, base, output_object_stub(2, factory, 0));
+    let qi_target = add_code_stub(&mut code, base, output_object_stub(2, target, 0));
+    let qi_resource = add_code_stub(&mut code, base, output_object_stub(2, resource, 0));
+    let qi_write_factory = add_code_stub(&mut code, base, output_object_stub(2, write_factory, 0));
+    let qi_fallback_builder =
+        add_code_stub(&mut code, base, output_object_stub(2, fallback_builder, 0));
+    let qi_font_collection =
+        add_code_stub(&mut code, base, output_object_stub(2, font_collection, 0));
+    let qi_font_family = add_code_stub(&mut code, base, output_object_stub(2, font_family, 0));
+    let get_factory = add_code_stub(&mut code, base, output_object_stub(1, factory, 0));
+    let create_text_format = add_code_stub(&mut code, base, output_object_stub(8, resource, 0));
+    let create_text_layout = add_code_stub(&mut code, base, output_object_stub(6, resource, 0));
+    let create_gdi_text_layout = add_code_stub(&mut code, base, output_object_stub(9, resource, 0));
+    let get_font_family = add_code_stub(&mut code, base, output_object_stub(2, font_family, 0));
+    let get_font_collection =
+        add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
+    let get_font = add_code_stub(&mut code, base, output_object_stub(2, resource, 0));
+    let get_first_matching_font =
+        add_code_stub(&mut code, base, output_object_stub(4, resource, 0));
+    let get_one = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
+    let get_dpi = add_code_stub(
+        &mut code,
+        base,
+        vec![
+            0xc7, 0x02, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [rdx], 96.0f
+            0x41, 0xc7, 0x00, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [r8], 96.0f
+            0xc3,
+        ],
+    );
+    let get_target_hwnd = add_code_stub(&mut code, base, vec![0x48, 0x8b, 0x41, 0x08, 0xc3]);
+    let get_pixel_size = add_code_stub(
+        &mut code,
+        base,
+        vec![
+            0x8b, 0x41, 0x10, // mov eax, [rcx+16] (width)
+            0x8b, 0x51, 0x14, // mov edx, [rcx+20] (height)
+            0x48, 0xc1, 0xe2, 0x20, // shl rdx, 32
+            0x48, 0x09, 0xd0, // or rax, rdx
+            0xc3,
+        ],
+    );
+    let get_size = add_code_stub(
+        &mut code,
+        base,
+        vec![
+            0x48, 0xb8, 0x00, 0x00, 0x48, 0x44, 0x00, 0x00, 0x16, 0x44, 0xc3,
+        ],
+    ); // 800.0f x 600.0f
+    let get_pixel_format = add_code_stub(
+        &mut code,
+        base,
+        vec![
+            0x48, 0xb8, 0x57, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xc3,
+        ],
+    );
+    let get_max_bitmap_size =
+        add_code_stub(&mut code, base, vec![0xb8, 0x00, 0x40, 0x00, 0x00, 0xc3]);
+    let get_transform = add_code_stub(
+        &mut code,
+        base,
+        vec![
+            0xc7, 0x02, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x42, 0x04, 0x00, 0x00, 0x00, 0x00, 0xc7,
+            0x42, 0x08, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x42, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xc7,
+            0x42, 0x10, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x42, 0x14, 0x00, 0x00, 0x00, 0x00, 0xc3,
+        ],
+    );
+    let get_zero_u32 = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
+    let get_tags = add_code_stub(
+        &mut code,
+        base,
+        vec![
+            0x48, 0x85, 0xd2, 0x74, 0x04, 0x48, 0x89, 0x02, 0x4d, 0x85, 0xc0, 0x74, 0x04, 0x49,
+            0x89, 0x00, 0xc3,
+        ],
+    );
+    let resize = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]); // S_OK
+    let weak = Arc::downgrade(state);
+    let create_hwnd_target = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let properties = call.u64(2) as usize;
+        let output = call.u64(3) as usize;
+        if properties == 0 || output == 0 {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let mut hwnd_bytes = [0u8; 8];
+        if state.host.read(properties, &mut hwnd_bytes).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let hwnd = u64::from_le_bytes(hwnd_bytes);
+        let size = state
+            .windows
+            .lock()
+            .ok()
+            .and_then(|windows| {
+                windows
+                    .client_rect(hwnd)
+                    .map(|r| (r.width().max(0) as u32, r.height().max(0) as u32))
+            })
+            .unwrap_or((800, 600));
+        let _ = state.host.write(target + 8, &hwnd.to_le_bytes());
+        let _ = state.host.write(target + 16, &size.0.to_le_bytes());
+        let _ = state.host.write(target + 20, &size.1.to_le_bytes());
+        let _ = state.host.write(output, &(target as u64).to_le_bytes());
+        call.set_return_u64(0);
+    });
 
     let mut factory_vtable = vec![no_op; 23];
     factory_vtable[0] = qi_factory;
@@ -308,8 +345,47 @@ fn initialize_objects<'h, H: Host + Sync>(
     // The app first asks for a window render target. The DC and DXGI paths
     // share the same window-backed software target until those paths exist.
     factory_vtable[14] = create_hwnd_target;
-    factory_vtable[15] = create_target;
-    factory_vtable[16] = create_target;
+    let weak = Arc::downgrade(state);
+    let create_wic_target = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(3) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let hwnd = state
+            .surfaces
+            .lock()
+            .ok()
+            .and_then(|surfaces| {
+                surfaces
+                    .iter()
+                    .max_by_key(|(_, surface)| {
+                        surface.bitmap.width() as u64 * surface.bitmap.height() as u64
+                    })
+                    .map(|(hwnd, _)| *hwnd)
+            })
+            .unwrap_or(0);
+        let size = state
+            .windows
+            .lock()
+            .ok()
+            .and_then(|windows| {
+                windows
+                    .client_rect(hwnd)
+                    .map(|r| (r.width().max(0) as u32, r.height().max(0) as u32))
+            })
+            .unwrap_or((800, 600));
+        let _ = state.host.write(target + 8, &hwnd.to_le_bytes());
+        let _ = state.host.write(target + 16, &size.0.to_le_bytes());
+        let _ = state.host.write(target + 20, &size.1.to_le_bytes());
+        let _ = state.host.write(output, &(target as u64).to_le_bytes());
+        call.set_return_u64(0);
+    });
+    factory_vtable[13] = create_wic_target;
+    factory_vtable[15] = add_code_stub(&mut code, base, output_object_stub(3, 0, 0x887A_0004));
+    let create_dc_target = add_code_stub(&mut code, base, output_object_stub(3, dc_target, 0));
+    factory_vtable[16] = create_dc_target;
     for table in [
         base + FACTORY_VTABLE,
         base + TARGET_VTABLE,
@@ -344,22 +420,149 @@ fn initialize_objects<'h, H: Host + Sync>(
         (13, 2),
         (14, 1),
     ] {
-        target_vtable[slot] = add_stub(output_object_stub(out_index, resource, 0));
+        target_vtable[slot] =
+            add_code_stub(&mut code, base, output_object_stub(out_index, resource, 0));
     }
     target_vtable[31] = get_transform;
     target_vtable[33] = get_zero_u32;
     target_vtable[35] = get_zero_u32;
     target_vtable[39] = get_tags;
     target_vtable[42] = get_tags;
+    let weak = Arc::downgrade(state);
+    let clear = graphics_entry(state, base, &mut code, 2, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let hwnd = target_hwnd(&state, call.u64(0) as usize);
+        let color_ptr = call.u64(1) as usize;
+        if let Some(hwnd) = hwnd {
+            let pixel = read_color(&state, color_ptr).unwrap_or(0);
+            if let Ok(mut surfaces) = state.surfaces.lock() {
+                if let Some(surface) = surfaces.get_mut(&hwnd) {
+                    let bounds = surface.bitmap.bounds();
+                    surface.bitmap.fill(&bounds, &bounds, pixel);
+                    surface.last_presented_hash = None;
+                }
+            }
+        }
+    });
+    let weak = Arc::downgrade(state);
+    let fill_rect = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let hwnd = target_hwnd(&state, call.u64(0) as usize);
+        let rect_ptr = call.u64(1) as usize;
+        let brush = call.u64(2) as usize;
+        let mut bytes = [0u8; 16];
+        let mut color_bytes = [0u8; 4];
+        let rect_ok = rect_ptr != 0 && state.host.read(rect_ptr, &mut bytes).is_ok();
+        let color_ok = brush != 0
+            && state
+                .host
+                .read(brush.saturating_add(8), &mut color_bytes)
+                .is_ok();
+        if let (Some(hwnd), true, true) = (hwnd, rect_ok, color_ok) {
+            let values: [f32; 4] = std::array::from_fn(|i| {
+                f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            let rect = tequila_gdi::Rect::new(
+                values[0].floor() as i32,
+                values[1].floor() as i32,
+                values[2].ceil() as i32,
+                values[3].ceil() as i32,
+            );
+            let color = u32::from_le_bytes(color_bytes);
+            if let Ok(mut surfaces) = state.surfaces.lock() {
+                if let Some(surface) = surfaces.get_mut(&hwnd) {
+                    let bounds = surface.bitmap.bounds();
+                    surface.bitmap.fill(&rect, &bounds, color);
+                    surface.last_presented_hash = None;
+                }
+            }
+        }
+    });
+    let begin_draw = add_code_stub(&mut code, base, vec![0xc3]);
+    let weak = Arc::downgrade(state);
+    let end_draw = graphics_entry(state, base, &mut code, 1, move |call| {
+        if let Some(state) = weak.upgrade() {
+            if let Some(hwnd) = target_hwnd(&state, call.u64(0) as usize) {
+                super::paint::present(&state, hwnd);
+            }
+        }
+        call.set_return_u64(0);
+    });
+    target_vtable[17] = fill_rect;
+    target_vtable[47] = clear;
+    target_vtable[48] = begin_draw;
     target_vtable[49] = end_draw;
     target_vtable[50] = get_pixel_format;
     target_vtable[52] = get_dpi;
     target_vtable[53] = get_size;
     target_vtable[54] = get_pixel_size;
     target_vtable[55] = get_max_bitmap_size;
-    target_vtable[57] = get_target_hwnd;
-    target_vtable[58] = get_zero_u32;
-    target_vtable[59] = resize;
+    target_vtable[57] = get_zero_u32; // CheckWindowState
+    target_vtable[58] = resize;
+    target_vtable[59] = get_target_hwnd;
+    put_vtable(state, base + TARGET_VTABLE, &target_vtable)?;
+
+    let bind_dc = graphics_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let this = call.u64(0) as usize;
+            let dc = call.u64(1);
+            let hwnd = state
+                .gdi
+                .lock()
+                .ok()
+                .and_then(|gdi| gdi.dcs.get(&dc).map(|dc| dc.hwnd));
+            if let Some(hwnd) = hwnd {
+                let _ = state.host.write(this + 8, &hwnd.to_le_bytes());
+                let size = state.windows.lock().ok().and_then(|windows| {
+                    windows
+                        .client_rect(hwnd)
+                        .map(|r| (r.width().max(0) as u32, r.height().max(0) as u32))
+                });
+                if let Some((width, height)) = size {
+                    let _ = state.host.write(this + 16, &width.to_le_bytes());
+                    let _ = state.host.write(this + 20, &height.to_le_bytes());
+                }
+            }
+        }
+    });
+    let mut dc_target_vtable = target_vtable.clone();
+    dc_target_vtable[57] = bind_dc;
+    put_vtable(state, base + DC_TARGET_VTABLE, &dc_target_vtable)?;
+
+    let create_brush = graphics_entry(state, base, &mut code, 4, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let color_ptr = call.u64(1) as usize;
+            let output = call.u64(3) as usize;
+            if output == 0 {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+            let Some(color) = read_color(&state, color_ptr) else {
+                call.set_return_u64(0x8007_0057);
+                return;
+            };
+            let index = state
+                .graphics_brush_count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                as usize;
+            if index >= 128 {
+                call.set_return_u64(0x8007_000E);
+                return;
+            }
+            let brush = base + BRUSHES_OFFSET + index * 16;
+            let _ = state
+                .host
+                .write(brush, &((base + RESOURCE_VTABLE) as u64).to_le_bytes());
+            let _ = state.host.write(brush + 8, &color.to_le_bytes());
+            let _ = state.host.write(output, &(brush as u64).to_le_bytes());
+            call.set_return_u64(0);
+        }
+    });
+    target_vtable[8] = create_brush;
     put_vtable(state, base + TARGET_VTABLE, &target_vtable)?;
 
     let mut resource_vtable = vec![no_op; 24];
@@ -379,11 +582,12 @@ fn initialize_objects<'h, H: Host + Sync>(
     write_factory_vtable[0] = qi_write_factory;
     write_factory_vtable[1] = add_ref;
     write_factory_vtable[2] = add_ref;
-    write_factory_vtable[3] = add_stub(output_object_stub(1, 0, 0x8000_4001));
+    write_factory_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, 0, 0x8000_4001));
     write_factory_vtable[15] = create_text_format;
     write_factory_vtable[18] = create_text_layout;
     write_factory_vtable[19] = create_gdi_text_layout;
-    let create_fallback_builder = add_stub(output_object_stub(1, fallback_builder, 0));
+    let create_fallback_builder =
+        add_code_stub(&mut code, base, output_object_stub(1, fallback_builder, 0));
     write_factory_vtable[26] = create_fallback_builder;
     put_vtable(state, base + WRITE_FACTORY_VTABLE, &write_factory_vtable)?;
 
@@ -391,7 +595,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     fallback_builder_vtable[0] = qi_fallback_builder;
     fallback_builder_vtable[1] = add_ref;
     fallback_builder_vtable[2] = add_ref;
-    fallback_builder_vtable[5] = add_stub(output_object_stub(1, resource, 0));
+    fallback_builder_vtable[5] = add_code_stub(&mut code, base, output_object_stub(1, resource, 0));
     put_vtable(
         state,
         base + FALLBACK_BUILDER_VTABLE,
@@ -417,13 +621,14 @@ fn initialize_objects<'h, H: Host + Sync>(
     font_family_vtable[3] = get_font_collection;
     font_family_vtable[4] = get_one;
     font_family_vtable[5] = get_font;
-    font_family_vtable[6] = add_stub(output_object_stub(1, resource, 0));
+    font_family_vtable[6] = add_code_stub(&mut code, base, output_object_stub(1, resource, 0));
     font_family_vtable[7] = get_first_matching_font;
     put_vtable(state, base + FONT_FAMILY_VTABLE, &font_family_vtable)?;
 
     for (object, table) in [
         (factory, base + FACTORY_VTABLE),
         (target, base + TARGET_VTABLE),
+        (dc_target, base + DC_TARGET_VTABLE),
         (resource, base + RESOURCE_VTABLE),
         (write_factory, base + WRITE_FACTORY_VTABLE),
         (fallback_builder, base + FALLBACK_BUILDER_VTABLE),
@@ -440,6 +645,52 @@ fn initialize_objects<'h, H: Host + Sync>(
         .write(base + CODE_OFFSET, &code)
         .map_err(|_| ())?;
     Ok(())
+}
+
+fn graphics_entry<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    base: usize,
+    code: &mut Vec<u8>,
+    arity: usize,
+    handler: impl Fn(&mut ImportCall) + Send + Sync + 'h,
+) -> usize {
+    let entry = Box::new(ImportEntry::new(arity, handler));
+    let address = base + CODE_OFFSET + code.len();
+    code.extend_from_slice(&entry.stub());
+    state
+        .graphics_entries
+        .lock()
+        .expect("graphics entries mutex")
+        .push(entry);
+    address
+}
+
+fn add_code_stub(code: &mut Vec<u8>, base: usize, bytes: Vec<u8>) -> usize {
+    let address = base + CODE_OFFSET + code.len();
+    code.extend(bytes);
+    address
+}
+
+fn target_hwnd<'h, H: Host + Sync>(state: &ProcessState<'h, H>, object: usize) -> Option<u64> {
+    let mut bytes = [0u8; 8];
+    state.host.read(object.checked_add(8)?, &mut bytes).ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn read_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, address: usize) -> Option<u32> {
+    if address == 0 {
+        return Some(0);
+    }
+    let mut bytes = [0u8; 16];
+    state.host.read(address, &mut bytes).ok()?;
+    let c = [
+        f32::from_le_bytes(bytes[0..4].try_into().ok()?),
+        f32::from_le_bytes(bytes[4..8].try_into().ok()?),
+        f32::from_le_bytes(bytes[8..12].try_into().ok()?),
+        f32::from_le_bytes(bytes[12..16].try_into().ok()?),
+    ];
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    Some((b(c[3]) << 24) | (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2]))
 }
 
 fn output_object_stub(arg_index: usize, object: usize, result: u32) -> Vec<u8> {

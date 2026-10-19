@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use tequila_abi::ImportEntry;
 use tequila_fs::{Namespace, WinCwd};
 use tequila_host::{DisplayHost, Host, Stdio};
 use tequila_memory::{HeapError, Heaps, VirtualSpace};
@@ -201,6 +202,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Guest address of Tequila's minimal software Direct2D/DirectWrite COM
     /// objects. The backing pages belong to `space` for the process lifetime.
     pub(crate) graphics_objects: Mutex<Option<usize>>,
+    /// Stable host dispatch entries used by the Direct2D COM vtables.
+    pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
+    pub(crate) graphics_brush_count: AtomicU32,
     pub(crate) global_atoms: Mutex<GlobalAtoms>,
     pub(crate) clipboard_formats: Mutex<ClipboardFormats>,
     pub(crate) file_mappings: Mutex<HashMap<u64, usize>>,
@@ -367,6 +371,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             initialized_once: Mutex::new(std::collections::HashSet::new()),
             condition_variables: Mutex::new(HashMap::new()),
             graphics_objects: Mutex::new(None),
+            graphics_entries: Mutex::new(Vec::new()),
+            graphics_brush_count: AtomicU32::new(0),
             global_atoms: Mutex::new(GlobalAtoms {
                 by_name: HashMap::new(),
                 by_atom: HashMap::new(),
