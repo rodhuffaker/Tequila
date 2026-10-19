@@ -327,6 +327,32 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
         },
     );
+    let s = state.clone();
+    registry.register(
+        FILE_ATTRIBUTES_GET,
+        Evidence::Documented,
+        DLLS,
+        "GetFileInformationByHandle",
+        2,
+        move |call| {
+            let output = call.u64(1) as usize;
+            if output == 0 {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            match with_file(&s, call.u64(0), |_, _| Ok(())) {
+                Ok(Ok(())) => {
+                    let mut info = [0u8; 52];
+                    info[0..4].copy_from_slice(&FILE_ATTRIBUTE_ARCHIVE.to_le_bytes());
+                    if s.host.write(output, &info).is_ok() {
+                        call.set_return_u64(1);
+                    } else {
+                        fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                    }
+                }
+                Ok(Err(code)) | Err(code) => fail(&s, call, 0, code),
+            }
+        },
+    );
     for (function, text) in [("DeleteFileA", Text::Ansi), ("DeleteFileW", Text::Wide)] {
         let s = state.clone();
         registry.register(
@@ -352,6 +378,45 @@ pub(super) fn register<'h, H: Host + Sync>(
             move |call| get_file_attributes(&s, call, text),
         );
     }
+    for (function, text, arity) in [
+        ("FindFirstFileA", Text::Ansi, 2),
+        ("FindFirstFileW", Text::Wide, 2),
+        ("FindFirstFileExA", Text::Ansi, 6),
+        ("FindFirstFileExW", Text::Wide, 6),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "FILE.FIND.FIRST",
+            Evidence::Documented,
+            DLLS,
+            function,
+            arity,
+            move |call| {
+                // Until enumeration handles are implemented, fail a search as
+                // a normal no-match result so callers can take their fallback.
+                let _ = read_path(&s, text, call.u64(0) as usize);
+                fail(&s, call, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
+            },
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        "FILE.FIND.CLOSE",
+        Evidence::Documented,
+        DLLS,
+        "FindClose",
+        1,
+        move |call| fail(&s, call, 0, ERROR_INVALID_HANDLE),
+    );
+    let s = state.clone();
+    registry.register(
+        "FILE.FIND.NEXT",
+        Evidence::Documented,
+        DLLS,
+        "FindNextFileW",
+        2,
+        move |call| fail(&s, call, 0, 18),
+    );
     for (function, text) in [
         ("CreateDirectoryA", Text::Ansi),
         ("CreateDirectoryW", Text::Wide),
@@ -407,6 +472,53 @@ pub(super) fn register<'h, H: Host + Sync>(
             1,
             move |call| set_current_directory(&s, call, text),
         );
+        if function.ends_with('W') {
+            let s = state.clone();
+            registry.register(
+                DIRECTORY_CURRENT_GET,
+                Evidence::Documented,
+                DLLS,
+                "GetFullPathNameW",
+                4,
+                move |call| {
+                    let input = match read_wide(s.host, call.u64(0) as usize, MAX_PATH_CHARS) {
+                        Ok(value) => value,
+                        Err(_) => return fail(&s, call, 0, ERROR_INVALID_PARAMETER),
+                    };
+                    let cwd = s.cwd.lock().expect("cwd mutex").clone();
+                    let path = match parse(&input, &cwd) {
+                        Ok(Parsed::Path(path)) => path.to_windows(),
+                        _ => return fail(&s, call, 0, ERROR_INVALID_PARAMETER),
+                    };
+                    let units: Vec<u16> = path.encode_utf16().collect();
+                    let capacity = call.u64(2) as usize;
+                    if capacity <= units.len() {
+                        return call.set_return_u64((units.len() + 1) as u64);
+                    }
+                    let output = call.u64(1) as usize;
+                    if output == 0 {
+                        return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                    }
+                    let bytes: Vec<u8> = units
+                        .iter()
+                        .copied()
+                        .flat_map(u16::to_le_bytes)
+                        .chain([0, 0])
+                        .collect();
+                    if s.host.write(output, &bytes).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                    let file_name = path.rfind('\\').map_or(0, |index| index + 1);
+                    if call.u64(3) != 0 {
+                        let part = (output + file_name * 2).to_le_bytes();
+                        if s.host.write(call.u64(3) as usize, &part).is_err() {
+                            return fail(&s, call, 0, ERROR_NOACCESS);
+                        }
+                    }
+                    call.set_return_u64(units.len() as u64);
+                },
+            );
+        }
     }
     let s = state.clone();
     registry.register(
@@ -423,6 +535,44 @@ pub(super) fn register<'h, H: Host + Sync>(
                 _ => return fail(&s, call, INVALID_HANDLE_VALUE, ERROR_INVALID_HANDLE),
             };
             call.set_return_u64(s.std_handles.lock().expect("std handles mutex")[slot]);
+        },
+    );
+    for function in [
+        "ReadConsoleA",
+        "ReadConsoleW",
+        "WriteConsoleA",
+        "WriteConsoleW",
+    ] {
+        let s = state.clone();
+        registry.register(
+            STDIO_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            5,
+            move |call| {
+                if call.u64(4) != 0 {
+                    let _ = s.host.write(call.u64(4) as usize, &0u32.to_le_bytes());
+                }
+                fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            },
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        STDIO_GET,
+        Evidence::Documented,
+        DLLS,
+        "PeekNamedPipe",
+        6,
+        move |call| {
+            for index in [3usize, 4, 5] {
+                let pointer = call.u64(index) as usize;
+                if pointer != 0 && s.host.write(pointer, &0u32.to_le_bytes()).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+            }
+            fail(&s, call, 0, ERROR_INVALID_HANDLE);
         },
     );
     let s = state.clone();
@@ -443,6 +593,43 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(1);
         },
     );
+    let s = state.clone();
+    registry.register(
+        STDIO_GET,
+        Evidence::Documented,
+        DLLS,
+        "GetConsoleMode",
+        2,
+        move |call| {
+            let handle = call.u64(0);
+            let is_standard = s
+                .std_handles
+                .lock()
+                .expect("std handles mutex")
+                .contains(&handle);
+            if !is_standard || call.u64(1) == 0 {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            }
+            let mode: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0008;
+            if s.host
+                .write(call.u64(1) as usize, &mode.to_le_bytes())
+                .is_err()
+            {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            call.set_return_u64(1);
+        },
+    );
+    for function in ["GetConsoleOutputCP"] {
+        registry.register(
+            STDIO_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            0,
+            |_call| _call.set_return_u64(1252),
+        );
+    }
 }
 
 // ---- CreateFile -------------------------------------------------------------

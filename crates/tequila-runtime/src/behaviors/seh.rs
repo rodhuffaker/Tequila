@@ -510,7 +510,7 @@ fn unhandled<H: Host>(
     eprintln!(
         "tequila: unhandled exception {:#010x} at {:#x}{detail}",
         record.code(),
-        quad(16)
+        quad(16),
     );
     s.begin_process_exit(record.code());
     call.request_exit(u64::from(record.code()));
@@ -913,6 +913,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                 std::mem::replace(&mut s.seh.lock().expect("seh mutex").filter, call.u64(0));
             call.set_return_u64(previous);
         },
+    );
+    registry.register(
+        EXCEPTION_HANDLER_SET,
+        Evidence::Documented,
+        &["kernel32.dll", "kernelbase.dll"],
+        "UnhandledExceptionFilter",
+        1,
+        |call| call.set_return_u64(0), // EXCEPTION_CONTINUE_SEARCH
     );
     // PVOID AddVectoredExceptionHandler(ULONG first, PVECTORED_EXCEPTION_HANDLER):
     // a cookie for RemoveVectoredExceptionHandler; ULONG RemoveVectoredExceptionHandler(cookie)

@@ -132,6 +132,21 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    registry.register(
+        "ENVIRONMENT.DRIVE_TYPE",
+        Evidence::Documented,
+        DLLS,
+        "GetDriveTypeW",
+        1,
+        move |call| {
+            if call.u64(0) == 0 {
+                call.set_return_u64(1); // DRIVE_NO_ROOT_DIR
+            } else {
+                call.set_return_u64(3); // DRIVE_FIXED
+            }
+        },
+    );
+
     // DWORD GetEnvironmentVariableA(LPCSTR, LPSTR, DWORD)
     for (function, wide) in [
         ("GetEnvironmentVariableA", false),
@@ -299,6 +314,38 @@ pub(super) fn register<'h, H: Host + Sync>(
                     capacity,
                     buffer,
                     true,
+                );
+            },
+        );
+    }
+
+    for (function, directory, wide) in [
+        ("GetSystemDirectoryA", "C:\\windows\\system32", false),
+        ("GetSystemDirectoryW", "C:\\windows\\system32", true),
+        ("GetWindowsDirectoryA", "C:\\windows", false),
+        ("GetWindowsDirectoryW", "C:\\windows", true),
+        ("GetSystemWindowsDirectoryA", "C:\\windows", false),
+        ("GetSystemWindowsDirectoryW", "C:\\windows", true),
+        ("GetSystemWow64DirectoryA", "C:\\windows\\SysWOW64", false),
+        ("GetSystemWow64DirectoryW", "C:\\windows\\SysWOW64", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "ENVIRONMENT.DIRECTORY.SYSTEM",
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| {
+                let text = encode(directory, wide);
+                write_sized(
+                    &s,
+                    call,
+                    wide,
+                    &text,
+                    call.u64(1) as u32,
+                    call.u64(0) as usize,
+                    false,
                 );
             },
         );

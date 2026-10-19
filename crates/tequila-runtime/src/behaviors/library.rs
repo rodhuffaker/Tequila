@@ -410,11 +410,11 @@ fn bind_batch<H: Host + Sync>(s: &State<'_, H>, batch: &DynBatch<'_, H>) -> Resu
                         if label.starts_with('#') {
                             return Err(());
                         }
-                        *s.symbols
-                            .lock()
-                            .expect("symbols mutex")
-                            .get(&(host_dll, label))
-                            .ok_or(())?
+                        let key = (host_dll, label);
+                        match s.symbols.lock().expect("symbols mutex").get(&key).copied() {
+                            Some(address) => address,
+                            None => return Err(()),
+                        }
                     }
                 };
                 loaded

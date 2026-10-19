@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tequila_abi::ImportCall;
-use tequila_host::Host;
+use tequila_host::{Host, Protection};
+use tequila_memory::PAGE_SIZE;
 use tequila_objects::{
     HandleAttributes, KernelMutex, KernelObject, NameError, ObjectType, Resolved, Semaphore,
     WaitOutcome, Waitable,
 };
 
 use super::event::{inherit_flag, read_name};
-use super::state::ProcessState;
+use super::state::{GuestConditionVariable, ProcessState};
 use super::win32::*;
 use crate::evidence::Evidence;
 use crate::guest_thread;
@@ -37,6 +38,8 @@ const MUTEX_MODIFY_STATE: u32 = 0x1;
 const SEMAPHORE_ALL_ACCESS: u32 = 0x1F_0003;
 const SEMAPHORE_MODIFY_STATE: u32 = 0x2;
 const MAX_NAME_CHARS: usize = 260;
+const ERROR_TIMEOUT_CODE: u32 = 1460;
+const ERROR_NOT_OWNER_CODE: u32 = 288;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 
@@ -44,6 +47,191 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    let s = state.clone();
+    registry.register(
+        "SYNC.INIT_ONCE.BEGIN",
+        Evidence::Documented,
+        DLLS,
+        "InitOnceBeginInitialize",
+        4,
+        move |call| {
+            let address = call.u64(0) as usize;
+            if address == 0 || call.u64(2) == 0 {
+                s.set_last_error(ERROR_INVALID_PARAMETER);
+                return call.set_return_u64(0);
+            }
+            let complete = s
+                .initialized_once
+                .lock()
+                .expect("init once mutex")
+                .contains(&address);
+            let pending: u32 = u32::from(!complete);
+            if s.host
+                .write(call.u64(2) as usize, &pending.to_le_bytes())
+                .is_err()
+                || (call.u64(3) != 0
+                    && s.host
+                        .write(call.u64(3) as usize, &0u64.to_le_bytes())
+                        .is_err())
+            {
+                s.set_last_error(ERROR_NOACCESS);
+                return call.set_return_u64(0);
+            }
+            call.set_return_u64(1);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "SYNC.INIT_ONCE.COMPLETE",
+        Evidence::Documented,
+        DLLS,
+        "InitOnceComplete",
+        3,
+        move |call| {
+            let address = call.u64(0) as usize;
+            if address == 0 {
+                s.set_last_error(ERROR_INVALID_PARAMETER);
+                return call.set_return_u64(0);
+            }
+            s.initialized_once
+                .lock()
+                .expect("init once mutex")
+                .insert(address);
+            call.set_return_u64(1);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "SYNC.INIT_ONCE.EXECUTE",
+        Evidence::Documented,
+        DLLS,
+        "InitOnceExecuteOnce",
+        4,
+        move |call| {
+            let address = call.u64(0) as usize;
+            let callback = call.u64(1);
+            if address == 0 || callback == 0 {
+                s.set_last_error(ERROR_INVALID_PARAMETER);
+                return call.set_return_u64(0);
+            }
+            if s.initialized_once
+                .lock()
+                .expect("init once mutex")
+                .contains(&address)
+            {
+                if call.u64(3) != 0 {
+                    let _ = s.host.write(call.u64(3) as usize, &0u64.to_le_bytes());
+                }
+                return call.set_return_u64(1);
+            }
+            let scratch = match s.space.reserve(None, PAGE_SIZE) {
+                Ok(reservation) => reservation,
+                Err(_) => {
+                    s.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return call.set_return_u64(0);
+                }
+            };
+            if s.space
+                .commit(scratch.base, scratch.size, Protection::READ_WRITE, 0)
+                .is_err()
+                || s.host.write(scratch.base, &0u64.to_le_bytes()).is_err()
+            {
+                let _ = s.space.release(scratch.base);
+                s.set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return call.set_return_u64(0);
+            }
+            let result = super::window::call_guest(
+                callback,
+                &[address as u64, call.u64(2), scratch.base as u64],
+            );
+            match result {
+                Ok(value) if value != 0 => {
+                    s.initialized_once
+                        .lock()
+                        .expect("init once mutex")
+                        .insert(address);
+                    if call.u64(3) != 0 {
+                        let mut context = [0u8; 8];
+                        let write_ok = s.host.read(scratch.base, &mut context).is_ok()
+                            && s.host.write(call.u64(3) as usize, &context).is_ok();
+                        if !write_ok {
+                            s.set_last_error(ERROR_NOACCESS);
+                            call.set_return_u64(0);
+                            let _ = s.space.release(scratch.base);
+                            return;
+                        }
+                    }
+                    call.set_return_u64(1);
+                }
+                _ => call.set_return_u64(0),
+            }
+            let _ = s.space.release(scratch.base);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "SYNC.CONDITION.INIT",
+        Evidence::Documented,
+        DLLS,
+        "InitializeConditionVariable",
+        1,
+        move |call| {
+            let address = call.u64(0) as usize;
+            if address != 0 {
+                // A Win64 CONDITION_VARIABLE is one pointer-sized opaque
+                // field; CONDITION_VARIABLE_INIT is all zeroes.
+                let _ = s.host.write(address, &0u64.to_le_bytes());
+                condition_variable(&s, address as u64);
+            }
+        },
+    );
+    for (name, all) in [
+        ("WakeConditionVariable", false),
+        ("WakeAllConditionVariable", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "SYNC.CONDITION.WAKE",
+            Evidence::Documented,
+            DLLS,
+            name,
+            1,
+            move |call| {
+                let address = call.u64(0);
+                if address == 0 {
+                    return;
+                }
+                let cv = condition_variable(&s, address);
+                let waiters = cv.waiters.lock().expect("condition variable mutex");
+                if *waiters != 0 {
+                    if all {
+                        cv.wake.notify_all();
+                    } else {
+                        cv.wake.notify_one();
+                    }
+                }
+            },
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        "SYNC.CONDITION.SLEEP",
+        Evidence::Documented,
+        DLLS,
+        "SleepConditionVariableCS",
+        3,
+        move |call| sleep_condition_variable(&s, call),
+    );
+    let s = state.clone();
+    registry.register(
+        "SYNC.CONDITION.SLEEP",
+        Evidence::Documented,
+        DLLS,
+        "SleepConditionVariableSRW",
+        4,
+        move |call| sleep_condition_variable_srw(&s, call),
+    );
+
     // DWORD WaitForSingleObject(HANDLE, DWORD dwMilliseconds), and the Ex
     // form with bAlertable (alertable waits, and the APCs they exist for,
     // are not implemented, so it is the same wait).
@@ -268,6 +456,103 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
         },
     );
+}
+
+fn condition_variable<H: Host>(
+    state: &ProcessState<'_, H>,
+    address: u64,
+) -> Arc<GuestConditionVariable> {
+    state
+        .condition_variables
+        .lock()
+        .expect("condition variables mutex")
+        .entry(address)
+        .or_insert_with(|| {
+            Arc::new(GuestConditionVariable {
+                waiters: std::sync::Mutex::new(0),
+                wake: std::sync::Condvar::new(),
+            })
+        })
+        .clone()
+}
+
+fn sleep_condition_variable<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (condition, section, timeout) = (call.u64(0), call.u64(1), call.u64(2) as u32);
+    if condition == 0 || section == 0 {
+        return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+    }
+    let cv = condition_variable(state, condition);
+    let mut waiters = cv.waiters.lock().expect("condition variable mutex");
+    *waiters += 1;
+    let thread = guest_thread::current_id();
+    if !super::critsec::release_for_condition(state, section, thread) {
+        *waiters -= 1;
+        return fail(state, call, 0, ERROR_NOT_OWNER_CODE);
+    }
+    let timed_out = if timeout == INFINITE {
+        waiters = cv.wake.wait(waiters).expect("condition variable mutex");
+        false
+    } else {
+        let (guard, result) = cv
+            .wake
+            .wait_timeout(waiters, Duration::from_millis(u64::from(timeout)))
+            .expect("condition variable mutex");
+        waiters = guard;
+        result.timed_out()
+    };
+    *waiters -= 1;
+    drop(waiters);
+    if super::critsec::reacquire_after_condition(state, section, thread) == WaitOutcome::Shutdown {
+        return call.request_exit(u64::from(state.exiting().unwrap_or(0)));
+    }
+    if timed_out {
+        fail(state, call, 0, ERROR_TIMEOUT_CODE);
+    } else {
+        call.set_return_u64(1);
+    }
+}
+
+fn sleep_condition_variable_srw<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let (condition, lock_address, timeout) = (call.u64(0), call.u64(1), call.u64(2) as u32);
+    if condition == 0 || lock_address == 0 {
+        return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+    }
+    let lock = state
+        .srw_locks
+        .lock()
+        .expect("SRW locks mutex")
+        .entry(lock_address)
+        .or_insert_with(|| Arc::new(KernelMutex::new(state.dispatcher.clone(), None)))
+        .clone();
+    let thread = guest_thread::current_id();
+    if lock.release(thread).is_err() {
+        return fail(state, call, 0, ERROR_NOT_OWNER_CODE);
+    }
+    let cv = condition_variable(state, condition);
+    let mut waiters = cv.waiters.lock().expect("condition variable mutex");
+    *waiters += 1;
+    let timed_out = if timeout == INFINITE {
+        waiters = cv.wake.wait(waiters).expect("condition variable mutex");
+        false
+    } else {
+        let (guard, result) = cv
+            .wake
+            .wait_timeout(waiters, Duration::from_millis(u64::from(timeout)))
+            .expect("condition variable mutex");
+        waiters = guard;
+        result.timed_out()
+    };
+    *waiters -= 1;
+    drop(waiters);
+    let waitable: &dyn Waitable = &*lock;
+    if state.dispatcher.wait(&[waitable], false, None, thread) == WaitOutcome::Shutdown {
+        return call.request_exit(u64::from(state.exiting().unwrap_or(0)));
+    }
+    if timed_out {
+        fail(state, call, 0, ERROR_TIMEOUT_CODE);
+    } else {
+        call.set_return_u64(1);
+    }
 }
 
 fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, result: u64, code: u32) {

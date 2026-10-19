@@ -10,18 +10,39 @@ const E_INVALIDARG: u64 = 0x8007_0057;
 const E_POINTER: u64 = 0x8000_4003;
 
 fn get_folder<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall) {
-    // CSIDL_PERSONAL (My Documents): Tequila maps it to the guest process's
-    // current directory, the only per-user folder with a defined mapping.
-    if c.u64(1) as u32 & 0xff != 5 {
-        c.set_return_u64(E_INVALIDARG);
-        return;
-    }
     let out = c.u64(4) as usize;
     if out == 0 {
         c.set_return_u64(E_POINTER);
         return;
     }
-    let path = s.cwd.lock().expect("cwd mutex").to_windows();
+    let path = match c.u64(1) as u32 & 0xff {
+        5 => s.cwd.lock().expect("cwd mutex").to_windows(),
+        0x1a | 0x1c => {
+            let profile = s
+                .namespace
+                .drive_root('C')
+                .and_then(|root| s.host.list_dir(&root.join("users")).ok())
+                .and_then(|users| {
+                    users
+                        .into_iter()
+                        .find(|name| !name.eq_ignore_ascii_case("Public"))
+                });
+            let Some(profile) = profile else {
+                c.set_return_u64(E_INVALIDARG);
+                return;
+            };
+            let leaf = if c.u64(1) as u32 & 0xff == 0x1a {
+                "Roaming"
+            } else {
+                "Local"
+            };
+            format!("C:\\users\\{profile}\\AppData\\{leaf}")
+        }
+        _ => {
+            c.set_return_u64(E_INVALIDARG);
+            return;
+        }
+    };
     let mut bytes: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
     bytes.extend([0, 0]);
     if s.host.write(out, &bytes).is_err() {
@@ -36,7 +57,7 @@ pub(super) fn register<'h, H: Host + Sync>(r: &mut Registry<'h>, s: &Arc<Process
     r.register(
         "SHELL.FOLDER.PATH",
         Evidence::Inferred,
-        &["shell32.dll"],
+        &["shell32.dll", "shfolder.dll"],
         "SHGetFolderPathW",
         5,
         move |c| get_folder(&state, c),

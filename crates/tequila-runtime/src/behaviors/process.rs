@@ -44,6 +44,19 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.request_exit(u64::from(code.0));
         },
     );
+    let s = state.clone();
+    registry.register(
+        PROCESS_EXIT,
+        Evidence::Documented,
+        &["kernel32.dll", "kernelbase.dll"],
+        "TerminateProcess",
+        2,
+        move |call| {
+            let code = call.u64(1) as u32;
+            s.begin_process_exit(code);
+            call.request_exit(u64::from(code));
+        },
+    );
 
     // LPSTR GetCommandLineA(void); LPWSTR GetCommandLineW(void). Documented
     // to return the process's command line as a single string, valid for

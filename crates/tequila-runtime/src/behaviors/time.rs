@@ -174,6 +174,28 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    let s = state.clone();
+    registry.register(
+        "TIME.FILETIME.TO.SYSTEMTIME",
+        Evidence::Documented,
+        &["kernel32.dll", "kernelbase.dll"],
+        "FileTimeToSystemTime",
+        2,
+        move |call| {
+            let (input, output) = (call.u64(0) as usize, call.u64(1) as usize);
+            let mut raw = [0u8; 8];
+            if input == 0 || output == 0 || s.host.read(input, &mut raw).is_err() {
+                return call.set_return_u64(0);
+            }
+            const UNIX_EPOCH_FILETIME_SECONDS: i64 = 11_644_473_600;
+            let ticks = u64::from_le_bytes(raw);
+            let seconds = (ticks / 10_000_000) as i64 - UNIX_EPOCH_FILETIME_SECONDS;
+            let millis = ((ticks % 10_000_000) / 10_000) as u16;
+            let bytes = systemtime_bytes(&civil(seconds, millis));
+            call.set_return_u64(u64::from(s.host.write(output, &bytes).is_ok()));
+        },
+    );
+
     // void GetLocalTime(SYSTEMTIME *); void GetSystemTime(SYSTEMTIME *)
     for (function, local) in [("GetLocalTime", true), ("GetSystemTime", false)] {
         let s = state.clone();
@@ -187,6 +209,55 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let bytes = systemtime_bytes(&now(&s, local));
                 if s.host.write(call.u64(0) as usize, &bytes).is_err() {
                     s.set_last_error(ERROR_NOACCESS);
+                }
+            },
+        );
+    }
+    for function in ["GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime"] {
+        let s = state.clone();
+        registry.register(
+            TIME_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            1,
+            move |call| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let ticks = (now.as_secs() + 11_644_473_600) * 10_000_000
+                    + u64::from(now.subsec_nanos() / 100);
+                if s.host
+                    .write(call.u64(0) as usize, &ticks.to_le_bytes())
+                    .is_err()
+                {
+                    s.set_last_error(ERROR_NOACCESS);
+                }
+            },
+        );
+    }
+    for function in [
+        "SystemTimeToTzSpecificLocalTime",
+        "TzSpecificLocalTimeToSystemTime",
+    ] {
+        let s = state.clone();
+        registry.register(
+            TIME_GET,
+            Evidence::Inferred,
+            DLLS,
+            function,
+            3,
+            move |call| {
+                let (source, destination) = (call.u64(1) as usize, call.u64(2) as usize);
+                let mut bytes = [0u8; 16];
+                if source == 0 || destination == 0 || s.host.read(source, &mut bytes).is_err() {
+                    s.set_last_error(ERROR_NOACCESS);
+                    call.set_return_u64(0);
+                } else if s.host.write(destination, &bytes).is_err() {
+                    s.set_last_error(ERROR_NOACCESS);
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(1);
                 }
             },
         );

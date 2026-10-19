@@ -260,6 +260,51 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    let s = state.clone();
+    registry.register(
+        MODULE_GET,
+        Evidence::Documented,
+        DLLS,
+        "GetModuleHandleExW",
+        3,
+        move |call| {
+            let flags = call.u64(0) as u32;
+            let value = call.u64(1);
+            let found = if flags & 4 != 0 {
+                s.modules
+                    .lock()
+                    .expect("modules mutex")
+                    .iter()
+                    .find(|m| value >= m.base && value < m.base.saturating_add(m.size as u64))
+                    .map(|m| m.base)
+            } else {
+                let Some(mut name) = read_text(&s, true, value) else {
+                    return fail(&s, call, 0, 998);
+                };
+                name = name.to_lowercase();
+                if !name.contains('.') {
+                    name.push_str(".dll");
+                }
+                let modules = s.modules.lock().expect("modules mutex");
+                modules
+                    .iter()
+                    .find(|m| m.name == name)
+                    .map(|m| m.base)
+                    .or_else(|| super::library::system_handle(&s, &name))
+            };
+            let Some(handle) = found else {
+                return fail(&s, call, 0, 126);
+            };
+            if call.u64(2) == 0
+                || s.host
+                    .write(call.u64(2) as usize, &handle.to_le_bytes())
+                    .is_err()
+            {
+                return fail(&s, call, 0, 998);
+            }
+            call.set_return_u64(1);
+        },
+    );
     for (function, wide, ex) in [
         ("FindResourceA", false, false),
         ("FindResourceW", true, false),

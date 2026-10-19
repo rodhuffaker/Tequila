@@ -30,7 +30,11 @@ pub const CRT_STREAM: &str = "CRT.STREAM";
 pub const CRT_MISC: &str = "CRT.MISC";
 pub const CRT_MATH: &str = "CRT.MATH";
 
-const DLLS: &[&str] = &["ucrtbase.dll", "msvcrt.dll"];
+const DLLS: &[&str] = &[
+    "ucrtbase.dll",
+    "msvcrt.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+];
 const NTDLL: &[&str] = &["ntdll.dll"];
 const MAX_CHARS: usize = 1 << 20;
 /// The most `printf` will write or `memcpy` will move in one call.
@@ -886,6 +890,45 @@ pub(super) fn register<'h, H: Host + Sync>(
                 call.set_return_u64(u64::from(is_space));
             },
         );
+        for (function, predicate) in [
+            ("islower", 0u8),
+            ("isupper", 1),
+            ("isalpha", 2),
+            ("isdigit", 3),
+            ("isalnum", 4),
+            ("isxdigit", 5),
+            ("isprint", 6),
+            ("isgraph", 7),
+            ("iscntrl", 8),
+            ("ispunct", 9),
+        ] {
+            registry.register(
+                CRT_STRING,
+                Evidence::Documented,
+                DLLS,
+                function,
+                1,
+                move |call| {
+                    let c = call.u64(0) as i32;
+                    let value = u8::try_from(c)
+                        .ok()
+                        .map(|b| match predicate {
+                            0 => b.is_ascii_lowercase(),
+                            1 => b.is_ascii_uppercase(),
+                            2 => b.is_ascii_alphabetic(),
+                            3 => b.is_ascii_digit(),
+                            4 => b.is_ascii_alphanumeric(),
+                            5 => b.is_ascii_hexdigit(),
+                            6 => !b.is_ascii_control(),
+                            7 => !b.is_ascii_whitespace() && !b.is_ascii_control(),
+                            8 => b.is_ascii_control(),
+                            _ => b.is_ascii_punctuation(),
+                        })
+                        .unwrap_or(false);
+                    call.set_return_u64(u64::from(value));
+                },
+            );
+        }
     }
 
     // ---- formatted output ----------------------------------------------------

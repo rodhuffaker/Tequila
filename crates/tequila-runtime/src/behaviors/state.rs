@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -192,6 +192,17 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// of its `CRITICAL_SECTION` structure (TQ69): Tequila keeps none of
     /// that structure's own layout, only this table. See `behaviors/critsec.rs`.
     pub(crate) critical_sections: Mutex<std::collections::HashMap<u64, Arc<KernelMutex>>>,
+    pub(crate) srw_locks: Mutex<std::collections::HashMap<u64, Arc<KernelMutex>>>,
+    pub(crate) fls_callbacks: Mutex<HashMap<u32, u64>>,
+    pub(crate) initialized_once: Mutex<std::collections::HashSet<usize>>,
+    /// Host wait state for opaque guest CONDITION_VARIABLE structures.
+    pub(crate) condition_variables: Mutex<HashMap<u64, Arc<GuestConditionVariable>>>,
+    /// Guest address of Tequila's minimal software Direct2D/DirectWrite COM
+    /// objects. The backing pages belong to `space` for the process lifetime.
+    pub(crate) graphics_objects: Mutex<Option<usize>>,
+    pub(crate) global_atoms: Mutex<GlobalAtoms>,
+    pub(crate) file_mappings: Mutex<HashMap<u64, usize>>,
+    pub(crate) mapped_views: Mutex<HashMap<usize, (usize, usize)>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
     pub(crate) symbols: Mutex<std::collections::HashMap<(String, String), u64>>,
     /// The shape each window was given with `SetWindowRgn`.
@@ -210,6 +221,18 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// address for the life of the process; [`Self::sync_ldr`] only adds
     /// entries for modules appended since, then relinks the lists.
     ldr: Mutex<LdrState>,
+}
+
+pub(crate) struct GuestConditionVariable {
+    pub(crate) waiters: Mutex<usize>,
+    pub(crate) wake: Condvar,
+}
+
+#[derive(Default)]
+pub(crate) struct GlobalAtoms {
+    pub(crate) by_name: HashMap<String, u16>,
+    pub(crate) by_atom: HashMap<u16, (String, u16)>,
+    pub(crate) next: u16,
 }
 
 #[derive(Default)]
@@ -329,6 +352,18 @@ impl<'h, H: Host> ProcessState<'h, H> {
             module_lifetimes: Mutex::new(super::library::Lifetimes::default()),
             loader_gate: super::library::LoaderGate::default(),
             critical_sections: Mutex::new(HashMap::new()),
+            srw_locks: Mutex::new(HashMap::new()),
+            fls_callbacks: Mutex::new(HashMap::new()),
+            initialized_once: Mutex::new(std::collections::HashSet::new()),
+            condition_variables: Mutex::new(HashMap::new()),
+            graphics_objects: Mutex::new(None),
+            global_atoms: Mutex::new(GlobalAtoms {
+                by_name: HashMap::new(),
+                by_atom: HashMap::new(),
+                next: 0xC000,
+            }),
+            file_mappings: Mutex::new(HashMap::new()),
+            mapped_views: Mutex::new(HashMap::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),
             tls_modules: Mutex::new(Vec::new()),
             thread_blocks: Mutex::new(std::collections::HashMap::new()),

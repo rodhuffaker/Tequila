@@ -1714,6 +1714,63 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // BOOL GetClassInfo[Ex]A/W(HINSTANCE, class name or atom, WNDCLASS*)
+    for (function, ex, wide) in [
+        ("GetClassInfoA", false, false),
+        ("GetClassInfoW", false, true),
+        ("GetClassInfoExA", true, false),
+        ("GetClassInfoExW", true, true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "WINDOW.CLASS.INFO",
+            Evidence::Documented,
+            DLLS,
+            function,
+            3,
+            move |call| {
+                let instance = call.u64(0);
+                let name_ptr = call.u64(1);
+                let output = call.u64(2) as usize;
+                let Some(name) = class_name(&s, wide, name_ptr) else {
+                    return call.set_return_u64(0);
+                };
+                let class = {
+                    let windows = s.windows.lock().expect("windows mutex");
+                    windows
+                        .class(&name.key())
+                        .filter(|class| instance == 0 || class.instance == instance)
+                        .cloned()
+                };
+                let Some(class) = class else {
+                    return call.set_return_u64(0);
+                };
+                if output == 0 {
+                    return call.set_return_u64(0);
+                }
+                let mut bytes = vec![0u8; if ex { WNDCLASSEX_SIZE } else { WNDCLASS_SIZE }];
+                if ex {
+                    bytes[0..4].copy_from_slice(&(WNDCLASSEX_SIZE as u32).to_le_bytes());
+                }
+                let base = usize::from(ex) * 4;
+                bytes[base..base + 4].copy_from_slice(&class.style.to_le_bytes());
+                bytes[base + 8..base + 16].copy_from_slice(&class.wndproc.to_le_bytes());
+                bytes[base + 16..base + 20].copy_from_slice(&class.class_extra.to_le_bytes());
+                bytes[base + 20..base + 24].copy_from_slice(&class.window_extra.to_le_bytes());
+                bytes[base + 24..base + 32].copy_from_slice(&class.instance.to_le_bytes());
+                bytes[base + 32..base + 40].copy_from_slice(&class.icon.to_le_bytes());
+                bytes[base + 40..base + 48].copy_from_slice(&class.cursor.to_le_bytes());
+                bytes[base + 48..base + 56].copy_from_slice(&class.background.to_le_bytes());
+                bytes[base + 56..base + 64].copy_from_slice(&class.menu_name.to_le_bytes());
+                bytes[base + 64..base + 72].copy_from_slice(&name_ptr.to_le_bytes());
+                if ex {
+                    bytes[72..80].copy_from_slice(&class.small_icon.to_le_bytes());
+                }
+                call.set_return_u64(u64::from(s.host.write(output, &bytes).is_ok()));
+            },
+        );
+    }
+
     // UINT RegisterWindowMessageA/W(LPCTSTR): a stable process-unique
     // message identifier in the registered-message range.
     for (function, wide) in [

@@ -247,6 +247,75 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
         },
     );
+
+    let s = state.clone();
+    registry.register(
+        "TLS.FLS.ALLOC",
+        Evidence::Documented,
+        DLLS,
+        "FlsAlloc",
+        1,
+        move |call| match s.tls_alloc() {
+            Some(slot) => {
+                s.fls_callbacks
+                    .lock()
+                    .expect("FLS callbacks mutex")
+                    .insert(slot, call.u64(0));
+                call.set_return_u64(u64::from(slot));
+            }
+            None => fail(&s, call, TLS_OUT_OF_INDEXES, ERROR_NOT_ENOUGH_MEMORY),
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "TLS.FLS.FREE",
+        Evidence::Documented,
+        DLLS,
+        "FlsFree",
+        1,
+        move |call| {
+            let slot = call.u64(0) as u32;
+            s.fls_callbacks
+                .lock()
+                .expect("FLS callbacks mutex")
+                .remove(&slot);
+            if s.tls_free(slot) {
+                call.set_return_u64(1);
+            } else {
+                fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "TLS.FLS.GET",
+        Evidence::Documented,
+        DLLS,
+        "FlsGetValue",
+        1,
+        move |call| match s.tls_get(call.u64(0) as u32) {
+            Some(value) => {
+                s.set_last_error(0);
+                call.set_return_u64(value);
+            }
+            None => fail(&s, call, 0, ERROR_INVALID_PARAMETER),
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "TLS.FLS.SET",
+        Evidence::Documented,
+        DLLS,
+        "FlsSetValue",
+        2,
+        move |call| {
+            if s.tls_set(call.u64(0) as u32, call.u64(1)) {
+                call.set_return_u64(1);
+            } else {
+                fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+        },
+    );
 }
 
 fn fail<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, result: u64, code: u32) {

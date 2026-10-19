@@ -1558,6 +1558,135 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // BOOL SystemParametersInfoW(UINT action, UINT uiParam, PVOID pvParam,
+    // UINT fWinIni). RootMagic's optional Skia module probes these visual
+    // preferences while it initializes.
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "SystemParametersInfoW",
+        4,
+        move |call| {
+            let (action, ui_param, output) = (
+                call.u64(0) as u32,
+                call.u64(1) as usize,
+                call.u64(2) as usize,
+            );
+            if output != 0 {
+                let (width, height) = s.display.screen_size();
+                let values: Vec<u32> = match action {
+                    0x0003 => vec![6, 10, 1], // SPI_GETMOUSE
+                    0x0005 => vec![1],        // SPI_GETBORDER
+                    0x000A => vec![31],       // SPI_GETKEYBOARDSPEED
+                    0x0012 => vec![8],        // SPI_GETGRIDGRANULARITY
+                    0x0016 => vec![1],        // SPI_GETKEYBOARDDELAY
+                    0x0019 | 0x004A | 0x0045 | 0x0046 => vec![1],
+                    0x0030 => vec![0, 0, width, height], // SPI_GETWORKAREA
+                    _ => vec![0],
+                };
+                let bytes: Vec<u8> = values.into_iter().flat_map(u32::to_le_bytes).collect();
+                let requested = if action == 0x0030 {
+                    16
+                } else {
+                    ui_param.max(4).min(4096)
+                };
+                let mut buffer = vec![0; requested];
+                let copy = bytes.len().min(buffer.len());
+                buffer[..copy].copy_from_slice(&bytes[..copy]);
+                if s.host.write(output, &buffer).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+            }
+            call.set_return_u64(1);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        &["shcore.dll"],
+        "GetDpiForMonitor",
+        4,
+        move |call| {
+            if call.u64(0) != 0x10001 {
+                return call.set_return_u64(0x8007_0006); // E_HANDLE
+            }
+            for index in [2, 3] {
+                let output = call.u64(index) as usize;
+                if output == 0 || s.host.write(output, &96u32.to_le_bytes()).is_err() {
+                    return call.set_return_u64(0x8007_0057); // E_INVALIDARG
+                }
+            }
+            call.set_return_u64(0); // S_OK
+        },
+    );
+
+    // BOOL EnumDisplayMonitors(HDC, LPCRECT, MONITORENUMPROC, LPARAM).
+    // Tequila exposes one primary monitor, matching its existing monitor
+    // query APIs and the display host's screen dimensions.
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "EnumDisplayMonitors",
+        4,
+        move |call| {
+            let (width, height) = s.display.screen_size();
+            let screen = Rect::sized(width as i32, height as i32);
+            let clip_ptr = call.u64(1);
+            let visible = if clip_ptr == 0 {
+                screen
+            } else {
+                let Some(bytes) = super::window::read_bytes(&s, clip_ptr, 16) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                let at = |i| i32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
+                let clip = Rect {
+                    left: at(0),
+                    top: at(4),
+                    right: at(8),
+                    bottom: at(12),
+                };
+                let visible = screen.intersect(&clip);
+                if visible.is_empty() {
+                    return call.set_return_u64(1);
+                }
+                visible
+            };
+            let callback = call.u64(2);
+            if callback == 0 {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY);
+            };
+            let Ok(rect) = s.heaps.alloc(heap, 16, false) else {
+                return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY);
+            };
+            let mut bytes = Vec::with_capacity(16);
+            for value in [visible.left, visible.top, visible.right, visible.bottom] {
+                bytes.extend(value.to_le_bytes());
+            }
+            if s.host.write(rect, &bytes).is_err() {
+                let _ = s.heaps.free(heap, rect);
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            let result = super::window::call_guest(
+                callback,
+                &[0x10001, call.u64(0), rect as u64, call.u64(3)],
+            );
+            let _ = s.heaps.free(heap, rect);
+            match result {
+                Ok(value) => call.set_return_u64(u64::from(value != 0)),
+                Err(code) => call.request_exit(code),
+            }
+        },
+    );
+
     // BOOL RedrawWindow(HWND, const RECT *, HRGN, UINT flags): invalidates
     // (RDW_INVALIDATE) or validates (RDW_VALIDATE) the rectangle, or the
     // whole client area, and paints at once with RDW_UPDATENOW. Regions and

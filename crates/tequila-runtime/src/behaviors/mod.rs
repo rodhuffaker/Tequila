@@ -11,7 +11,10 @@
 //! docs/BEHAVIOR_MODEL.md, and docs/BEHAVIOR_LEDGER.md for what each rests on.
 
 mod accelerator;
+mod atoms;
+mod automation;
 mod brushes;
+mod com;
 mod combobox;
 mod comboex;
 mod common_dialog;
@@ -24,12 +27,14 @@ mod error;
 mod event;
 mod figures;
 mod file;
+mod graphics;
 mod guest;
 mod handle;
 mod heap;
 mod input;
 mod library;
 mod listbox;
+mod mapping;
 mod memory;
 mod menu;
 mod menu_ui;
@@ -283,8 +288,10 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     ));
     let mut registry = Registry::new();
     process::register(&mut registry, &state);
+    atoms::register(&mut registry, &state);
     error::register(&mut registry, &state);
     memory::register(&mut registry, &state);
+    mapping::register(&mut registry, &state);
     heap::register(&mut registry, &state);
     handle::register(&mut registry, &state);
     event::register(&mut registry, &state);
@@ -317,11 +324,14 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     controls::register(&mut registry, &state);
     statusbar::register(&mut registry, &state);
     storage::register(&mut registry, &state);
+    automation::register(&mut registry, &state);
+    com::register(&mut registry, &state);
     shell::register(&mut registry, &state);
     toolbar::register(&mut registry, &state);
     scrollbar::register(&mut registry, &state);
     winbars::register(&mut registry, &state);
     accelerator::register(&mut registry, &state);
+    graphics::register(&mut registry, &state);
     version::register(&mut registry, &state);
     // What the object layer did underneath each call is reported as events
     // that are children of that call.

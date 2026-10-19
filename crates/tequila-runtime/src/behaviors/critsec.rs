@@ -54,6 +54,39 @@ fn get_or_create<H: Host>(s: &ProcessState<'_, H>, address: u64) -> Arc<KernelMu
         .clone()
 }
 
+fn get_or_create_srw<H: Host>(s: &ProcessState<'_, H>, address: u64) -> Arc<KernelMutex> {
+    s.srw_locks
+        .lock()
+        .expect("SRW locks mutex")
+        .entry(address)
+        .or_insert_with(|| Arc::new(KernelMutex::new(s.dispatcher.clone(), None)))
+        .clone()
+}
+
+pub(super) fn release_for_condition<H: Host>(
+    state: &ProcessState<'_, H>,
+    address: u64,
+    thread: u32,
+) -> bool {
+    let section = state
+        .critical_sections
+        .lock()
+        .expect("critical sections mutex")
+        .get(&address)
+        .cloned();
+    section.is_some_and(|section| section.release(thread).is_ok())
+}
+
+pub(super) fn reacquire_after_condition<H: Host>(
+    state: &ProcessState<'_, H>,
+    address: u64,
+    thread: u32,
+) -> WaitOutcome {
+    let section = get_or_create(state, address);
+    let waitable: &dyn Waitable = &*section;
+    state.dispatcher.wait(&[waitable], false, None, thread)
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -70,6 +103,25 @@ pub(super) fn register<'h, H: Host + Sync>(
             get_or_create(&s, call.u64(0));
         },
     );
+    for (name, arity, returns_bool) in [
+        ("InitializeCriticalSectionEx", 3, true),
+        ("InitializeCriticalSectionAndSpinCount", 2, true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            CRITSEC_INIT,
+            Evidence::Documented,
+            DLLS,
+            name,
+            arity,
+            move |call| {
+                get_or_create(&s, call.u64(0));
+                if returns_bool {
+                    call.set_return_u64(1);
+                }
+            },
+        );
+    }
 
     // void EnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection):
     // documented to never fail on modern Windows, blocking until the calling
@@ -154,6 +206,76 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .lock()
                 .expect("critical sections mutex")
                 .remove(&call.u64(0));
+        },
+    );
+
+    // SRW locks are modeled as process-local locks keyed by the guest's
+    // opaque lock address. Exclusive and shared modes serialize together;
+    // this preserves exclusion while keeping the implementation compact.
+    for (name, mode) in [
+        ("AcquireSRWLockExclusive", "acquire"),
+        ("AcquireSRWLockShared", "acquire"),
+        ("ReleaseSRWLockExclusive", "release"),
+        ("ReleaseSRWLockShared", "release"),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "SYNC.SRWLOCK",
+            Evidence::Documented,
+            DLLS,
+            name,
+            1,
+            move |call| {
+                let lock = get_or_create_srw(&s, call.u64(0));
+                match mode {
+                    "acquire" => {
+                        let waitable: &dyn Waitable = &*lock;
+                        if s.dispatcher
+                            .wait(&[waitable], false, None, guest_thread::current_id())
+                            == WaitOutcome::Shutdown
+                        {
+                            call.request_exit(u64::from(s.exiting().unwrap_or(0)));
+                        }
+                    }
+                    _ => {
+                        let _ = lock.release(guest_thread::current_id());
+                    }
+                }
+            },
+        );
+    }
+    for name in ["TryAcquireSRWLockExclusive", "TryAcquireSRWLockShared"] {
+        let s = state.clone();
+        registry.register(
+            "SYNC.SRWLOCK.TRY",
+            Evidence::Documented,
+            DLLS,
+            name,
+            1,
+            move |call| {
+                let lock = get_or_create_srw(&s, call.u64(0));
+                let tid = guest_thread::current_id();
+                let acquired = s.dispatcher.locked(|| {
+                    if lock.poll(tid) == Poll::NotSignaled {
+                        false
+                    } else {
+                        lock.acquire(tid);
+                        true
+                    }
+                });
+                call.set_return_u64(u64::from(acquired));
+            },
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        "SYNC.SRWLOCK.INIT",
+        Evidence::Documented,
+        DLLS,
+        "InitializeSRWLock",
+        1,
+        move |call| {
+            get_or_create_srw(&s, call.u64(0));
         },
     );
 }
