@@ -422,6 +422,20 @@ pub(super) fn register<'h, H: Host + Sync>(
             move |call| get_file_attributes(&s, call, text),
         );
     }
+    for (function, text) in [
+        ("GetFileAttributesExA", Text::Ansi),
+        ("GetFileAttributesExW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            FILE_ATTRIBUTES_GET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            3,
+            move |call| get_file_attributes_ex(&s, call, text),
+        );
+    }
     for (function, text, arity) in [
         ("FindFirstFileA", Text::Ansi, 2),
         ("FindFirstFileW", Text::Wide, 2),
@@ -729,7 +743,9 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
     };
     let inherit = match super::event::inherit_flag(state, attributes_ptr) {
         Ok(v) => v,
-        Err(code) => return bad(call, code),
+        Err(code) => {
+            return bad(call, code);
+        }
     };
     if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
         return bad(call, ERROR_INVALID_PARAMETER);
@@ -1129,6 +1145,44 @@ fn get_file_attributes<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCa
         }
         Some(EntryKind::File) => call.set_return_u64(FILE_ATTRIBUTE_ARCHIVE),
     }
+}
+
+fn get_file_attributes_ex<H: Host>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    text: Text,
+) {
+    let Some((path, resolution)) = path_target(state, call, text, 0) else {
+        return;
+    };
+    let Some(kind) = resolution.existing else {
+        return fail(state, call, 0, ERROR_FILE_NOT_FOUND);
+    };
+    if kind == EntryKind::File && path.trailing_separator {
+        return fail(state, call, 0, ERROR_INVALID_NAME);
+    }
+    let attributes = match kind {
+        EntryKind::Directory => FILE_ATTRIBUTE_DIRECTORY,
+        EntryKind::File => FILE_ATTRIBUTE_ARCHIVE,
+    };
+    let size = match state.host.stat(&resolution.host) {
+        Ok(metadata) if metadata.kind == kind => metadata.size,
+        Ok(_) => return fail(state, call, 0, ERROR_FILE_NOT_FOUND),
+        Err(error) => return fail(state, call, 0, error_of_file(error.kind, ERROR_FILE_NOT_FOUND)),
+    };
+    // WIN32_FILE_ATTRIBUTE_DATA: attributes, three FILETIMEs, and the
+    // high/low halves of the file size. The host abstraction does not expose
+    // timestamps, so report zero FILETIMEs while preserving type and size.
+    let mut data = [0u8; 36];
+    data[..4].copy_from_slice(&(attributes as u32).to_le_bytes());
+    data[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+    data[32..36].copy_from_slice(&(size as u32).to_le_bytes());
+    let output = call.u64(2) as usize;
+    if output == 0 || state.host.write(output, &data).is_err() {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+    state.set_last_error(0);
+    call.set_return_u64(1);
 }
 
 fn create_directory<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {

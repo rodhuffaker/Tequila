@@ -293,6 +293,61 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // MSGBOXPARAMSW (x64): cbSize, owner, instance, text, caption, style,
+    // icon, context help id, callback, and language id.
+    let s = state.clone();
+    registry.register(
+        MESSAGE_BOX,
+        Evidence::Documented,
+        DLLS,
+        "MessageBoxIndirectW",
+        1,
+        move |call| {
+            let Some(params) = super::window::read_bytes(&s, call.u64(0), 80) else {
+                return fail(&s, call, 0, 998);
+            };
+            let u32_at = |at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
+            let u64_at = |at: usize| u64::from_le_bytes(params[at..at + 8].try_into().unwrap());
+            let owner = u64_at(8);
+            if owner != 0 && !s.windows.lock().expect("windows mutex").is_window(owner) {
+                return fail(&s, call, 0, 1400);
+            }
+            let text = read_text(&s, true, u64_at(24)).unwrap_or_default();
+            let caption = read_text(&s, true, u64_at(32)).unwrap_or_default();
+            let kind = u32_at(40);
+            let template = template(&text, &caption, kind);
+            let origin = Origin {
+                instance: u64_at(16),
+                owner,
+                param: 0,
+                dlgproc: DLGPROC,
+                wide: true,
+                modal: true,
+            };
+            let mut disabled = Vec::new();
+            if kind & MB_TASKMODAL != 0 && owner == 0 {
+                disabled = task_windows(&s);
+                for &h in &disabled {
+                    if let Err(code) = input::set_enabled(&s, h, false) {
+                        return call.request_exit(code);
+                    }
+                }
+            }
+            let result = run_template_modal(&s, &template, &origin);
+            for h in disabled {
+                if s.windows.lock().expect("windows mutex").is_window(h) {
+                    let _ = input::set_enabled(&s, h, true);
+                }
+            }
+            match result {
+                Ok(id) => call.set_return_u64(id as u64),
+                Err(CreateError::Code(code)) => fail(&s, call, 0, code),
+                Err(CreateError::Refused) => call.set_return_u64(0),
+                Err(CreateError::Exit(code)) => call.request_exit(code),
+            }
+        },
+    );
+
     // int MessageBoxA/W(HWND, LPCSTR text, LPCSTR caption, UINT type)
     // int MessageBoxExA/W(HWND, text, caption, type, WORD language)
     for (function, wide, arity) in [

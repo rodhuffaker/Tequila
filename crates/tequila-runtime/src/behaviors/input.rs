@@ -16,6 +16,7 @@
 //! `WM_LBUTTONDOWN` handler decides where the very next mouse move goes, as
 //! it does on Windows.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tequila_abi::ImportCall;
@@ -36,6 +37,7 @@ pub const INPUT_CURSOR: &str = "INPUT.CURSOR";
 pub const INPUT_ENABLE: &str = "INPUT.ENABLE";
 
 const USER32: &[&str] = &["user32.dll"];
+static NEXT_HOOK_HANDLE: AtomicU64 = AtomicU64::new(0x7000_0000);
 
 pub(super) const WM_ENABLE: u32 = 0x000A;
 pub(super) const WM_ACTIVATE: u32 = 0x0006;
@@ -562,6 +564,36 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // The host does not install system-wide input hooks. Applications can
+    // still install a thread-local hook and remove it; until hook procedure
+    // dispatch is modeled, CallNextHookEx has no predecessor to call.
+    registry.register(
+        "INPUT.HOOK",
+        Evidence::Inferred,
+        USER32,
+        "SetWindowsHookExW",
+        4,
+        |call| {
+            call.set_return_u64(NEXT_HOOK_HANDLE.fetch_add(1, Ordering::Relaxed));
+        },
+    );
+    registry.register(
+        "INPUT.HOOK",
+        Evidence::Inferred,
+        USER32,
+        "UnhookWindowsHookEx",
+        1,
+        |call| call.set_return_u64(u64::from(call.u64(0) != 0)),
+    );
+    registry.register(
+        "INPUT.HOOK",
+        Evidence::Inferred,
+        USER32,
+        "CallNextHookEx",
+        4,
+        |call| call.set_return_u64(0),
+    );
+
     // LPARAM GetMessageExtraInfo: the modeled input path carries no extra
     // device metadata.
     registry.register(

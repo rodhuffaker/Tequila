@@ -1465,6 +1465,29 @@ pub(super) fn register<'h, H: Host + Sync>(
 
     let s = state.clone();
     registry.register(
+        "TIME.ZONE.INFO.YEAR",
+        Evidence::Documented,
+        DLLS,
+        "GetTimeZoneInformationForYear",
+        3,
+        move |call| {
+            let ptr = call.u64(2);
+            let mut info = [0u8; 172];
+            info[0..4].copy_from_slice(&420i32.to_le_bytes());
+            write_wide_field(&mut info[4..68], "US Mountain Standard Time");
+            // Phoenix remains on standard time throughout the year.
+            write_wide_field(&mut info[88..152], "US Mountain Standard Time");
+            if ptr == 0 || s.host.write(ptr as usize, &info).is_err() {
+                s.set_last_error(ERROR_NOACCESS);
+                return call.set_return_u64(0);
+            }
+            s.set_last_error(0);
+            call.set_return_u64(1);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
         VERIFY,
         Evidence::Documented,
         DLLS,

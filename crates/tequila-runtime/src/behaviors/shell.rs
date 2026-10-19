@@ -21,25 +21,34 @@ fn get_folder<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall) {
         // ProgramData\RootsMagic\Version N\RootsMagicApp.xml.
         0x23 => "C:\\ProgramData".to_owned(),
         0x1a | 0x1c => {
-            let profile = s
-                .namespace
-                .drive_root('C')
-                .and_then(|root| s.host.list_dir(&root.join("users")).ok())
-                .and_then(|users| {
-                    users
-                        .into_iter()
-                        .find(|name| !name.eq_ignore_ascii_case("Public"))
-                });
-            let Some(profile) = profile else {
-                c.set_return_u64(E_INVALIDARG);
-                return;
-            };
-            let leaf = if c.u64(1) as u32 & 0xff == 0x1a {
-                "Roaming"
+            let env_name = if c.u64(1) as u32 & 0xff == 0x1a {
+                "APPDATA"
             } else {
-                "Local"
+                "LOCALAPPDATA"
             };
-            format!("C:\\users\\{profile}\\AppData\\{leaf}")
+            if let Some(path) = s.env_get(env_name).filter(|path| !path.is_empty()) {
+                path
+            } else {
+                let profile = s
+                    .namespace
+                    .drive_root('C')
+                    .and_then(|root| s.host.list_dir(&root.join("users")).ok())
+                    .and_then(|users| {
+                        users
+                            .into_iter()
+                            .find(|name| !name.eq_ignore_ascii_case("Public"))
+                    });
+                let Some(profile) = profile else {
+                    c.set_return_u64(E_INVALIDARG);
+                    return;
+                };
+                let leaf = if c.u64(1) as u32 & 0xff == 0x1a {
+                    "Roaming"
+                } else {
+                    "Local"
+                };
+                format!("C:\\users\\{profile}\\AppData\\{leaf}")
+            }
         }
         _ => {
             c.set_return_u64(E_INVALIDARG);
