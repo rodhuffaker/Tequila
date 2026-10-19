@@ -28,11 +28,11 @@ impl Rect {
     }
 
     pub fn width(&self) -> i32 {
-        self.right - self.left
+        self.right.saturating_sub(self.left)
     }
 
     pub fn height(&self) -> i32 {
-        self.bottom - self.top
+        self.bottom.saturating_sub(self.top)
     }
 
     /// The overlap, or an empty rectangle (all zero) if there is none, as
@@ -69,10 +69,10 @@ impl Rect {
 
     pub fn offset(&self, dx: i32, dy: i32) -> Rect {
         Rect::new(
-            self.left + dx,
-            self.top + dy,
-            self.right + dx,
-            self.bottom + dy,
+            self.left.saturating_add(dx),
+            self.top.saturating_add(dy),
+            self.right.saturating_add(dx),
+            self.bottom.saturating_add(dy),
         )
     }
 
