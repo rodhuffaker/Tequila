@@ -152,6 +152,10 @@ pub trait HostFiles {
     }
     fn open(&self, path: &Path, mode: OpenMode) -> Result<Box<dyn HostFile>, FileError>;
     fn stat(&self, path: &Path) -> Result<Metadata, FileError>;
+    /// Whether the path itself is a symbolic link, without following it.
+    /// Namespace resolvers use this to prevent a guest path escaping a
+    /// mapped drive root through a host link.
+    fn is_symlink(&self, path: &Path) -> Result<bool, FileError>;
     /// The entry names in a directory (not `.` or `..`).
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, FileError>;
     fn remove_file(&self, path: &Path) -> Result<(), FileError>;

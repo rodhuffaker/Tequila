@@ -188,6 +188,10 @@ impl HostFiles for PickerHost {
         self.inner.stat(path)
     }
 
+    fn is_symlink(&self, path: &std::path::Path) -> Result<bool, tequila_host::FileError> {
+        self.inner.is_symlink(path)
+    }
+
     fn list_dir(&self, path: &std::path::Path) -> Result<Vec<String>, tequila_host::FileError> {
         self.inner.list_dir(path)
     }

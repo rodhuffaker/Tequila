@@ -301,6 +301,12 @@ impl HostFiles for LinuxHost {
         })
     }
 
+    fn is_symlink(&self, path: &Path) -> Result<bool, FileError> {
+        fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .map_err(error)
+    }
+
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, FileError> {
         let mut names = Vec::new();
         for entry in fs::read_dir(path).map_err(error)? {

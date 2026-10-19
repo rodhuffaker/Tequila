@@ -44,6 +44,16 @@ fn find(files: &dyn HostFiles, dir: &Path, name: &str) -> Result<Option<String>,
         .find(|candidate| candidate.to_lowercase() == wanted))
 }
 
+fn is_symlink(files: &dyn HostFiles, path: &Path) -> Result<bool, ResolveError> {
+    match files.is_symlink(path) {
+        Ok(value) => Ok(value),
+        Err(error) if error.kind == tequila_host::FileErrorKind::NotFound => {
+            Err(ResolveError::PathNotFound)
+        }
+        Err(error) => Err(ResolveError::Host(error)),
+    }
+}
+
 /// Whether `name` could be one entry in a host directory. This is a
 /// security boundary, not tidiness: a component that fails it must never be
 /// joined onto a host path, or it would reach outside the drive's root.
@@ -66,6 +76,9 @@ pub fn resolve(
         return Err(ResolveError::InvalidName);
     }
     let mut current = root.to_path_buf();
+    if is_symlink(files, &current)? {
+        return Err(ResolveError::PathNotFound);
+    }
     match files.stat(&current) {
         Ok(m) if m.kind == EntryKind::Directory => {}
         _ => return Err(ResolveError::PathNotFound),
@@ -76,6 +89,11 @@ pub fn resolve(
         let last = i + 1 == count;
         match find(files, &current, component).map_err(ResolveError::Host)? {
             Some(actual) => {
+                if is_symlink(files, &current.join(&actual))? {
+                    // Never follow host links from a guest-visible path. A
+                    // symlink may point outside the mapped drive namespace.
+                    return Err(ResolveError::PathNotFound);
+                }
                 current.push(actual);
                 if !last {
                     match files.stat(&current) {
