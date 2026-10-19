@@ -2021,6 +2021,39 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // DWORD GetWindowThreadProcessId(HWND, LPDWORD): the creating thread
+    // for a known window and this process's ID when the optional output is
+    // supplied.
+    let s = state.clone();
+    registry.register(
+        WINDOW_QUERY,
+        Evidence::Documented,
+        DLLS,
+        "GetWindowThreadProcessId",
+        2,
+        move |call| {
+            let hwnd = call.u64(0);
+            let thread = s
+                .windows
+                .lock()
+                .expect("windows mutex")
+                .window(hwnd)
+                .map(|window| window.thread);
+            let Some(thread) = thread else {
+                return call.set_return_u64(0);
+            };
+            let process_id = call.u64(1);
+            if process_id != 0
+                && s.host
+                    .write(process_id as usize, &guest_thread::PROCESS_ID.to_le_bytes())
+                    .is_err()
+            {
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            call.set_return_u64(u64::from(thread));
+        },
+    );
+
     // BOOL ShowWindow(HWND, int nCmdShow): whether it was visible before.
     // Only WS_VISIBLE changes; see docs/BEHAVIOR_LEDGER.md.
     let s = state.clone();
