@@ -192,6 +192,13 @@ impl HostFiles for PickerHost {
         self.inner.is_symlink(path)
     }
 
+    fn canonicalize(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, tequila_host::FileError> {
+        self.inner.canonicalize(path)
+    }
+
     fn list_dir(&self, path: &std::path::Path) -> Result<Vec<String>, tequila_host::FileError> {
         self.inner.list_dir(path)
     }

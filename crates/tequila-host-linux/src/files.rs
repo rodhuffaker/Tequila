@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tequila_host::{
     EntryKind, FileError, FileErrorKind, FileKind, HostFile, HostFiles, Metadata, OpenMode, Stdio,
@@ -55,8 +55,78 @@ impl HostFile for DiskFile {
         self.0.sync_all().map_err(error)
     }
 
+    fn lock_range(
+        &self,
+        offset: u64,
+        length: u64,
+        exclusive: bool,
+        wait: bool,
+    ) -> Result<(), FileError> {
+        let length = i64::try_from(length)
+            .map_err(|_| error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
+        let mut lock = libc::flock {
+            l_type: if exclusive {
+                libc::F_WRLCK as libc::c_short
+            } else {
+                libc::F_RDLCK as libc::c_short
+            },
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: i64::try_from(offset)
+                .map_err(|_| error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?,
+            l_len: length,
+            l_pid: 0,
+        };
+        let command = if wait {
+            libc::F_OFD_SETLKW
+        } else {
+            libc::F_OFD_SETLK
+        };
+        // Safety: `lock` is a valid `flock`; the fd remains owned by `self`.
+        let result =
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&self.0), command, &mut lock) };
+        if result == -1 {
+            return Err(lock_error(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn unlock_range(&self, offset: u64, length: u64) -> Result<(), FileError> {
+        let mut lock = libc::flock {
+            l_type: libc::F_UNLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: i64::try_from(offset)
+                .map_err(|_| error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?,
+            l_len: i64::try_from(length)
+                .map_err(|_| error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?,
+            l_pid: 0,
+        };
+        // Safety: `lock` is a valid `flock`; the fd remains owned by `self`.
+        let result = unsafe {
+            libc::fcntl(
+                std::os::fd::AsRawFd::as_raw_fd(&self.0),
+                libc::F_OFD_SETLK,
+                &mut lock,
+            )
+        };
+        if result == -1 {
+            return Err(error(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     fn kind(&self) -> FileKind {
         FileKind::Disk
+    }
+}
+
+fn lock_error(source: io::Error) -> FileError {
+    if matches!(source.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
+        FileError {
+            kind: FileErrorKind::Busy,
+            source,
+        }
+    } else {
+        error(source)
     }
 }
 
@@ -305,6 +375,10 @@ impl HostFiles for LinuxHost {
         fs::symlink_metadata(path)
             .map(|metadata| metadata.file_type().is_symlink())
             .map_err(error)
+    }
+
+    fn canonicalize(&self, path: &Path) -> Result<PathBuf, FileError> {
+        fs::canonicalize(path).map_err(error)
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, FileError> {

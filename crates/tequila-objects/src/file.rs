@@ -74,6 +74,11 @@ impl File {
         Ok(n)
     }
 
+    /// Reads from an explicit offset without changing the shared file cursor.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FileError> {
+        self.host.read(offset, buf)
+    }
+
     /// Writes at the position (or at the end, for an append file) and
     /// advances the position past what was written.
     pub fn write(&self, data: &[u8]) -> Result<usize, FileError> {
@@ -88,6 +93,16 @@ impl File {
             *position = at + n as u64;
         }
         Ok(n)
+    }
+
+    /// Writes at an explicit offset without changing the shared file cursor.
+    pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FileError> {
+        let at = if self.append && self.host.seekable() {
+            self.host.size()?
+        } else {
+            offset
+        };
+        self.host.write(at, data)
     }
 
     /// Moves the position and returns the new one. Seeking past the end is
@@ -123,6 +138,20 @@ impl File {
 
     pub fn flush(&self) -> Result<(), FileError> {
         self.host.sync()
+    }
+
+    pub fn lock_range(
+        &self,
+        offset: u64,
+        length: u64,
+        exclusive: bool,
+        wait: bool,
+    ) -> Result<(), FileError> {
+        self.host.lock_range(offset, length, exclusive, wait)
+    }
+
+    pub fn unlock_range(&self, offset: u64, length: u64) -> Result<(), FileError> {
+        self.host.unlock_range(offset, length)
     }
 }
 

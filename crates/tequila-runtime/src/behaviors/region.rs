@@ -153,7 +153,8 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             };
             let rects = region.rects();
-            let Some(data_size) = rects.len().checked_mul(16).and_then(|n| n.checked_add(32)) else {
+            let Some(data_size) = rects.len().checked_mul(16).and_then(|n| n.checked_add(32))
+            else {
                 return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
             };
             let capacity = call.u64(1) as usize;
@@ -176,7 +177,10 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             for (index, rect) in rects.iter().enumerate() {
                 let offset = 32 + index * 16;
-                for (field, value) in [rect.left, rect.top, rect.right, rect.bottom].into_iter().enumerate() {
+                for (field, value) in [rect.left, rect.top, rect.right, rect.bottom]
+                    .into_iter()
+                    .enumerate()
+                {
                     bytes[offset + field * 4..offset + field * 4 + 4]
                         .copy_from_slice(&value.to_le_bytes());
                 }

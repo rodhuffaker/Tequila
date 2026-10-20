@@ -65,7 +65,9 @@ const TRUNCATE_EXISTING: u32 = 5;
 
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+const ERROR_LOCK_VIOLATION: u32 = 33;
 
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x20;
@@ -110,6 +112,7 @@ fn error_of_file(kind: FileErrorKind, missing: u32) -> u32 {
     match kind {
         FileErrorKind::NotFound => missing,
         FileErrorKind::AlreadyExists => ERROR_ALREADY_EXISTS,
+        FileErrorKind::Busy => ERROR_LOCK_VIOLATION,
         FileErrorKind::PermissionDenied | FileErrorKind::IsADirectory => ERROR_ACCESS_DENIED,
         FileErrorKind::NotADirectory => ERROR_PATH_NOT_FOUND,
         FileErrorKind::DirectoryNotEmpty => ERROR_DIR_NOT_EMPTY,
@@ -153,7 +156,8 @@ fn locate<H: Host>(state: &ProcessState<'_, H>, name: &str) -> Result<Target, u3
     match parsed {
         Parsed::Device(device) => Ok(Target::Device(device)),
         Parsed::Path(path) => {
-            let resolution = resolve(&state.namespace, state.host, &path).map_err(|e| match e {
+            let resolved = resolve(&state.namespace, state.host, &path);
+            let resolution = resolved.map_err(|e| match e {
                 ResolveError::NoSuchDrive | ResolveError::PathNotFound => ERROR_PATH_NOT_FOUND,
                 ResolveError::InvalidName => ERROR_INVALID_NAME,
                 ResolveError::Host(e) => error_of_file(e.kind, ERROR_PATH_NOT_FOUND),
@@ -178,6 +182,110 @@ fn with_file<H: Host, R>(
         .downcast_ref::<File>()
         .ok_or(ERROR_INVALID_HANDLE)?;
     Ok(use_file(file, resolved.access))
+}
+
+/// Reads the byte offset stored in an OVERLAPPED structure (the Offset and
+/// OffsetHigh fields at byte 16) and combines the low/high length words.
+fn overlapped_range<H: Host>(
+    state: &ProcessState<'_, H>,
+    overlapped: usize,
+    low_length: u32,
+    high_length: u32,
+) -> Result<(u64, u64), u32> {
+    let address = overlapped.checked_add(16).ok_or(ERROR_INVALID_PARAMETER)?;
+    if overlapped == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut bytes = [0u8; 8];
+    state
+        .host
+        .read(address, &mut bytes)
+        .map_err(|_| ERROR_NOACCESS)?;
+    let offset = u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+        | (u64::from(u32::from_le_bytes(bytes[4..].try_into().unwrap())) << 32);
+    let length = u64::from(low_length) | (u64::from(high_length) << 32);
+    Ok((offset, length))
+}
+
+fn lock_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, extended: bool) {
+    let (offset, length, exclusive, wait) = if extended {
+        let flags = call.u64(1) as u32;
+        if flags & !(LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK) != 0 || call.u64(2) != 0 {
+            return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+        }
+        match overlapped_range(
+            state,
+            call.u64(5) as usize,
+            call.u64(3) as u32,
+            call.u64(4) as u32,
+        ) {
+            Ok((offset, length)) => (
+                offset,
+                length,
+                flags & LOCKFILE_EXCLUSIVE_LOCK != 0,
+                flags & LOCKFILE_FAIL_IMMEDIATELY == 0,
+            ),
+            Err(code) => return fail(state, call, 0, code),
+        }
+    } else {
+        (
+            u64::from(call.u64(1) as u32) | (u64::from(call.u64(2) as u32) << 32),
+            u64::from(call.u64(3) as u32) | (u64::from(call.u64(4) as u32) << 32),
+            true,
+            true,
+        )
+    };
+    if length == 0 {
+        return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+    }
+    let result = with_file(state, call.u64(0), |file, _| {
+        file.lock_range(offset, length, exclusive, wait)
+    });
+    match result {
+        Ok(Ok(())) => call.set_return_u64(1),
+        Ok(Err(error)) => fail(
+            state,
+            call,
+            0,
+            error_of_file(error.kind, ERROR_LOCK_VIOLATION),
+        ),
+        Err(code) => fail(state, call, 0, code),
+    }
+}
+
+fn unlock_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, extended: bool) {
+    let (offset, length) = if extended {
+        match overlapped_range(
+            state,
+            call.u64(4) as usize,
+            call.u64(2) as u32,
+            call.u64(3) as u32,
+        ) {
+            Ok(range) => range,
+            Err(code) => return fail(state, call, 0, code),
+        }
+    } else {
+        (
+            u64::from(call.u64(1) as u32) | (u64::from(call.u64(2) as u32) << 32),
+            u64::from(call.u64(3) as u32) | (u64::from(call.u64(4) as u32) << 32),
+        )
+    };
+    if length == 0 {
+        return fail(state, call, 0, ERROR_INVALID_PARAMETER);
+    }
+    let result = with_file(state, call.u64(0), |file, _| {
+        file.unlock_range(offset, length)
+    });
+    match result {
+        Ok(Ok(())) => call.set_return_u64(1),
+        Ok(Err(error)) => fail(
+            state,
+            call,
+            0,
+            error_of_file(error.kind, ERROR_LOCK_VIOLATION),
+        ),
+        Err(code) => fail(state, call, 0, code),
+    }
 }
 
 /// Checks the first and last byte of `[addr, addr+len)` can be read and
@@ -273,6 +381,28 @@ pub(super) fn register<'h, H: Host + Sync>(
         5,
         move |call| write_file(&s, call),
     );
+    for (name, extended) in [("LockFile", false), ("LockFileEx", true)] {
+        let s = state.clone();
+        registry.register(
+            "FILE.LOCK",
+            Evidence::Documented,
+            DLLS,
+            name,
+            if extended { 6 } else { 5 },
+            move |call| lock_file(&s, call, extended),
+        );
+    }
+    for (name, extended) in [("UnlockFile", false), ("UnlockFileEx", true)] {
+        let s = state.clone();
+        registry.register(
+            "FILE.UNLOCK",
+            Evidence::Documented,
+            DLLS,
+            name,
+            5,
+            move |call| unlock_file(&s, call, extended),
+        );
+    }
     let s = state.clone();
     registry.register(
         FILE_SEEK,
@@ -450,8 +580,6 @@ pub(super) fn register<'h, H: Host + Sync>(
             function,
             arity,
             move |call| {
-                // Until enumeration handles are implemented, fail a search as
-                // a normal no-match result so callers can take their fallback.
                 let _ = read_path(&s, text, call.u64(0) as usize);
                 fail(&s, call, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
             },
@@ -741,6 +869,9 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
         Ok(n) => n,
         Err(code) => return bad(call, code),
     };
+    eprintln!(
+        "FILE-OPEN path={name:?} access={access:#x} disposition={disposition} flags={flags:#x}"
+    );
     let inherit = match super::event::inherit_flag(state, attributes_ptr) {
         Ok(v) => v,
         Err(code) => {
@@ -750,9 +881,9 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
     if !(CREATE_NEW..=TRUNCATE_EXISTING).contains(&disposition) {
         return bad(call, ERROR_INVALID_PARAMETER);
     }
-    // Asynchronous and delete-on-close files change what later calls mean;
-    // refusing them is safer than quietly behaving differently.
-    if flags & (FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE) != 0 {
+    // Delete-on-close changes handle lifetime semantics, which are not
+    // implemented. OVERLAPPED I/O is completed synchronously below.
+    if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
         return bad(call, ERROR_NOT_SUPPORTED);
     }
     let writes = access & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
@@ -834,7 +965,13 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
             };
             match state.host.open(&resolution.host, mode) {
                 Ok(f) => (f, path.to_windows(), exists),
-                Err(e) => return bad(call, error_of_file(e.kind, ERROR_FILE_NOT_FOUND)),
+                Err(e) => {
+                    eprintln!(
+                        "FILE-OPEN failed path={name:?} host={:?} kind={:?}",
+                        resolution.host, e.kind
+                    );
+                    return bad(call, error_of_file(e.kind, ERROR_FILE_NOT_FOUND));
+                }
             }
         }
     };
@@ -872,29 +1009,59 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
         call.u64(2) as u32 as usize,
     );
     let (read_out, overlapped) = (call.u64(3) as usize, call.u64(4) as usize);
-    if overlapped != 0 {
-        return fail(state, call, 0, ERROR_NOT_SUPPORTED);
-    }
-    // Documented: the count may be NULL only for an overlapped call.
-    if read_out == 0 {
+    if read_out == 0 && overlapped == 0 {
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }
-    if !probe_writable(state, read_out, 4) || !probe_writable(state, buffer, count) {
+    if (read_out != 0 && !probe_writable(state, read_out, 4))
+        || !probe_writable(state, buffer, count)
+    {
         return fail(state, call, 0, ERROR_NOACCESS);
     }
+    let offset = if overlapped != 0 {
+        match overlapped_range(state, overlapped, count as u32, 0) {
+            Ok((offset, _)) => Some(offset),
+            Err(code) => return fail(state, call, 0, code),
+        }
+    } else {
+        None
+    };
 
     let outcome = with_file(state, handle, |file, access| {
+        static READ_TRACE_COUNT: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if READ_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 500 {
+            eprintln!(
+                "FILE-READ name={:?} access={access:#x} offset={offset:?} count={count}",
+                file.name()
+            );
+        }
         // Documented: a handle opened without read access cannot read.
         if access & FILE_READ_DATA == 0 {
             return Err(ERROR_ACCESS_DENIED);
+        }
+        if offset.is_some() && !file.seekable() {
+            return Err(ERROR_INVALID_FUNCTION);
         }
         let mut chunk = vec![0u8; count.min(CHUNK)];
         let mut total = 0;
         while total < count {
             let want = (count - total).min(chunk.len());
-            let got = file
-                .read(&mut chunk[..want])
-                .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+            let got = if let Some(offset) = offset {
+                let at = offset
+                    .checked_add(total as u64)
+                    .ok_or(ERROR_INVALID_PARAMETER)?;
+                file.read_at(at, &mut chunk[..want])
+            } else {
+                file.read(&mut chunk[..want])
+            }
+            .map_err(|e| {
+                eprintln!(
+                    "FILE-READ host failure name={:?} kind={:?}",
+                    file.name(),
+                    e.kind
+                );
+                error_of_file(e.kind, ERROR_GEN_FAILURE)
+            })?;
             if got == 0 {
                 break; // end of file: success with fewer bytes (or none)
             }
@@ -912,7 +1079,12 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     });
     match outcome {
         Ok(Ok(total)) => {
-            let _ = state.host.write(read_out, &(total as u32).to_le_bytes());
+            if read_out != 0 {
+                let _ = state.host.write(read_out, &(total as u32).to_le_bytes());
+            }
+            if overlapped != 0 && !complete_overlapped(state, overlapped, total) {
+                return fail(state, call, 0, ERROR_NOACCESS);
+            }
             call.set_return_u64(1);
         }
         Ok(Err(code)) | Err(code) => fail(state, call, 0, code),
@@ -926,19 +1098,29 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
         call.u64(2) as u32 as usize,
     );
     let (written_out, overlapped) = (call.u64(3) as usize, call.u64(4) as usize);
-    if overlapped != 0 {
-        return fail(state, call, 0, ERROR_NOT_SUPPORTED);
-    }
-    if written_out == 0 {
+    if written_out == 0 && overlapped == 0 {
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }
-    if !probe_writable(state, written_out, 4) || !probe_readable(state, buffer, count) {
+    if (written_out != 0 && !probe_writable(state, written_out, 4))
+        || !probe_readable(state, buffer, count)
+    {
         return fail(state, call, 0, ERROR_NOACCESS);
     }
+    let offset = if overlapped != 0 {
+        match overlapped_range(state, overlapped, count as u32, 0) {
+            Ok((offset, _)) => Some(offset),
+            Err(code) => return fail(state, call, 0, code),
+        }
+    } else {
+        None
+    };
 
     let outcome = with_file(state, handle, |file, access| {
         if access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
             return Err(ERROR_ACCESS_DENIED);
+        }
+        if offset.is_some() && !file.seekable() {
+            return Err(ERROR_INVALID_FUNCTION);
         }
         let mut chunk = vec![0u8; count.min(CHUNK)];
         let mut total = 0;
@@ -951,9 +1133,16 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
             // written, as a blocking Windows write does.
             let mut done = 0;
             while done < n {
-                let wrote = file
-                    .write(&chunk[done..n])
-                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+                let wrote = if let Some(offset) = offset {
+                    let at = offset
+                        .checked_add(total as u64)
+                        .and_then(|at| at.checked_add(done as u64))
+                        .ok_or(ERROR_INVALID_PARAMETER)?;
+                    file.write_at(at, &chunk[done..n])
+                } else {
+                    file.write(&chunk[done..n])
+                }
+                .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
                 if wrote == 0 {
                     return Err(ERROR_GEN_FAILURE);
                 }
@@ -965,11 +1154,31 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     });
     match outcome {
         Ok(Ok(total)) => {
-            let _ = state.host.write(written_out, &(total as u32).to_le_bytes());
+            if written_out != 0 {
+                let _ = state.host.write(written_out, &(total as u32).to_le_bytes());
+            }
+            if overlapped != 0 && !complete_overlapped(state, overlapped, total) {
+                return fail(state, call, 0, ERROR_NOACCESS);
+            }
             call.set_return_u64(1);
         }
         Ok(Err(code)) | Err(code) => fail(state, call, 0, code),
     }
+}
+
+fn complete_overlapped<H: Host>(
+    state: &ProcessState<'_, H>,
+    overlapped: usize,
+    transferred: usize,
+) -> bool {
+    let Some(internal_high) = overlapped.checked_add(8) else {
+        return false;
+    };
+    state.host.write(overlapped, &0u64.to_le_bytes()).is_ok()
+        && state
+            .host
+            .write(internal_high, &(transferred as u64).to_le_bytes())
+            .is_ok()
 }
 
 // ---- positions and sizes ----------------------------------------------------
@@ -1147,11 +1356,7 @@ fn get_file_attributes<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCa
     }
 }
 
-fn get_file_attributes_ex<H: Host>(
-    state: &ProcessState<'_, H>,
-    call: &mut ImportCall,
-    text: Text,
-) {
+fn get_file_attributes_ex<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
     let Some((path, resolution)) = path_target(state, call, text, 0) else {
         return;
     };
@@ -1168,7 +1373,14 @@ fn get_file_attributes_ex<H: Host>(
     let size = match state.host.stat(&resolution.host) {
         Ok(metadata) if metadata.kind == kind => metadata.size,
         Ok(_) => return fail(state, call, 0, ERROR_FILE_NOT_FOUND),
-        Err(error) => return fail(state, call, 0, error_of_file(error.kind, ERROR_FILE_NOT_FOUND)),
+        Err(error) => {
+            return fail(
+                state,
+                call,
+                0,
+                error_of_file(error.kind, ERROR_FILE_NOT_FOUND),
+            )
+        }
     };
     // WIN32_FILE_ATTRIBUTE_DATA: attributes, three FILETIMEs, and the
     // high/low halves of the file size. The host abstraction does not expose

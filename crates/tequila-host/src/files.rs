@@ -15,6 +15,8 @@ pub enum FileErrorKind {
     NotFound,
     AlreadyExists,
     PermissionDenied,
+    /// A byte-range lock conflicts with another open file description.
+    Busy,
     IsADirectory,
     NotADirectory,
     DirectoryNotEmpty,
@@ -101,6 +103,27 @@ pub trait HostFile: Send + Sync {
     fn size(&self) -> Result<u64, FileError>;
     fn set_len(&self, len: u64) -> Result<(), FileError>;
     fn sync(&self) -> Result<(), FileError>;
+    /// Locks a byte range in this open file description. A backend without
+    /// range-lock support must report that it cannot honor the request.
+    fn lock_range(
+        &self,
+        _offset: u64,
+        _length: u64,
+        _exclusive: bool,
+        _wait: bool,
+    ) -> Result<(), FileError> {
+        Err(FileError {
+            kind: FileErrorKind::Other,
+            source: io::Error::new(io::ErrorKind::Unsupported, "byte-range locks unsupported"),
+        })
+    }
+    /// Releases a previously locked byte range.
+    fn unlock_range(&self, _offset: u64, _length: u64) -> Result<(), FileError> {
+        Err(FileError {
+            kind: FileErrorKind::Other,
+            source: io::Error::new(io::ErrorKind::Unsupported, "byte-range locks unsupported"),
+        })
+    }
     fn kind(&self) -> FileKind;
     fn seekable(&self) -> bool {
         self.kind() == FileKind::Disk
@@ -156,6 +179,9 @@ pub trait HostFiles {
     /// Namespace resolvers use this to prevent a guest path escaping a
     /// mapped drive root through a host link.
     fn is_symlink(&self, path: &Path) -> Result<bool, FileError>;
+    /// Resolves a host path through symbolic links. Callers must check the
+    /// resulting path against explicitly mapped roots before using it.
+    fn canonicalize(&self, path: &Path) -> Result<std::path::PathBuf, FileError>;
     /// The entry names in a directory (not `.` or `..`).
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, FileError>;
     fn remove_file(&self, path: &Path) -> Result<(), FileError>;

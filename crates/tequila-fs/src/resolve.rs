@@ -56,6 +56,19 @@ fn is_symlink(files: &dyn HostFiles, path: &Path) -> Result<bool, ResolveError> 
     }
 }
 
+/// Whether a symlink target stays within any directory the caller explicitly
+/// mapped as a Windows drive. This permits common Wine folder links when the
+/// target directory is mapped separately, while keeping unmapped host paths
+/// inaccessible.
+fn is_mapped_target(namespace: &Namespace, files: &dyn HostFiles, target: &Path) -> bool {
+    namespace.drives().any(|(_, root)| {
+        files
+            .canonicalize(root)
+            .map(|mapped| target.starts_with(mapped))
+            .unwrap_or(false)
+    })
+}
+
 /// Whether `name` could be one entry in a host directory. This is a
 /// security boundary, not tidiness: a component that fails it must never be
 /// joined onto a host path, or it would reach outside the drive's root.
@@ -91,12 +104,18 @@ pub fn resolve(
         let last = i + 1 == count;
         match find(files, &current, component).map_err(ResolveError::Host)? {
             Some(actual) => {
-                if is_symlink(files, &current.join(&actual))? {
-                    // Never follow host links from a guest-visible path. A
-                    // symlink may point outside the mapped drive namespace.
-                    return Err(ResolveError::PathNotFound);
+                let next = current.join(&actual);
+                if is_symlink(files, &next)? {
+                    // Follow a host link only when its resolved target is
+                    // inside a drive the caller explicitly mapped.
+                    let target = files.canonicalize(&next).map_err(ResolveError::Host)?;
+                    if !is_mapped_target(namespace, files, &target) {
+                        return Err(ResolveError::PathNotFound);
+                    }
+                    current = target;
+                } else {
+                    current = next;
                 }
-                current.push(actual);
                 if !last {
                     match files.stat(&current) {
                         Ok(m) if m.kind == EntryKind::Directory => {}

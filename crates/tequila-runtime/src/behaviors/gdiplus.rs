@@ -65,7 +65,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                 bytes[0..8].copy_from_slice(&magic.to_le_bytes());
                 bytes[8..16].copy_from_slice(&target.to_le_bytes());
                 if s.host.write(object, &bytes).is_err()
-                    || s.host.write(output, &(object as u64).to_le_bytes()).is_err()
+                    || s.host
+                        .write(output, &(object as u64).to_le_bytes())
+                        .is_err()
                 {
                     let _ = s.heaps.free(heap, object);
                     return call.set_return_u64(INVALID_PARAMETER);
@@ -189,12 +191,22 @@ pub(super) fn register<'h, H: Host + Sync>(
                             color,
                         );
                         bitmap.fill(
-                            &Rect::new(rect.left, rect.top + width, rect.left + width, rect.bottom - width),
+                            &Rect::new(
+                                rect.left,
+                                rect.top + width,
+                                rect.left + width,
+                                rect.bottom - width,
+                            ),
                             clip,
                             color,
                         );
                         bitmap.fill(
-                            &Rect::new(rect.right - width, rect.top + width, rect.right, rect.bottom - width),
+                            &Rect::new(
+                                rect.right - width,
+                                rect.top + width,
+                                rect.right,
+                                rect.bottom - width,
+                            ),
                             clip,
                             color,
                         );
@@ -297,7 +309,10 @@ fn create_color_object<H: Host + Sync>(
     bytes[8..12].copy_from_slice(&color.to_le_bytes());
     bytes[12..16].copy_from_slice(&width.to_le_bytes());
     if state.host.write(object, &bytes).is_err()
-        || state.host.write(output, &(object as u64).to_le_bytes()).is_err()
+        || state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
     {
         let _ = state.heaps.free(heap, object);
         return INVALID_PARAMETER;
