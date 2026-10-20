@@ -56,17 +56,20 @@ fn is_symlink(files: &dyn HostFiles, path: &Path) -> Result<bool, ResolveError> 
     }
 }
 
-/// Whether a symlink target stays within any directory the caller explicitly
-/// mapped as a Windows drive. This permits common Wine folder links when the
-/// target directory is mapped separately, while keeping unmapped host paths
-/// inaccessible.
+/// Whether a symlink target stays within a mapped drive or an explicitly
+/// configured guest-path alias. This permits standard Wine folder links
+/// without opening arbitrary host paths.
 fn is_mapped_target(namespace: &Namespace, files: &dyn HostFiles, target: &Path) -> bool {
-    namespace.drives().any(|(_, root)| {
-        files
-            .canonicalize(root)
-            .map(|mapped| target.starts_with(mapped))
-            .unwrap_or(false)
-    })
+    namespace
+        .drives()
+        .map(|(_, root)| root)
+        .chain(namespace.alias_roots())
+        .any(|root| {
+            files
+                .canonicalize(root)
+                .map(|mapped| target.starts_with(mapped))
+                .unwrap_or(false)
+        })
 }
 
 /// Whether `name` could be one entry in a host directory. This is a

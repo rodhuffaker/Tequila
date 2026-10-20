@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default)]
 pub struct Namespace {
     drives: BTreeMap<char, PathBuf>,
+    aliases: Vec<PathAlias>,
+}
+
+/// A guest path explicitly backed by a host directory. Wine commonly uses
+/// this for `C:\\users\\name\\Documents`, which is a host symlink outside
+/// the mapped `drive_c` tree.
+#[derive(Debug, Clone)]
+struct PathAlias {
+    guest_prefix: String,
+    host_root: PathBuf,
 }
 
 impl Namespace {
@@ -25,6 +35,28 @@ impl Namespace {
         true
     }
 
+    /// Maps a guest directory path to a host directory without exposing a
+    /// second drive letter. The CLI uses this for the standard Wine Documents
+    /// symlink; callers must choose the host root explicitly.
+    pub fn map_path_alias(
+        &mut self,
+        guest_prefix: impl Into<String>,
+        host_root: impl Into<PathBuf>,
+    ) {
+        self.aliases.push(PathAlias {
+            guest_prefix: guest_prefix
+                .into()
+                .trim_end_matches(['\\', '/'])
+                .to_string(),
+            host_root: host_root.into(),
+        });
+    }
+
+    /// Host roots explicitly exposed through guest path aliases.
+    pub(crate) fn alias_roots(&self) -> impl Iterator<Item = &Path> {
+        self.aliases.iter().map(|alias| alias.host_root.as_path())
+    }
+
     pub fn drive_root(&self, letter: char) -> Option<&Path> {
         self.drives
             .get(&letter.to_ascii_uppercase())
@@ -39,16 +71,25 @@ impl Namespace {
     /// Translates a host picker selection into the most specific mapped drive.
     /// Paths outside the namespace and names that Windows cannot represent fail.
     pub fn windows_path(&self, selected: &Path) -> Option<String> {
-        let (letter, relative) = self
+        let drive = self
             .drives()
             .filter_map(|(letter, root)| {
                 selected
                     .strip_prefix(root)
                     .ok()
-                    .map(|p| (letter, p, root.components().count()))
+                    .map(|p| (format!("{letter}:\\"), p, root.components().count()))
             })
-            .max_by_key(|(_, _, depth)| *depth)
-            .map(|(letter, relative, _)| (letter, relative))?;
+            .map(|(prefix, relative, depth)| (prefix, relative, depth));
+        let alias = self.aliases.iter().filter_map(|alias| {
+            selected.strip_prefix(&alias.host_root).ok().map(|p| {
+                (
+                    format!("{}\\", alias.guest_prefix),
+                    p,
+                    alias.host_root.components().count(),
+                )
+            })
+        });
+        let (prefix, relative, _) = drive.chain(alias).max_by_key(|(_, _, depth)| *depth)?;
         let mut names = Vec::new();
         for component in relative.components() {
             let std::path::Component::Normal(name) = component else {
@@ -62,8 +103,9 @@ impl Namespace {
             }
             names.push(name);
         }
-        let result = format!("{letter}:\\{}", names.join("\\"));
-        match crate::parse(&result, &crate::WinCwd::root(letter)).ok()? {
+        let result = format!("{prefix}{}", names.join("\\"));
+        let drive = result.chars().next()?;
+        match crate::parse(&result, &crate::WinCwd::root(drive)).ok()? {
             crate::Parsed::Path(path) if path.to_windows() == result => Some(result),
             _ => None,
         }

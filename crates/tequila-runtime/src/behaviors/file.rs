@@ -892,7 +892,7 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
         return bad(call, ERROR_INVALID_PARAMETER);
     }
     // Delete-on-close changes handle lifetime semantics, which are not
-    // implemented. OVERLAPPED I/O is completed synchronously below.
+    // implemented. OVERLAPPED I/O is refused by ReadFile/WriteFile below.
     if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
         return bad(call, ERROR_NOT_SUPPORTED);
     }
@@ -1019,6 +1019,9 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
         call.u64(2) as u32 as usize,
     );
     let (read_out, overlapped) = (call.u64(3) as usize, call.u64(4) as usize);
+    if overlapped != 0 {
+        return fail(state, call, 0, ERROR_NOT_SUPPORTED);
+    }
     if read_out == 0 && overlapped == 0 {
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }
@@ -1108,6 +1111,9 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
         call.u64(2) as u32 as usize,
     );
     let (written_out, overlapped) = (call.u64(3) as usize, call.u64(4) as usize);
+    if overlapped != 0 {
+        return fail(state, call, 0, ERROR_NOT_SUPPORTED);
+    }
     if written_out == 0 && overlapped == 0 {
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }

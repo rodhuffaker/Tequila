@@ -228,6 +228,35 @@ fn default_c_drive(path: &Path, executable_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| executable_dir.to_path_buf())
 }
 
+/// Wine's standard per-user Documents link commonly points outside `drive_c`
+/// (usually to the host Documents directory). Expose that exact C: subtree as
+/// an alias so apps can use their existing Windows paths without mapping a
+/// second drive. Other links remain subject to the namespace boundary.
+fn map_wine_documents(namespace: &mut Namespace, drive_c: &Path) {
+    let Ok(users) = std::fs::read_dir(drive_c.join("users")) else {
+        return;
+    };
+    for user in users.flatten() {
+        let user_path = user.path();
+        let documents = user_path.join("Documents");
+        if !std::fs::symlink_metadata(&documents)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            continue;
+        }
+        let Ok(target) = std::fs::canonicalize(&documents) else {
+            continue;
+        };
+        if !target.is_dir() {
+            continue;
+        }
+        let Some(username) = user_path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        namespace.map_path_alias(format!(r"C:\users\{username}\Documents"), target);
+    }
+}
+
 /// Runs `tequila run [--trace] [--timeout-ms MILLISECONDS] [--drive X=DIR]... [--env NAME=VALUE]...
 /// [--display headless|linux]
 /// <path> [-- args...]`: maps the PE32+ executable and the application DLLs
@@ -274,6 +303,14 @@ pub fn run(args: &[String]) -> i32 {
     namespace.map_drive('C', default_c_drive(Path::new(path), dir));
     for (letter, host_dir) in &options.drives {
         namespace.map_drive(*letter, host_dir);
+    }
+    if let Some(drive_c) = namespace.drive_root('C').map(Path::to_path_buf) {
+        if drive_c
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("drive_c"))
+        {
+            map_wine_documents(&mut namespace, &drive_c);
+        }
     }
 
     let display: Option<Arc<dyn DisplayHost>> = match options.display {
