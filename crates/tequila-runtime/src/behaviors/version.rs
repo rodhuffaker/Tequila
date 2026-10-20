@@ -728,6 +728,64 @@ pub(super) fn register<'h, H: Host + Sync>(
             call.set_return_u64(1);
         },
     );
+    let s = state.clone();
+    registry.register(
+        "VERSION.LOCALE.CODEPAGE",
+        Evidence::Documented,
+        DLLS,
+        "GetCPInfoExW",
+        3,
+        move |call| {
+            const ERROR_INVALID_FLAGS: u32 = 1004;
+            const CPINFOEXW_SIZE: usize = 544;
+
+            let requested = call.u64(0) as u32;
+            let flags = call.u64(1) as u32;
+            let output = call.u64(2) as usize;
+            if flags != 0 || output == 0 {
+                s.set_last_error(if flags != 0 {
+                    ERROR_INVALID_FLAGS
+                } else {
+                    ERROR_INVALID_PARAMETER
+                });
+                return call.set_return_u64(0);
+            }
+
+            let code_page: u32 = match requested {
+                0 | 3 | 1252 => 1252,
+                1 | 437 => 437,
+                28591 => 28591,
+                65001 => 65001,
+                _ => {
+                    s.set_last_error(ERROR_INVALID_PARAMETER);
+                    return call.set_return_u64(0);
+                }
+            };
+            let mut info = [0u8; CPINFOEXW_SIZE];
+            let max_char_size = if code_page == 65001 { 4u32 } else { 1 };
+            info[0..4].copy_from_slice(&max_char_size.to_le_bytes());
+            info[4] = b'?';
+            info[18..20].copy_from_slice(&(b'?' as u16).to_le_bytes());
+            info[20..24].copy_from_slice(&code_page.to_le_bytes());
+            let name = match code_page {
+                437 => "OEM United States",
+                1252 => "Western European (Windows)",
+                28591 => "ISO 8859-1 Latin 1",
+                65001 => "Unicode (UTF-8)",
+                _ => unreachable!(),
+            };
+            for (i, unit) in name.encode_utf16().enumerate() {
+                let at = 24 + i * 2;
+                info[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            if s.host.write(output, &info).is_err() {
+                s.set_last_error(ERROR_NOACCESS);
+                return call.set_return_u64(0);
+            }
+            s.set_last_error(0);
+            call.set_return_u64(1);
+        },
+    );
     registry.register(
         "VERSION.LOCALE.VALIDATE",
         Evidence::Documented,
