@@ -38,6 +38,9 @@ const CREATE_SUSPENDED: u32 = 0x4;
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x1_0000;
 const THREAD_ALL_ACCESS: u32 = 0x1F_FFFF;
 const THREAD_SUSPEND_RESUME: u32 = 0x2;
+const THREAD_SET_INFORMATION: u32 = 0x20;
+const THREAD_QUERY_INFORMATION: u32 = 0x40;
+const THREAD_PRIORITY_ERROR_RETURN: u64 = 0x7FFF_FFFF;
 /// The stack a thread gets when its creator does not say: 1 MiB, the default
 /// a linker records in an executable (INFERRED; see the ledger).
 const DEFAULT_THREAD_STACK: u64 = 1 << 20;
@@ -94,6 +97,57 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, u64::from(u32::MAX), ERROR_ACCESS_DENIED);
             }
             call.set_return_u64(u64::from(thread.resume()));
+        },
+    );
+
+    // BOOL SetThreadPriority(HANDLE hThread, int nPriority). Scheduling
+    // priority does not affect Tequila's cooperative guest scheduler, but
+    // the guest-visible value is retained on the thread object.
+    let s = state.clone();
+    registry.register(
+        "THREAD.PRIORITY.SET",
+        Evidence::Documented,
+        DLLS,
+        "SetThreadPriority",
+        2,
+        move |call| {
+            let requested_priority = call.u64(1) as i32;
+            let Some(resolved) = s.resolve(call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let Some(thread) = resolved.object.object().as_any().downcast_ref::<Thread>() else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            if resolved.access & THREAD_SET_INFORMATION == 0 {
+                return fail(&s, call, 0, ERROR_ACCESS_DENIED);
+            }
+            if !matches!(requested_priority, -15 | -2..=2 | 15) {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            thread.set_priority(requested_priority);
+            call.set_return_u64(1);
+        },
+    );
+
+    // int GetThreadPriority(HANDLE hThread)
+    let s = state.clone();
+    registry.register(
+        "THREAD.PRIORITY.GET",
+        Evidence::Documented,
+        DLLS,
+        "GetThreadPriority",
+        1,
+        move |call| {
+            let Some(resolved) = s.resolve(call.u64(0)) else {
+                return fail(&s, call, THREAD_PRIORITY_ERROR_RETURN, ERROR_INVALID_HANDLE);
+            };
+            let Some(thread) = resolved.object.object().as_any().downcast_ref::<Thread>() else {
+                return fail(&s, call, THREAD_PRIORITY_ERROR_RETURN, ERROR_INVALID_HANDLE);
+            };
+            if resolved.access & THREAD_QUERY_INFORMATION == 0 {
+                return fail(&s, call, THREAD_PRIORITY_ERROR_RETURN, ERROR_ACCESS_DENIED);
+            }
+            call.set_return_u64(thread.priority() as u32 as u64);
         },
     );
 

@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::dispatcher::{Dispatcher, Poll, Waitable};
@@ -77,6 +77,7 @@ pub struct Thread {
     id: u32,
     exited: AtomicBool,
     exit_code: AtomicU32,
+    priority: AtomicI32,
     /// How many times it has been suspended; a thread created suspended
     /// starts at one and does not run until resumed back to zero.
     suspend_count: AtomicU32,
@@ -93,6 +94,7 @@ impl Thread {
             id,
             exited: AtomicBool::new(false),
             exit_code: AtomicU32::new(STILL_ACTIVE),
+            priority: AtomicI32::new(0),
             suspend_count: AtomicU32::new(suspend_count),
             dispatcher,
         }
@@ -109,6 +111,16 @@ impl Thread {
     /// The exit code, or [`STILL_ACTIVE`] while it runs.
     pub fn exit_code(&self) -> u32 {
         self.exit_code.load(Ordering::SeqCst)
+    }
+
+    /// The Windows thread priority value. Tequila does not alter host
+    /// scheduling, but retains the guest-visible value for GetThreadPriority.
+    pub fn priority(&self) -> i32 {
+        self.priority.load(Ordering::SeqCst)
+    }
+
+    pub fn set_priority(&self, priority: i32) {
+        self.priority.store(priority, Ordering::SeqCst);
     }
 
     /// The thread has ended with `code`: it becomes signaled.
