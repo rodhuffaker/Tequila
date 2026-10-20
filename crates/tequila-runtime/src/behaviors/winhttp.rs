@@ -177,6 +177,21 @@ pub(super) fn register<'h, H: Host + Sync>(
     );
     let s = state.clone();
     registry.register(
+        "WINHTTP.DATA.AVAILABLE",
+        Evidence::Inferred,
+        DLLS,
+        "WinHttpQueryDataAvailable",
+        2,
+        move |call| {
+            let available = call.u64(1) as usize;
+            if available != 0 {
+                let _ = s.host.write(available, &0u32.to_le_bytes());
+            }
+            call.set_return_u64(1); // no further data; matches the empty response stub
+        },
+    );
+    let s = state.clone();
+    registry.register(
         "WINHTTP.DATA.WRITE",
         Evidence::Inferred,
         DLLS,

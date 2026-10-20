@@ -1,11 +1,36 @@
-# Next step: Native RichEdit import and file-dialog qualification
+# Next step: RootsMagic d3d11.dll probe and startup-latency triage
 
-CP1252 import and supported paragraph/character formatting pass independent
-guest edit/save/reopen checks and a real Wine WordPad headless session. The
-native WordPad/Zenity selected-open/edit/save/fresh-process-reopen workflow
-also passed in a private Xephyr display. Common-file dialogs now model
-`lpstrCustomFilter`, including index zero and pattern writeback for A/W calls.
-Obtain Windows-oracle RichEdit evidence and continue file-dialog qualification.
+Continue the RootsMagic campaign by qualifying the `LoadLibraryW(L"d3d11.dll")`
+failure observed right after `Direct3DCreate9` succeeds during startup.
+Tequila implements no `d3d11.dll` at all, so the load returns NULL. A single
+call site in the exe then runs a very large (~140,000-call) burst of
+`CharLowerBuffW`/`LCMapStringW`/`MultiByteToWideChar` before the main window
+becomes responsive, adding roughly 30-45 real seconds to startup. It is not
+an infinite loop — it does complete, and the app reaches a normal idle
+message loop with `SetTimer`/`WaitMessage`/`PeekMessageW` and painting
+(`DISPLAY.PRESENT`, `PAINT.BEGIN`/`END`) afterward — but determine whether
+this is legitimate one-time guest work (e.g. a GPU-name blacklist scan or
+font/locale table build after falling back from a preferred D3D11 path) or a
+Tequila-side inefficiency worth fixing for usability. Capture a headless
+frame to confirm the window actually renders visible content, not a blank
+surface.
+
+Reproduce with:
+
+```
+cargo build -p tequila-cli
+mkdir -p /tmp/tequila-rootsmagic && cp -r "/home/rodney/.wine/drive_c/Program Files (x86)/RootsMagic 12" /tmp/tequila-rootsmagic/app
+target/debug/tequila run --trace --trace-file /tmp/tequila-rootsmagic/trace.jsonl --timeout-ms 50000 --display headless /tmp/tequila-rootsmagic/app/RootsMagic.exe
+```
+
+(Use the x64 `Program Files (x86)/RootsMagic 12` copy, not `RootsMagic 11`,
+which is 32-bit PE32 and out of scope per the Constitution.)
+
+No qualification has been done yet for opening an actual `.rmtree` database,
+entering data, or any Delphi FireMonkey grid/report interaction — this probe
+only establishes clean, unresolved-import-free, exception-free startup to an
+idle loop. The next-step work beyond latency triage is opening a sample
+tree and exercising the main person-editor grid.
 
 Linux has an embedded GTK3 picker with all filters visible in one dialog,
 case-insensitive `*`/`?` matching, active filter index return, and native save

@@ -1,4 +1,55 @@
-# Last completed step: Custom filters and native WordPad workflow
+# Last completed step: RootsMagic startup update-check thread fix
+
+Ran the installed RootsMagic 12 (x64, PE32+) against Tequila headless with a
+full trace to continue the RootsMagic qualification campaign (see commit
+history `8aa5496`..`c3c3822`). The background startup "check for update"
+thread called `winhttp.dll!WinHttpQueryDataAvailable`, which Tequila had
+never registered; the unresolved import raised `STATUS_ENTRYPOINT_NOT_FOUND`
+and killed that thread immediately after the stubbed update-check response
+was received, before `WinHttpCloseHandle`/`ExitThread` could run cleanly.
+
+Added `WinHttpQueryDataAvailable`, matching the existing WinHTTP stub's model
+of an empty, successful HTTP response (`Content-Length: 0`): it writes zero
+to the caller's byte-count output and returns success, the same contract
+`WinHttpReadData` already uses for "successful end of the empty response."
+Re-running the traced probe now shows zero unresolved imports; the update
+thread sends its request, receives the response, queries available data (0
+bytes), closes its three WinHTTP handles, and exits via `ExitThread`
+normally.
+
+Beyond that fix, the full startup trace has no unresolved imports, no
+window-creation failures, and no guest exceptions. The main thread reaches
+its idle message loop (`WaitMessage`/`PeekMessageW`/`DispatchMessageW`) with
+an active `SetTimer`, and `DISPLAY.PRESENT`/`PAINT.BEGIN`/`PAINT.END` events
+show frames are being produced. This is Tequila-side qualification only —
+there is no Windows oracle run in this environment to compare against, and
+the rendered content has not been visually inspected (no screenshot capture
+was taken from the headless framebuffer in this pass).
+
+One behavior is still unqualified and worth flagging for the next session:
+from `Direct3DCreate9` succeeding, the app immediately also probes
+`LoadLibraryW(L"d3d11.dll")`, which fails (Tequila implements no `d3d11.dll`
+at all). Immediately after that failure the main thread enters a very large
+(~140,000-call) burst of `CharLowerBuffW`/`LCMapStringW`/`MultiByteToWideChar`
+calls at a single call site in the exe, taking on the order of 30-45 real
+seconds to clear before the window becomes responsive. It does eventually
+clear on its own without crashing or looping forever, so this was not
+treated as a correctness bug in this pass, but a 30-45 second unresponsive
+startup is a real usability problem. The call site, its relationship to the
+missing `d3d11.dll`, and whether it is masking an actual Tequila
+inefficiency (as opposed to legitimate one-time guest work) are unqualified
+and are the natural next-step target.
+
+Workspace regression check: `cargo test --workspace` shows the same 7
+pre-existing `tequila-cli` `run` test failures and 1 pre-existing
+`tequila-runtime` guest-check failure (`first failed guest check: 12`) with
+and without this change (verified via `git stash`); none are caused by this
+fix. No new tests were added for `WinHttpQueryDataAvailable`; the WinHTTP
+module has no dedicated unit tests yet and was qualified only through the
+traced RootsMagic probe, consistent with its existing "no host network is
+used" stub model.
+
+## Previous completed step: Custom filters and native WordPad workflow
 
 Implemented `lpstrCustomFilter` for A/W common-file dialogs: the zero index
 selects the custom entry, regular filter indices remain one-based, and the
