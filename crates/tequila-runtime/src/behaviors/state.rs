@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -101,6 +101,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) heaps: Heaps<'h, H>,
     pub(crate) objects: Arc<ObjectManager>,
     pub(crate) handles: HandleTable,
+    /// Active `FindFirstFile` searches: opaque handle -> sorted entries and
+    /// the next entry index (the first entry is returned by FindFirstFile).
+    pub(crate) file_searches: Mutex<HashMap<u64, (Vec<(String, bool, u64)>, usize)>>,
+    pub(crate) next_file_search: AtomicU64,
     pub(crate) dispatcher: Arc<Dispatcher>,
     /// The process and its main thread as objects. The process holds these
     /// references itself; a pseudo-handle resolves to them.
@@ -331,6 +335,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             space,
             objects,
             handles,
+            file_searches: Mutex::new(HashMap::new()),
+            next_file_search: AtomicU64::new(0x7000_0000_0000_0000),
             dispatcher,
             process,
             main_thread,

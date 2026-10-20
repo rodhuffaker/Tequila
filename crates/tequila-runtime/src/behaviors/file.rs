@@ -68,6 +68,7 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
 const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
 const ERROR_LOCK_VIOLATION: u32 = 33;
+const ERROR_NO_MORE_FILES: u32 = 18;
 
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x20;
@@ -566,11 +567,11 @@ pub(super) fn register<'h, H: Host + Sync>(
             move |call| get_file_attributes_ex(&s, call, text),
         );
     }
-    for (function, text, arity) in [
-        ("FindFirstFileA", Text::Ansi, 2),
-        ("FindFirstFileW", Text::Wide, 2),
-        ("FindFirstFileExA", Text::Ansi, 6),
-        ("FindFirstFileExW", Text::Wide, 6),
+    for (function, text, arity, data_arg) in [
+        ("FindFirstFileA", Text::Ansi, 2, 1),
+        ("FindFirstFileW", Text::Wide, 2, 1),
+        ("FindFirstFileExA", Text::Ansi, 6, 2),
+        ("FindFirstFileExW", Text::Wide, 6, 2),
     ] {
         let s = state.clone();
         registry.register(
@@ -579,19 +580,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             DLLS,
             function,
             arity,
-            move |call| {
-                match read_path(&s, text, call.u64(0) as usize) {
-                    Ok(pattern) => eprintln!(
-                        "FILE-FIND-FIRST function={function} caller={:#x} pattern={pattern:?}",
-                        call.return_address()
-                    ),
-                    Err(code) => eprintln!(
-                        "FILE-FIND-FIRST function={function} caller={:#x} invalid-path error={code}",
-                        call.return_address()
-                    ),
-                }
-                fail(&s, call, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
-            },
+            move |call| find_first(&s, call, text, data_arg),
         );
     }
     let s = state.clone();
@@ -601,17 +590,19 @@ pub(super) fn register<'h, H: Host + Sync>(
         DLLS,
         "FindClose",
         1,
-        move |call| fail(&s, call, 0, ERROR_INVALID_HANDLE),
+        move |call| find_close(&s, call),
     );
-    let s = state.clone();
-    registry.register(
-        "FILE.FIND.NEXT",
-        Evidence::Documented,
-        DLLS,
-        "FindNextFileW",
-        2,
-        move |call| fail(&s, call, 0, 18),
-    );
+    for (function, text) in [("FindNextFileA", Text::Ansi), ("FindNextFileW", Text::Wide)] {
+        let s = state.clone();
+        registry.register(
+            "FILE.FIND.NEXT",
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| find_next(&s, call, text),
+        );
+    }
     for (function, text) in [
         ("CreateDirectoryA", Text::Ansi),
         ("CreateDirectoryW", Text::Wide),
@@ -1373,6 +1364,185 @@ fn get_file_attributes<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCa
             fail(state, call, INVALID_FILE_ATTRIBUTES, ERROR_INVALID_NAME)
         }
         Some(EntryKind::File) => call.set_return_u64(FILE_ATTRIBUTE_ARCHIVE),
+    }
+}
+
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let pattern = if pattern == "*.*" { "*" } else { pattern };
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut i, mut j, mut star, mut retry) = (0, 0, None, 0);
+    while j < n.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == n[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            i += 1;
+            retry = j;
+        } else if let Some(s) = star {
+            retry += 1;
+            j = retry;
+            i = s + 1;
+        } else {
+            return false;
+        }
+    }
+    while i < p.len() && p[i] == '*' {
+        i += 1;
+    }
+    i == p.len()
+}
+
+fn write_find_data<H: Host>(
+    state: &ProcessState<'_, H>,
+    out: usize,
+    text: Text,
+    entry: &(String, bool, u64),
+) -> bool {
+    let (name, directory, size) = entry;
+    let wide = matches!(text, Text::Wide);
+    let mut data = vec![0u8; if wide { 592 } else { 320 }];
+    data[0..4].copy_from_slice(
+        &(if *directory {
+            FILE_ATTRIBUTE_DIRECTORY as u32
+        } else {
+            FILE_ATTRIBUTE_ARCHIVE as u32
+        })
+        .to_le_bytes(),
+    );
+    data[28..32].copy_from_slice(&((*size >> 32) as u32).to_le_bytes());
+    data[32..36].copy_from_slice(&(*size as u32).to_le_bytes());
+    if wide {
+        for (index, unit) in name.encode_utf16().take(259).enumerate() {
+            data[44 + index * 2..46 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    } else {
+        for (index, byte) in name.chars().take(259).enumerate() {
+            data[44 + index] = if (byte as u32) <= 255 {
+                byte as u8
+            } else {
+                b'?'
+            };
+        }
+    }
+    state.host.write(out, &data).is_ok()
+}
+
+fn find_first<H: Host>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    text: Text,
+    data_arg: usize,
+) {
+    let Some(pattern) = read_path(state, text, call.u64(0) as usize).ok() else {
+        return fail(state, call, INVALID_HANDLE_VALUE, ERROR_INVALID_PARAMETER);
+    };
+    let out = call.u64(data_arg) as usize;
+    let size = if matches!(text, Text::Wide) { 592 } else { 320 };
+    if !probe_writable(state, out, size) {
+        return fail(state, call, INVALID_HANDLE_VALUE, ERROR_NOACCESS);
+    }
+    let split = pattern.rfind(['\\', '/']);
+    let (directory, mask) = match split {
+        Some(index) => {
+            let parent = &pattern[..index];
+            (
+                if parent.ends_with(':') {
+                    format!("{parent}\\")
+                } else if parent.is_empty() {
+                    "\\".into()
+                } else {
+                    parent.into()
+                },
+                &pattern[index + 1..],
+            )
+        }
+        None => (".".to_string(), pattern.as_str()),
+    };
+    let (dir_path, dir_resolution) = match locate(state, &directory) {
+        Ok(Target::Path(path, resolution)) if resolution.existing == Some(EntryKind::Directory) => {
+            (path, resolution)
+        }
+        Ok(_) => return fail(state, call, INVALID_HANDLE_VALUE, ERROR_PATH_NOT_FOUND),
+        Err(code) => return fail(state, call, INVALID_HANDLE_VALUE, code),
+    };
+    let names = match state.host.list_dir(&dir_resolution.host) {
+        Ok(names) => names,
+        Err(error) => {
+            return fail(
+                state,
+                call,
+                INVALID_HANDLE_VALUE,
+                error_of_file(error.kind, ERROR_PATH_NOT_FOUND),
+            )
+        }
+    };
+    let mut entries = Vec::new();
+    for name in names.into_iter().filter(|name| wildcard_match(mask, name)) {
+        let mut child = dir_path.clone();
+        child.components.push(name.clone());
+        if let Ok(resolution) = resolve(&state.namespace, state.host, &child) {
+            if let Some(kind) = resolution.existing {
+                let size = state
+                    .host
+                    .stat(&resolution.host)
+                    .map(|m| m.size)
+                    .unwrap_or(0);
+                entries.push((name, kind == EntryKind::Directory, size));
+            }
+        }
+    }
+    entries.sort_by_key(|entry| entry.0.to_lowercase());
+    let Some(first) = entries.first() else {
+        return fail(state, call, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
+    };
+    if !write_find_data(state, out, text, first) {
+        return fail(state, call, INVALID_HANDLE_VALUE, ERROR_NOACCESS);
+    }
+    let handle = state
+        .next_file_search
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    state
+        .file_searches
+        .lock()
+        .expect("file search mutex")
+        .insert(handle, (entries, 1));
+    call.set_return_u64(handle);
+}
+
+fn find_next<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let handle = call.u64(0);
+    let out = call.u64(1) as usize;
+    let size = if matches!(text, Text::Wide) { 592 } else { 320 };
+    if !probe_writable(state, out, size) {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+    let mut searches = state.file_searches.lock().expect("file search mutex");
+    let Some((entries, index)) = searches.get_mut(&handle) else {
+        return fail(state, call, 0, ERROR_INVALID_HANDLE);
+    };
+    if *index >= entries.len() {
+        return fail(state, call, 0, ERROR_NO_MORE_FILES);
+    }
+    if !write_find_data(state, out, text, &entries[*index]) {
+        return fail(state, call, 0, ERROR_NOACCESS);
+    }
+    *index += 1;
+    call.set_return_u64(1);
+}
+
+fn find_close<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    if state
+        .file_searches
+        .lock()
+        .expect("file search mutex")
+        .remove(&call.u64(0))
+        .is_some()
+    {
+        call.set_return_u64(1);
+    } else {
+        fail(state, call, 0, ERROR_INVALID_HANDLE);
     }
 }
 
