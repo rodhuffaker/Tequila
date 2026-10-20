@@ -1,14 +1,28 @@
-# Next step: understand the TFormBorder.Styling null-Self crash
+# Next step: find why a control's Scene is nil when FireMonkey restyles it
 
-Disassemble RootsMagic.exe (x64, PE32+) around RVA/file-offset `0x7F8CF4`
-to find out what `TFormBorder.Styling`'s property setter reads at offset
-`0x18` from a null/garbage `Self`, and why `Self` is null there. This is
-the real, currently-live blocker for RootsMagic's missing text — not a
-missing DirectWrite API (see `last_completed_step.md`: a temporary,
-reverted probe reproduced this exact crash on current `master` the moment
-`IDWriteFontCollection` was given a non-empty-and-findable font family,
-contradicting commit `6e8da69`'s belief that the `AddMapping`
-infinite-loop fix alone had already resolved it).
+The crash blocking RootsMagic's text (see `last_completed_step.md` for two
+rounds of findings) is now disassembled down to a specific, named root
+cause, not just an address: FireMonkey's style/scene-change notification
+path — reached via Delphi short-string constants `"Scene"` and
+`"StyleLookup"` at `exe+0x80b3e0` — ends up calling into `exe+0x809250`,
+which unconditionally dereferences a pointer field at offset `0x1D0` of
+its object. That field (almost certainly the control's `Scene` property,
+given the neighboring `"Scene"` string literal) is nil when this runs,
+causing the `EAccessViolation` at `exe+0x7F8CF4` (reads `Self+0x18` with
+`Self = 0`, since the nil pointer gets forwarded three calls deep before
+being dereferenced).
+
+The actual next question: **why is `Scene` nil at this point under
+Tequila, when it presumably wouldn't be on real Windows?** This only
+happens once `IDWriteFontCollection` reports a real, findable font family
+— i.e., something about Tequila's window/control creation ordering, or a
+specific API call FireMonkey expects before assigning `Scene`, differs
+from real Windows only once startup gets this far. This needs comparing
+*when* `Scene` normally gets assigned (likely in `TFmxObject.SetParent`,
+`AddObject`, or scene-insertion code — look for what writes to offset
+`0x1D0` of this object layout, not just what reads it) against Tequila's
+actual window-creation call trace at this point in startup, not further
+guessing about DirectWrite.
 
 Do not re-enable the font collection (`font_collection_vtable[3] =
 get_one` in `crates/tequila-runtime/src/behaviors/graphics.rs`) or make
@@ -45,6 +59,34 @@ The captured frame is the native `EAccessViolation` dialog itself (a small
 **Revert both changes** (`git checkout -- crates/tequila-runtime/src/behaviors/graphics.rs`)
 before doing anything else — this combination must not land without a fix
 for the crash it causes.
+
+To disassemble around the crash and trace the call chain (`objdump`
+handles this PE32+ binary natively — `file format pei-x86-64`, no
+conversion needed; image base is `0x140000000`, so `RVA + 0x140000000 =
+absolute address`, and `absolute - 0x140000000 = RVA`, which maps to a
+file offset via `tequila inspect`'s section table, e.g. `.text` is
+`rva=0x1000 raw_off=0x400`):
+
+```
+objdump -d --start-address=0x1407f8c00 --stop-address=0x1407f8e00 \
+  /tmp/tequila-rootsmagic/app/RootsMagic.exe
+```
+
+To find callers of a given address across the whole binary (fast, ~10s for
+the full 46MB `.text`; `objdump` resolves call targets to absolute
+addresses in its output, so a plain `grep` finds every call site):
+
+```
+objdump -d /tmp/tequila-rootsmagic/app/RootsMagic.exe > /tmp/tequila-rootsmagic/rm_full_disasm.txt
+grep -n "call   0x<target_address>\b" /tmp/tequila-rootsmagic/rm_full_disasm.txt
+```
+
+Tequila's own `EXCEPTION.FAULT.DETAIL` trace event (visible with `--trace`)
+carries the full register state and a 16-qword stack dump at the moment of
+a guest crash — `rsp` plus the stack array lets you read off real return
+addresses without a debugger (return address for a function entered via
+`call` sits at `[rsp_at_entry + locals_size]`, e.g. this function's
+`sub $0x28,%rsp` prologue put it at `stack[(0x28)/8] = stack[5]`).
 
 What's worth trying once the crash is understood (do not attempt blindly —
 each of these re-opens the same crash risk until the root cause is fixed):

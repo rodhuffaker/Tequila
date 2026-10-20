@@ -1,4 +1,59 @@
-# Last completed step: diagnostic-only - reproduced the TFormBorder.Styling crash and found TryGetFontTable
+# Last completed step: disassembled the TFormBorder.Styling crash down to a null field read
+
+Continued directly from the previous step's repro (re-enabled the font
+collection diagnostically, same as before, still reverted after). This
+time captured the crash's full register/stack dump from Tequila's own
+`EXCEPTION.FAULT.DETAIL` trace event (`rip`, `rcx`, the faulting
+`address`, and 16 stack qwords), and used `objdump -d` on the real
+`RootsMagic.exe` (`pei-x86-64` format, no special PE handling needed) to
+walk the actual x86-64 call chain, resolving return addresses found on the
+stack to their call sites across a full-binary disassembly (`objdump -d`
+over the whole 46MB `.text`, ~10s, then `grep` for `call 0x<addr>` against
+every known function address in the chain).
+
+The chain, each link confirmed by address arithmetic against the real
+bytes, not inferred:
+
+- **`0x1407f8cf0`** (`exe+0x7F8CF0`) is the function that actually faults:
+  `cmpb $0x0,0x18(%rcx)` at `+4` (`0x7F8CF4`, exactly the historically-
+  reported crash address) reads `Self+0x18` with `rcx` (`Self`) `= 0`.
+- Its caller, from the stack dump's return address (`rsp+0x28` at fault
+  time `= 0x1407f8e50`), is **`0x1407f8e40`** (`exe+0x7F8E40`): a thin
+  wrapper that just forwards its argument straight into `0x1407f8cf0`.
+- `0x1407f8e40` has exactly 3 callers in the whole binary; one of them,
+  **`0x140809262`** (inside function `exe+0x809250`), matches the next
+  return address on the stack (`0x140809267`) exactly. That function is
+  a two-line property-setter shape: `Self.<byte@0x348> := False;` then
+  `call 0x1407f8e40(Self.<ptr@0x1d0>)` — **the null being dereferenced is
+  a pointer field at offset `0x1D0` of the *outer* object, not a
+  genuinely-absent border object**: `Self.<ptr@0x1D0>` is nil when this
+  runs.
+- `0x140809250` has exactly 1 caller, **`0x14080b45b`** (inside
+  `exe+0x80b3e0`), matching the final stack return address
+  (`0x14080b460` region). That caller's own code, just before reaching
+  the crash call, loads two RIP-relative Delphi short-string constants
+  and feeds each through what looks like a property/notification
+  dispatch (`call 0x1401af760` returning an object, then a 4-arg virtual
+  call through its vtable slot `0x30`). Extracted and decoded both
+  strings directly from the PE's `.rdata` bytes (Delphi short-string
+  format: length byte, then ASCII): **`"Scene"`** and **`"StyleLookup"`**
+  — both real, standard FireMonkey `TFmxObject`/`TStyledControl`
+  properties, not guessed.
+
+Put together: this is FireMonkey's own style/scene-change notification
+path (triggered once a real, found font family lets more of startup run),
+reaching into a property setter that unconditionally dereferences a
+pointer field — almost certainly the control's `Scene` reference — while
+it is still nil, i.e. a control is being asked to restyle itself before
+its `Scene` is assigned. This is a specific, named, disassembly-confirmed
+target for the next session, not a vague "something crashes somewhere."
+
+As before, nothing from this step is kept — `git checkout` restored the
+clean baseline, confirmed by a fresh crash-free run (`tequila: execution
+timed out after 20000 ms`, normal exit, no `EXCEPTION.FAULT` events) and a
+clean `cargo build -p tequila-cli`.
+
+## Previous completed step: diagnostic-only - reproduced the TFormBorder.Styling crash and found TryGetFontTable
 
 No code is kept from this step (see below) — it is a diagnostic probe whose
 findings correct and extend what `crates/tequila-runtime/src/behaviors/
