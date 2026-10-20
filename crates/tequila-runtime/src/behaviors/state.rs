@@ -208,6 +208,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) graphics_objects: Mutex<Option<usize>>,
     /// Guest-side IDirect3D9 object used by RootsMagic's renderer probes.
     pub(crate) d3d9_object: Mutex<Option<usize>>,
+    /// Guest-side IDirect3DDevice9 object selected by RootsMagic at startup.
+    pub(crate) d3d9_device: Mutex<Option<usize>>,
     /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
@@ -386,6 +388,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             condition_variables: Mutex::new(HashMap::new()),
             graphics_objects: Mutex::new(None),
             d3d9_object: Mutex::new(None),
+            d3d9_device: Mutex::new(None),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
             graphics_text_format_count: AtomicU32::new(0),

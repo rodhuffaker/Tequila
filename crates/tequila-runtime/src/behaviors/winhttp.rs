@@ -118,11 +118,19 @@ pub(super) fn register<'h, H: Host + Sync>(
             let buffer = call.u64(3) as usize;
             let size_ptr = call.u64(4) as usize;
 
-            // The startup check asks for WINHTTP_QUERY_STATUS_CODE (19).
-            // WinHttpQueryHeaders returns that value as a UTF-16 string and,
-            // on its first call with no buffer, reports the required size.
-            if info_level == 19 {
-                let required = 8u32; // "200" plus the null terminator
+            // The startup check reads both the status code and raw response
+            // headers. The request stub represents an empty successful
+            // response, so return consistent values for both queries.
+            let value = match info_level {
+                19 => Some("200"),
+                22 => Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+                _ => None,
+            };
+            if let Some(value) = value {
+                let mut encoded: Vec<u8> =
+                    value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                encoded.extend_from_slice(&[0, 0]);
+                let required = encoded.len() as u32;
                 let available = if size_ptr == 0 {
                     0
                 } else {
@@ -140,7 +148,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     s.set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
                     call.set_return_u64(0);
                 } else {
-                    let _ = s.host.write(buffer, &[b'2', 0, b'0', 0, b'0', 0, 0, 0]);
+                    let _ = s.host.write(buffer, &encoded);
                     call.set_return_u64(1);
                 }
             } else {

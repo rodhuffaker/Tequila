@@ -41,6 +41,7 @@ mod memory;
 mod menu;
 mod menu_ui;
 mod msgbox;
+mod opengl;
 mod paint;
 mod place;
 mod process;

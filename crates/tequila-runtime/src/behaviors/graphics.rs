@@ -2,6 +2,7 @@
 //! and DirectWrite factory setup path and draws supported text on software
 //! surfaces.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tequila_abi::{ImportCall, ImportEntry};
@@ -177,59 +178,10 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
-    registry.register(
-        "GRAPHICS.OPENGL.PROBE",
-        Evidence::Inferred,
-        &["opengl32.dll"],
-        "wglGetCurrentContext",
-        0,
-        |call| call.set_return_u64(0),
-    );
-    registry.register(
-        "GRAPHICS.OPENGL.PROBE",
-        Evidence::Inferred,
-        &["opengl32.dll"],
-        "wglGetProcAddress",
-        1,
-        |call| call.set_return_u64(0),
-    );
-    for (name, argc) in [
-        ("wglGetCurrentDC", 0usize),
-        ("wglShareLists", 2),
-        ("wglCreateContext", 1),
-        ("wglMakeCurrent", 2),
-        ("wglDeleteContext", 1),
-    ] {
-        registry.register(
-            "GRAPHICS.OPENGL.UNAVAILABLE",
-            Evidence::Inferred,
-            &["opengl32.dll"],
-            name,
-            argc,
-            move |call| call.set_return_u64(0),
-        );
-    }
-    let s = state.clone();
-    registry.register(
-        "GRAPHICS.OPENGL.UNAVAILABLE",
-        Evidence::Inferred,
-        &["opengl32.dll"],
-        "glGetIntegerv",
-        2,
-        move |call| {
-            let output = call.u64(1) as usize;
-            if output != 0 {
-                let _ = s.host.write(output, &0u32.to_le_bytes());
-            }
-            call.set_return_u64(0);
-        },
-    );
-    register_failure(registry, state, "gdi32.dll", "SwapBuffers", 1, 0, 0);
+    super::opengl::register(registry, state);
 }
 
-/// Build the small IDirect3D9 surface used while RootsMagic probes whether
-/// the host can display a 32-bit windowed surface. Device creation remains
-/// unsupported until Tequila has a D3D9 renderer.
+/// Build the guest IDirect3D9 factory used by RootsMagic's renderer.
 fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<usize> {
     let mut stored = state.d3d9_object.lock().ok()?;
     if let Some(object) = *stored {
@@ -287,20 +239,36 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
         }
     });
     let check_device_type = d3d9_entry(state, base, &mut code, 6, |call| {
-        // Do not advertise a device that Tequila cannot actually create.
-        call.set_return_u64(0x8876_086a); // D3DERR_NOTAVAILABLE
+        // Tequila's software D3D9 device is windowed and supports the
+        // X8R8G8B8/A8R8G8B8 display formats RootsMagic probes here.
+        call.set_return_u64(0);
     });
     let check_device_format = d3d9_entry(state, base, &mut code, 7, |call| call.set_return_u64(0));
     let create_device = d3d9_entry(state, base, &mut code, 7, {
         let weak = Arc::downgrade(state);
         move |call| {
-            if let Some(state) = weak.upgrade() {
-                let output = call.u64(6) as usize;
+            let Some(state) = weak.upgrade() else {
+                call.set_return_u64(0x8000_4005);
+                return;
+            };
+            let output = call.u64(6) as usize;
+            let Some(device) = d3d9_device(&state) else {
                 if output != 0 {
                     let _ = state.host.write(output, &0u64.to_le_bytes());
                 }
+                call.set_return_u64(0x8007_000e); // E_OUTOFMEMORY
+                return;
+            };
+            if output == 0
+                || state
+                    .host
+                    .write(output, &(device as u64).to_le_bytes())
+                    .is_err()
+            {
+                call.set_return_u64(0x8007_0057); // E_INVALIDARG
+            } else {
+                call.set_return_u64(0);
             }
-            call.set_return_u64(0x8876_086a); // D3DERR_NOTAVAILABLE
         }
     });
     methods[0] = query;
@@ -328,6 +296,439 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     }
     *stored = Some(object);
     Some(object)
+}
+
+/// Create the guest COM device object. The method thunks currently provide
+/// the D3D9 call surface. Method logging is bounded to one message per
+/// vtable slot so the call stream stays readable while the renderer is built.
+fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<usize> {
+    const METHOD_COUNT: usize = 119;
+    static LOGGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+    let mut stored = state.d3d9_device.lock().ok()?;
+    if let Some(device) = *stored {
+        return Some(device);
+    }
+    let reservation = state.space.reserve(None, PAGE_SIZE * 2).ok()?;
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, reservation.size, Protection::READ_WRITE_EXECUTE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+
+    let object = base + 0x100;
+    let vtable = base + 0x200;
+    let mut code = Vec::with_capacity(METHOD_COUNT * 32);
+    let mut methods = Vec::with_capacity(METHOD_COUNT);
+    let weak = Arc::downgrade(state);
+    for index in 0..METHOD_COUNT {
+        let weak = weak.clone();
+        let entry = Box::new(ImportEntry::new(10, move |call| {
+            let slot = index / 64;
+            let bit = 1u64 << (index % 64);
+            if LOGGED[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                let args = (0..10)
+                    .map(|argument| format!("{:#x}", call.u64(argument)))
+                    .collect::<Vec<_>>();
+                eprintln!("D3D9-DEVICE method={index} args={args:?}");
+            }
+            let Some(state) = weak.upgrade() else {
+                call.set_return_u64(0x8000_4005);
+                return;
+            };
+            d3d9_device_method(&state, object, index, call);
+        }));
+        let address = base + PAGE_SIZE + code.len();
+        code.extend_from_slice(&entry.stub());
+        methods.push(address);
+        state
+            .graphics_entries
+            .lock()
+            .expect("graphics entries mutex")
+            .push(entry);
+    }
+    let vtable_bytes: Vec<u8> = methods
+        .iter()
+        .flat_map(|address| (*address as u64).to_le_bytes())
+        .collect();
+    if state
+        .host
+        .write(object, &(vtable as u64).to_le_bytes())
+        .is_err()
+        || state.host.write(vtable, &vtable_bytes).is_err()
+        || state.host.write(base + PAGE_SIZE, &code).is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    *stored = Some(object);
+    Some(object)
+}
+
+#[derive(Clone, Copy)]
+enum D3d9ResourceKind {
+    Texture,
+    Surface,
+    VertexBuffer,
+    IndexBuffer,
+    Shader,
+    VertexDeclaration,
+}
+
+fn d3d9_device_method<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    index: usize,
+    call: &mut ImportCall,
+) {
+    let output = match index {
+        13 => call.u64(1) as usize,
+        59 | 61 | 86 | 118 => call.u64(2) as usize,
+        91 | 106 => call.u64(2) as usize,
+        14 | 38 => call.u64(2) as usize,
+        18 | 28 | 29 | 36 => call.u64(if index == 18 {
+            4
+        } else if index == 36 {
+            5
+        } else {
+            7
+        }) as usize,
+        23 => call.u64(7) as usize,
+        26 | 27 => call.u64(5) as usize,
+        40 => call.u64(1) as usize,
+        _ => 0,
+    };
+
+    let (kind, size, width, height) = match index {
+        23 => (
+            D3d9ResourceKind::Texture,
+            (call.u64(1) as u32 as usize)
+                .saturating_mul(call.u64(2) as u32 as usize)
+                .saturating_mul(4),
+            call.u64(1) as u32,
+            call.u64(2) as u32,
+        ),
+        26 => (
+            D3d9ResourceKind::VertexBuffer,
+            call.u64(1) as u32 as usize,
+            0,
+            0,
+        ),
+        27 => (
+            D3d9ResourceKind::IndexBuffer,
+            call.u64(1) as u32 as usize,
+            0,
+            0,
+        ),
+        28 | 29 | 36 => (
+            D3d9ResourceKind::Surface,
+            (call.u64(1) as u32 as usize)
+                .saturating_mul(call.u64(2) as u32 as usize)
+                .saturating_mul(4),
+            call.u64(1) as u32,
+            call.u64(2) as u32,
+        ),
+        38 | 40 => (D3d9ResourceKind::Surface, 4, 1, 1),
+        86 => (D3d9ResourceKind::VertexDeclaration, 0, 0, 0),
+        91 | 106 => (D3d9ResourceKind::Shader, 0, 0, 0),
+        _ => {
+            match index {
+                1 => call.set_return_u64(1), // AddRef
+                2 => call.set_return_u64(1), // Release
+                3
+                | 4
+                | 5
+                | 7
+                | 9
+                | 11
+                | 12
+                | 16
+                | 17
+                | 20
+                | 21
+                | 30..=37
+                | 39
+                | 41..=47
+                | 49..=87
+                | 89..=90
+                | 92..=105
+                | 107..=117 => call.set_return_u64(0),
+                48 => {
+                    let viewport = call.u64(1) as usize;
+                    let mut bytes = [0u8; 24];
+                    bytes[8..12].copy_from_slice(&1920u32.to_le_bytes());
+                    bytes[12..16].copy_from_slice(&1080u32.to_le_bytes());
+                    bytes[16..20].copy_from_slice(&0f32.to_le_bytes());
+                    bytes[20..24].copy_from_slice(&1f32.to_le_bytes());
+                    if viewport != 0 && state.host.write(viewport, &bytes).is_ok() {
+                        call.set_return_u64(0);
+                    } else {
+                        call.set_return_u64(0x8007_0057);
+                    }
+                }
+                _ => call.set_return_u64(0),
+            }
+            return;
+        }
+    };
+
+    if output == 0 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let resource = d3d9_create_resource(state, device, kind, size, width, height);
+    match resource {
+        Some(resource)
+            if state
+                .host
+                .write(output, &(resource as u64).to_le_bytes())
+                .is_ok() =>
+        {
+            call.set_return_u64(0);
+        }
+        _ => {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+            call.set_return_u64(0x8007_000e);
+        }
+    }
+}
+
+fn d3d9_create_resource<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    kind: D3d9ResourceKind,
+    requested_size: usize,
+    width: u32,
+    height: u32,
+) -> Option<usize> {
+    let method_count = match kind {
+        // IDirect3DTexture9 adds eleven methods after IDirect3DResource9's
+        // fourteen slots. IDirect3DSurface9 adds four.
+        D3d9ResourceKind::Texture => 25,
+        D3d9ResourceKind::Surface => 18,
+        D3d9ResourceKind::VertexBuffer | D3d9ResourceKind::IndexBuffer => 14,
+        D3d9ResourceKind::Shader => 3,
+        D3d9ResourceKind::VertexDeclaration => 5,
+    };
+    let backing_size = requested_size.max(4096).min(16 * 1024 * 1024);
+    let backing_pages = backing_size.div_ceil(PAGE_SIZE);
+    let total_pages = 2 + backing_pages;
+    let reservation = state.space.reserve(None, total_pages * PAGE_SIZE).ok()?;
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, reservation.size, Protection::READ_WRITE_EXECUTE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    let object = base + 0x100;
+    let vtable = base + 0x200;
+    let backing = base + PAGE_SIZE * 2;
+    let mut code = Vec::with_capacity(method_count * 32);
+    let mut methods = Vec::with_capacity(method_count);
+    for index in 0..method_count {
+        let weak = Arc::downgrade(state);
+        let entry = Box::new(ImportEntry::new(6, move |call| {
+            let Some(state) = weak.upgrade() else {
+                call.set_return_u64(0x8000_4005);
+                return;
+            };
+            d3d9_resource_method(
+                &state,
+                object,
+                device,
+                kind,
+                index,
+                backing,
+                backing_size,
+                width,
+                height,
+                call,
+            );
+        }));
+        let address = base + PAGE_SIZE + code.len();
+        code.extend_from_slice(&entry.stub());
+        methods.push(address);
+        state
+            .graphics_entries
+            .lock()
+            .expect("graphics entries mutex")
+            .push(entry);
+    }
+    let vtable_bytes: Vec<u8> = methods
+        .iter()
+        .flat_map(|address| (*address as u64).to_le_bytes())
+        .collect();
+    if state
+        .host
+        .write(object, &(vtable as u64).to_le_bytes())
+        .is_err()
+        || state.host.write(vtable, &vtable_bytes).is_err()
+        || state.host.write(base + PAGE_SIZE, &code).is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    Some(object)
+}
+
+fn d3d9_resource_method<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    object: usize,
+    device: usize,
+    kind: D3d9ResourceKind,
+    index: usize,
+    backing: usize,
+    backing_size: usize,
+    width: u32,
+    height: u32,
+    call: &mut ImportCall,
+) {
+    static LOGGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let kind_index = match kind {
+        D3d9ResourceKind::Texture => 0,
+        D3d9ResourceKind::Surface => 1,
+        D3d9ResourceKind::VertexBuffer
+        | D3d9ResourceKind::IndexBuffer
+        | D3d9ResourceKind::VertexDeclaration => 2,
+        D3d9ResourceKind::Shader => return,
+    };
+    let bit = 1u64 << (index % 64);
+    if LOGGED[kind_index].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let args = (0..6)
+            .map(|argument| format!("{:#x}", call.u64(argument)))
+            .collect::<Vec<_>>();
+        eprintln!("D3D9-RESOURCE kind={kind_index} method={index} args={args:?}");
+    }
+    let output_pointer = |slot: usize, bytes: &[u8]| {
+        let output = call.u64(slot) as usize;
+        output != 0 && state.host.write(output, bytes).is_ok()
+    };
+    match index {
+        0 => {
+            let output = call.u64(2) as usize;
+            if output != 0
+                && state
+                    .host
+                    .write(output, &(object as u64).to_le_bytes())
+                    .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        1 | 2 => call.set_return_u64(1),
+        3 => {
+            if output_pointer(1, &(device as u64).to_le_bytes()) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        7 => call.set_return_u64(0), // SetPriority
+        8 => call.set_return_u64(0), // GetPriority
+        9 | 14 if !matches!(kind, D3d9ResourceKind::Surface) => call.set_return_u64(0),
+        15 if !matches!(kind, D3d9ResourceKind::Surface) => call.set_return_u64(0),
+        10 => call.set_return_u64(match kind {
+            D3d9ResourceKind::Surface => 1,
+            D3d9ResourceKind::Texture => 3,
+            D3d9ResourceKind::VertexBuffer => 5,
+            D3d9ResourceKind::IndexBuffer => 6,
+            D3d9ResourceKind::Shader => 0,
+            D3d9ResourceKind::VertexDeclaration => 0,
+        }),
+        11 if matches!(
+            kind,
+            D3d9ResourceKind::VertexBuffer | D3d9ResourceKind::IndexBuffer
+        ) =>
+        {
+            let offset = call.u64(1) as u32 as usize;
+            let size = (call.u64(2) as u32 as usize).min(backing_size.saturating_sub(offset));
+            let data = backing.saturating_add(offset.min(backing_size.saturating_sub(1)));
+            if size > 0 && output_pointer(3, &(data as u64).to_le_bytes()) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        12 if matches!(
+            kind,
+            D3d9ResourceKind::VertexBuffer | D3d9ResourceKind::IndexBuffer
+        ) =>
+        {
+            call.set_return_u64(0);
+        }
+        13 if matches!(
+            kind,
+            D3d9ResourceKind::VertexBuffer | D3d9ResourceKind::IndexBuffer
+        ) =>
+        {
+            let mut desc = [0u8; 24];
+            desc[0..4].copy_from_slice(&(backing_size as u32).to_le_bytes());
+            if output_pointer(1, &desc) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        16 if matches!(kind, D3d9ResourceKind::Texture) => call.set_return_u64(1),
+        20 if matches!(kind, D3d9ResourceKind::Texture) => {
+            let mut desc = [0u8; 32];
+            desc[0..4].copy_from_slice(&21u32.to_le_bytes()); // D3DFMT_A8R8G8B8
+            desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3DRTYPE_SURFACE
+            desc[24..28].copy_from_slice(&width.to_le_bytes());
+            desc[28..32].copy_from_slice(&height.to_le_bytes());
+            if output_pointer(2, &desc) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        15 if matches!(kind, D3d9ResourceKind::Surface) => {
+            let mut desc = [0u8; 32];
+            desc[0..4].copy_from_slice(&21u32.to_le_bytes()); // D3DFMT_A8R8G8B8
+            desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3DRTYPE_SURFACE
+            desc[24..28].copy_from_slice(&width.to_le_bytes());
+            desc[28..32].copy_from_slice(&height.to_le_bytes());
+            if output_pointer(1, &desc) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        // The caller's observed texture interface places LockRect at slot 19
+        // (it passes level, LOCKED_RECT*, RECT*, flags there). Populate it;
+        // returning success with the output untouched leaves pBits as -1 and
+        // makes RootsMagic fault while copying the locked pixels.
+        19 | 22 if matches!(kind, D3d9ResourceKind::Texture) => {
+            let mut locked = [0u8; 16];
+            locked[0..4].copy_from_slice(&(width.saturating_mul(4) as i32).to_le_bytes());
+            locked[8..16].copy_from_slice(&(backing as u64).to_le_bytes());
+            if output_pointer(2, &locked) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        16 if matches!(kind, D3d9ResourceKind::Surface) => {
+            let mut locked = [0u8; 16];
+            locked[0..4].copy_from_slice(&(width.saturating_mul(4) as i32).to_le_bytes());
+            locked[8..16].copy_from_slice(&(backing as u64).to_le_bytes());
+            if output_pointer(1, &locked) {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        _ => call.set_return_u64(0),
+    }
 }
 
 fn d3d9_entry<'h, H: Host + Sync>(
