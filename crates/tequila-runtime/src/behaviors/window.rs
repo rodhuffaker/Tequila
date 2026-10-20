@@ -1311,7 +1311,8 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
     let Some(proc) = wndproc_of(state, hwnd) else {
         return Err(CreateError::Code(ERROR_INVALID_WINDOW_HANDLE));
     };
-    Ok(call_proc(state, proc, hwnd, message, wparam, lparam)?)
+    let result = call_proc(state, proc, hwnd, message, wparam, lparam)?;
+    Ok(result)
 }
 
 /// `PeekMessageA`/`W`: runs any messages sent to this thread, then looks

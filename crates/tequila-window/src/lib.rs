@@ -266,6 +266,13 @@ impl WindowSystem {
         self.order.push(hwnd);
         // A thread that owns a window has a queue for its messages.
         self.queues.entry(thread).or_default();
+        // A window born with WS_VISIBLE must receive its initial WM_PAINT.
+        // `ShowWindow` cannot provide this later: callers commonly pass
+        // WS_VISIBLE to CreateWindowEx, so a subsequent show sees the flag
+        // already set and quite correctly reports no visibility transition.
+        if style & metrics::WS_VISIBLE != 0 {
+            self.invalidate_shown(hwnd);
+        }
         Ok(hwnd)
     }
 
@@ -769,10 +776,25 @@ impl WindowSystem {
     fn needs_paint(&self, thread: u32, filter: &Filter) -> Option<u64> {
         self.order.iter().copied().find(|&h| {
             let w = &self.windows[&h];
+            let descendant = match filter.window {
+                WindowFilter::Window(parent) => {
+                    let mut ancestor = w.parent;
+                    let mut found = false;
+                    while ancestor != 0 {
+                        if ancestor == parent {
+                            found = true;
+                            break;
+                        }
+                        ancestor = self.windows.get(&ancestor).map_or(0, |w| w.parent);
+                    }
+                    found
+                }
+                WindowFilter::Any | WindowFilter::ThreadOnly => false,
+            };
             w.thread == thread
                 && !w.update.is_empty()
                 && self.is_visible(h)
-                && filter.accepts_paint(h)
+                && filter.accepts_paint(h, descendant)
         })
     }
 

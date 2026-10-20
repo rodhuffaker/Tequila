@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 use tequila_fs::Namespace;
@@ -18,6 +18,7 @@ const EXIT_USAGE: i32 = 2;
 
 struct Options<'a> {
     trace: bool,
+    trace_file: Option<&'a str>,
     /// Optional diagnostic deadline. Timeout snapshots the recorder when
     /// tracing, then terminates the host process with exit code 124.
     timeout_ms: Option<u64>,
@@ -54,6 +55,7 @@ fn parse_env(spec: &str) -> Option<(&str, &str)> {
 
 fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut trace = false;
+    let mut trace_file = None;
     let mut timeout_ms = None;
     let mut path = None;
     let mut drives = Vec::new();
@@ -63,6 +65,9 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--trace" => trace = true,
+            "--trace-file" => {
+                trace_file = Some(iter.next().ok_or("--trace-file needs a path")?.as_str());
+            }
             "--timeout-ms" => {
                 let value = iter.next().ok_or("--timeout-ms needs a positive integer")?;
                 timeout_ms = Some(
@@ -104,6 +109,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
             "--" if path.is_some() => {
                 return Ok(Options {
                     trace,
+                    trace_file,
                     timeout_ms,
                     path: path.expect("checked above"),
                     drives,
@@ -118,6 +124,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     }
     Ok(Options {
         trace,
+        trace_file,
         timeout_ms,
         path: path.ok_or("no executable given")?,
         drives,
@@ -207,6 +214,20 @@ fn quote_arg(arg: &str) -> String {
     quoted
 }
 
+/// When the executable is installed inside a Wine prefix, map C: to the
+/// prefix's drive_c so its ProgramData and user profile stay visible. For
+/// standalone executables, keep the usual executable-directory mapping.
+fn default_c_drive(path: &Path, executable_dir: &Path) -> PathBuf {
+    path.ancestors()
+        .find(|ancestor| {
+            ancestor
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("drive_c"))
+        })
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| executable_dir.to_path_buf())
+}
+
 /// Runs `tequila run [--trace] [--timeout-ms MILLISECONDS] [--drive X=DIR]... [--env NAME=VALUE]...
 /// [--display headless|linux]
 /// <path> [-- args...]`: maps the PE32+ executable and the application DLLs
@@ -219,6 +240,8 @@ fn quote_arg(arg: &str) -> String {
 /// environment variable; with none given, the guest's environment is
 /// empty, not a default inherited from anywhere. With `--trace` the flight
 /// recorder is written to stderr as newline-delimited JSON afterwards.
+/// `--trace-file` writes every event as newline-delimited JSON to the named
+/// file as it is recorded, without losing events to ring eviction.
 /// Anything after a literal `--` is the guest's own command-line
 /// arguments: `GetCommandLineA`/`W` return `path` followed by them, quoted
 /// (see [`build_command_line`]). Exits the process itself with the guest's
@@ -248,9 +271,7 @@ pub fn run(args: &[String]) -> i32 {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut namespace = Namespace::new();
-    if options.drives.is_empty() {
-        namespace.map_drive('C', dir);
-    }
+    namespace.map_drive('C', default_c_drive(Path::new(path), dir));
     for (letter, host_dir) in &options.drives {
         namespace.map_drive(*letter, host_dir);
     }
@@ -266,7 +287,18 @@ pub fn run(args: &[String]) -> i32 {
         _ => None, // a fresh headless display
     };
     let host = LinuxHost::new().with_file_dialogs(options.display == "linux");
-    let recorder = FlightRecorder::new(32_768);
+    let recorder = if let Some(trace_path) = options.trace_file {
+        let file = match std::fs::File::create(trace_path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!("tequila: cannot create trace file '{trace_path}': {error}");
+                return EXIT_CANNOT_EXECUTE;
+            }
+        };
+        FlightRecorder::with_trace_file(32_768, file)
+    } else {
+        FlightRecorder::new(32_768)
+    };
     let command_line = build_command_line(path, &options.guest_args);
     let image_path = image_path_in_namespace(Path::new(path), &namespace).unwrap_or_default();
     let mut provider = DirectoryModules::new(dir);
@@ -324,6 +356,9 @@ fn execute(
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             eprintln!("tequila: execution timed out after {ms} ms");
+            if let Err(e) = recorder.flush_trace_file() {
+                eprintln!("tequila: cannot flush trace file: {e}");
+            }
             if trace {
                 if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
                     eprintln!("tequila: cannot write trace: {e}");
@@ -334,6 +369,9 @@ fn execute(
     }
 
     let finish = |code: i32| -> ! {
+        if let Err(e) = recorder.flush_trace_file() {
+            eprintln!("tequila: cannot flush trace file: {e}");
+        }
         if trace {
             if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
                 eprintln!("tequila: cannot write trace: {e}");
@@ -362,7 +400,7 @@ fn execute(
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }

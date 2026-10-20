@@ -139,6 +139,50 @@ fn text_metrics_bytes(font: &Font, wide: bool) -> Vec<u8> {
     b
 }
 
+fn font_data(font: &Font) -> Option<Vec<u8>> {
+    let face = font.face.to_ascii_lowercase();
+    let stem = if face.contains("mono") || face.contains("courier") {
+        "DejaVuSansMono"
+    } else if face.contains("serif") || face.contains("times") {
+        "DejaVuSerif"
+    } else {
+        "DejaVuSans"
+    };
+    let suffix = match (font.weight >= 600, font.italic) {
+        (true, true) => "-BoldOblique",
+        (true, false) => "-Bold",
+        (false, true) => "-Oblique",
+        (false, false) => "",
+    };
+    let file = format!("{stem}{suffix}.ttf");
+    [
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/local/share/fonts",
+        "/usr/share/fonts/truetype/liberation",
+    ]
+    .iter()
+    .map(|dir| std::path::Path::new(dir).join(&file))
+    .find_map(|path| std::fs::read(path).ok())
+}
+
+fn sfnt_table_range(data: &[u8], table: u32) -> Option<(usize, usize)> {
+    if data.len() < 12 {
+        return None;
+    }
+    let count = u16::from_be_bytes([data[4], data[5]]) as usize;
+    for index in 0..count {
+        let entry = 12usize.checked_add(index.checked_mul(16)?)?;
+        let record = data.get(entry..entry.checked_add(16)?)?;
+        if u32::from_be_bytes(record[0..4].try_into().ok()?) == table {
+            let offset = u32::from_be_bytes(record[8..12].try_into().ok()?) as usize;
+            let size = u32::from_be_bytes(record[12..16].try_into().ok()?) as usize;
+            offset.checked_add(size).filter(|end| *end <= data.len())?;
+            return Some((offset, size));
+        }
+    }
+    None
+}
+
 /// The text of `count` characters (`-1`: to the terminator) at `ptr`.
 fn text_arg<H: Host>(s: &State<'_, H>, ptr: u64, count: i32, wide: bool) -> Option<String> {
     read_counted(s, ptr, count, wide)
@@ -368,6 +412,170 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+
+    // DWORD GetFontData(HDC, table, offset, buffer, length). RootsMagic's
+    // Skia text bridge uses this to obtain font tables for shaping. Map its
+    // Windows family names to the host's standard DejaVu faces and expose
+    // the requested SFNT table (or the complete file when table is zero).
+    let s = state.clone();
+    registry.register(
+        TEXT_MEASURE,
+        Evidence::Inferred,
+        GDI32,
+        "GetFontData",
+        5,
+        move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, u64::from(u32::MAX), ERROR_INVALID_HANDLE);
+            };
+            let font = font_of(&s, &dc);
+            let Some(data) = font_data(&font) else {
+                return call.set_return_u64(u64::from(u32::MAX));
+            };
+            let table = call.u64(1) as u32;
+            let font_data = if table == 0 {
+                data.as_slice()
+            } else if let Some((start, size)) = sfnt_table_range(&data, table) {
+                &data[start..start + size]
+            } else {
+                return call.set_return_u64(u64::from(u32::MAX));
+            };
+            let offset = call.u64(2) as usize;
+            if offset > font_data.len() {
+                return call.set_return_u64(u64::from(u32::MAX));
+            }
+            let buffer = call.u64(3) as usize;
+            let requested = call.u64(4) as usize;
+            if buffer == 0 {
+                return call.set_return_u64((font_data.len() - offset) as u64);
+            }
+            let bytes = &font_data[offset..][..requested.min(font_data.len() - offset)];
+            if !bytes.is_empty() && s.host.write(buffer, bytes).is_err() {
+                return fail(&s, call, u64::from(u32::MAX), ERROR_NOACCESS);
+            }
+            call.set_return_u64(bytes.len() as u64);
+        },
+    );
+
+    // GDI clients ask for character-cell metrics before drawing. RootsMagic
+    // uses these to build its font runs, so report widths from the same
+    // software face used by TextOut/DrawText.
+    for (function, floating) in [
+        ("GetCharABCWidthsA", false),
+        ("GetCharABCWidthsFloatW", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            TEXT_MEASURE,
+            Evidence::Inferred,
+            GDI32,
+            function,
+            4,
+            move |call| {
+                let Some(dc) = dc_of(&s, call.u64(0)) else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                };
+                let (first, last, output) =
+                    (call.u64(1) as u32, call.u64(2) as u32, call.u64(3) as usize);
+                if last < first || last - first > 65_535 || output == 0 {
+                    return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+                }
+                let advance = font_of(&s, &dc).advance;
+                let mut bytes = Vec::with_capacity((last - first + 1) as usize * 12);
+                for _ in first..=last {
+                    if floating {
+                        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                        bytes.extend_from_slice(&(advance as f32).to_le_bytes());
+                        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+                    } else {
+                        bytes.extend_from_slice(&0i32.to_le_bytes());
+                        bytes.extend_from_slice(&(advance as u32).to_le_bytes());
+                        bytes.extend_from_slice(&0i32.to_le_bytes());
+                    }
+                }
+                if s.host.write(output, &bytes).is_err() {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
+
+    // EnumFontsW(HDC, face, FONTENUMPROCW, lParam), one fallback face per
+    // requested family. The guest callback receives normal LOGFONTW and
+    // TEXTMETRICW records on temporary process-heap storage.
+    let s = state.clone();
+    registry.register(
+        TEXT_MEASURE,
+        Evidence::Inferred,
+        GDI32,
+        "EnumFontsW",
+        4,
+        move |call| {
+            let Some(dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let callback = call.u64(2);
+            if callback == 0 {
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let requested = if call.u64(1) == 0 {
+                String::new()
+            } else {
+                match read_bytes(&s, call.u64(1), 64) {
+                    Some(bytes) => face_at(&bytes, true),
+                    None => return fail(&s, call, 0, ERROR_NOACCESS),
+                }
+            };
+            let name = if requested.is_empty() {
+                "Segoe UI"
+            } else {
+                requested.as_str()
+            };
+            let mut logfont = [0u8; 92];
+            let font = font_of(&s, &dc);
+            logfont[0..4].copy_from_slice(&font.requested_height.to_le_bytes());
+            logfont[16..20].copy_from_slice(&font.weight.to_le_bytes());
+            logfont[20] = u8::from(font.italic);
+            logfont[21] = u8::from(font.underline);
+            logfont[22] = u8::from(font.strike_out);
+            logfont[23] = font.charset;
+            let mut face = encode(name, true);
+            face.resize(64, 0);
+            logfont[28..92].copy_from_slice(&face);
+            let metrics = text_metrics_bytes(&font, true);
+            let heap = match s.heaps.process_heap() {
+                Ok(heap) => heap,
+                Err(_) => return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY),
+            };
+            let lf_ptr = match s.heaps.alloc(heap, 92, true) {
+                Ok(ptr) => ptr,
+                Err(_) => return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY),
+            };
+            let tm_ptr = match s.heaps.alloc(heap, metrics.len(), true) {
+                Ok(ptr) => ptr,
+                Err(_) => {
+                    let _ = s.heaps.free(heap, lf_ptr);
+                    return fail(&s, call, 0, ERROR_NOT_ENOUGH_MEMORY);
+                }
+            };
+            if s.host.write(lf_ptr, &logfont).is_err() || s.host.write(tm_ptr, &metrics).is_err() {
+                let _ = s.heaps.free(heap, tm_ptr);
+                let _ = s.heaps.free(heap, lf_ptr);
+                return fail(&s, call, 0, ERROR_NOACCESS);
+            }
+            let result = super::window::call_guest(
+                callback,
+                &[lf_ptr as u64, tm_ptr as u64, 4, call.u64(3)],
+            );
+            let _ = s.heaps.free(heap, tm_ptr);
+            let _ = s.heaps.free(heap, lf_ptr);
+            match result {
+                Ok(value) => call.set_return_u64(value),
+                Err(code) => call.request_exit(code),
+            }
+        },
+    );
 
     // int GetTextFaceA/W(HDC, int count, LPSTR): the characters copied, with
     // the terminator, or (count 0, no buffer) the length needed.

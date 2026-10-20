@@ -41,16 +41,17 @@ impl Filter {
         max: 0,
     };
 
-    /// Whether `WM_PAINT` for `hwnd` passes.
-    pub(crate) fn accepts_paint(&self, hwnd: u64) -> bool {
-        self.accepts(&Message {
-            hwnd,
-            message: PAINT_MESSAGE,
-            wparam: 0,
-            lparam: 0,
-            time: 0,
-            pt: (0, 0),
-        })
+    /// Whether `WM_PAINT` for `hwnd` passes. A window filter also admits
+    /// paint messages for descendants, as `GetMessage`/`PeekMessage` do.
+    pub(crate) fn accepts_paint(&self, hwnd: u64, descendant: bool) -> bool {
+        let window = match self.window {
+            WindowFilter::Any => true,
+            WindowFilter::ThreadOnly => false,
+            WindowFilter::Window(parent) => hwnd == parent || descendant,
+        };
+        let number =
+            (self.min == 0 && self.max == 0) || (self.min..=self.max).contains(&PAINT_MESSAGE);
+        window && number
     }
 
     pub(crate) fn accepts(&self, m: &Message) -> bool {

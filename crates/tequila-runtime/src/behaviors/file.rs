@@ -580,7 +580,16 @@ pub(super) fn register<'h, H: Host + Sync>(
             function,
             arity,
             move |call| {
-                let _ = read_path(&s, text, call.u64(0) as usize);
+                match read_path(&s, text, call.u64(0) as usize) {
+                    Ok(pattern) => eprintln!(
+                        "FILE-FIND-FIRST function={function} caller={:#x} pattern={pattern:?}",
+                        call.return_address()
+                    ),
+                    Err(code) => eprintln!(
+                        "FILE-FIND-FIRST function={function} caller={:#x} invalid-path error={code}",
+                        call.return_address()
+                    ),
+                }
                 fail(&s, call, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
             },
         );
@@ -870,7 +879,8 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
         Err(code) => return bad(call, code),
     };
     eprintln!(
-        "FILE-OPEN path={name:?} access={access:#x} disposition={disposition} flags={flags:#x}"
+        "FILE-OPEN caller={:#x} path={name:?} access={access:#x} disposition={disposition} flags={flags:#x}",
+        call.return_address()
     );
     let inherit = match super::event::inherit_flag(state, attributes_ptr) {
         Ok(v) => v,
@@ -1312,6 +1322,10 @@ fn path_target<H: Host>(
             return None;
         }
     };
+    eprintln!(
+        "FILE-PATH caller={:#x} query={name:?}",
+        call.return_address()
+    );
     match locate(state, &name) {
         Ok(Target::Path(path, resolution)) => Some((path, resolution)),
         // A device name is not a file that can be deleted or listed.

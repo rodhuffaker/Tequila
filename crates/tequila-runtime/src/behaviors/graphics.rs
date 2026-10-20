@@ -1,5 +1,6 @@
 //! A small guest COM surface that lets applications complete the Direct2D
-//! and DirectWrite factory setup path. It currently provides no-op drawing.
+//! and DirectWrite factory setup path and draws supported text on software
+//! surfaces.
 
 use std::sync::Arc;
 
@@ -205,7 +206,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             &["opengl32.dll"],
             name,
             argc,
-            |call| call.set_return_u64(0),
+            move |call| call.set_return_u64(0),
         );
     }
     let s = state.clone();
@@ -705,6 +706,19 @@ fn initialize_objects<'h, H: Host + Sync>(
             );
         }
     });
+    let draw_glyph_run = graphics_entry(state, base, &mut code, 5, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            draw_dwrite_glyph_run(
+                &state,
+                call.u64(0) as usize,
+                call.u64(1),
+                call.u64(2) as usize,
+                call.u64(3) as usize,
+            );
+        }
+    });
     let begin_draw = add_code_stub(&mut code, base, vec![0xc3]);
     let weak = Arc::downgrade(state);
     let end_draw = graphics_entry(state, base, &mut code, 1, move |call| {
@@ -718,6 +732,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     target_vtable[17] = fill_rect;
     target_vtable[27] = draw_text;
     target_vtable[28] = draw_text_layout;
+    target_vtable[29] = draw_glyph_run;
     target_vtable[47] = clear;
     target_vtable[48] = begin_draw;
     target_vtable[49] = end_draw;
@@ -811,6 +826,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     write_factory_vtable[0] = qi_write_factory;
     write_factory_vtable[1] = add_ref;
     write_factory_vtable[2] = add_ref;
+    // IDWriteFactory::GetSystemFontCollection. The synthetic collection is
+    // incomplete; report E_NOINTERFACE so callers can use their fallback.
     write_factory_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, 0, 0x8000_4001));
     write_factory_vtable[15] = create_text_format;
     write_factory_vtable[18] = create_text_layout;
@@ -1095,6 +1112,95 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
         tequila_gdi::Rect::new(x, y, x.saturating_add(width), y.saturating_add(height)),
         brush,
     );
+}
+
+/// Draws ID2D1RenderTarget::DrawGlyphRun. Tequila's software face uses
+/// Unicode codepoints as glyph IDs, which keeps runs produced by its
+/// DirectWrite stubs readable while preserving per-glyph positioning.
+fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    target: usize,
+    baseline: u64,
+    glyph_run: usize,
+    brush: usize,
+) {
+    if glyph_run == 0 {
+        return;
+    }
+    let mut raw = [0u8; 48];
+    if state.host.read(glyph_run, &mut raw).is_err() {
+        return;
+    }
+    let format = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+    let count = (u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize).min(2000);
+    let indices = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
+    let advances = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
+    let offsets = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
+    if indices == 0 || format == 0 {
+        return;
+    }
+
+    let mut glyph_bytes = vec![0; count.saturating_mul(2)];
+    if state.host.read(indices, &mut glyph_bytes).is_err() {
+        return;
+    }
+    let mut advance_bytes = vec![0; count.saturating_mul(4)];
+    if advances != 0 && state.host.read(advances, &mut advance_bytes).is_err() {
+        return;
+    }
+    let mut offset_bytes = vec![0; count.saturating_mul(8)];
+    if offsets != 0 && state.host.read(offsets, &mut offset_bytes).is_err() {
+        return;
+    }
+
+    let font = dwrite_font(state, format);
+    let color = read_color(state, brush).unwrap_or(0xff00_0000);
+    let origin_x = f32::from_bits(baseline as u32);
+    let origin_y = f32::from_bits((baseline >> 32) as u32);
+    let mut x = origin_x;
+    let y = origin_y - font.height as f32 * 0.8;
+    let Some(hwnd) = target_hwnd(state, target) else {
+        return;
+    };
+    if let Ok(mut surfaces) = state.surfaces.lock() {
+        let Some(surface) = surfaces.get_mut(&hwnd) else {
+            return;
+        };
+        let clip = surface.bitmap.bounds();
+        for i in 0..count {
+            let start = i * 2;
+            let glyph = u16::from_le_bytes([glyph_bytes[start], glyph_bytes[start + 1]]);
+            let ch = char::from_u32(glyph as u32).unwrap_or('?');
+            let (advance, x_offset, y_offset) = if advances != 0 {
+                let start = i * 4;
+                let advance =
+                    f32::from_le_bytes(advance_bytes[start..start + 4].try_into().unwrap());
+                let (x_offset, y_offset) = if offsets != 0 {
+                    let start = i * 8;
+                    (
+                        f32::from_le_bytes(offset_bytes[start..start + 4].try_into().unwrap()),
+                        f32::from_le_bytes(offset_bytes[start + 4..start + 8].try_into().unwrap()),
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                (advance, x_offset, y_offset)
+            } else {
+                (font.advance as f32, 0.0, 0.0)
+            };
+            surface.bitmap.text_in(
+                &font,
+                (x + x_offset).round() as i32,
+                (y - y_offset).round() as i32,
+                &ch.to_string(),
+                &clip,
+                color,
+                None,
+            );
+            x += advance;
+        }
+        surface.last_presented_hash = None;
+    }
 }
 
 fn add_code_stub(code: &mut Vec<u8>, base: usize, bytes: Vec<u8>) -> usize {

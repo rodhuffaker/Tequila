@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use tequila_gdi::{Bitmap, Rect};
+use tequila_gdi::{Bitmap, Font, Rect};
 use tequila_host::Host;
 
 use super::guest::read_wide;
@@ -23,6 +23,8 @@ const GRAPHICS_HDC: u64 = 0x5445_5155_494c_4844;
 const GRAPHICS_HWND: u64 = 0x5445_5155_494c_4857;
 const SOLID_BRUSH: u64 = 0x5445_5155_494c_4252;
 const PEN: u64 = 0x5445_5155_494c_504e;
+const FONT_FAMILY: u64 = 0x5445_5155_494c_4641;
+const FONT: u64 = 0x5445_5155_494c_464f;
 
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
@@ -116,6 +118,98 @@ pub(super) fn register<'h, H: Host + Sync>(
         let s = state.clone();
         registry.register(
             "GDI.PLUS.OBJECT.DELETE",
+            Evidence::Inferred,
+            DLLS,
+            name,
+            1,
+            move |call| {
+                delete_object(&s, call.u64(0) as usize, magic);
+                call.set_return_u64(OK);
+            },
+        );
+    }
+
+    // RootsMagic creates a GDI+ font family and font before it draws text.
+    // Returning a real guest object here lets its existing GdipDrawString
+    // path proceed; the software renderer uses Tequila's bitmap face at the
+    // requested size.
+    for name in [
+        "GdipCreateFontFamilyFromName",
+        "GdipGetGenericFontFamilySansSerif",
+        "GdipGetGenericFontFamilySerif",
+        "GdipGetGenericFontFamilyMonospace",
+    ] {
+        let s = state.clone();
+        let from_name = name == "GdipCreateFontFamilyFromName";
+        registry.register(
+            "GDI.PLUS.FONT.FAMILY.CREATE",
+            Evidence::Inferred,
+            DLLS,
+            name,
+            if from_name { 3 } else { 1 },
+            move |call| {
+                let output = call.u64(if from_name { 2 } else { 0 });
+                if from_name {
+                    let name_ptr = call.u64(0) as usize;
+                    if name_ptr == 0 || read_wide(s.host, name_ptr, 256).is_err() {
+                        return call.set_return_u64(INVALID_PARAMETER);
+                    }
+                }
+                call.set_return_u64(create_tagged_object(&s, FONT_FAMILY, output, 16));
+            },
+        );
+    }
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.FONT.CREATE",
+        Evidence::Inferred,
+        DLLS,
+        "GdipCreateFont",
+        5,
+        move |call| {
+            let family = call.u64(0) as usize;
+            let mut tag = [0u8; 8];
+            if family == 0
+                || s.host.read(family, &mut tag).is_err()
+                || u64::from_le_bytes(tag) != FONT_FAMILY
+            {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let size = call.f32(1);
+            if !size.is_finite() || size <= 0.0 {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let style = call.u64(2) as u32;
+            let output = call.u64(4) as usize;
+            call.set_return_u64(create_font_object(&s, size, style, output));
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.FONT.CREATE_FROM_LOGFONT",
+        Evidence::Inferred,
+        DLLS,
+        "GdipCreateFontFromLogfontW",
+        3,
+        move |call| {
+            let logfont = call.u64(1) as usize;
+            let mut raw = [0u8; 92];
+            if logfont == 0 || s.host.read(logfont, &mut raw).is_err() {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let size =
+                (i32::from_le_bytes(raw[0..4].try_into().unwrap()).unsigned_abs() as f32).max(12.0);
+            let style = u32::from(raw[20] != 0) | (u32::from(raw[21] != 0) << 1);
+            call.set_return_u64(create_font_object(&s, size, style, call.u64(2) as usize));
+        },
+    );
+    for (name, magic) in [
+        ("GdipDeleteFont", FONT),
+        ("GdipDeleteFontFamily", FONT_FAMILY),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "GDI.PLUS.FONT.DELETE",
             Evidence::Inferred,
             DLLS,
             name,
@@ -279,12 +373,110 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             let x = f32::from_le_bytes(rect[0..4].try_into().expect("RectF x")).floor() as i32;
             let y = f32::from_le_bytes(rect[4..8].try_into().expect("RectF y")).floor() as i32;
+            let font = font_from_object(&s, call.u64(3) as usize);
             let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
-                bitmap.text(x + origin.0, y + origin.1, &text, clip, color, None);
+                bitmap.text_in(&font, x + origin.0, y + origin.1, &text, clip, color, None);
             });
             call.set_return_u64(OK);
         },
     );
+
+    // GpStatus GdipDrawDriverString(GpGraphics *, const UINT16 *, INT,
+    // GpFont *, GpBrush *, const PointF *, INT options, GpMatrix *).
+    // RootsMagic's GDI+ text path resolves this call dynamically. Preserve
+    // the per-glyph positions while drawing through Tequila's software font.
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.TEXT.DRAW_DRIVER_STRING",
+        Evidence::Inferred,
+        DLLS,
+        "GdipDrawDriverString",
+        8,
+        move |call| {
+            let graphics = call.u64(0) as usize;
+            let text_ptr = call.u64(1) as usize;
+            let length = (call.u64(2) as i32).clamp(0, 8192) as usize;
+            let font = font_from_object(&s, call.u64(3) as usize);
+            let Some(color) = object_color(&s, call.u64(4) as usize, SOLID_BRUSH) else {
+                return call.set_return_u64(INVALID_PARAMETER);
+            };
+            if length > 0 && text_ptr == 0 {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let mut raw_text = vec![0u8; length.saturating_mul(2)];
+            if !raw_text.is_empty() && s.host.read(text_ptr, &mut raw_text).is_err() {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let chars: Vec<char> = raw_text
+                .chunks_exact(2)
+                .map(|word| {
+                    let value = u16::from_le_bytes([word[0], word[1]]);
+                    char::from_u32(value as u32)
+                        .filter(|ch| !ch.is_control())
+                        .unwrap_or('?')
+                })
+                .collect();
+            let positions_ptr = call.u64(5) as usize;
+            let mut position_bytes = vec![0u8; length.saturating_mul(8)];
+            if positions_ptr != 0
+                && !position_bytes.is_empty()
+                && s.host.read(positions_ptr, &mut position_bytes).is_err()
+            {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let _flags = call.u64(6) as u32;
+            let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
+                let mut pen_x = 0i32;
+                for (index, ch) in chars.iter().enumerate() {
+                    let (x, y) = if positions_ptr != 0 {
+                        let start = index * 8;
+                        let x = f32::from_le_bytes(
+                            position_bytes[start..start + 4].try_into().unwrap(),
+                        );
+                        let y = f32::from_le_bytes(
+                            position_bytes[start + 4..start + 8].try_into().unwrap(),
+                        );
+                        (x.round() as i32, y.round() as i32)
+                    } else {
+                        (pen_x, 0)
+                    };
+                    bitmap.text_in(
+                        &font,
+                        x + origin.0,
+                        y + origin.1,
+                        &ch.to_string(),
+                        clip,
+                        color,
+                        None,
+                    );
+                    pen_x = x.saturating_add(font.text_width(&ch.to_string()));
+                }
+            });
+            call.set_return_u64(OK);
+        },
+    );
+
+    // GpStatus getters used by GDI+ clients before issuing the text draw.
+    for (name, value) in [
+        ("GdipGetTextRenderingHint", 0u32),
+        ("GdipGetTextContrast", 4),
+    ] {
+        let s = state.clone();
+        registry.register(
+            "GDI.PLUS.TEXT.STATE.GET",
+            Evidence::Inferred,
+            DLLS,
+            name,
+            2,
+            move |call| {
+                let output = call.u64(1) as usize;
+                if output == 0 || s.host.write(output, &value.to_le_bytes()).is_err() {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                }
+                call.set_return_u64(OK);
+            },
+        );
+    }
 }
 
 fn create_color_object<H: Host + Sync>(
@@ -318,6 +510,87 @@ fn create_color_object<H: Host + Sync>(
         return INVALID_PARAMETER;
     }
     OK
+}
+
+fn create_tagged_object<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    magic: u64,
+    output: u64,
+    size: usize,
+) -> u64 {
+    let output = output as usize;
+    if output == 0 {
+        return INVALID_PARAMETER;
+    }
+    let Ok(heap) = state.heaps.process_heap() else {
+        return OUT_OF_MEMORY;
+    };
+    let Ok(object) = state.heaps.alloc(heap, size, true) else {
+        return OUT_OF_MEMORY;
+    };
+    if state.host.write(object, &magic.to_le_bytes()).is_err()
+        || state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+    {
+        let _ = state.heaps.free(heap, object);
+        return INVALID_PARAMETER;
+    }
+    OK
+}
+
+fn create_font_object<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    size: f32,
+    style: u32,
+    output: usize,
+) -> u64 {
+    if output == 0 {
+        return INVALID_PARAMETER;
+    }
+    let Ok(heap) = state.heaps.process_heap() else {
+        return OUT_OF_MEMORY;
+    };
+    let Ok(object) = state.heaps.alloc(heap, 16, true) else {
+        return OUT_OF_MEMORY;
+    };
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&FONT.to_le_bytes());
+    bytes[8..12].copy_from_slice(&size.to_le_bytes());
+    bytes[12..16].copy_from_slice(&style.to_le_bytes());
+    if state.host.write(object, &bytes).is_err()
+        || state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+    {
+        let _ = state.heaps.free(heap, object);
+        return INVALID_PARAMETER;
+    }
+    OK
+}
+
+fn font_from_object<H: Host>(state: &ProcessState<'_, H>, object: usize) -> Font {
+    let mut bytes = [0u8; 16];
+    if object == 0
+        || state.host.read(object, &mut bytes).is_err()
+        || u64::from_le_bytes(bytes[0..8].try_into().unwrap()) != FONT
+    {
+        return Font::stock();
+    }
+    let size = f32::from_le_bytes(bytes[8..12].try_into().unwrap()).round() as i32;
+    let style = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    Font::create(
+        -size.clamp(6, 96),
+        0,
+        if style & 1 != 0 { 700 } else { 400 },
+        style & 2 != 0,
+        style & 4 != 0,
+        style & 8 != 0,
+        0,
+        "Segoe UI",
+    )
 }
 
 fn delete_object<H: Host + Sync>(state: &ProcessState<'_, H>, object: usize, magic: u64) {

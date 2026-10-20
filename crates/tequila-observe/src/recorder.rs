@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::event::{Event, EventId};
@@ -23,6 +24,8 @@ struct Inner {
     capacity: usize,
     events: Mutex<VecDeque<Event>>,
     next_id: AtomicU64,
+    trace_file: Option<Mutex<BufWriter<File>>>,
+    trace_file_failed: AtomicBool,
 }
 
 impl FlightRecorder {
@@ -33,6 +36,24 @@ impl FlightRecorder {
                 capacity,
                 events: Mutex::new(VecDeque::with_capacity(capacity)),
                 next_id: AtomicU64::new(0),
+                trace_file: None,
+                trace_file_failed: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Creates a bounded flight recorder that also writes every event to a
+    /// JSONL file as it is recorded. The file is flushed when requested by
+    /// the runner, so long-running traces do not lose events to ring eviction.
+    pub fn with_trace_file(capacity: usize, file: File) -> Self {
+        assert!(capacity > 0, "flight recorder capacity must be positive");
+        Self {
+            inner: Arc::new(Inner {
+                capacity,
+                events: Mutex::new(VecDeque::with_capacity(capacity)),
+                next_id: AtomicU64::new(0),
+                trace_file: Some(Mutex::new(BufWriter::new(file))),
+                trace_file_failed: AtomicBool::new(false),
             }),
         }
     }
@@ -44,6 +65,18 @@ impl FlightRecorder {
 
     /// Records an event, evicting the oldest recorded event if at capacity.
     pub fn record(&self, event: Event) {
+        if !self.inner.trace_file_failed.load(Ordering::Relaxed) {
+            if let Some(writer) = &self.inner.trace_file {
+                let mut writer = writer.lock().expect("trace file mutex poisoned");
+                if let Err(error) = serde_json::to_writer(&mut *writer, &event)
+                    .map_err(io::Error::other)
+                    .and_then(|()| writer.write_all(b"\n"))
+                {
+                    self.inner.trace_file_failed.store(true, Ordering::Relaxed);
+                    eprintln!("tequila: trace file write failed: {error}");
+                }
+            }
+        }
         let mut events = self
             .inner
             .events
@@ -53,6 +86,18 @@ impl FlightRecorder {
             events.pop_front();
         }
         events.push_back(event);
+    }
+
+    /// Flushes the live JSONL trace, if configured.
+    pub fn flush_trace_file(&self) -> io::Result<()> {
+        if let Some(writer) = &self.inner.trace_file {
+            let result = writer.lock().expect("trace file mutex poisoned").flush()?;
+            if self.inner.trace_file_failed.load(Ordering::Relaxed) {
+                return Err(io::Error::other("an earlier trace file write failed"));
+            }
+            return Ok(result);
+        }
+        Ok(())
     }
 
     /// Returns the currently recorded event matching `id`, if it has not
