@@ -1502,6 +1502,7 @@ dependencies = [
  "tequila-registry",
  "tequila-unwind",
  "tequila-window",
+ "ttf-parser",
 ]
 
 [[package]]

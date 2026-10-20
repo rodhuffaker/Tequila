@@ -653,6 +653,145 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // BOOL GetTextExtentExPointA/W(HDC, LPCSTR, int cch, int nMaxExtent,
+    // LPINT lpnFit, LPINT lpnDx, LPSIZE): like GetTextExtentPoint32, but
+    // also reports how many characters fit in nMaxExtent and each
+    // character's cumulative extent. RootsMagic's layout engine probes a
+    // font's metrics by measuring the whole alphabet through this call, so
+    // without it text layout has no widths to work from (INFERRED from a
+    // Windows-oracle Wine trace: real RootsMagic calls this repeatedly at
+    // startup and nothing else for the same purpose).
+    for (function, wide) in [
+        ("GetTextExtentExPointA", false),
+        ("GetTextExtentExPointW", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            TEXT_MEASURE,
+            Evidence::Inferred,
+            GDI32,
+            function,
+            7,
+            move |call| {
+                let (hdc, ptr, count, max_extent) = (
+                    call.u64(0),
+                    call.u64(1),
+                    call.u64(2) as i32,
+                    call.u64(3) as i32,
+                );
+                let (fit_ptr, dx_ptr, size_ptr) = (call.u64(4), call.u64(5), call.u64(6));
+                let Some(dc) = dc_of(&s, hdc) else {
+                    return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+                };
+                let Some(text) = text_arg(&s, ptr, count.max(0), wide) else {
+                    return fail(&s, call, 0, ERROR_NOACCESS);
+                };
+                let font = font_of(&s, &dc);
+                let chars: Vec<char> = text.chars().collect();
+                if dx_ptr != 0 {
+                    let dx: Vec<u8> = (1..=chars.len() as i32)
+                        .flat_map(|i| (font.advance * i).to_le_bytes())
+                        .collect();
+                    if !dx.is_empty() && s.host.write(dx_ptr as usize, &dx).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                }
+                if fit_ptr != 0 {
+                    let fit = if max_extent < 0 {
+                        chars.len() as i32
+                    } else {
+                        (max_extent / font.advance.max(1)).min(chars.len() as i32)
+                    };
+                    if s.host.write(fit_ptr as usize, &fit.to_le_bytes()).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                }
+                if size_ptr != 0 {
+                    let mut b = [0u8; 8];
+                    b[..4].copy_from_slice(&font.text_width(&text).to_le_bytes());
+                    b[4..].copy_from_slice(&font.height.to_le_bytes());
+                    if s.host.write(size_ptr as usize, &b).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
+
+    // DWORD GetGlyphOutlineA/W(HDC, UINT uChar, UINT uFormat, LPGLYPHMETRICS,
+    // DWORD cbBuffer, LPVOID lpvBuffer, const MAT2 *): a character's metrics
+    // and, for GGO_BITMAP (the only raster format produced; GGO_NATIVE/
+    // GGO_BEZIER outlines are not), its bitmap from Tequila's own 8x8 font,
+    // bit-reversed per row into Windows' MSB-leftmost row format and padded
+    // to a 4-byte stride. RootsMagic's text layout fetches every glyph this
+    // way (INFERRED from a Windows-oracle Wine trace: tens of thousands of
+    // real `GetGlyphOutline`-equivalent calls at startup, one per character
+    // measured or drawn); without it, no glyph bitmap is ever available to
+    // render, so no text appears even though layout still proceeds.
+    const GGO_METRICS: u32 = 0;
+    const GGO_GLYPH_INDEX: u32 = 0x80;
+    const GDI_ERROR: u64 = 0xFFFF_FFFF;
+    for (function, wide) in [("GetGlyphOutlineA", false), ("GetGlyphOutlineW", true)] {
+        let _ = wide;
+        let s = state.clone();
+        registry.register(
+            TEXT_MEASURE,
+            Evidence::Inferred,
+            GDI32,
+            function,
+            7,
+            move |call| {
+                let (hdc, uchar, uformat) =
+                    (call.u64(0), call.u64(1) as u32, call.u64(2) as u32);
+                let (metrics_ptr, buffer_size, buffer_ptr) =
+                    (call.u64(3), call.u64(4) as usize, call.u64(5));
+                let Some(dc) = dc_of(&s, hdc) else {
+                    return fail(&s, call, GDI_ERROR, ERROR_INVALID_HANDLE);
+                };
+                let font = font_of(&s, &dc);
+                let Some(ch) = char::from_u32(uchar & !GGO_GLYPH_INDEX) else {
+                    return fail(&s, call, GDI_ERROR, ERROR_INVALID_PARAMETER);
+                };
+                if metrics_ptr != 0 {
+                    let mut m = [0u8; 20];
+                    m[0..4].copy_from_slice(&(tequila_gdi::GLYPH_WIDTH as u32).to_le_bytes());
+                    m[4..8].copy_from_slice(&(tequila_gdi::GLYPH_HEIGHT as u32).to_le_bytes());
+                    m[16..18].copy_from_slice(&(font.advance as i16).to_le_bytes());
+                    if s.host.write(metrics_ptr as usize, &m).is_err() {
+                        return fail(&s, call, GDI_ERROR, ERROR_NOACCESS);
+                    }
+                }
+                if uformat & !GGO_GLYPH_INDEX == GGO_METRICS {
+                    return call.set_return_u64(0);
+                }
+                let stride = 4usize; // (GLYPH_WIDTH=8 bits).div_ceil(32) * 4
+                let required = stride * tequila_gdi::GLYPH_HEIGHT as usize;
+                if buffer_ptr == 0 || buffer_size == 0 {
+                    return call.set_return_u64(required as u64);
+                }
+                if buffer_size < required {
+                    return fail(&s, call, GDI_ERROR, 122); // ERROR_INSUFFICIENT_BUFFER
+                }
+                let rows = tequila_gdi::glyph(ch);
+                let mut bytes = vec![0u8; required];
+                for (row, bits) in rows.iter().enumerate() {
+                    let mut reversed = 0u8;
+                    for col in 0..8 {
+                        if bits & (1 << col) != 0 {
+                            reversed |= 1 << (7 - col);
+                        }
+                    }
+                    bytes[row * stride] = reversed;
+                }
+                if s.host.write(buffer_ptr as usize, &bytes).is_err() {
+                    return fail(&s, call, GDI_ERROR, ERROR_NOACCESS);
+                }
+                call.set_return_u64(required as u64);
+            },
+        );
+    }
+
     // BOOL GetCharWidth32A/W(HDC, UINT first, UINT last, LPINT widths), and
     // GetCharWidthA/W: the advance of each character (they are all alike).
     for (function, wide) in [

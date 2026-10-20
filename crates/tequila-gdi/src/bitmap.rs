@@ -105,6 +105,36 @@ impl Bitmap {
         }
     }
 
+    /// Source-over alpha-composites `pixel` (0xAARRGGBB) onto the pixel at
+    /// (`x`, `y`), if it is inside `clip` and the bitmap. Used by the D3D9
+    /// rasterizer, whose triangles carry their own per-pixel alpha.
+    pub fn blend_pixel(&mut self, x: i32, y: i32, clip: &Rect, pixel: u32) {
+        if x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom {
+            return;
+        }
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let a = pixel >> 24;
+        if a == 0 {
+            return;
+        }
+        let index = y as usize * self.width as usize + x as usize;
+        if a == 0xff {
+            self.pixels[index] = pixel;
+            return;
+        }
+        let dst = self.pixels[index];
+        let mix = |shift: u32| -> u32 {
+            let s = (pixel >> shift) & 0xff;
+            let d = (dst >> shift) & 0xff;
+            (s * a + d * (255 - a)) / 255
+        };
+        let da = dst >> 24;
+        let out_a = a + da * (255 - a) / 255;
+        self.pixels[index] = (out_a << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0);
+    }
+
     /// The pixels as bytes, B, G, R, A.
     pub fn bytes(&self) -> Vec<u8> {
         self.pixels.iter().flat_map(|p| p.to_le_bytes()).collect()

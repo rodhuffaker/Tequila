@@ -25,7 +25,7 @@ pub use brush::{
     hatch_image, HS_BDIAGONAL, HS_CROSS, HS_DIAGCROSS, HS_FDIAGONAL, HS_HORIZONTAL, HS_VERTICAL,
 };
 pub use dib::DibInfo;
-pub use draw::{text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
+pub use draw::{glyph, text_extent, Rop, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use font::{layout, Font, LayoutFlags, Line, Metrics};
 pub use rect::Rect;
 pub use region::{CombineMode, Region};

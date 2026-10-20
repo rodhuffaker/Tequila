@@ -16,7 +16,7 @@ pub const GLYPH_HEIGHT: i32 = 8;
 
 /// A character's glyph: eight rows top to bottom, bit 0 the leftmost pixel.
 /// A character the font does not have is drawn as `?`.
-pub(crate) fn glyph(c: char) -> [u8; 8] {
+pub fn glyph(c: char) -> [u8; 8] {
     BASIC_FONTS
         .get(c)
         .or_else(|| LATIN_FONTS.get(c))

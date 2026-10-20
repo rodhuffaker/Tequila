@@ -196,6 +196,33 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // BOOL FileTimeToLocalFileTime(const FILETIME *, LPFILETIME); the
+    // inverse of the SystemTime pair above, but on the raw 100ns-tick
+    // FILETIME rather than a broken-down SYSTEMTIME.
+    let s = state.clone();
+    registry.register(
+        "TIME.FILETIME.TO.LOCAL",
+        Evidence::Documented,
+        DLLS,
+        "FileTimeToLocalFileTime",
+        2,
+        move |call| {
+            let (input, output) = (call.u64(0) as usize, call.u64(1) as usize);
+            let mut raw = [0u8; 8];
+            if input == 0 || output == 0 || s.host.read(input, &mut raw).is_err() {
+                return call.set_return_u64(0);
+            }
+            const UNIX_EPOCH_FILETIME_SECONDS: i64 = 11_644_473_600;
+            let ticks = u64::from_le_bytes(raw);
+            let utc_seconds = (ticks / 10_000_000) as i64 - UNIX_EPOCH_FILETIME_SECONDS;
+            let offset = i64::from(s.host.utc_offset_seconds(utc_seconds));
+            let local_ticks = ticks.wrapping_add_signed(offset * 10_000_000);
+            call.set_return_u64(u64::from(
+                s.host.write(output, &local_ticks.to_le_bytes()).is_ok(),
+            ));
+        },
+    );
+
     // void GetLocalTime(SYSTEMTIME *); void GetSystemTime(SYSTEMTIME *)
     for (function, local) in [("GetLocalTime", true), ("GetSystemTime", false)] {
         let s = state.clone();

@@ -252,6 +252,20 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
                 return;
             };
             let output = call.u64(6) as usize;
+            // hFocusWindow is often NULL; FireMonkey instead sets the real
+            // window in D3DPRESENT_PARAMETERS::hDeviceWindow (offset 32 on
+            // x64, after the 7 leading DWORD fields plus their padding).
+            let mut hwnd = call.u64(3);
+            if hwnd == 0 {
+                let params = call.u64(5) as usize;
+                let mut bytes = [0u8; 8];
+                if params != 0 && state.host.read(params + 32, &mut bytes).is_ok() {
+                    hwnd = u64::from_le_bytes(bytes);
+                }
+            }
+            if let Ok(mut render) = state.d3d9_render.lock() {
+                render.hwnd = Some(hwnd);
+            }
             let Some(device) = d3d9_device(&state) else {
                 if output != 0 {
                     let _ = state.host.write(output, &0u64.to_le_bytes());
@@ -370,7 +384,7 @@ fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<u
 }
 
 #[derive(Clone, Copy)]
-enum D3d9ResourceKind {
+pub(crate) enum D3d9ResourceKind {
     Texture,
     Surface,
     VertexBuffer,
@@ -378,6 +392,51 @@ enum D3d9ResourceKind {
     Shader,
     VertexDeclaration,
 }
+
+/// A created D3D9 resource's backing memory, found again from the object
+/// pointer the guest binds with `SetStreamSource`/`SetIndices`/`SetTexture`.
+/// `format` is the `D3DFORMAT` for a texture and the index width (16 vs 32
+/// bit) for an index buffer; it is unused for other kinds.
+#[derive(Clone, Copy)]
+pub(crate) struct D3d9Resource {
+    pub(crate) kind: D3d9ResourceKind,
+    pub(crate) backing: usize,
+    pub(crate) backing_size: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: u32,
+}
+
+/// One `D3DVERTEXELEMENT9`: where a vertex attribute lives in a stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct D3d9VertexElement {
+    pub(crate) offset: u16,
+    pub(crate) decl_type: u8,
+    pub(crate) usage: u8,
+    pub(crate) usage_index: u8,
+}
+
+/// The device's drawing-relevant state: what `DrawIndexedPrimitive` reads to
+/// turn bound buffers and a texture into pixels on the target window's
+/// surface. Tequila does not interpret vertex/pixel shader bytecode;
+/// FireMonkey's D3D9 2D canvas context feeds vertex positions already in the
+/// target's pixel space (INFERRED from observed draw calls using small
+/// integer-ish coordinates matching window size, not NDC), so positions are
+/// used directly without applying a transform matrix.
+#[derive(Default)]
+pub(crate) struct D3d9RenderState {
+    pub(crate) hwnd: Option<u64>,
+    pub(crate) stream0: Option<(usize, u32, u32)>,
+    pub(crate) indices: Option<usize>,
+    pub(crate) decl: Vec<D3d9VertexElement>,
+    pub(crate) textures: [Option<usize>; 4],
+    /// (X, Y, Width, Height) from the last `SetViewport`.
+    pub(crate) viewport: Option<(i32, i32, u32, u32)>,
+}
+
+/// `D3DFMT_A8`: an alpha-only texture format FireMonkey uses for glyph and
+/// mask atlases.
+const D3DFMT_A8: u32 = 28;
 
 fn d3d9_device_method<H: Host + Sync>(
     state: &Arc<ProcessState<'_, H>>,
@@ -403,18 +462,20 @@ fn d3d9_device_method<H: Host + Sync>(
         _ => 0,
     };
 
-    let (kind, size, width, height) = match index {
+    let (kind, size, width, height, format) = match index {
         23 => (
             D3d9ResourceKind::Texture,
             (call.u64(1) as u32 as usize)
                 .saturating_mul(call.u64(2) as u32 as usize)
-                .saturating_mul(4),
+                .saturating_mul(if call.u64(5) as u32 == D3DFMT_A8 { 1 } else { 4 }),
             call.u64(1) as u32,
             call.u64(2) as u32,
+            call.u64(5) as u32,
         ),
         26 => (
             D3d9ResourceKind::VertexBuffer,
             call.u64(1) as u32 as usize,
+            0,
             0,
             0,
         ),
@@ -423,6 +484,7 @@ fn d3d9_device_method<H: Host + Sync>(
             call.u64(1) as u32 as usize,
             0,
             0,
+            call.u64(3) as u32,
         ),
         28 | 29 | 36 => (
             D3d9ResourceKind::Surface,
@@ -431,10 +493,18 @@ fn d3d9_device_method<H: Host + Sync>(
                 .saturating_mul(4),
             call.u64(1) as u32,
             call.u64(2) as u32,
+            0,
         ),
-        38 | 40 => (D3d9ResourceKind::Surface, 4, 1, 1),
-        86 => (D3d9ResourceKind::VertexDeclaration, 0, 0, 0),
-        91 | 106 => (D3d9ResourceKind::Shader, 0, 0, 0),
+        38 | 40 => (D3d9ResourceKind::Surface, 4, 1, 1, 0),
+        86 => (D3d9ResourceKind::VertexDeclaration, 0, 0, 0, 0),
+        91 | 106 => (D3d9ResourceKind::Shader, 0, 0, 0, 0),
+        43 => return d3d9_clear(state, call),
+        47 => return d3d9_set_viewport(state, call),
+        65 => return d3d9_set_texture(state, call),
+        82 => return d3d9_draw_indexed_primitive(state, call),
+        87 => return d3d9_set_vertex_declaration(state, call),
+        100 => return d3d9_set_stream_source(state, call),
+        104 => return d3d9_set_indices(state, call),
         _ => {
             match index {
                 1 => call.set_return_u64(1), // AddRef
@@ -450,18 +520,29 @@ fn d3d9_device_method<H: Host + Sync>(
                 | 17
                 | 20
                 | 21
-                | 30..=37
+                | 30..=36
                 | 39
-                | 41..=47
-                | 49..=87
-                | 89..=90
-                | 92..=105
-                | 107..=117 => call.set_return_u64(0),
+                | 41..=42
+                | 44..=46
+                | 49..=64
+                | 66..=81
+                | 83..=86
+                | 88..=99
+                | 101..=103
+                | 105..=117 => call.set_return_u64(0),
                 48 => {
                     let viewport = call.u64(1) as usize;
+                    let (x, y, width, height) = state
+                        .d3d9_render
+                        .lock()
+                        .ok()
+                        .and_then(|render| render.viewport)
+                        .unwrap_or((0, 0, 1920, 1080));
                     let mut bytes = [0u8; 24];
-                    bytes[8..12].copy_from_slice(&1920u32.to_le_bytes());
-                    bytes[12..16].copy_from_slice(&1080u32.to_le_bytes());
+                    bytes[0..4].copy_from_slice(&x.to_le_bytes());
+                    bytes[4..8].copy_from_slice(&y.to_le_bytes());
+                    bytes[8..12].copy_from_slice(&width.to_le_bytes());
+                    bytes[12..16].copy_from_slice(&height.to_le_bytes());
                     bytes[16..20].copy_from_slice(&0f32.to_le_bytes());
                     bytes[20..24].copy_from_slice(&1f32.to_le_bytes());
                     if viewport != 0 && state.host.write(viewport, &bytes).is_ok() {
@@ -480,7 +561,7 @@ fn d3d9_device_method<H: Host + Sync>(
         call.set_return_u64(0x8007_0057);
         return;
     }
-    let resource = d3d9_create_resource(state, device, kind, size, width, height);
+    let resource = d3d9_create_resource(state, device, kind, size, width, height, format);
     match resource {
         Some(resource)
             if state
@@ -488,11 +569,437 @@ fn d3d9_device_method<H: Host + Sync>(
                 .write(output, &(resource as u64).to_le_bytes())
                 .is_ok() =>
         {
+            if index == 86 {
+                d3d9_store_vertex_declaration(state, resource, call.u64(1) as usize);
+            }
             call.set_return_u64(0);
         }
         _ => {
             let _ = state.host.write(output, &0u64.to_le_bytes());
             call.set_return_u64(0x8007_000e);
+        }
+    }
+}
+
+const D3DDECLUSAGE_POSITION: u8 = 0;
+const D3DDECLUSAGE_TEXCOORD: u8 = 5;
+const D3DDECLUSAGE_COLOR: u8 = 10;
+
+fn d3d9_resource(state: &ProcessState<'_, impl Host>, object: usize) -> Option<D3d9Resource> {
+    if object == 0 {
+        return None;
+    }
+    state.d3d9_resources.lock().ok()?.get(&object).copied()
+}
+
+/// The window the device actually draws to. `CreateDevice`'s window is
+/// often a zero-size helper FireMonkey creates just to obtain a device
+/// before the real window exists, which Tequila gives no host surface
+/// (`paint::create_surface`); if that window has none, fall back to the
+/// first top-level window that does (INFERRED: there is normally exactly
+/// one visible top-level window this early in startup).
+fn d3d9_target_hwnd<H: Host + Sync>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
+    if state
+        .surfaces
+        .lock()
+        .ok()?
+        .contains_key(&hwnd)
+    {
+        return Some(hwnd);
+    }
+    state
+        .windows
+        .lock()
+        .ok()?
+        .top_levels()
+        .into_iter()
+        .find(|candidate| {
+            state
+                .surfaces
+                .lock()
+                .is_ok_and(|surfaces| surfaces.contains_key(candidate))
+        })
+}
+
+fn d3d9_clear<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+    const D3DCLEAR_TARGET: u32 = 1;
+    let flags = call.u64(3) as u32;
+    call.set_return_u64(0);
+    if flags & D3DCLEAR_TARGET == 0 {
+        return;
+    }
+    let color = call.u64(4) as u32;
+    let Some(hwnd) = state
+        .d3d9_render
+        .lock()
+        .ok()
+        .and_then(|r| r.hwnd)
+        .and_then(|hwnd| d3d9_target_hwnd(state, hwnd))
+    else {
+        return;
+    };
+    if let Ok(mut surfaces) = state.surfaces.lock() {
+        if let Some(surface) = surfaces.get_mut(&hwnd) {
+            let bounds = surface.bitmap.bounds();
+            surface.bitmap.fill(&bounds, &bounds, color);
+            surface.last_presented_hash = None;
+        }
+    }
+}
+
+fn d3d9_set_viewport<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+    call.set_return_u64(0);
+    let ptr = call.u64(1) as usize;
+    let mut bytes = [0u8; 16];
+    if ptr == 0 || state.host.read(ptr, &mut bytes).is_err() {
+        return;
+    }
+    let field = |i: usize| i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+    let viewport = (field(0), field(1), field(2) as u32, field(3) as u32);
+    if let Ok(mut render) = state.d3d9_render.lock() {
+        render.viewport = Some(viewport);
+    }
+}
+
+fn d3d9_set_texture<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+    call.set_return_u64(0);
+    let stage = call.u64(1) as usize;
+    if stage >= 4 {
+        return;
+    }
+    let texture = call.u64(2) as usize;
+    if let Ok(mut render) = state.d3d9_render.lock() {
+        render.textures[stage] = if texture == 0 { None } else { Some(texture) };
+    }
+}
+
+fn d3d9_set_stream_source<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+    call.set_return_u64(0);
+    if call.u64(1) != 0 {
+        return; // only stream 0 is used by FireMonkey's 2D canvas
+    }
+    let buffer = call.u64(2) as usize;
+    let offset = call.u64(3) as u32;
+    let stride = call.u64(4) as u32;
+    if let Ok(mut render) = state.d3d9_render.lock() {
+        render.stream0 = if buffer == 0 {
+            None
+        } else {
+            Some((buffer, offset, stride))
+        };
+    }
+}
+
+fn d3d9_set_indices<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+    call.set_return_u64(0);
+    let buffer = call.u64(1) as usize;
+    if let Ok(mut render) = state.d3d9_render.lock() {
+        render.indices = if buffer == 0 { None } else { Some(buffer) };
+    }
+}
+
+fn d3d9_store_vertex_declaration<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    resource: usize,
+    elements_ptr: usize,
+) {
+    if elements_ptr == 0 {
+        return;
+    }
+    let mut elements = Vec::new();
+    for i in 0..32 {
+        let mut raw = [0u8; 8];
+        if state.host.read(elements_ptr + i * 8, &mut raw).is_err() {
+            break;
+        }
+        let stream = u16::from_le_bytes([raw[0], raw[1]]);
+        if stream == 0xffff {
+            break;
+        }
+        elements.push(D3d9VertexElement {
+            offset: u16::from_le_bytes([raw[2], raw[3]]),
+            decl_type: raw[4],
+            usage: raw[6],
+            usage_index: raw[7],
+        });
+    }
+    if let Ok(mut decls) = state.d3d9_decls.lock() {
+        decls.insert(resource, elements);
+    }
+}
+
+fn d3d9_set_vertex_declaration<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    call: &mut ImportCall,
+) {
+    call.set_return_u64(0);
+    let declaration = call.u64(1) as usize;
+    let elements = if declaration == 0 {
+        Vec::new()
+    } else {
+        state
+            .d3d9_decls
+            .lock()
+            .ok()
+            .and_then(|decls| decls.get(&declaration).cloned())
+            .unwrap_or_default()
+    };
+    if let Ok(mut render) = state.d3d9_render.lock() {
+        render.decl = elements;
+    }
+}
+
+/// Reads `count` floats from `address`, or `None` past end of memory.
+fn read_floats<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    address: usize,
+    count: usize,
+) -> Option<Vec<f32>> {
+    let mut bytes = vec![0u8; count * 4];
+    state.host.read(address, &mut bytes).ok()?;
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+    )
+}
+
+/// Modulates (multiplies) two 0xAARRGGBB colors channel by channel.
+fn modulate_color(a: u32, b: u32) -> u32 {
+    let mix = |shift: u32| -> u32 { ((a >> shift) & 0xff) * ((b >> shift) & 0xff) / 255 };
+    (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Draws `ID3DDevice9::DrawIndexedPrimitive`. Tequila does not run vertex or
+/// pixel shader bytecode: FireMonkey's D3D9 2D canvas context feeds vertex
+/// positions already in the render target's pixel space, so positions are
+/// taken directly, and the pixel shader's effect is approximated as the
+/// standard "sample texture, modulate by vertex color" used for solid fills,
+/// images and glyph atlases alike (INFERRED).
+fn d3d9_draw_indexed_primitive<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    call: &mut ImportCall,
+) {
+    call.set_return_u64(0);
+    const D3DPT_TRIANGLELIST: u64 = 4;
+    if call.u64(1) != D3DPT_TRIANGLELIST {
+        return;
+    }
+    let base_vertex = call.u64(2) as i32;
+    let start_index = call.u64(5) as u32;
+    let primitive_count = call.u64(6) as u32;
+
+    let (hwnd, stream0, indices, decl, texture_slot, viewport) = {
+        let Ok(render) = state.d3d9_render.lock() else {
+            return;
+        };
+        (
+            render.hwnd,
+            render.stream0,
+            render.indices,
+            render.decl.clone(),
+            render.textures[0],
+            render.viewport,
+        )
+    };
+    let (Some(hwnd), Some((vb, vb_offset, stride)), Some(ib)) = (hwnd, stream0, indices) else {
+        return;
+    };
+    let Some(hwnd) = d3d9_target_hwnd(state, hwnd) else {
+        return;
+    };
+    let Some(vb_resource) = d3d9_resource(state, vb) else {
+        return;
+    };
+    let Some(ib_resource) = d3d9_resource(state, ib) else {
+        return;
+    };
+    let index_size = if ib_resource.format == 102 { 4 } else { 2 };
+    let texture = texture_slot.and_then(|ptr| d3d9_resource(state, ptr));
+    let texture_bytes = texture.and_then(|info| {
+        let mut bytes = vec![0u8; info.backing_size];
+        state.host.read(info.backing, &mut bytes).ok()?;
+        Some((info, bytes))
+    });
+
+    let pos_offset = decl
+        .iter()
+        .find(|e| e.usage == D3DDECLUSAGE_POSITION)
+        .map(|e| e.offset as usize);
+    let Some(pos_offset) = pos_offset else {
+        return;
+    };
+    let color_offset = decl
+        .iter()
+        .find(|e| e.usage == D3DDECLUSAGE_COLOR)
+        .map(|e| e.offset as usize);
+    let uv_offset = decl
+        .iter()
+        .find(|e| e.usage == D3DDECLUSAGE_TEXCOORD && e.usage_index == 0)
+        .map(|e| e.offset as usize);
+
+    let Ok(mut surfaces) = state.surfaces.lock() else {
+        return;
+    };
+    let Some(surface) = surfaces.get_mut(&hwnd) else {
+        return;
+    };
+    let bounds = surface.bitmap.bounds();
+    let clip = match viewport {
+        Some((x, y, width, height)) => tequila_gdi::Rect::new(
+            x,
+            y,
+            x.saturating_add(width as i32),
+            y.saturating_add(height as i32),
+        )
+        .intersect(&bounds),
+        None => bounds,
+    };
+
+    let read_vertex = |vertex_index: i32| -> Option<([f32; 2], u32, [f32; 2])> {
+        let vertex_number = vertex_index.checked_add(base_vertex)?;
+        if vertex_number < 0 {
+            return None;
+        }
+        let vertex_address = vb_resource
+            .backing
+            .checked_add(vb_offset as usize)?
+            .checked_add((vertex_number as usize).checked_mul(stride as usize)?)?;
+        let position = read_floats(state, vertex_address + pos_offset, 2)?;
+        let color = color_offset
+            .and_then(|offset| {
+                let mut raw = [0u8; 4];
+                state
+                    .host
+                    .read(vertex_address + offset, &mut raw)
+                    .ok()
+                    .map(|_| u32::from_le_bytes(raw))
+            })
+            .unwrap_or(0xffff_ffff);
+        let uv = uv_offset
+            .and_then(|offset| read_floats(state, vertex_address + offset, 2))
+            .map(|v| [v[0], v[1]])
+            .unwrap_or([0.0, 0.0]);
+        Some(([position[0], position[1]], color, uv))
+    };
+
+    for primitive in 0..primitive_count {
+        let base = start_index as usize + primitive as usize * 3;
+        let mut triangle = [([0.0f32; 2], 0xffff_ffffu32, [0.0f32; 2]); 3];
+        let mut ok = true;
+        for (slot, triangle_vertex) in triangle.iter_mut().enumerate() {
+            let index_address = ib_resource.backing + (base + slot) * index_size;
+            let mut raw = [0u8; 4];
+            let vertex_index = if index_size == 2 {
+                let mut small = [0u8; 2];
+                if state.host.read(index_address, &mut small).is_err() {
+                    ok = false;
+                    break;
+                }
+                u16::from_le_bytes(small) as i32
+            } else {
+                if state.host.read(index_address, &mut raw).is_err() {
+                    ok = false;
+                    break;
+                }
+                u32::from_le_bytes(raw) as i32
+            };
+            match read_vertex(vertex_index) {
+                Some(v) => *triangle_vertex = v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        rasterize_triangle(
+            &mut surface.bitmap,
+            &clip,
+            &triangle,
+            uv_offset.is_some(),
+            texture_bytes.as_ref().map(|(info, bytes)| (info, bytes.as_slice())),
+        );
+    }
+    surface.last_presented_hash = None;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_triangle(
+    bitmap: &mut tequila_gdi::Bitmap,
+    clip: &tequila_gdi::Rect,
+    triangle: &[([f32; 2], u32, [f32; 2]); 3],
+    has_uv: bool,
+    texture: Option<(&D3d9Resource, &[u8])>,
+) {
+    let (p0, c0, uv0) = triangle[0];
+    let (p1, c1, uv1) = triangle[1];
+    let (p2, c2, uv2) = triangle[2];
+    let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(clip.left as f32) as i32;
+    let max_x = p0[0]
+        .max(p1[0])
+        .max(p2[0])
+        .ceil()
+        .min(clip.right as f32) as i32;
+    let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(clip.top as f32) as i32;
+    let max_y = p0[1]
+        .max(p1[1])
+        .max(p2[1])
+        .ceil()
+        .min(clip.bottom as f32) as i32;
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+    let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    for py in min_y..max_y {
+        let fy = py as f32 + 0.5;
+        for px in min_x..max_x {
+            let fx = px as f32 + 0.5;
+            let w0 = ((p1[0] - fx) * (p2[1] - fy) - (p2[0] - fx) * (p1[1] - fy)) / area;
+            let w1 = ((p2[0] - fx) * (p0[1] - fy) - (p0[0] - fx) * (p2[1] - fy)) / area;
+            let w2 = 1.0 - w0 - w1;
+            if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                continue;
+            }
+            let mix = |shift: u32| -> u32 {
+                let v = w0 * ((c0 >> shift) & 0xff) as f32
+                    + w1 * ((c1 >> shift) & 0xff) as f32
+                    + w2 * ((c2 >> shift) & 0xff) as f32;
+                v.clamp(0.0, 255.0) as u32
+            };
+            let mut color = (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0);
+            if has_uv {
+                if let Some((info, bytes)) = texture {
+                    let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
+                    let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
+                    let tx = (u * info.width as f32)
+                        .floor()
+                        .clamp(0.0, (info.width.max(1) - 1) as f32) as u32;
+                    let ty = (v * info.height as f32)
+                        .floor()
+                        .clamp(0.0, (info.height.max(1) - 1) as f32) as u32;
+                    color = if info.format == D3DFMT_A8 {
+                        let offset = (ty * info.width + tx) as usize;
+                        let alpha = bytes.get(offset).copied().unwrap_or(0) as u32;
+                        ((alpha * (color >> 24) / 255) << 24) | (color & 0x00ff_ffff)
+                    } else {
+                        let offset = (ty * info.width + tx) as usize * 4;
+                        match bytes.get(offset..offset + 4) {
+                            Some(texel) => {
+                                modulate_color(color, u32::from_le_bytes(texel.try_into().unwrap()))
+                            }
+                            None => color,
+                        }
+                    };
+                }
+            }
+            bitmap.blend_pixel(px, py, clip, color);
         }
     }
 }
@@ -504,6 +1011,7 @@ fn d3d9_create_resource<H: Host + Sync>(
     requested_size: usize,
     width: u32,
     height: u32,
+    format: u32,
 ) -> Option<usize> {
     let method_count = match kind {
         // IDirect3DTexture9 adds eleven methods after IDirect3DResource9's
@@ -574,6 +1082,19 @@ fn d3d9_create_resource<H: Host + Sync>(
     {
         let _ = state.space.release(base);
         return None;
+    }
+    if let Ok(mut resources) = state.d3d9_resources.lock() {
+        resources.insert(
+            object,
+            D3d9Resource {
+                kind,
+                backing,
+                backing_size,
+                width,
+                height,
+                format,
+            },
+        );
     }
     Some(object)
 }
@@ -1210,58 +1731,158 @@ fn initialize_objects<'h, H: Host + Sync>(
     target_vtable[8] = create_brush;
     put_vtable(state, base + TARGET_VTABLE, &target_vtable)?;
 
-    let mut resource_vtable = vec![no_op; 24];
+    // `resource` doubles as the stand-in for IDWriteFont, IDWriteFontFace,
+    // IDWriteLocalizedStrings and more, all through one flat vtable, so a
+    // slot's "real" meaning depends on which interface a caller thinks it
+    // queried. A blind no-op is still the safe default: several of these
+    // methods (GetWeight, GetStretch, GetStyle, IsSymbolFont, ...) return a
+    // plain value in eax with no output pointer at all, so unconditionally
+    // writing a pointer to [rdx] for "unhandled, might be pointer-shaped"
+    // slots is itself unsafe (CONFIRMED: doing that wrote `resource`'s
+    // address through whatever garbage the caller happened to leave in rdx
+    // for a value-returning method, segfaulting Tequila's own process, not
+    // a simulated guest exception). Only slots whose shape is actually
+    // known get a real implementation below; everything else stays no_op.
+    let mut resource_vtable: Vec<usize> = (0..24)
+        .map(|i| logged_no_op(state, base, &mut code, "resource", i))
+        .collect();
     resource_vtable[0] = qi_resource;
     resource_vtable[1] = add_ref;
     resource_vtable[2] = add_ref;
     resource_vtable[15] = create_text_format;
     resource_vtable[18] = create_text_layout;
     resource_vtable[19] = create_gdi_text_layout;
+    // IDWriteFontFace::GetMetrics (slot 8) and IDWriteFont::GetMetrics
+    // (slot 11) are the same shape (void, one output DWRITE_FONT_METRICS*)
+    // on both interfaces this object stands in for; back both with the
+    // host's real font metrics.
+    let weak = Arc::downgrade(state);
+    let get_metrics = graphics_entry(state, base, &mut code, 2, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        write_font_metrics(&state, call.u64(1) as usize);
+    });
+    resource_vtable[8] = get_metrics;
+    resource_vtable[11] = get_metrics;
     put_vtable(state, base + RESOURCE_VTABLE, &resource_vtable)?;
 
     // Text format and layout objects store the small subset of DirectWrite
     // metadata needed by the software render target.
     // IDWriteFactory2 extends the original factory through slot 28. Skia
     // uses slot 26 (CreateFontFallbackBuilder) during startup.
-    let mut write_factory_vtable = vec![no_op; 32];
+    let mut write_factory_vtable: Vec<usize> = (0..32)
+        .map(|i| logged_no_op(state, base, &mut code, "write_factory", i))
+        .collect();
     write_factory_vtable[0] = qi_write_factory;
     write_factory_vtable[1] = add_ref;
     write_factory_vtable[2] = add_ref;
-    // IDWriteFactory::GetSystemFontCollection. The synthetic collection is
-    // incomplete; report E_NOINTERFACE so callers can use their fallback.
-    write_factory_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, 0, 0x8000_4001));
+    // IDWriteFactory::GetSystemFontCollection. RootsMagic draws no text at
+    // all when this fails (CONFIRMED: every icon, border and shape renders
+    // correctly; no GetGlyphOutline/GetFontData/ExtTextOut call ever
+    // happens, even under a Windows-oracle Wine trace, which instead shows
+    // RootsMagic backed by a real, FreeType-driven DirectWrite): Skia's
+    // fallback for "no collection" is to skip text entirely rather than
+    // switch APIs. But succeeding here crashes RootsMagic itself in
+    // unrelated code (EAccessViolation reading near address 0x18 at PE
+    // offset 0x7F8CF4: disassembly identifies this as `TFormBorder.Styling`
+    // 's property setter, called on a null `Self`) until the font-fallback
+    // infinite-loop fix below (AddMapping failing instead of silently
+    // succeeding) let startup actually finish. CONFIRMED (by testing this
+    // failing again, with all other fixes kept) that FireMonkey does not
+    // fall back to classic GDI text drawing either way: GetTextExtentExPointW/
+    // GetGlyphOutlineW/TextOutW/ExtTextOutW are never called regardless of
+    // whether this succeeds or fails. A Windows-oracle Wine trace's GDI/
+    // FreeType font activity is most likely WebView2's own Chromium
+    // renderer (RootsMagic ships `WebView2Loader.dll`), not the family
+    // tree's Skia/FireMonkey canvas — a separate engine out of scope here,
+    // not evidence of a GDI fallback path to restore. Left succeeding since
+    // that is the Windows-realistic outcome and gets furthest (loads the
+    // real database, shows the tree, no crash); wherever Skia actually
+    // gets glyph data from remains unidentified.
+    write_factory_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
     write_factory_vtable[15] = create_text_format;
     write_factory_vtable[18] = create_text_layout;
     write_factory_vtable[19] = create_gdi_text_layout;
     let create_fallback_builder =
         add_code_stub(&mut code, base, output_object_stub(1, fallback_builder, 0));
     write_factory_vtable[26] = create_fallback_builder;
+    // IDWriteFactory::CreateNumberSubstitution(method, localeName,
+    // ignoreUserOverride, numberSubstitution*): FireMonkey calls this once
+    // per fallback-table entry while building its font fallback chain
+    // (CONFIRMED via DWRITE-DEBUG logging: paired with
+    // fallback_builder[3]/AddMapping, ~13,000 times in a row before timing
+    // out). Leaving its output pointer unset left that loop reading
+    // whatever garbage was on the caller's stack as the "number
+    // substitution" object each time, which plausibly never satisfies
+    // whatever condition the loop is building toward. Hand back `resource`
+    // like the other object-returning slots instead of nothing.
+    write_factory_vtable[22] = add_code_stub(&mut code, base, output_object_stub(4, resource, 0));
     put_vtable(state, base + WRITE_FACTORY_VTABLE, &write_factory_vtable)?;
 
-    let mut fallback_builder_vtable = vec![no_op; 8];
+    let mut fallback_builder_vtable: Vec<usize> = (0..8)
+        .map(|i| logged_no_op(state, base, &mut code, "fallback_builder", i))
+        .collect();
     fallback_builder_vtable[0] = qi_fallback_builder;
     fallback_builder_vtable[1] = add_ref;
     fallback_builder_vtable[2] = add_ref;
     fallback_builder_vtable[5] = add_code_stub(&mut code, base, output_object_stub(1, resource, 0));
+    // IDWriteFontFallbackBuilder::AddMapping: FireMonkey calls this in a
+    // genuine infinite loop with identical arguments every time (CONFIRMED
+    // via DWRITE-DEBUG logging, 13,000+ consecutive calls), presumably
+    // retrying on some condition that success (S_OK, 0) never satisfies.
+    // Report failure instead and see whether that breaks the retry.
+    fallback_builder_vtable[3] =
+        add_code_stub(&mut code, base, vec![0xb8, 0x01, 0x40, 0x00, 0x80, 0xc3]); // mov eax,0x80004001; ret
     put_vtable(
         state,
         base + FALLBACK_BUILDER_VTABLE,
         &fallback_builder_vtable,
     )?;
 
-    let mut font_collection_vtable = vec![no_op; 8];
+    // GetFontFamilyCount (slot 3) reports zero families: an empty, valid
+    // collection, not a family whose properties are themselves unimplemented
+    // stubs. A caller that reads the family index FireMonkey asked for
+    // crashed on a null/garbage pointer once a stub "family" claimed to
+    // exist (CONFIRMED: a real RootsMagic run reached an EAccessViolation
+    // in its own code reading near address 0x18, right after this
+    // succeeded). "No fonts installed" is a state real apps must already
+    // handle defensively; "one family with no real data" is not.
+    let mut font_collection_vtable: Vec<usize> = (0..8)
+        .map(|i| logged_no_op(state, base, &mut code, "font_collection", i))
+        .collect();
     font_collection_vtable[0] = qi_font_collection;
     font_collection_vtable[1] = add_ref;
     font_collection_vtable[2] = add_ref;
-    font_collection_vtable[3] = get_one;
     font_collection_vtable[4] = get_font_family;
+    // IDWriteFontCollection::FindFamilyName(name, index*, exists*): honestly
+    // report "not found" (CONFIRMED FireMonkey calls this, from DWRITE-DEBUG
+    // logging: `font_collection[5]`, with a name pointer and two adjacent
+    // small-stack output-pointer args). Leaving `exists` unset let the
+    // caller read whatever garbage was already on its stack there, which
+    // can easily look like "found" and send it chasing a fake index into a
+    // collection that doesn't really have the family — a well-handled,
+    // normal case for a real app, unlike a null object reference.
+    let weak = Arc::downgrade(state);
+    let find_family_name = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (index_ptr, exists_ptr) = (call.u64(2) as usize, call.u64(3) as usize);
+        if index_ptr != 0 {
+            let _ = state.host.write(index_ptr, &0u32.to_le_bytes());
+        }
+        if exists_ptr != 0 {
+            let _ = state.host.write(exists_ptr, &0u32.to_le_bytes()); // FALSE
+        }
+        call.set_return_u64(0);
+    });
+    font_collection_vtable[5] = find_family_name;
     put_vtable(
         state,
         base + FONT_COLLECTION_VTABLE,
         &font_collection_vtable,
     )?;
 
-    let mut font_family_vtable = vec![no_op; 9];
+    let mut font_family_vtable: Vec<usize> = (0..9)
+        .map(|i| logged_no_op(state, base, &mut code, "font_family", i))
+        .collect();
     font_family_vtable[0] = qi_font_family;
     font_family_vtable[1] = add_ref;
     font_family_vtable[2] = add_ref;
@@ -1310,6 +1931,31 @@ fn graphics_entry<'h, H: Host + Sync>(
         .expect("graphics entries mutex")
         .push(entry);
     address
+}
+
+/// A diagnostic stand-in for an unimplemented vtable slot: logs the call
+/// (arguments only; reading past what the caller actually passed is safe,
+/// writing to an unknown slot is not) and returns 0, writing nothing —
+/// exactly `no_op`'s behavior, but observable. Used to find out which
+/// DirectWrite methods FireMonkey actually calls instead of guessing at
+/// vtable layouts from the SDK and risking another wild write.
+fn logged_no_op<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    base: usize,
+    code: &mut Vec<u8>,
+    label: &'static str,
+    slot: usize,
+) -> usize {
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(&'static str, usize)>>> =
+        std::sync::OnceLock::new();
+    graphics_entry(state, base, code, 8, move |call| {
+        let seen = LOGGED.get_or_init(Default::default);
+        if seen.lock().unwrap().insert((label, slot)) {
+            let args: Vec<u64> = (0..8).map(|i| call.u64(i)).collect();
+            eprintln!("DWRITE-DEBUG {label}[{slot}] args={args:x?}");
+        }
+        call.set_return_u64(0);
+    })
 }
 
 fn text_layout_entry<'h, H: Host + Sync>(
@@ -1372,6 +2018,76 @@ fn read_utf16<'h, H: Host + Sync>(
         return None;
     }
     Some(bytes)
+}
+
+/// A real host font, used to back DirectWrite's `IDWriteFont`/
+/// `IDWriteFontFace` metric queries with genuine data instead of blind
+/// no-op stubs (which leave output structures zeroed). A zeroed
+/// `DWRITE_FONT_METRICS` (0 units-per-em, 0 ascent, ...) is apparently not
+/// something FireMonkey's own startup handles defensively: letting
+/// `GetSystemFontCollection` succeed with an all-stub font object crashes
+/// RootsMagic itself in unrelated window-border setup code (CONFIRMED via
+/// disassembly: a null-`Self` call into `TFormBorder.Styling`'s setter),
+/// matching how a Windows-oracle Wine trace shows RootsMagic relies on a
+/// real, FreeType-backed DirectWrite rather than tolerating a hollow one.
+fn host_font() -> Option<&'static ttf_parser::Face<'static>> {
+    static FONT: std::sync::OnceLock<Option<ttf_parser::Face<'static>>> =
+        std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        for path in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+                if let Ok(face) = ttf_parser::Face::parse(leaked, 0) {
+                    return Some(face);
+                }
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+/// Writes a `DWRITE_FONT_METRICS` (20 bytes) at `ptr` from the host font,
+/// or a reasonable fixed fallback if none could be loaded.
+fn write_font_metrics<'h, H: Host + Sync>(state: &ProcessState<'h, H>, ptr: usize) {
+    if ptr == 0 {
+        return;
+    }
+    let (units_per_em, ascent, descent, line_gap, cap_height, x_height, underline, strikeout) =
+        match host_font() {
+            Some(face) => (
+                face.units_per_em(),
+                face.ascender().unsigned_abs(),
+                face.descender().unsigned_abs(),
+                face.line_gap(),
+                face.capital_height().unwrap_or(0).unsigned_abs(),
+                face.x_height().unwrap_or(0).unsigned_abs(),
+                face.underline_metrics(),
+                face.strikeout_metrics(),
+            ),
+            None => (2048, 1854, 434, 67, 1409, 1064, None, None),
+        };
+    let (underline_pos, underline_thick) = underline
+        .map(|m| (m.position, m.thickness.unsigned_abs()))
+        .unwrap_or((-200, 100));
+    let (strike_pos, strike_thick) = strikeout
+        .map(|m| (m.position, m.thickness.unsigned_abs()))
+        .unwrap_or((530, 100));
+    let mut m = [0u8; 20];
+    m[0..2].copy_from_slice(&units_per_em.to_le_bytes());
+    m[2..4].copy_from_slice(&(ascent as u16).to_le_bytes());
+    m[4..6].copy_from_slice(&(descent as u16).to_le_bytes());
+    m[6..8].copy_from_slice(&line_gap.to_le_bytes());
+    m[8..10].copy_from_slice(&(cap_height as u16).to_le_bytes());
+    m[10..12].copy_from_slice(&(x_height as u16).to_le_bytes());
+    m[12..14].copy_from_slice(&underline_pos.to_le_bytes());
+    m[14..16].copy_from_slice(&(underline_thick as u16).to_le_bytes());
+    m[16..18].copy_from_slice(&strike_pos.to_le_bytes());
+    m[18..20].copy_from_slice(&(strike_thick as u16).to_le_bytes());
+    let _ = state.host.write(ptr, &m);
 }
 
 fn dwrite_font<'h, H: Host + Sync>(

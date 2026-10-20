@@ -19,6 +19,7 @@ tequila-window = { path = "../tequila-window" }
 tequila-gdi = { path = "../tequila-gdi" }
 tequila-display-headless = { path = "../tequila-display-headless" }
 serde_json = "1"
+ttf-parser = "0.25"
 
 [dev-dependencies]
 tequila-host-linux = { path = "../tequila-host-linux" }

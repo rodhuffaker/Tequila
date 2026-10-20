@@ -42,14 +42,19 @@ fn fail<H: Host>(s: &State<'_, H>, call: &mut tequila_abi::ImportCall, result: u
 // ---- DIB sections -------------------------------------------------------------
 
 /// A bitmap whose pixels are also memory the program holds a pointer to
-/// (`CreateDIBSection`): a 24 or 32-bit DIB. The bitmap object has the
+/// (`CreateDIBSection`): a 1, 4, 8, 16, 24 or 32-bit DIB (the indexed depths
+/// carry their color table, read once at creation; a program does not
+/// rewrite a DIB section's palette in place). The bitmap object has the
 /// pixels drawing works on; before it is drawn on or read from they are
-/// loaded from the memory, and afterwards written back to it.
+/// loaded from the memory, and afterwards written back to it (only the 24
+/// and 32-bit depths support writing back; an 8-bit DIB, commonly an
+/// alpha-only glyph mask, is read-only here).
 #[derive(Debug, Clone)]
 pub(crate) struct DibSection {
     pub(crate) pointer: u64,
     pub(crate) info: DibInfo,
     pub(crate) header: [u8; 40],
+    pub(crate) palette: Vec<u32>,
 }
 
 /// Loads `bitmap` (which is the DIB section `handle`, if it is one) from its
@@ -58,7 +63,7 @@ pub(super) fn sync_in<H: Host>(s: &State<'_, H>, dib: Option<&DibSection>, bitma
     let Some(d) = dib else { return };
     let size = d.info.stride() * d.info.height as usize;
     if let Some(bytes) = read_bytes(s, d.pointer, size) {
-        if let Some(fresh) = Bitmap::decode_dib(&d.info, &[], &bytes) {
+        if let Some(fresh) = Bitmap::decode_dib(&d.info, &d.palette, &bytes) {
             *bitmap = fresh;
         }
     }
@@ -1140,13 +1145,13 @@ pub(super) fn register<'h, H: Host + Sync>(
         "CreateDIBSection",
         6,
         move |call| {
-            let Some((info, _)) = read_info(&s, call.u64(1)) else {
+            let Some((info, palette)) = read_info(&s, call.u64(1)) else {
                 return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
             };
             let Some(header) = read_bytes(&s, call.u64(1), 40) else {
                 return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
             };
-            if !matches!(info.bits, 24 | 32) || call.u64(4) != 0 {
+            if call.u64(4) != 0 {
                 return fail(&s, call, 0, ERROR_NOT_SUPPORTED);
             }
             let size = info.stride() * info.height as usize;
@@ -1176,6 +1181,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     pointer: pointer as u64,
                     info,
                     header: header.try_into().expect("40-byte DIB header"),
+                    palette,
                 },
             );
             call.set_return_u64(handle);
