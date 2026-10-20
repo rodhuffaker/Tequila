@@ -280,9 +280,17 @@ pub(super) fn write_rect<H: Host>(state: &State<'_, H>, ptr: u64, r: &Rect) -> b
 
 // ---- surfaces -------------------------------------------------------------------
 
-/// Gives a new top-level window its host surface, the size of its client
-/// area. Called by `CreateWindowEx` before the window's first message.
+/// Gives a top-level window its host surface, the size of its client area.
+/// A zero-sized Win32 utility window has no host window until it is resized.
 pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
+    if state
+        .surfaces
+        .lock()
+        .expect("surfaces mutex")
+        .contains_key(&hwnd)
+    {
+        return;
+    }
     let (spec, size) = {
         let ws = state.windows.lock().expect("windows mutex");
         let (Some(w), Some(client), Some((x, y))) = (
@@ -293,7 +301,9 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             return;
         };
         let size = (client.width() as u32, client.height() as u32);
-        if size.0 > 16_384
+        if size.0 == 0
+            || size.1 == 0
+            || size.0 > 16_384
             || size.1 > 16_384
             || u64::from(size.0) * u64::from(size.1) > MAX_BITMAP_PIXELS
         {
@@ -384,6 +394,20 @@ pub(super) fn resize_surface<H: Host>(
     if width > 16_384 || height > 16_384 || u64::from(width) * u64::from(height) > MAX_BITMAP_PIXELS
     {
         return;
+    }
+    if !state
+        .surfaces
+        .lock()
+        .expect("surfaces mutex")
+        .contains_key(&hwnd)
+        && state
+            .windows
+            .lock()
+            .expect("windows mutex")
+            .window(hwnd)
+            .is_some_and(|w| w.style & metrics::WS_VISIBLE != 0)
+    {
+        create_surface(state, hwnd);
     }
     let id = {
         let mut surfaces = state.surfaces.lock().expect("surfaces mutex");

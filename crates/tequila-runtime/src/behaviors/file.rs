@@ -1313,10 +1313,6 @@ fn path_target<H: Host>(
             return None;
         }
     };
-    eprintln!(
-        "FILE-PATH caller={:#x} query={name:?}",
-        call.return_address()
-    );
     match locate(state, &name) {
         Ok(Target::Path(path, resolution)) => Some((path, resolution)),
         // A device name is not a file that can be deleted or listed.

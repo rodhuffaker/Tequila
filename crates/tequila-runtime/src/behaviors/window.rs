@@ -981,14 +981,21 @@ pub(super) fn create_window_with<H: Host>(
         }
         Err(e) => return Err(CreateError::Code(error_code(e))),
     };
-    // A top-level window (an owned pop-up included) has a surface.
+    // Visible top-level windows get host surfaces immediately. Hidden
+    // utility windows acquire one if they are later shown or resized.
     let top_level = state
         .windows
         .lock()
         .expect("windows mutex")
         .window(hwnd)
         .is_some_and(|w| w.parent == 0);
-    if top_level {
+    let visible = state
+        .windows
+        .lock()
+        .expect("windows mutex")
+        .window(hwnd)
+        .is_some_and(|w| w.style & tequila_window::metrics::WS_VISIBLE != 0);
+    if top_level && visible {
         paint::create_surface(state, hwnd);
     }
     let (proc, unicode) = {
@@ -1134,6 +1141,9 @@ pub(super) fn show<H: Host>(state: &State<'_, H>, hwnd: u64, visible: bool) -> O
         Some((was, ws.window(hwnd).is_some_and(|w| w.parent == 0)))
     })?;
     if top_level {
+        if visible {
+            paint::create_surface(state, hwnd);
+        }
         paint::set_surface_visible(state, hwnd, visible);
     }
     Some(was_visible)
