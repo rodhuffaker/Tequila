@@ -1,4 +1,58 @@
-# Last completed step: RootsMagic startup latency re-qualified; headless frame capture added
+# Last completed step: SPI_GETNONCLIENTMETRICS filled in; still not enough for welcome-screen text
+
+Followed the previous step's lead: `SystemParametersInfoW`
+(`crates/tequila-runtime/src/behaviors/paint.rs`) fell through to its
+generic `_ => vec![0]` case for `SPI_GETNONCLIENTMETRICS` (`0x29`), so a
+caller got a zeroed `NONCLIENTMETRICSW` back — every embedded `LOGFONTW`
+(caption/small-caption/menu/status/message) with an empty face name and
+`lfHeight` 0, which is documented-nonsense a real caller reads as "no font
+here" rather than anything to fall back to. Added `logfont_bytes` and
+`non_client_metrics` helpers that build a real 504-byte (post-Vista,
+`iPaddedBorderWidth`-including) `NONCLIENTMETRICSW` with Segoe UI at
+sensible point sizes in every slot, matching ordinary Windows defaults, and
+special-cased `0x29` ahead of the generic path to return it (truncated to
+whatever `cbSize` the caller actually passed, same as the existing generic
+path does for everything else).
+
+This is a real, independently-correct fix — Windows never documents a
+zeroed `NONCLIENTMETRICSW` as a valid answer — and it visibly changes
+RootsMagic's behavior: traced before and after, the guest called
+`SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, ...)` **1429 times** against
+the old zeroed stub and exactly **1 time** against the new one, strongly
+suggesting some font-resolution fallback/retry cascade that used to fail
+every time now succeeds on the first attempt.
+
+It is not, however, sufficient on its own: the welcome-screen frame
+captured with `--dump-frame` is byte-identical before and after (same
+icons, same banner, still no text), and `CreateFontIndirectW` and every
+other font-selection API are still called zero times anywhere in the
+trace, exactly as before. Whatever gates this screen's text needs
+something else besides a usable `NONCLIENTMETRICSW`.
+
+Traced what immediately follows the (now single) `SPI_GETNONCLIENTMETRICS`
+call: a `GetClientRect`/`SetPropW`/`SetWindowLongPtrW`/window-message
+cascade, then — notably — two `FindResourceW` probes that miss (type
+`0xa`/`RT_RCDATA`, returning `0x0`) before a third one that hits and loads
+a large (~0x21c627 byte, ~2.2 MB) `RT_RCDATA` resource via
+`LoadResource`/`LockResource`/`SizeofResource`. That size and resource type
+is consistent with a bundled FireMonkey style resource (the vector
+graphics/brushes/text-style definitions FireMonkey's control rendering
+reads instead of calling GDI text APIs directly for themed controls) — a
+materially different, more specific lead than "no font API is ever called"
+was. No uxtheme.dll or dwmapi.dll theme-font calls exist anywhere in the
+trace either, ruling out the classic `GetThemeSysFont` path as what's being
+skipped.
+
+Workspace regression check: `cargo test -p tequila-runtime --lib` and
+`cargo test -p tequila-cli` show the same pre-existing baseline failures
+documented previously (1 `tequila-runtime` guest-check failure, 7
+`tequila-cli` `run` failures); none caused by this change. No new unit test
+was added for `SPI_GETNONCLIENTMETRICS` specifically — like the WinHTTP
+stub before it, `SystemParametersInfoW` has no dedicated test coverage yet
+(not even pre-existing), and this was qualified through the traced
+RootsMagic probe and the before/after call-count change instead.
+
+## Previous completed step: RootsMagic startup latency re-qualified; headless frame capture added
 
 Picked up the previous session's open question: whether RootsMagic 12's
 ~30-45 second unresponsive startup (noted after the update-check thread fix)

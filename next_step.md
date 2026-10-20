@@ -1,67 +1,62 @@
-# Next step: find why RootsMagic's welcome screen never selects a font
+# Next step: find why RootsMagic's welcome screen never draws text
 
-Continue the RootsMagic campaign by finding what, in the guest code between
-GDI+/DirectWrite setup and the point where text should be drawn, causes
-RootsMagic 12's welcome screen to skip text rendering entirely. The startup
-latency question this replaces is resolved (see `last_completed_step.md`):
-the real freeze is ~7.6 real seconds, not 30-45, and is ordinary one-time
-guest work, not a Tequila inefficiency worth chasing further right now.
+Continue tracing why RootsMagic 12's welcome screen renders its icons and
+banner but no text at all (see `last_completed_step.md` for how this was
+narrowed down). Filling in `SPI_GETNONCLIENTMETRICS` properly was necessary
+but not sufficient — the captured frame is unchanged, and still zero
+font-selection calls (`CreateFontIndirectW`, `EnumFontFamiliesExW`, etc.)
+happen anywhere in the whole run.
 
-Reproduce, now with a visual check (no `--trace` needed to see the result,
-though it helps to cross-reference):
+Reproduce:
 
 ```
 cargo build -p tequila-cli
 mkdir -p /tmp/tequila-rootsmagic && cp -r "/home/rodney/.wine/drive_c/Program Files (x86)/RootsMagic 12" /tmp/tequila-rootsmagic/app
-target/debug/tequila run --timeout-ms 20000 --display headless \
+target/debug/tequila run --trace --trace-file /tmp/tequila-rootsmagic/trace.jsonl --timeout-ms 20000 --display headless \
   --dump-frame /tmp/tequila-rootsmagic/frames \
   /tmp/tequila-rootsmagic/app/RootsMagic.exe
 pnmtopng /tmp/tequila-rootsmagic/frames/surface_1.ppm > /tmp/tequila-rootsmagic/frames/surface_1.png
 ```
 
-(`--dump-frame` is new this session — see `last_completed_step.md`. Use
-the x64 `Program Files (x86)/RootsMagic 12` copy, not `RootsMagic 11`,
+(Use the x64 `Program Files (x86)/RootsMagic 12` copy, not `RootsMagic 11`,
 which is 32-bit PE32 and out of scope per the Constitution.)
 
-The captured frame shows a green title banner and two circular
-forward-arrow icons rendering correctly on a white background — the window
-is genuinely live and drawing, not blank — but carries no text at all,
-where real RootsMagic shows labelled choices next to those icons (e.g.
-"Open a sample file", "Create a new tree"). The frame is stable (identical
-at 20s and 35s), so this is the settled state, not an in-progress render.
+The strongest lead right now: immediately after the (now-fixed)
+`SPI_GETNONCLIENTMETRICS` call, the guest does two `FindResourceW` probes
+of type `0xa` (`RT_RCDATA`) that miss, then a third that hits and loads a
+large (~2.2 MB) `RT_RCDATA` resource via
+`LoadResource`/`LockResource`/`SizeofResource`. That size and resource
+type strongly suggest a bundled FireMonkey style resource — the
+vector-graphics/brush/text-style definitions FireMonkey's themed controls
+read instead of calling classic GDI text APIs directly. If that resource
+is being misread, only partially understood, or something it points to
+(e.g. a brush or font reference inside it) resolves to nothing under
+Tequila, FireMonkey's style system could legitimately decide there's no
+text style to draw with — which would explain zero text-drawing calls
+without any crash or visible failure. Worth doing next:
 
-What's already known, to avoid re-deriving it:
+- Use `tequila inspect` (or extract the resource directly from the PE) on
+  this specific `RT_RCDATA` resource to see what it actually contains —
+  is it a recognizable FireMonkey style/stream format, and does it
+  reference a font or color that Tequila would need to resolve?
+- Trace forward from the successful `LoadResource`/`LockResource` call
+  (event ~38439-38441 in a fresh trace) to see what the guest does with
+  the resource bytes — does it get parsed by a recognizable "stream
+  reader" pattern, and does that parse ever reach something font-related?
+- Rule out (or confirm) whether this resource load is even on the critical
+  path for the two FindResourceW misses that precede it — they might be
+  probing for an optional higher-DPI or dark-mode variant that doesn't
+  exist in this build, which would be unrelated to text.
 
-- `DWriteCreateFactory` is called once; nothing downstream of it
-  (`CreateTextFormat`, text layout, glyph-run drawing) is ever called.
-- GDI+ sets up a `Graphics` context and a string format (trimming,
-  alignment, measurable character ranges, typographic rendering hint), but
-  `GdipDrawString`/`GdipMeasureString` is never called.
-- No font-selection API of any kind (`CreateFontIndirectW`,
-  `EnumFontFamiliesExW`, etc.) is called anywhere in the whole trace.
-- A Direct3D9 device is created (`Direct3DCreate9` succeeds) but is not
-  used to draw anything for this screen — the one-time paint goes through
-  GDI/GDI+ (`GDI.BLIT` x2), not D3D9 draw-primitive calls.
-
-So whichever FireMonkey subsystem is responsible for this screen's text
-decides, before reaching any font or text-measurement call, not to draw
-text at all — this looks like a silent branch on some earlier
-capability/resource check returning an unexpected value under Tequila,
-not a missing or broken text-drawing API (since no text-drawing API is
-ever attempted). Candidates worth tracing: whatever immediately follows
-the GDI+ `StringFormat` setup calls in the guest's own code (use `--trace`
-and walk forward from the last `GDI.PLUS.STRING_FORMAT.*` event by
-`caller_rva` to see what the exe does with the configured format object);
-a DPI or device-capability query that might be returning something the
-app's text path treats as "don't draw text here"; or a font/resource file
-the app expects to find (an embedded font resource, a `.ttf` under its own
-directory, or a system font enumeration the app expects to be non-empty)
-that Tequila reports as absent or empty.
+No uxtheme.dll or dwmapi.dll theme-font calls exist anywhere in the trace,
+which rules out the classic `GetThemeSysFont` path as what's being
+skipped — this isn't a theming API gap, if anything is being skipped it's
+upstream of any such call.
 
 No qualification has been done yet for opening an actual `.rmtree`
 database, entering data, or any Delphi FireMonkey grid/report interaction
-— establishing readable text on this one startup screen is the next
-concrete, narrow target before moving on to those.
+— establishing readable text on this one startup screen is still the
+narrow target before moving on to those.
 
 Pre-existing and out of scope for this campaign, surfaced while running
 `cargo test --workspace --no-fail-fast`: `tequila-window`'s

@@ -1666,6 +1666,52 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
+    // A 92-byte LOGFONTW, matching Windows' own default UI font (Segoe UI,
+    // -12 logical units tall at 96 DPI, i.e. 9pt; DEFAULT_CHARSET/PRECIS/
+    // QUALITY/PITCH, so callers that treat any explicit value as a hint
+    // get `0` rather than a guess).
+    fn logfont_bytes(height: i32, weight: i32, face: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(92);
+        bytes.extend(height.to_le_bytes()); // lfHeight
+        bytes.extend(0i32.to_le_bytes()); // lfWidth
+        bytes.extend(0i32.to_le_bytes()); // lfEscapement
+        bytes.extend(0i32.to_le_bytes()); // lfOrientation
+        bytes.extend(weight.to_le_bytes()); // lfWeight
+        bytes.extend([0u8; 8]); // italic/underline/strikeout/charset/precision/quality/pitch
+        let mut name = super::window::encode(face, true);
+        name.resize(64, 0); // LF_FACESIZE (32 WCHARs)
+        bytes.extend(name);
+        bytes
+    }
+
+    // A full (post-Vista, 504-byte) NONCLIENTMETRICSW with every embedded
+    // LOGFONTW usable (see the SPI_GETNONCLIENTMETRICS caller below): a
+    // zeroed struct carries an empty face name and a zero height, which
+    // real callers read as "no font available" and stop rather than fall
+    // back to anything.
+    fn non_client_metrics() -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(504);
+        for v in [1i32, 17, 17, 32, 23] {
+            // iBorderWidth, iScrollWidth/Height, iCaptionWidth/Height
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(logfont_bytes(-12, 700, "Segoe UI")); // lfCaptionFont
+        for v in [24i32, 19] {
+            // iSmCaptionWidth, iSmCaptionHeight
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(logfont_bytes(-11, 400, "Segoe UI")); // lfSmCaptionFont
+        for v in [120i32, 20] {
+            // iMenuWidth, iMenuHeight
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes.extend(logfont_bytes(-12, 400, "Segoe UI")); // lfMenuFont
+        bytes.extend(logfont_bytes(-12, 400, "Segoe UI")); // lfStatusFont
+        bytes.extend(logfont_bytes(-12, 400, "Segoe UI")); // lfMessageFont
+        bytes.extend(0i32.to_le_bytes()); // iPaddedBorderWidth
+        bytes
+    }
+
     // BOOL SystemParametersInfoW(UINT action, UINT uiParam, PVOID pvParam,
     // UINT fWinIni). RootMagic's optional Skia module probes these visual
     // preferences while it initializes.
@@ -1683,6 +1729,22 @@ pub(super) fn register<'h, H: Host + Sync>(
                 call.u64(2) as usize,
             );
             if output != 0 {
+                // SPI_GETNONCLIENTMETRICS: a zeroed NONCLIENTMETRICSW (the
+                // fallback below) carries an empty face name and a zero
+                // height in every embedded LOGFONTW, which real callers
+                // treat as "no usable font" and quietly stop short of
+                // ever selecting one (RootsMagic's welcome screen draws
+                // its icons but never a single character of text this
+                // way: no CreateFontIndirectW, no DirectWrite text
+                // layout, no GDI+ DrawString, for the whole process).
+                if action == 0x0029 {
+                    let bytes = non_client_metrics();
+                    let requested = ui_param.max(4).min(bytes.len());
+                    if s.host.write(output, &bytes[..requested]).is_err() {
+                        return fail(&s, call, 0, ERROR_NOACCESS);
+                    }
+                    return call.set_return_u64(1);
+                }
                 let (width, height) = s.display.screen_size();
                 let values: Vec<u32> = match action {
                     0x0003 => vec![6, 10, 1], // SPI_GETMOUSE
