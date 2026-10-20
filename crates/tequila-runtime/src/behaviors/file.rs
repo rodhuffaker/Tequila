@@ -677,11 +677,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                         _ => return fail(&s, call, 0, ERROR_INVALID_PARAMETER),
                     };
                     let units: Vec<u16> = path.encode_utf16().collect();
-                    let capacity = call.u64(2) as usize;
+                    // GetFullPathNameW's second argument is the buffer
+                    // capacity; the third argument is the output buffer.
+                    let capacity = call.u64(1) as usize;
                     if capacity <= units.len() {
                         return call.set_return_u64((units.len() + 1) as u64);
                     }
-                    let output = call.u64(1) as usize;
+                    let output = call.u64(2) as usize;
                     if output == 0 {
                         return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
                     }
