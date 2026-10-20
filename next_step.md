@@ -1,62 +1,80 @@
-# Next step: find why RootsMagic's welcome screen never draws text
+# Next step: understand the TFormBorder.Styling null-Self crash
 
-Continue tracing why RootsMagic 12's welcome screen renders its icons and
-banner but no text at all (see `last_completed_step.md` for how this was
-narrowed down). Filling in `SPI_GETNONCLIENTMETRICS` properly was necessary
-but not sufficient — the captured frame is unchanged, and still zero
-font-selection calls (`CreateFontIndirectW`, `EnumFontFamiliesExW`, etc.)
-happen anywhere in the whole run.
+Disassemble RootsMagic.exe (x64, PE32+) around RVA/file-offset `0x7F8CF4`
+to find out what `TFormBorder.Styling`'s property setter reads at offset
+`0x18` from a null/garbage `Self`, and why `Self` is null there. This is
+the real, currently-live blocker for RootsMagic's missing text — not a
+missing DirectWrite API (see `last_completed_step.md`: a temporary,
+reverted probe reproduced this exact crash on current `master` the moment
+`IDWriteFontCollection` was given a non-empty-and-findable font family,
+contradicting commit `6e8da69`'s belief that the `AddMapping`
+infinite-loop fix alone had already resolved it).
 
-Reproduce:
+Do not re-enable the font collection (`font_collection_vtable[3] =
+get_one` in `crates/tequila-runtime/src/behaviors/graphics.rs`) or make
+`FindFamilyName` report "found" without also having a plan for this crash
+— that combination is confirmed to crash RootsMagic itself, visibly (a
+native `EAccessViolation` dialog, captured via `--dump-frame`), not just
+fail to render text.
+
+Reproduce the crash (diagnostic only — revert before committing anything
+else):
 
 ```
 cargo build -p tequila-cli
-mkdir -p /tmp/tequila-rootsmagic && cp -r "/home/rodney/.wine/drive_c/Program Files (x86)/RootsMagic 12" /tmp/tequila-rootsmagic/app
-target/debug/tequila run --trace --trace-file /tmp/tequila-rootsmagic/trace.jsonl --timeout-ms 20000 --display headless \
-  --dump-frame /tmp/tequila-rootsmagic/frames \
-  /tmp/tequila-rootsmagic/app/RootsMagic.exe
-pnmtopng /tmp/tequila-rootsmagic/frames/surface_1.ppm > /tmp/tequila-rootsmagic/frames/surface_1.png
 ```
 
-(Use the x64 `Program Files (x86)/RootsMagic 12` copy, not `RootsMagic 11`,
-which is 32-bit PE32 and out of scope per the Constitution.)
+In `crates/tequila-runtime/src/behaviors/graphics.rs`, temporarily:
+1. Add `font_collection_vtable[3] = get_one;` after the existing `[0..2]`
+   assignments (restores a 1-family collection).
+2. In `find_family_name`'s closure, change the `exists_ptr` write from
+   `0u32` (FALSE) to `1u32` (TRUE).
 
-The strongest lead right now: immediately after the (now-fixed)
-`SPI_GETNONCLIENTMETRICS` call, the guest does two `FindResourceW` probes
-of type `0xa` (`RT_RCDATA`) that miss, then a third that hits and loads a
-large (~2.2 MB) `RT_RCDATA` resource via
-`LoadResource`/`LockResource`/`SizeofResource`. That size and resource
-type strongly suggest a bundled FireMonkey style resource — the
-vector-graphics/brush/text-style definitions FireMonkey's themed controls
-read instead of calling classic GDI text APIs directly. If that resource
-is being misread, only partially understood, or something it points to
-(e.g. a brush or font reference inside it) resolves to nothing under
-Tequila, FireMonkey's style system could legitimately decide there's no
-text style to draw with — which would explain zero text-drawing calls
-without any crash or visible failure. Worth doing next:
+Then:
 
-- Use `tequila inspect` (or extract the resource directly from the PE) on
-  this specific `RT_RCDATA` resource to see what it actually contains —
-  is it a recognizable FireMonkey style/stream format, and does it
-  reference a font or color that Tequila would need to resolve?
-- Trace forward from the successful `LoadResource`/`LockResource` call
-  (event ~38439-38441 in a fresh trace) to see what the guest does with
-  the resource bytes — does it get parsed by a recognizable "stream
-  reader" pattern, and does that parse ever reach something font-related?
-- Rule out (or confirm) whether this resource load is even on the critical
-  path for the two FindResourceW misses that precede it — they might be
-  probing for an optional higher-DPI or dark-mode variant that doesn't
-  exist in this build, which would be unrelated to text.
+```
+rm -rf /tmp/tequila-rootsmagic/frames_crash
+target/debug/tequila run --timeout-ms 20000 --display headless \
+  --dump-frame /tmp/tequila-rootsmagic/frames_crash \
+  /tmp/tequila-rootsmagic/app/RootsMagic.exe
+pnmtopng /tmp/tequila-rootsmagic/frames_crash/surface_1.ppm > /tmp/tequila-rootsmagic/frames_crash/surface_1.png
+```
 
-No uxtheme.dll or dwmapi.dll theme-font calls exist anywhere in the trace,
-which rules out the classic `GetThemeSysFont` path as what's being
-skipped — this isn't a theming API gap, if anything is being skipped it's
-upstream of any such call.
+The captured frame is the native `EAccessViolation` dialog itself (a small
+420x120 surface, not the 624x441 welcome screen), confirming the crash.
+**Revert both changes** (`git checkout -- crates/tequila-runtime/src/behaviors/graphics.rs`)
+before doing anything else — this combination must not land without a fix
+for the crash it causes.
+
+What's worth trying once the crash is understood (do not attempt blindly —
+each of these re-opens the same crash risk until the root cause is fixed):
+
+- Implement `IDWriteFontFace::TryGetFontTable` (resource slot 12) to
+  return real sfnt table bytes from `host_font()` (`ttf_parser::Face`
+  already loads a real on-host TTF; check whether it exposes raw table
+  data, or read the table directly from the font file bytes using the
+  table directory). Confirmed-live evidence (this step): Skia requests the
+  `'gasp'` table by its real OpenType tag through this exact method — this
+  is probably how Skia means to get real glyph data, not through
+  glyph-run/draw-text calls as previously assumed.
+- Implement the plain getters now confirmed called once a family resolves:
+  `IDWriteFont::GetWeight`/`GetStretch`/`GetStyle` (resource slots 4/5/6),
+  `GetSimulations` (slot 10), and whatever resource slot 9 and 22 and the
+  two new `write_factory` slots 23/25 turn out to be (not yet identified;
+  dump their args again once the crash is fixed and compare against the
+  `IDWriteFont`/`IDWriteFontFace`/`IDWriteFactory` vtable layout in the
+  DirectWrite SDK headers).
+- `IDWriteFont::CreateFontFace` (resource slot 13) still needs a real
+  implementation (hand back `resource` itself, reused as the face, the
+  same pattern every other object-returning slot in this file already
+  uses) — this was added during the reverted probe and should be kept once
+  the crash is sorted out, since nothing downstream can get an
+  `IDWriteFontFace` without it.
 
 No qualification has been done yet for opening an actual `.rmtree`
 database, entering data, or any Delphi FireMonkey grid/report interaction
-— establishing readable text on this one startup screen is still the
-narrow target before moving on to those.
+— text on this one startup screen is still the narrow target before moving
+on to those.
 
 Pre-existing and out of scope for this campaign, surfaced while running
 `cargo test --workspace --no-fail-fast`: `tequila-window`'s

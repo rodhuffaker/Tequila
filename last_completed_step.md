@@ -1,4 +1,69 @@
-# Last completed step: SPI_GETNONCLIENTMETRICS filled in; still not enough for welcome-screen text
+# Last completed step: diagnostic-only - reproduced the TFormBorder.Styling crash and found TryGetFontTable
+
+No code is kept from this step (see below) — it is a diagnostic probe whose
+findings correct and extend what `crates/tequila-runtime/src/behaviors/
+graphics.rs`'s own comments and commit `6e8da69` claim, and should be read
+before touching the DirectWrite/font code again.
+
+That commit's message says the `TFormBorder.Styling` null-`Self`
+`EAccessViolation` crash "never recurred once [the `AddMapping` infinite
+loop] was fixed, confirming it was a downstream symptom of startup never
+completing rather than an independent bug," and separately that
+`IDWriteFontCollection::GetFontFamilyCount` reporting zero families (not
+one, as an earlier iteration had it) is what's committed, because a real
+family "crashed on a null/garbage pointer." Both statements describe the
+same committed, crash-free state, but don't fully explain *why* it's
+crash-free: this step re-enabled a non-empty font collection
+(`font_collection_vtable[3] = get_one`, exactly undoing part of that
+commit's diff) **with the `AddMapping` fix still in place**, and the exact
+same crash reproduced immediately — a `RootsMagic.exe`-native "Exception
+EAccessViolation" dialog, PE offset `0x7F8CF4`, reading address `0x18`,
+identical to the one described as fixed. So the `AddMapping` fix did not
+fix this crash; keeping the font collection empty is what's actually
+preventing it, and still is, right now, on `master`. Screenshot evidence:
+captured via `--dump-frame` (the surface shrank from 624x441 to 420x120 —
+the crash dialog's own window).
+
+It gets further than that, though. `IDWriteFontCollection::FindFamilyName`
+is committed to always report "not found" — but with `logged_no_op`'s
+existing de-duplication (one print per distinct vtable slot per process),
+that call's true frequency was invisible: a temporary un-deduplicated
+probe showed it's actually called **906 times** with specific family names
+(`"Segoe UI"`, `"sans-serif"`, ...), not the one time the de-duplicated
+log implied. Making it report "found" (since Tequila only has one family
+to offer regardless of what's asked) cut that to 21 calls and unlocked a
+burst of **new** vtable activity never seen in any prior capture,
+including:
+
+- `IDWriteFontFace::TryGetFontTable` (resource slot 12), requesting the
+  `'gasp'` table (tag bytes decode to "gasp") by its real OpenType tag.
+  This is raw sfnt-table access — Skia parsing a font itself from table
+  bytes, not calling glyph-run/draw-text methods. The exact mechanism
+  called "unidentified" by commit `6e8da69` appears to be this: give it
+  real table bytes (`host_font()`'s already-loaded `ttf_parser::Face` can
+  supply them) and Skia may do its own rasterization from there — untested,
+  since the crash above cuts this off before finding out.
+- `IDWriteFont::GetWeight`/`GetStretch`/`GetStyle` (resource slots 4/5/6),
+  `GetSimulations` (slot 10), `GetGlyphCount`-shaped slot 9, and slot 22 —
+  all plain getters, all currently `logged_no_op` (silently return 0).
+- Two new `IDWriteFactory` slots, 23 and 25, not seen in any prior capture.
+
+None of this — the re-enabled font collection, "found" `FindFamilyName`,
+or a `IDWriteFont::CreateFontFace` (resource slot 13) implementation added
+to let the chain reach an actual face object — is kept; it was reverted
+(`git checkout`) back to the clean committed baseline once the crash
+reproduced, specifically to avoid leaving the tree in a state the project's
+own prior investigation already identified as broken. `cargo build -p
+tequila-cli` and a plain timeout re-run confirm the revert restored the
+crash-free baseline (0 `DWRITE-DEBUG` lines, normal `execution timed out`
+exit, matching every other baseline capture this session).
+
+The `TFormBorder.Styling` crash is the real blocker now, not a missing
+DirectWrite method: nothing font-related can safely go further until
+whatever that property setter reads at offset `0x18` from a null `Self` is
+understood. See `next_step.md`.
+
+## Previous completed step: SPI_GETNONCLIENTMETRICS filled in; still not enough for welcome-screen text
 
 Followed the previous step's lead: `SystemParametersInfoW`
 (`crates/tequila-runtime/src/behaviors/paint.rs`) fell through to its
