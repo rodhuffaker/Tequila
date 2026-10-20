@@ -305,6 +305,48 @@ fn step<H: Host>(s: &ProcessState<'_, H>, context: &Context, kind: u32) -> Step 
     }
 }
 
+/// Capture guest return addresses by unwinding the PE runtime-function table.
+/// The frame-pointer chain is not reliable for optimized x64 code.
+pub(super) fn capture_frames<H: Host>(
+    s: &ProcessState<'_, H>,
+    registers: &GuestRegisters,
+    return_address: u64,
+    skip: usize,
+    count: usize,
+) -> Vec<u64> {
+    let context = context_from_bytes(&captured_context(registers, return_address));
+    capture_context_frames(s, context, skip, count)
+}
+
+fn capture_context_frames<H: Host>(
+    s: &ProcessState<'_, H>,
+    mut context: Context,
+    skip: usize,
+    count: usize,
+) -> Vec<u64> {
+    let mut frames = Vec::new();
+    let limit = skip.saturating_add(count).min(62);
+    for _ in 0..limit {
+        if module_of(s, context.rip).is_none() {
+            break;
+        }
+        let pc = context.rip;
+        let old_rsp = context.gpr[tequila_unwind::RSP];
+        let next = match step(s, &context, 0) {
+            Step::Leaf(next) | Step::Frame { next, .. } => next,
+            Step::End => break,
+        };
+        if next.rip == 0 || next.gpr[tequila_unwind::RSP] <= old_rsp {
+            break;
+        }
+        if frames.len() >= skip {
+            frames.push(pc);
+        }
+        context = next;
+    }
+    frames
+}
+
 /// Calls a language-specific handler (an `EXCEPTION_ROUTINE`) on the guest
 /// stack: `(record, establisher frame, context, dispatcher context)`.
 fn run_handler(
@@ -661,13 +703,45 @@ pub(super) fn register<'h, H: Host + Sync>(
     state: &Arc<ProcessState<'h, H>>,
 ) {
     for name in ["RtlCaptureStackBackTrace", "CaptureStackBackTrace"] {
+        let s = state.clone();
         registry.register(
             "STACK.BACKTRACE.CAPTURE",
             Evidence::Inferred,
             DLLS,
             name,
             4,
-            |call| call.set_return_u64(0),
+            move |call| {
+                let (skip, count, output, hash) = (
+                    call.u64(0) as usize,
+                    (call.u64(1) as usize).min(62),
+                    call.u64(2) as usize,
+                    call.u64(3) as usize,
+                );
+                if count == 0 || output == 0 {
+                    return call.set_return_u64(0);
+                }
+                let frames = capture_frames(
+                    &s,
+                    &call.guest_registers(),
+                    call.return_address(),
+                    skip,
+                    count,
+                );
+                let bytes: Vec<u8> = frames
+                    .iter()
+                    .flat_map(|address| address.to_le_bytes())
+                    .collect();
+                if s.host.write(output, &bytes).is_err() {
+                    return call.set_return_u64(0);
+                }
+                if hash != 0 {
+                    let value = frames.iter().fold(0u32, |value, address| {
+                        value.wrapping_mul(37).wrapping_add(*address as u32)
+                    });
+                    let _ = s.host.write(hash, &value.to_le_bytes());
+                }
+                call.set_return_u64(frames.len() as u64);
+            },
         );
     }
     // void RtlCaptureContext(CONTEXT *): the caller's state, as it will be

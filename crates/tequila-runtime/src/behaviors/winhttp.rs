@@ -114,12 +114,42 @@ pub(super) fn register<'h, H: Host + Sync>(
         "WinHttpQueryHeaders",
         6,
         move |call| {
-            let size = call.u64(4) as usize;
-            if size != 0 {
-                let _ = s.host.write(size, &0u32.to_le_bytes());
+            let info_level = call.u64(1) as u32 & 0xffff;
+            let buffer = call.u64(3) as usize;
+            let size_ptr = call.u64(4) as usize;
+
+            // The startup check asks for WINHTTP_QUERY_STATUS_CODE (19).
+            // WinHttpQueryHeaders returns that value as a UTF-16 string and,
+            // on its first call with no buffer, reports the required size.
+            if info_level == 19 {
+                let required = 8u32; // "200" plus the null terminator
+                let available = if size_ptr == 0 {
+                    0
+                } else {
+                    let mut bytes = [0; 4];
+                    if s.host.read(size_ptr, &mut bytes).is_ok() {
+                        u32::from_le_bytes(bytes)
+                    } else {
+                        0
+                    }
+                };
+                if size_ptr != 0 {
+                    let _ = s.host.write(size_ptr, &required.to_le_bytes());
+                }
+                if buffer == 0 || available < required {
+                    s.set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+                    call.set_return_u64(0);
+                } else {
+                    let _ = s.host.write(buffer, &[b'2', 0, b'0', 0, b'0', 0, 0, 0]);
+                    call.set_return_u64(1);
+                }
+            } else {
+                if size_ptr != 0 {
+                    let _ = s.host.write(size_ptr, &0u32.to_le_bytes());
+                }
+                s.set_last_error(12150); // ERROR_WINHTTP_HEADER_NOT_FOUND
+                call.set_return_u64(0);
             }
-            s.set_last_error(12150); // ERROR_WINHTTP_HEADER_NOT_FOUND
-            call.set_return_u64(0);
         },
     );
     let s = state.clone();
