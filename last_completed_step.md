@@ -1,4 +1,82 @@
-# Last completed step: disassembled the TFormBorder.Styling crash down to a null field read
+# Last completed step: a fuller font chain gets past Scene-nil, into a new Tequila-side crash
+
+Found `/home/rodney/rootsmagic-wine-test/` on this machine (not part of this
+repo): an extensive, independent prior investigation into running
+RootsMagic **11** (32-bit) under Wine, with its own patched
+`dwrite`/`d2d1`/`dxgi` builds, dozens of markdown write-ups, and git history
+under `wine-wine-11.17/`. Worth reading before touching DirectWrite/Direct2D
+in Tequila again — see `WINE-UPSTREAM-REPORT.md` and
+`EXECUTABLE-INSPECTION.md` in that directory. Load-bearing facts extracted
+from it:
+
+- RootsMagic's FireMonkey build embeds `FMX.Canvas.D2D`/`TTextLayoutD2D`
+  (Direct2D is the real canvas/text backend, confirmed by class names in
+  the binary itself), `FMX.Canvas.GDIP`, `FMX.Canvas.GPU`,
+  `FMX.Context.DX9`, and `FMX.Context.DX11` all linked in — FireMonkey picks
+  one backend from several at runtime, and nothing here proves which one
+  RM12 settles on without checking.
+- Even with Wine's **real** `dwrite`/`d2d1` (not stubs) and a long series of
+  targeted patches (`IDWriteTextLayout::HitTestTextRange`, Direct2D
+  `PushLayer`/`PopLayer` clip-stack, geometry buffer pooling, shader
+  caching, a custom per-window GDI-cached-frame presentation shim),
+  RootsMagic 11 under Wine never reached a fully-confirmed-working state —
+  the family tree view stayed incomplete and the project's own status docs
+  explicitly say "must not be called working" as late as 2026-09-14. A
+  `rootsmagic-working-20260925.tar.gz` bundle is referenced in that
+  project's `TODO.md` as a later, more complete state, but was not
+  inspected this session.
+- This sets real expectations: getting RM12's welcome-screen text to render
+  under Tequila is not expected to be a single missing DirectWrite method
+  away from "done" — Wine's experience, with a far more complete DirectWrite/
+  Direct2D than Tequila's, still needed substantial additional Direct2D
+  layer/geometry work to get usably far.
+
+Confirmed Tequila *does* implement `D2D1CreateFactory` and a real
+`ID2D1RenderTarget`/text-format/text-layout path already (`crates/
+tequila-runtime/src/behaviors/graphics.rs`'s `target_vtable`/`create_text_format`/
+`draw_dwrite_text`/`render_text`, the last of which really rasterizes text
+onto a surface using a real host font via `tequila_gdi::layout`) — this
+exists and works for whatever already exercises it; RM12's welcome screen
+just never reaches it, consistent with everything found so far.
+
+Built on the previous step's crash finding with a fuller, more
+self-consistent diagnostic `IDWriteFont`/`IDWriteFontFace`: real
+`GetWeight`/`GetStretch`/`GetStyle`/`GetSimulations` constants (400/5/0/0 —
+NORMAL for each), a working `CreateFontFace` (hands back `resource`, null-
+output-pointer-safe), and `TryGetFontTable` honestly reporting "doesn't
+exist" for any tag (not yet backed by real sfnt bytes from `host_font()`).
+Combined with the already-known `font_collection_vtable[3] = get_one` and
+`FindFamilyName` reporting "found":
+
+- **The Scene-nil `TFormBorder.Styling` crash from the previous step no
+  longer happens.** The run reaches further (49,596 trace events before
+  the next failure, vs. ~41,687 before the Scene crash) — the fuller font
+  implementation genuinely changes FireMonkey's path through startup, not
+  just how far the DirectWrite calls themselves get.
+- It hits a **different, new crash**, and this one is Tequila's own, not a
+  guest exception RootsMagic failed to handle: `tequila: unhandled
+  exception 0xc0000005 at 0x1808fdea9 (write to 0x0)`, with a full
+  `EXCEPTION.FAULT.DETAIL` capture (`rax=0`, `rbp=0`, `rcx=2`,
+  access=write, faulting address `0x0`). The crash routes through the
+  same guest SEH-dispatch path as any guest exception (confirmed by a
+  `MODULE.TLS.CALL base=0x180000000` event right after it during process
+  teardown — `0x180000000` is this subsystem's own `base`), meaning
+  `0x1808fdea9` is inside Tequila's own dynamically-generated D2D/DWrite
+  stub code (`code: Vec<u8>` in `graphics.rs`), not RootsMagic.exe. The
+  offset into that buffer (`0x8fdea9`, after subtracting `CODE_OFFSET`) is
+  far too large to be any of this step's small additions — graphics_entry
+  stubs accumulate for every dynamically-created D2D/DWrite object over the
+  process's life, so this is almost certainly a **pre-existing Tequila bug
+  in some other, already-shipped part of this subsystem**, newly reached
+  because nothing got this far before.
+- Could not identify which specific handler faults: there is currently no
+  way to map a crashed `code` buffer offset back to the `graphics_entry`/
+  `add_code_stub` call site that generated it. See `next_step.md`.
+
+As with the two prior steps, nothing is kept — `git checkout` restored the
+clean baseline, confirmed with a fresh crash-free run.
+
+## Previous completed step: disassembled the TFormBorder.Styling crash down to a null field read
 
 Continued directly from the previous step's repro (re-enabled the font
 collection diagnostically, same as before, still reverted after). This

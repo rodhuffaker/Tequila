@@ -1,66 +1,89 @@
-# Next step: find why a control's Scene is nil when FireMonkey restyles it
+# Next step: find Tequila's own crash past the (now-avoided) Scene-nil bug
 
-The crash blocking RootsMagic's text (see `last_completed_step.md` for two
-rounds of findings) is now disassembled down to a specific, named root
-cause, not just an address: FireMonkey's style/scene-change notification
-path — reached via Delphi short-string constants `"Scene"` and
-`"StyleLookup"` at `exe+0x80b3e0` — ends up calling into `exe+0x809250`,
-which unconditionally dereferences a pointer field at offset `0x1D0` of
-its object. That field (almost certainly the control's `Scene` property,
-given the neighboring `"Scene"` string literal) is nil when this runs,
-causing the `EAccessViolation` at `exe+0x7F8CF4` (reads `Self+0x18` with
-`Self = 0`, since the nil pointer gets forwarded three calls deep before
-being dereferenced).
+Status update (see `last_completed_step.md` for the full trail): the
+Scene-nil `TFormBorder.Styling` crash from two steps ago **no longer
+happens** once `IDWriteFont`/`IDWriteFontFace` answer more completely —
+real `GetWeight`/`GetStretch`/`GetStyle`/`GetSimulations` constants, a
+working `CreateFontFace`, and an honest `TryGetFontTable`, on top of the
+already-known non-empty, always-"found" font collection. So the original
+question ("why is Scene nil") turned out to resolve itself once FireMonkey
+got further through a more complete-looking DirectWrite — don't re-open
+that specific investigation unless this new crash, once fixed, leads back
+to it.
 
-The actual next question: **why is `Scene` nil at this point under
-Tequila, when it presumably wouldn't be on real Windows?** This only
-happens once `IDWriteFontCollection` reports a real, findable font family
-— i.e., something about Tequila's window/control creation ordering, or a
-specific API call FireMonkey expects before assigning `Scene`, differs
-from real Windows only once startup gets this far. This needs comparing
-*when* `Scene` normally gets assigned (likely in `TFmxObject.SetParent`,
-`AddObject`, or scene-insertion code — look for what writes to offset
-`0x1D0` of this object layout, not just what reads it) against Tequila's
-actual window-creation call trace at this point in startup, not further
-guessing about DirectWrite.
+**The new blocker is a Tequila-side bug, not a guest one.** With the fuller
+font chain above, RootsMagic runs much further (49,596 trace events vs.
+~41,687 before) and then Tequila itself crashes:
+`tequila: unhandled exception 0xc0000005 at 0x1808fdea9 (write to 0x0)`,
+rax=0, rbp=0, rcx=2, a write to address 0. This is inside Tequila's own
+dynamically-generated Direct2D/DirectWrite stub code
+(`code: Vec<u8>` in `crates/tequila-runtime/src/behaviors/graphics.rs`,
+built by `graphics_entry`/`add_code_stub`), not RootsMagic.exe — confirmed
+by a `MODULE.TLS.CALL base=0x180000000` trace event right after it during
+teardown, `0x180000000` being this subsystem's own `base`. The offset into
+that buffer (`0x8fdea9`) is far larger than anything this step's handful of
+additions could have generated, so this is very likely a **pre-existing
+bug in an already-shipped part of this subsystem**, just never reached
+before now.
 
-Do not re-enable the font collection (`font_collection_vtable[3] =
-get_one` in `crates/tequila-runtime/src/behaviors/graphics.rs`) or make
-`FindFamilyName` report "found" without also having a plan for this crash
-— that combination is confirmed to crash RootsMagic itself, visibly (a
-native `EAccessViolation` dialog, captured via `--dump-frame`), not just
-fail to render text.
+Reproduce (diagnostic only — revert before committing anything else, same
+as the previous two steps):
 
-Reproduce the crash (diagnostic only — revert before committing anything
-else):
+In `crates/tequila-runtime/src/behaviors/graphics.rs`:
+1. `font_collection_vtable[3] = get_one;` (non-empty collection).
+2. `find_family_name`'s `exists_ptr` write: `1u32` instead of `0u32`
+   ("found").
+3. `resource_vtable[4]/[5]/[6]/[10]` — raw stubs returning constants 400,
+   5, 0, 0 (`IDWriteFont::GetWeight`/`GetStretch`/`GetStyle`/
+   `GetSimulations`), same `add_code_stub(&mut code, base, vec![0xb8, ..,
+   0xc3])` pattern as `get_one`.
+4. `resource_vtable[13]` — a `graphics_entry` closure for
+   `CreateFontFace`: write `resource` to the output pointer at
+   `call.u64(1)` **only if it's non-zero** (an unchecked
+   `output_object_stub(1, resource, 0)` here was tried first and is itself
+   a dead end — see below).
+5. `resource_vtable[12]` — a `graphics_entry` closure for
+   `TryGetFontTable`: write `0u32` (FALSE) to the `exists` pointer at
+   `call.u64(5)` if non-zero, return 0.
 
-```
-cargo build -p tequila-cli
-```
+Then run with `--trace` and check the tail of the trace file for
+`EXCEPTION.FAULT.DETAIL` and the `unhandled exception` line on stderr.
+**Revert afterward** (`git checkout -- crates/tequila-runtime/src/behaviors/graphics.rs`).
 
-In `crates/tequila-runtime/src/behaviors/graphics.rs`, temporarily:
-1. Add `font_collection_vtable[3] = get_one;` after the existing `[0..2]`
-   assignments (restores a 1-family collection).
-2. In `find_family_name`'s closure, change the `exists_ptr` write from
-   `0u32` (FALSE) to `1u32` (TRUE).
+What's needed to make this tractable, before re-attempting the font chain:
 
-Then:
+- **A way to map a crashed `code` buffer offset back to its source call
+  site.** Right now there is none — `add_code_stub`/`graphics_entry` just
+  append bytes with no label. Even a simple side-table (offset range ->
+  `&'static str` name, populated at each call site) would turn "crash at
+  `base+0x8fdea9`" into "crash in `<named slot>`," which is the single
+  biggest thing slowing this down. Consider adding it to `add_code_stub`
+  and `graphics_entry` directly (both already take `code: &mut Vec<u8>`
+  and a `base`, so recording `(base + CODE_OFFSET + code.len(), name)` at
+  each call is cheap) and logging it in the `unhandled()` crash path in
+  `crates/tequila-runtime/src/behaviors/seh.rs` (~line 552) alongside the
+  existing address.
+- Once the faulting slot is known, note confirmed dead ends already found
+  this session: an **unchecked** `output_object_stub(arg_index, object, 0)`
+  for `CreateFontFace` is not itself the crash (tested, reverted
+  separately, same crash persisted) — but it's still worth keeping the
+  null-checked `graphics_entry` version instead when this lands for real,
+  since `output_object_stub` writes `[rdx]=rax` unconditionally and at
+  least one caller somewhere in this codebase is already known to pass a
+  null output pointer to *some* D2D/DWrite method (that's how the original
+  `FindFamilyName` comment justified checking `exists_ptr != 0` before
+  writing it).
 
-```
-rm -rf /tmp/tequila-rootsmagic/frames_crash
-target/debug/tequila run --timeout-ms 20000 --display headless \
-  --dump-frame /tmp/tequila-rootsmagic/frames_crash \
-  /tmp/tequila-rootsmagic/app/RootsMagic.exe
-pnmtopng /tmp/tequila-rootsmagic/frames_crash/surface_1.ppm > /tmp/tequila-rootsmagic/frames_crash/surface_1.png
-```
+Background reading before touching this subsystem further: `/home/rodney/
+rootsmagic-wine-test/` (not part of this repo) is an independent, extensive
+prior investigation into RootsMagic 11 under Wine with real `dwrite`/`d2d1`,
+summarized in `last_completed_step.md`. It confirms Direct2D is RootsMagic's
+real canvas/text backend (not just DirectWrite font-matching), and that
+even Wine's much more complete Direct2D needed substantial additional
+layer/geometry/clip-stack work to get RootsMagic usably far — this is
+realistically a multi-step subsystem, not a single missing method.
 
-The captured frame is the native `EAccessViolation` dialog itself (a small
-420x120 surface, not the 624x441 welcome screen), confirming the crash.
-**Revert both changes** (`git checkout -- crates/tequila-runtime/src/behaviors/graphics.rs`)
-before doing anything else — this combination must not land without a fix
-for the crash it causes.
-
-To disassemble around the crash and trace the call chain (`objdump`
+To disassemble around a guest crash and trace the call chain (`objdump`
 handles this PE32+ binary natively — `file format pei-x86-64`, no
 conversion needed; image base is `0x140000000`, so `RVA + 0x140000000 =
 absolute address`, and `absolute - 0x140000000 = RVA`, which maps to a
@@ -85,33 +108,16 @@ Tequila's own `EXCEPTION.FAULT.DETAIL` trace event (visible with `--trace`)
 carries the full register state and a 16-qword stack dump at the moment of
 a guest crash — `rsp` plus the stack array lets you read off real return
 addresses without a debugger (return address for a function entered via
-`call` sits at `[rsp_at_entry + locals_size]`, e.g. this function's
-`sub $0x28,%rsp` prologue put it at `stack[(0x28)/8] = stack[5]`).
+`call` sits at `[rsp_at_entry + locals_size]`, e.g. a function's
+`sub $0x28,%rsp` prologue puts it at `stack[(0x28)/8] = stack[5]`).
 
-What's worth trying once the crash is understood (do not attempt blindly —
-each of these re-opens the same crash risk until the root cause is fixed):
-
-- Implement `IDWriteFontFace::TryGetFontTable` (resource slot 12) to
-  return real sfnt table bytes from `host_font()` (`ttf_parser::Face`
-  already loads a real on-host TTF; check whether it exposes raw table
-  data, or read the table directly from the font file bytes using the
-  table directory). Confirmed-live evidence (this step): Skia requests the
-  `'gasp'` table by its real OpenType tag through this exact method — this
-  is probably how Skia means to get real glyph data, not through
-  glyph-run/draw-text calls as previously assumed.
-- Implement the plain getters now confirmed called once a family resolves:
-  `IDWriteFont::GetWeight`/`GetStretch`/`GetStyle` (resource slots 4/5/6),
-  `GetSimulations` (slot 10), and whatever resource slot 9 and 22 and the
-  two new `write_factory` slots 23/25 turn out to be (not yet identified;
-  dump their args again once the crash is fixed and compare against the
-  `IDWriteFont`/`IDWriteFontFace`/`IDWriteFactory` vtable layout in the
-  DirectWrite SDK headers).
-- `IDWriteFont::CreateFontFace` (resource slot 13) still needs a real
-  implementation (hand back `resource` itself, reused as the face, the
-  same pattern every other object-returning slot in this file already
-  uses) — this was added during the reverted probe and should be kept once
-  the crash is sorted out, since nothing downstream can get an
-  `IDWriteFontFace` without it.
+Still true and worth implementing once the crash above is fixed (TryGetFontTable
+is not yet backed by real data — see `last_completed_step.md`): confirmed-live
+evidence this session is that Skia requests the `'gasp'` table by its real
+OpenType tag via `IDWriteFontFace::TryGetFontTable`, so once this subsystem
+is stable again, backing it with real sfnt bytes from `host_font()`
+(`ttf_parser::Face`) is likely necessary for Skia to actually rasterize
+glyphs, not just avoid crashing.
 
 No qualification has been done yet for opening an actual `.rmtree`
 database, entering data, or any Delphi FireMonkey grid/report interaction
