@@ -1,4 +1,62 @@
-# Last completed step: a fuller font chain gets past Scene-nil, into a new Tequila-side crash
+# Last completed step: bisected to CreateGlyphRunAnalysis as the real blocker
+
+Bisected the previous step's "fuller font chain" diagnostic to find exactly
+which piece avoids the Scene-nil crash (none of the earlier framing —
+"CreateFontFace", "a more complete font" — pinned it down precisely
+enough). Each combination was tested with `--dump-frame`, not just exit
+code/stderr: the Scene crash shows up as a normal-looking
+`execution timed out` exit with a live crash-dialog window still open, so
+exit code alone is not evidence of success (a mistake made once this step,
+caught by checking the actual frame).
+
+Confirmed by elimination:
+- `font_collection_vtable[3] = get_one` + `FindFamilyName` reporting
+  "found" + a working `CreateFontFace` alone: **still the Scene-nil
+  crash.**
+- + real `GetWeight`/`GetStretch`/`GetStyle`/`GetSimulations` constants:
+  **still the Scene-nil crash.**
+- + `IDWriteFontFace::TryGetFontTable` answered at all (even an honest
+  "doesn't exist", no real table data): **Scene-nil crash goes away**,
+  replaced by the Tequila-side `0x1808fdea9` crash from two steps ago,
+   reproduced byte-for-byte identically. `TryGetFontTable` being answered
+  (not left silently returning success with nothing written, `logged_no_op`'s
+  default) is the deciding factor — not which answer it gives.
+
+With that isolated, looked up what `write_factory[23]` (the slot that was
+about to be called right before the Tequila-side crash, per the trace tail
+in both reproductions) is in the real `IDWriteFactory` vtable layout:
+**`CreateGlyphRunAnalysis`** — the actual DirectWrite glyph-rasterization
+entry point. It is currently `logged_no_op`, which "succeeds" (`S_OK`)
+without writing its output `IDWriteGlyphRunAnalysis**` — so the caller
+gets an uninitialized/garbage pointer back as a "successful" result and
+presumably calls a method through it next, a very plausible source of a
+write to a near-null address.
+
+This is the mechanism commit `6e8da69` called "unidentified" ("the
+mechanism Skia4Delphi uses to get glyph shapes for the canvas hasn't been
+identified yet"). It is now identified: `IDWriteFactory::
+CreateGlyphRunAnalysis`.
+
+**Tried the obvious fix and it made things worse, not better — recorded as
+a confirmed dead end, do not repeat it.** Returning an honest failure
+(`E_NOTIMPL`) from slot 23, the same pattern that fixed `AddMapping`,
+changed the call sequence (new slots 21 and 24 appeared, never seen
+before) and led to a **real, uncaught host-process segfault** (`timeout:
+the monitored command dumped core`), not even routed through Tequila's own
+guest-SEH "unhandled exception" reporting the way every crash so far has
+been. `AddMapping`'s "just fail it" fix worked because FireMonkey was
+retrying a no-progress loop; `CreateGlyphRunAnalysis` failing instead sends
+the caller down a different, even-less-tested path. This needs a real
+implementation (an actual `IDWriteGlyphRunAnalysis` stand-in with working
+`GetAlphaTextureBounds`/`CreateAlphaTexture`, not a bare success or
+failure), not another guess at a return code.
+
+All diagnostic changes reverted again (`git checkout`); clean baseline
+reconfirmed (`cargo build -p tequila-cli`, a crash-free run, and `cargo
+test -p tequila-runtime --lib` showing the same single pre-existing
+failure as every prior baseline check this session).
+
+## Previous completed step: a fuller font chain gets past Scene-nil, into a new Tequila-side crash
 
 Found `/home/rodney/rootsmagic-wine-test/` on this machine (not part of this
 repo): an extensive, independent prior investigation into running

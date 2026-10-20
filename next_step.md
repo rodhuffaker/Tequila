@@ -1,128 +1,104 @@
-# Next step: find Tequila's own crash past the (now-avoided) Scene-nil bug
+# Next step: implement IDWriteFactory::CreateGlyphRunAnalysis for real
 
-Status update (see `last_completed_step.md` for the full trail): the
-Scene-nil `TFormBorder.Styling` crash from two steps ago **no longer
-happens** once `IDWriteFont`/`IDWriteFontFace` answer more completely —
-real `GetWeight`/`GetStretch`/`GetStyle`/`GetSimulations` constants, a
-working `CreateFontFace`, and an honest `TryGetFontTable`, on top of the
-already-known non-empty, always-"found" font collection. So the original
-question ("why is Scene nil") turned out to resolve itself once FireMonkey
-got further through a more complete-looking DirectWrite — don't re-open
-that specific investigation unless this new crash, once fixed, leads back
-to it.
+The missing mechanism from commit `6e8da69` ("the mechanism Skia4Delphi
+uses to get glyph shapes for the canvas hasn't been identified yet") is
+now identified: **`IDWriteFactory::CreateGlyphRunAnalysis`**
+(`write_factory` vtable slot 23 in `crates/tequila-runtime/src/behaviors/
+graphics.rs`), DirectWrite's real glyph-rasterization entry point. See
+`last_completed_step.md` for the bisection that pinned this down and two
+confirmed dead ends — read it before touching this again, especially the
+one about `E_NOTIMPL` making things worse (a real host segfault, not a
+guest exception).
 
-**The new blocker is a Tequila-side bug, not a guest one.** With the fuller
-font chain above, RootsMagic runs much further (49,596 trace events vs.
-~41,687 before) and then Tequila itself crashes:
-`tequila: unhandled exception 0xc0000005 at 0x1808fdea9 (write to 0x0)`,
-rax=0, rbp=0, rcx=2, a write to address 0. This is inside Tequila's own
-dynamically-generated Direct2D/DirectWrite stub code
-(`code: Vec<u8>` in `crates/tequila-runtime/src/behaviors/graphics.rs`,
-built by `graphics_entry`/`add_code_stub`), not RootsMagic.exe — confirmed
-by a `MODULE.TLS.CALL base=0x180000000` trace event right after it during
-teardown, `0x180000000` being this subsystem's own `base`. The offset into
-that buffer (`0x8fdea9`) is far larger than anything this step's handful of
-additions could have generated, so this is very likely a **pre-existing
-bug in an already-shipped part of this subsystem**, just never reached
-before now.
+It is currently `logged_no_op`: "succeeds" (`S_OK`) without writing its
+output `IDWriteGlyphRunAnalysis**`, so the caller gets a garbage/
+uninitialized pointer back as a "successful" result and calls a method
+through it next — the proximate cause of both crashes found this session
+(the Tequila-side `0x1808fdea9` write-to-0x0, and the worse segfault from
+naively failing it instead).
 
-Reproduce (diagnostic only — revert before committing anything else, same
-as the previous two steps):
+**The real fix is a real implementation, not another bare return code.**
+`CreateGlyphRunAnalysis(glyphRun*, pixelsPerDip, transform*, renderingMode,
+measuringMode, baselineOriginX, baselineOriginY, IDWriteGlyphRunAnalysis**)`
+needs to:
 
-In `crates/tequila-runtime/src/behaviors/graphics.rs`:
+1. Return a real stand-in object (reuse `resource`, the same pattern every
+   other object-returning slot in this file already uses) through the
+   output pointer — **check it's non-null first**, the same lesson already
+   learned for `CreateFontFace` and `FindFamilyName` elsewhere in this
+   file.
+2. Give that stand-in's vtable real implementations for whatever
+   `IDWriteGlyphRunAnalysis` methods Skia actually calls next —
+   `GetAlphaTextureBounds` and `CreateAlphaTexture` are the two that matter
+   (DirectWrite SDK: `IDWriteGlyphRunAnalysis` has `GetAlphaTextureBounds`
+   at slot 3 and `CreateAlphaTexture` at slot 4, after the usual
+   QueryInterface/AddRef/Release at 0-2). These need to produce **real
+   rasterized glyph coverage data**, not just avoid crashing — Tequila
+   already has everything needed to do this for real: `tequila_gdi::layout`
+   plus `bitmap.text_in` (used by `render_text`/`draw_dwrite_text` lower in
+   this same file) already rasterizes text from a real host font
+   (`host_font()`, DejaVu/Liberation via `ttf_parser`) onto a bitmap. The
+   job here is extracting a single glyph run's alpha-coverage bytes in the
+   shape `CreateAlphaTexture`'s caller expects (a `DWRITE_TEXTURE_TYPE`
+   bitmap, width × height bytes, one byte per pixel) rather than drawing
+   straight onto a window surface.
+3. Back `IDWriteFontFace::TryGetFontTable` (resource slot 12) with real
+   sfnt table bytes too, now that it's confirmed Skia actually asks for
+   them (the `'gasp'` table, by real OpenType tag, found two steps ago) —
+   `ttf_parser::Face::table_data(tag)` should supply this directly from
+   `host_font()`; `Tag::from_bytes` needs the Windows-packed tag
+   byte-swapped first (`Tag::from_bytes(&windows_tag.to_le_bytes())`,
+   confirmed by matching the observed `0x70736167` arg to `"gasp"`).
+
+To get back to the reproduction state (diagnostic only — bisected and
+written up in `last_completed_step.md`; revert before committing anything
+that isn't a real, tested implementation):
+
 1. `font_collection_vtable[3] = get_one;` (non-empty collection).
-2. `find_family_name`'s `exists_ptr` write: `1u32` instead of `0u32`
-   ("found").
-3. `resource_vtable[4]/[5]/[6]/[10]` — raw stubs returning constants 400,
-   5, 0, 0 (`IDWriteFont::GetWeight`/`GetStretch`/`GetStyle`/
-   `GetSimulations`), same `add_code_stub(&mut code, base, vec![0xb8, ..,
-   0xc3])` pattern as `get_one`.
-4. `resource_vtable[13]` — a `graphics_entry` closure for
-   `CreateFontFace`: write `resource` to the output pointer at
-   `call.u64(1)` **only if it's non-zero** (an unchecked
-   `output_object_stub(1, resource, 0)` here was tried first and is itself
-   a dead end — see below).
-5. `resource_vtable[12]` — a `graphics_entry` closure for
-   `TryGetFontTable`: write `0u32` (FALSE) to the `exists` pointer at
-   `call.u64(5)` if non-zero, return 0.
+2. `find_family_name`'s `exists_ptr` write: `1u32` instead of `0u32`.
+3. A working, null-pointer-safe `CreateFontFace` (resource slot 13) —
+   hand back `resource`.
+4. `TryGetFontTable` (resource slot 12) answered at all — even the
+   confirmed-safe "honestly not found" response is enough to reach
+   `CreateGlyphRunAnalysis`; it doesn't need real data just to reproduce.
 
-Then run with `--trace` and check the tail of the trace file for
-`EXCEPTION.FAULT.DETAIL` and the `unhandled exception` line on stderr.
-**Revert afterward** (`git checkout -- crates/tequila-runtime/src/behaviors/graphics.rs`).
+Then run with `--trace --dump-frame <dir>` and check the dumped frame
+visually (not just exit code — a timed-out-looking exit can still be a
+live crash-dialog window; `pnmtopng` the `.ppm` and look).
 
-What's needed to make this tractable, before re-attempting the font chain:
-
-- **A way to map a crashed `code` buffer offset back to its source call
-  site.** Right now there is none — `add_code_stub`/`graphics_entry` just
-  append bytes with no label. Even a simple side-table (offset range ->
-  `&'static str` name, populated at each call site) would turn "crash at
-  `base+0x8fdea9`" into "crash in `<named slot>`," which is the single
-  biggest thing slowing this down. Consider adding it to `add_code_stub`
-  and `graphics_entry` directly (both already take `code: &mut Vec<u8>`
-  and a `base`, so recording `(base + CODE_OFFSET + code.len(), name)` at
-  each call is cheap) and logging it in the `unhandled()` crash path in
-  `crates/tequila-runtime/src/behaviors/seh.rs` (~line 552) alongside the
-  existing address.
-- Once the faulting slot is known, note confirmed dead ends already found
-  this session: an **unchecked** `output_object_stub(arg_index, object, 0)`
-  for `CreateFontFace` is not itself the crash (tested, reverted
-  separately, same crash persisted) — but it's still worth keeping the
-  null-checked `graphics_entry` version instead when this lands for real,
-  since `output_object_stub` writes `[rdx]=rax` unconditionally and at
-  least one caller somewhere in this codebase is already known to pass a
-  null output pointer to *some* D2D/DWrite method (that's how the original
-  `FindFamilyName` comment justified checking `exists_ptr != 0` before
-  writing it).
-
-Background reading before touching this subsystem further: `/home/rodney/
-rootsmagic-wine-test/` (not part of this repo) is an independent, extensive
-prior investigation into RootsMagic 11 under Wine with real `dwrite`/`d2d1`,
-summarized in `last_completed_step.md`. It confirms Direct2D is RootsMagic's
-real canvas/text backend (not just DirectWrite font-matching), and that
-even Wine's much more complete Direct2D needed substantial additional
-layer/geometry/clip-stack work to get RootsMagic usably far — this is
-realistically a multi-step subsystem, not a single missing method.
-
-To disassemble around a guest crash and trace the call chain (`objdump`
-handles this PE32+ binary natively — `file format pei-x86-64`, no
-conversion needed; image base is `0x140000000`, so `RVA + 0x140000000 =
-absolute address`, and `absolute - 0x140000000 = RVA`, which maps to a
-file offset via `tequila inspect`'s section table, e.g. `.text` is
-`rva=0x1000 raw_off=0x400`):
+To disassemble a *guest* crash and trace its call chain (useful for a
+different kind of bug than this one, but kept here since it's been needed
+twice this campaign — `objdump` handles this PE32+ binary natively, `file
+format pei-x86-64`, no conversion needed; image base is `0x140000000`):
 
 ```
-objdump -d --start-address=0x1407f8c00 --stop-address=0x1407f8e00 \
+objdump -d --start-address=<addr-0x100> --stop-address=<addr+0x200> \
   /tmp/tequila-rootsmagic/app/RootsMagic.exe
-```
-
-To find callers of a given address across the whole binary (fast, ~10s for
-the full 46MB `.text`; `objdump` resolves call targets to absolute
-addresses in its output, so a plain `grep` finds every call site):
-
-```
 objdump -d /tmp/tequila-rootsmagic/app/RootsMagic.exe > /tmp/tequila-rootsmagic/rm_full_disasm.txt
 grep -n "call   0x<target_address>\b" /tmp/tequila-rootsmagic/rm_full_disasm.txt
 ```
 
-Tequila's own `EXCEPTION.FAULT.DETAIL` trace event (visible with `--trace`)
-carries the full register state and a 16-qword stack dump at the moment of
-a guest crash — `rsp` plus the stack array lets you read off real return
-addresses without a debugger (return address for a function entered via
-`call` sits at `[rsp_at_entry + locals_size]`, e.g. a function's
-`sub $0x28,%rsp` prologue puts it at `stack[(0x28)/8] = stack[5]`).
-
-Still true and worth implementing once the crash above is fixed (TryGetFontTable
-is not yet backed by real data — see `last_completed_step.md`): confirmed-live
-evidence this session is that Skia requests the `'gasp'` table by its real
-OpenType tag via `IDWriteFontFace::TryGetFontTable`, so once this subsystem
-is stable again, backing it with real sfnt bytes from `host_font()`
-(`ttf_parser::Face`) is likely necessary for Skia to actually rasterize
-glyphs, not just avoid crashing.
+Tequila's own `EXCEPTION.FAULT.DETAIL` trace event (with `--trace`) carries
+full register state and a 16-qword stack dump at a guest crash — real
+return addresses can be read off `stack[(locals_size)/8]` without a
+debugger. This does **not** apply to a crash inside Tequila's own injected
+code (like this step's two crashes) — there, the useful signal was the
+DWRITE-DEBUG trace tail (what was about to be called) plus knowing the real
+DirectWrite vtable layout, not disassembling RootsMagic.exe.
 
 No qualification has been done yet for opening an actual `.rmtree`
 database, entering data, or any Delphi FireMonkey grid/report interaction
 — text on this one startup screen is still the narrow target before moving
 on to those.
+
+Background reading before touching this subsystem further: `/home/rodney/
+rootsmagic-wine-test/` (not part of this repo) is an independent, extensive
+prior investigation into RootsMagic 11 under Wine with real `dwrite`/`d2d1`
+(summarized in `last_completed_step.md`). It confirms Direct2D is
+RootsMagic's real canvas/text backend, and that even Wine's much more
+complete Direct2D needed substantial additional layer/geometry work to get
+usably far — treat this as a multi-step subsystem, not a single missing
+method, and budget accordingly.
 
 Pre-existing and out of scope for this campaign, surfaced while running
 `cargo test --workspace --no-fail-fast`: `tequila-window`'s
