@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
@@ -6,6 +7,7 @@ use tequila_host_linux::LinuxHost;
 use tequila_loader::map_image;
 use tequila_observe::FlightRecorder;
 
+use tequila_display_headless::HeadlessDisplay;
 use tequila_display_linux::LinuxDisplay;
 use tequila_host::DisplayHost;
 use tequila_runtime::{builtin_registry_with_options, run_image, DirectoryModules, ProcessOptions};
@@ -32,6 +34,12 @@ struct Options<'a> {
     /// a default: with none given, the guest's environment is empty, as a
     /// fresh registry's is (see `builtin_registry_with_environment`).
     env: Vec<(&'a str, &'a str)>,
+    /// `--dump-frame DIR`: on exit (timeout or guest exit), write every
+    /// live headless surface's last presented frame to `DIR` as a PPM
+    /// named by its surface id. Headless-only diagnostic; the point is
+    /// confirming a window actually rendered visible content rather than
+    /// a blank surface, without needing a desktop.
+    dump_frame: Option<&'a str>,
     /// Everything after a literal `--`: the guest's own arguments, passed
     /// through untouched. `tequila`'s own flags must come before the path;
     /// nothing after `--` is looked at.
@@ -61,6 +69,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut drives = Vec::new();
     let mut env = Vec::new();
     let mut display = "headless";
+    let mut dump_frame = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -106,7 +115,13 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                         .ok_or_else(|| format!("bad --env '{spec}': expected NAME=VALUE"))?,
                 );
             }
+            "--dump-frame" => {
+                dump_frame = Some(iter.next().ok_or("--dump-frame needs a directory")?.as_str());
+            }
             "--" if path.is_some() => {
+                if dump_frame.is_some() && display == "linux" {
+                    return Err("--dump-frame needs --display headless (the default)".into());
+                }
                 return Ok(Options {
                     trace,
                     trace_file,
@@ -115,12 +130,16 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     drives,
                     display,
                     env,
+                    dump_frame,
                     guest_args: iter.map(String::as_str).collect(),
                 });
             }
             other if path.is_none() && !other.starts_with("--") => path = Some(other),
             other => return Err(format!("unexpected argument '{other}'")),
         }
+    }
+    if dump_frame.is_some() && display == "linux" {
+        return Err("--dump-frame needs --display headless (the default)".into());
     }
     Ok(Options {
         trace,
@@ -130,6 +149,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
         drives,
         display,
         env,
+        dump_frame,
         guest_args: Vec::new(),
     })
 }
@@ -258,7 +278,7 @@ fn map_wine_documents(namespace: &mut Namespace, drive_c: &Path) {
 }
 
 /// Runs `tequila run [--trace] [--timeout-ms MILLISECONDS] [--drive X=DIR]... [--env NAME=VALUE]...
-/// [--display headless|linux]
+/// [--display headless|linux] [--dump-frame DIR]
 /// <path> [-- args...]`: maps the PE32+ executable and the application DLLs
 /// beside it, runs it, and exits with the process's exit code (Linux keeps
 /// only the low 8 bits of an exit status).
@@ -271,6 +291,9 @@ fn map_wine_documents(namespace: &mut Namespace, drive_c: &Path) {
 /// recorder is written to stderr as newline-delimited JSON afterwards.
 /// `--trace-file` writes every event as newline-delimited JSON to the named
 /// file as it is recorded, without losing events to ring eviction.
+/// `--dump-frame DIR` (headless display only) writes every live surface's
+/// last presented frame to `DIR` as a PPM on exit, so a headless run can be
+/// checked visually without a desktop.
 /// Anything after a literal `--` is the guest's own command-line
 /// arguments: `GetCommandLineA`/`W` return `path` followed by them, quoted
 /// (see [`build_command_line`]). Exits the process itself with the guest's
@@ -313,6 +336,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
+    // Built explicitly (rather than left to the registry's own default)
+    // only when `--dump-frame` needs a handle to read surfaces back from
+    // after the run.
+    let headless: Option<Arc<HeadlessDisplay>> = (options.dump_frame.is_some()
+        && options.display != "linux")
+        .then(|| Arc::new(HeadlessDisplay::new()));
     let display: Option<Arc<dyn DisplayHost>> = match options.display {
         "linux" => match LinuxDisplay::new() {
             Ok(d) => Some(Arc::new(d)),
@@ -321,7 +350,7 @@ pub fn run(args: &[String]) -> i32 {
                 return EXIT_CANNOT_EXECUTE;
             }
         },
-        _ => None, // a fresh headless display
+        _ => headless.clone().map(|h| h as Arc<dyn DisplayHost>), // a fresh headless display
     };
     let host = LinuxHost::new().with_file_dialogs(options.display == "linux");
     let recorder = if let Some(trace_path) = options.trace_file {
@@ -367,6 +396,7 @@ pub fn run(args: &[String]) -> i32 {
         &recorder,
         options.trace,
         options.timeout_ms,
+        headless.map(|h| (h, options.dump_frame.expect("set together").to_string())),
     )
 }
 
@@ -385,11 +415,13 @@ fn execute(
     recorder: &FlightRecorder,
     trace: bool,
     timeout_ms: Option<u64>,
+    dump_frame: Option<(Arc<HeadlessDisplay>, String)>,
 ) -> ! {
     // A host watchdog can stop even a guest spinning without imported calls.
     // End the entire host process: never unmap memory beneath executing guest code.
     if let Some(ms) = timeout_ms {
         let recorder = recorder.clone();
+        let dump_frame = dump_frame.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             eprintln!("tequila: execution timed out after {ms} ms");
@@ -400,6 +432,9 @@ fn execute(
                 if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
                     eprintln!("tequila: cannot write trace: {e}");
                 }
+            }
+            if let Some((headless, dir)) = &dump_frame {
+                dump_frames(headless, dir);
             }
             std::process::exit(124);
         });
@@ -413,6 +448,9 @@ fn execute(
             if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
                 eprintln!("tequila: cannot write trace: {e}");
             }
+        }
+        if let Some((headless, dir)) = &dump_frame {
+            dump_frames(headless, dir);
         }
         std::process::exit(code)
     };
@@ -435,9 +473,40 @@ fn execute(
     }
 }
 
+/// Writes every live surface's last presented frame to `dir` as a binary
+/// PPM (`surface_<id>.ppm`), converting BGRA8 to PPM's plain RGB by
+/// dropping alpha. Best-effort: a surface with no frame yet, or an I/O
+/// failure, is reported on stderr rather than failing the run it is
+/// diagnosing.
+fn dump_frames(headless: &HeadlessDisplay, dir: &str) {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("tequila: cannot create --dump-frame directory '{dir}': {e}");
+        return;
+    }
+    for (id, surface) in headless.surfaces() {
+        let Some((width, height, pixels)) = surface.frame else {
+            eprintln!("tequila: surface {} has no frame to dump yet", id.0);
+            continue;
+        };
+        let path = Path::new(dir).join(format!("surface_{}.ppm", id.0));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            write!(file, "P6\n{width} {height}\n255\n")?;
+            for pixel in pixels.chunks_exact(4) {
+                file.write_all(&[pixel[2], pixel[1], pixel[0]])?; // BGRA -> RGB
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => eprintln!("tequila: wrote {}", path.display()),
+            Err(e) => eprintln!("tequila: cannot write '{}': {e}", path.display()),
+        }
+    }
+}
+
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }

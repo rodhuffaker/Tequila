@@ -1384,6 +1384,7 @@ name = "tequila-cli"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tequila-display-headless",
  "tequila-display-linux",
  "tequila-fs",
  "tequila-host",

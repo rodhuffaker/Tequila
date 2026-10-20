@@ -1,4 +1,91 @@
-# Last completed step: RootsMagic startup update-check thread fix
+# Last completed step: RootsMagic startup latency re-qualified; headless frame capture added
+
+Picked up the previous session's open question: whether RootsMagic 12's
+~30-45 second unresponsive startup (noted after the update-check thread fix)
+was legitimate guest work or a Tequila inefficiency. Re-ran the traced probe
+and measured it precisely with the trace's own event timestamps instead of
+eyeballing total run duration.
+
+The `LoadLibraryW(L"d3d11.dll")` hypothesis does not hold: `D3D11CreateDevice`
+is a static unresolved import in the exe's import table (visible in the
+startup `IMPORT.BIND` event), and it is never actually invoked anywhere in
+the traced run. It is irrelevant to the latency.
+
+The real burst is a single call site that calls `LCMapStringW` roughly
+213,000-225,000 times in one run (locale `0x409`, flags
+`LCMAP_LINGUISTIC_CASING | LCMAP_LOWERCASE`), consistent with a large
+in-app sort or comparison pass over on the order of 15,000 short strings
+during startup (count varies run to run; cause of the strings themselves —
+e.g. a place-name or similar lookup table — was not identified). The
+handler itself is not the bottleneck: its code does only
+O(string length) work with no pathological per-call cost, and its logged
+duration averages ~6us/call (~1.37s total for the whole burst).
+
+Measuring real wall-clock time directly from trace event timestamps (not
+total CLI run duration) shows the actual unresponsive stretch — guest code
+running with no message pump between calls — is **~7.6 real seconds**, not
+30-45. The previous estimate conflated total run duration with freeze
+duration: after the burst, the app reaches a completely ordinary idle loop
+(`SetTimer(100ms)` + `WaitMessage`/`PeekMessageW`), and because this is a
+live GUI app with no natural exit, the process keeps running — responsive
+the whole time — until `--timeout-ms`'s own watchdog kills it. A longer
+`--timeout-ms` therefore just means a longer idle sit, not a longer freeze;
+an apparent non-completion at `--timeout-ms 120000` turned out to be exactly
+this, not a hang (confirmed via `strace -f -c`: the process spends the vast
+majority of wall time legitimately blocked on `futex`/`WaitMessage`, using
+only ~15-20% of one core, matching normal idle pacing rather than a stuck or
+CPU-bound state).
+
+Added `tequila run --dump-frame DIR` (`crates/tequila-cli/src/run.rs`): on
+exit (normal or `--timeout-ms` watchdog), writes every live headless
+surface's last presented frame to `DIR/surface_<id>.ppm` (BGRA8 -> plain
+PPM RGB, alpha dropped). There was previously no way to visually confirm a
+headless run actually rendered content rather than a blank surface; this is
+a permanent, reusable diagnostic, not RootsMagic-specific. Requires
+constructing an explicit `Arc<HeadlessDisplay>` in `run()` instead of
+relying on the registry's internal default, only when `--dump-frame` is
+given with the (default) headless display; `--dump-frame` with
+`--display linux` is a usage error.
+
+Used it to capture RootsMagic's actual rendered welcome screen. The window
+is **not** blank: a green title banner and two circular forward-arrow icons
+render correctly against a white background (confirmed stable — identical
+frame captured at both 20s and 35s, so this is the settled idle frame, not
+a mid-render snapshot). But **no text renders anywhere** on the screen,
+where real RootsMagic shows labelled choices (e.g. "Open a sample file",
+"Create a new tree") next to those same arrow icons.
+
+Traced which text/font subsystems the app actually touches before giving
+up: `DWriteCreateFactory` is called once and never followed by any
+`CreateTextFormat`/text-layout call; GDI+ sets up a string format
+(trimming, alignment, measurable character ranges, typographic hint) and a
+`Graphics` context but `GdipDrawString`/`GdipMeasureString` is never
+called; and there is not one call anywhere in the trace to
+`CreateFontIndirectW`, `EnumFontFamiliesExW`, or any other font-selection
+API. Whatever decides this screen's text never reaches a font-selection or
+text-measurement call at all — it branches away earlier, silently, rather
+than crashing or visibly falling back. This is a real, narrow,
+actionable target, unlike the latency question it replaces.
+
+Also surfaced, incidentally, while running the full workspace suite with
+`--no-fail-fast` (the previous session's spot checks did not use that flag
+and so never reached it): `tequila-window`'s
+`invalidating_a_parent_reaches_its_children_unless_it_clips_them` fails
+on `master` with no changes from this session (verified via `git stash`),
+so it predates this work and is unrelated to RootsMagic/fonts, but it was
+not in the previously documented baseline. Flagging it here rather than
+investigating it now, since it's out of scope for this campaign.
+
+Workspace regression check: `cargo test --workspace --no-fail-fast` shows
+the same 7 pre-existing `tequila-cli` `run` test failures, the same 1
+pre-existing `tequila-runtime` guest-check failure (`first failed guest
+check: 12`), and the newly-surfaced-but-pre-existing `tequila-window`
+failure above, with and without this change (verified via `git stash`);
+none are caused by this change. `cargo test -p tequila-cli` (74 passed, 7
+pre-existing failures) was also run directly against the new
+`--dump-frame` code path.
+
+## Previous completed step: RootsMagic startup update-check thread fix
 
 Ran the installed RootsMagic 12 (x64, PE32+) against Tequila headless with a
 full trace to continue the RootsMagic qualification campaign (see commit

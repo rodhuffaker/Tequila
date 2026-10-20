@@ -17,6 +17,7 @@ tequila-host-linux = { path = "../tequila-host-linux" }
 tequila-observe = { path = "../tequila-observe" }
 tequila-host = { path = "../tequila-host" }
 tequila-display-linux = { path = "../tequila-display-linux" }
+tequila-display-headless = { path = "../tequila-display-headless" }
 
 [dev-dependencies]
 serde_json = "1"
