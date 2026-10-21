@@ -429,6 +429,10 @@ pub(crate) struct D3d9Resource {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: u32,
+    /// COM reference count, starting at 1 for the reference `Create*`
+    /// returned. `AddRef`/`Release` keep this real so a long session frees
+    /// resources instead of leaking every one ever created.
+    pub(crate) refcount: u32,
 }
 
 /// One `D3DVERTEXELEMENT9`: where a vertex attribute lives in a stream.
@@ -1034,6 +1038,12 @@ fn rasterize_triangle(
     }
 }
 
+/// Offsets within a D3D9 resource's own private reservation (`base` below):
+/// its object-to-vtable pointer, and the vtable itself. `Release` reaching
+/// zero needs the first to turn an `object` pointer back into that `base`.
+const D3D9_RESOURCE_OBJECT: usize = 0x100;
+const D3D9_RESOURCE_VTABLE: usize = 0x200;
+
 fn d3d9_create_resource<H: Host + Sync>(
     state: &Arc<ProcessState<'_, H>>,
     device: usize,
@@ -1065,8 +1075,8 @@ fn d3d9_create_resource<H: Host + Sync>(
         let _ = state.space.release(base);
         return None;
     }
-    let object = base + 0x100;
-    let vtable = base + 0x200;
+    let object = base + D3D9_RESOURCE_OBJECT;
+    let vtable = base + D3D9_RESOURCE_VTABLE;
     let backing = base + PAGE_SIZE * 2;
     let mut code = Vec::with_capacity(method_count * 32);
     let mut methods = Vec::with_capacity(method_count);
@@ -1123,6 +1133,7 @@ fn d3d9_create_resource<H: Host + Sync>(
                 width,
                 height,
                 format,
+                refcount: 1,
             },
         );
     }
@@ -1175,7 +1186,38 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
-        1 | 2 => call.set_return_u64(1),
+        1 => {
+            // AddRef.
+            let mut resources = state.d3d9_resources.lock().expect("d3d9 resources mutex");
+            let count = match resources.get_mut(&object) {
+                Some(resource) => {
+                    resource.refcount = resource.refcount.saturating_add(1);
+                    resource.refcount
+                }
+                None => 1,
+            };
+            call.set_return_u64(u64::from(count));
+        }
+        2 => {
+            // Release: at zero, free the backing reservation (object,
+            // vtable and data all live in the one reservation this
+            // resource's `Create*` made) so a long session doesn't exhaust
+            // guest address space one leaked resource at a time.
+            let mut resources = state.d3d9_resources.lock().expect("d3d9 resources mutex");
+            let count = match resources.get_mut(&object) {
+                Some(resource) => {
+                    resource.refcount = resource.refcount.saturating_sub(1);
+                    resource.refcount
+                }
+                None => 0,
+            };
+            if count == 0 {
+                resources.remove(&object);
+                drop(resources);
+                let _ = state.space.release(object - D3D9_RESOURCE_OBJECT);
+            }
+            call.set_return_u64(u64::from(count));
+        }
         3 => {
             if output_pointer(1, &(device as u64).to_le_bytes()) {
                 call.set_return_u64(0);
@@ -1691,7 +1733,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     let weak = Arc::downgrade(state);
     let fill_rect = graphics_entry(state, base, &mut code, 3, move |call| {
         let Some(state) = weak.upgrade() else { return };
-        let hwnd = target_hwnd(&state, call.u64(0) as usize);
+        let target = call.u64(0) as usize;
+        let hwnd = target_hwnd(&state, target);
         let rect_ptr = call.u64(1) as usize;
         let brush = call.u64(2) as usize;
         let mut bytes = [0u8; 16];
@@ -1703,8 +1746,9 @@ fn initialize_objects<'h, H: Host + Sync>(
                 .read(brush.saturating_add(8), &mut color_bytes)
                 .is_ok();
         if let (Some(hwnd), true, true) = (hwnd, rect_ok, color_ok) {
+            let scale = target_dpi(&state, target) / 96.0;
             let values: [f32; 4] = std::array::from_fn(|i| {
-                f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+                f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) * scale
             });
             let rect = tequila_gdi::Rect::new(
                 values[0].floor() as i32,
@@ -1774,6 +1818,38 @@ fn initialize_objects<'h, H: Host + Sync>(
         }
         call.set_return_u64(0);
     });
+    // SetDpi/GetDpi: a render target draws in DIPs (device-independent
+    // pixels), scaled to device pixels by its own DPI, which starts at the
+    // host's real DPI (the same "system DPI" GetDesktopDpi reports) and can
+    // be changed with SetDpi. Every DIP-consuming draw call above
+    // (fill_rect, draw_text, draw_text_layout, draw_glyph_run) looks this
+    // up to convert; without it they would treat DIPs as device pixels
+    // outright, undersizing everything on a HiDPI host.
+    let set_dpi = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 3, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let target = call.u64(0) as usize;
+            let dpi_x = call.f32(1);
+            if dpi_x.is_finite() && dpi_x > 0.0 {
+                state
+                    .graphics_target_dpi
+                    .lock()
+                    .expect("graphics target dpi mutex")
+                    .insert(target, dpi_x);
+            }
+        })
+    };
+    let get_target_dpi = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 3, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let dpi = target_dpi(&state, call.u64(0) as usize);
+            let (dpi_x, dpi_y) = (call.u64(1) as usize, call.u64(2) as usize);
+            let _ = state.host.write(dpi_x, &dpi.to_le_bytes());
+            let _ = state.host.write(dpi_y, &dpi.to_le_bytes());
+        })
+    };
     target_vtable[17] = fill_rect;
     target_vtable[27] = draw_text;
     target_vtable[28] = draw_text_layout;
@@ -1782,7 +1858,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     target_vtable[48] = begin_draw;
     target_vtable[49] = end_draw;
     target_vtable[50] = get_pixel_format;
-    target_vtable[52] = get_dpi;
+    target_vtable[51] = set_dpi;
+    target_vtable[52] = get_target_dpi;
     target_vtable[53] = get_size;
     target_vtable[54] = get_pixel_size;
     target_vtable[55] = get_max_bitmap_size;
@@ -2910,13 +2987,17 @@ fn write_font_metrics<'h, H: Host + Sync>(state: &ProcessState<'h, H>, ptr: usiz
     let _ = state.host.write(ptr, &m);
 }
 
+/// `format`'s font, its DIP em-size scaled to the render target's device
+/// pixels (`scale` is `target_dpi / 96`).
 fn dwrite_font<'h, H: Host + Sync>(
     state: &ProcessState<'h, H>,
     format: usize,
+    scale: f32,
 ) -> tequila_gdi::Font {
     let mut data = [0u8; 12];
     let _ = state.host.read(format.saturating_add(8), &mut data);
-    let size = f32::from_le_bytes(data[0..4].try_into().unwrap()).clamp(6.0, 96.0) as i32;
+    let size =
+        (f32::from_le_bytes(data[0..4].try_into().unwrap()) * scale).clamp(6.0, 512.0) as i32;
     let weight = u32::from_le_bytes(data[4..8].try_into().unwrap()) as i32;
     let style = u32::from_le_bytes(data[8..12].try_into().unwrap());
     tequila_gdi::Font::create(-size, 0, weight, style != 0, false, false, 0, "Segoe UI")
@@ -3132,7 +3213,8 @@ fn render_text<'h, H: Host + Sync>(
     let Some(hwnd) = target_hwnd(state, target) else {
         return;
     };
-    let font = dwrite_font(state, format);
+    let scale = target_dpi(state, target) / 96.0;
+    let font = dwrite_font(state, format, scale);
     let font_data = super::text::font_data(&font);
     let color = read_color(state, brush).unwrap_or(0xff00_0000);
     let lines = tequila_gdi::layout(
@@ -3202,8 +3284,10 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
     if state.host.read(rect_ptr, &mut raw).is_err() {
         return;
     }
-    let v: [f32; 4] =
-        std::array::from_fn(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+    let scale = target_dpi(state, target) / 96.0;
+    let v: [f32; 4] = std::array::from_fn(|i| {
+        f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) * scale
+    });
     render_text(
         state,
         target,
@@ -3234,11 +3318,12 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
         return;
     }
     let format = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
-    let width = f32::from_le_bytes(raw[8..12].try_into().unwrap()).ceil() as i32;
-    let height = f32::from_le_bytes(raw[12..16].try_into().unwrap()).ceil() as i32;
+    let scale = target_dpi(state, target) / 96.0;
+    let width = (f32::from_le_bytes(raw[8..12].try_into().unwrap()) * scale).ceil() as i32;
+    let height = (f32::from_le_bytes(raw[12..16].try_into().unwrap()) * scale).ceil() as i32;
     let len = (u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize).min(2000);
-    let x = f32::from_bits(point as u32).floor() as i32;
-    let y = f32::from_bits((point >> 32) as u32).floor() as i32;
+    let x = (f32::from_bits(point as u32) * scale).floor() as i32;
+    let y = (f32::from_bits((point >> 32) as u32) * scale).floor() as i32;
     let Some(bytes) = read_utf16(state, layout + 32, len) else {
         return;
     };
@@ -3276,7 +3361,8 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     if state.host.read(glyph_run, &mut raw).is_err() {
         return;
     }
-    let em_size = f32::from_le_bytes(raw[8..12].try_into().unwrap()).clamp(4.0, 256.0);
+    let scale = target_dpi(state, target) / 96.0;
+    let em_size = (f32::from_le_bytes(raw[8..12].try_into().unwrap()) * scale).clamp(4.0, 512.0);
     let count = (u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize).min(2000);
     let indices = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
     let advances = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
@@ -3311,8 +3397,8 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     );
     let font_data = super::text::font_data(&font);
     let color = read_color(state, brush).unwrap_or(0xff00_0000);
-    let origin_x = f32::from_bits(baseline as u32);
-    let origin_y = f32::from_bits((baseline >> 32) as u32);
+    let origin_x = f32::from_bits(baseline as u32) * scale;
+    let origin_y = f32::from_bits((baseline >> 32) as u32) * scale;
     let mut x = origin_x;
     let y = origin_y - font.ascent() as f32;
     let Some(hwnd) = target_hwnd(state, target) else {
@@ -3330,12 +3416,14 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
             let (advance, x_offset, y_offset) = if advances != 0 {
                 let start = i * 4;
                 let advance =
-                    f32::from_le_bytes(advance_bytes[start..start + 4].try_into().unwrap());
+                    f32::from_le_bytes(advance_bytes[start..start + 4].try_into().unwrap()) * scale;
                 let (x_offset, y_offset) = if offsets != 0 {
                     let start = i * 8;
                     (
-                        f32::from_le_bytes(offset_bytes[start..start + 4].try_into().unwrap()),
-                        f32::from_le_bytes(offset_bytes[start + 4..start + 8].try_into().unwrap()),
+                        f32::from_le_bytes(offset_bytes[start..start + 4].try_into().unwrap())
+                            * scale,
+                        f32::from_le_bytes(offset_bytes[start + 4..start + 8].try_into().unwrap())
+                            * scale,
                     )
                 } else {
                     (0.0, 0.0)
@@ -3372,6 +3460,18 @@ fn target_hwnd<'h, H: Host + Sync>(state: &ProcessState<'h, H>, object: usize) -
     let mut bytes = [0u8; 8];
     state.host.read(object.checked_add(8)?, &mut bytes).ok()?;
     Some(u64::from_le_bytes(bytes))
+}
+
+/// A render target's DPI (set by `SetDpi`, or the host's real DPI by
+/// default — see the comment at `target_vtable[51]`'s registration).
+fn target_dpi<'h, H: Host + Sync>(state: &ProcessState<'h, H>, target: usize) -> f32 {
+    state
+        .graphics_target_dpi
+        .lock()
+        .expect("graphics target dpi mutex")
+        .get(&target)
+        .copied()
+        .unwrap_or(state.display.dpi() as f32)
 }
 
 fn read_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, address: usize) -> Option<u32> {

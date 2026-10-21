@@ -221,6 +221,12 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) graphics_glyph_analysis_count: AtomicU32,
     /// Arguments retained by IDWriteGlyphRunAnalysis stand-ins.
     pub(crate) graphics_glyph_analyses: Mutex<HashMap<usize, super::graphics::GlyphAnalysis>>,
+    /// Each Direct2D render target's DPI (`SetDpi`), by its guest object
+    /// pointer. A target with no entry uses the host's real DPI: real
+    /// `CreateHwndRenderTarget` defaults to the system DPI until `SetDpi` is
+    /// called, and Tequila's "system" is the host's real DPI everywhere
+    /// else, so an untouched target stays consistent with it.
+    pub(crate) graphics_target_dpi: Mutex<HashMap<usize, f32>>,
     /// Created D3D9 resources' backing memory, by guest object pointer.
     pub(crate) d3d9_resources: Mutex<HashMap<usize, super::graphics::D3d9Resource>>,
     /// Parsed `D3DVERTEXELEMENT9` arrays from `CreateVertexDeclaration`, by
@@ -407,6 +413,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_text_layout_count: AtomicU32::new(0),
             graphics_glyph_analysis_count: AtomicU32::new(0),
             graphics_glyph_analyses: Mutex::new(HashMap::new()),
+            graphics_target_dpi: Mutex::new(HashMap::new()),
             d3d9_resources: Mutex::new(HashMap::new()),
             d3d9_decls: Mutex::new(HashMap::new()),
             d3d9_render: Mutex::new(super::graphics::D3d9RenderState::default()),
