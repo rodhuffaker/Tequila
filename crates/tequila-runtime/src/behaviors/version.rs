@@ -1655,20 +1655,30 @@ fn case_buffer<H: Host>(
         return call.set_return_u64(0);
     };
     let mapped = if wide {
-        let text = String::from_utf16_lossy(
-            &bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect::<Vec<_>>(),
-        );
-        let transformed = if upper {
-            text.to_uppercase()
+        let mut units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        // See the matching fast path in `locale_map_wide`: ASCII casing
+        // keeps the unit count fixed, so it can map in place.
+        if units.iter().all(|&unit| unit < 0x80) {
+            for unit in units.iter_mut() {
+                *unit = u16::from(if upper {
+                    (*unit as u8).to_ascii_uppercase()
+                } else {
+                    (*unit as u8).to_ascii_lowercase()
+                });
+            }
         } else {
-            text.to_lowercase()
-        };
-        let mut units: Vec<u16> = transformed.encode_utf16().collect();
+            let text = String::from_utf16_lossy(&units);
+            let transformed = if upper {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            };
+            units = transformed.encode_utf16().collect();
+        }
         units.resize(count, 0);
-        units.truncate(count);
         units
             .iter()
             .flat_map(|u| u.to_le_bytes())
@@ -1973,14 +1983,32 @@ fn locale_map_wide<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) 
     };
     let sort_key = flags & 0x400 != 0;
     if !sort_key {
-        let text = String::from_utf16_lossy(&units);
-        units = if flags & 0x100 != 0 {
-            text.to_lowercase().encode_utf16().collect()
-        } else if flags & 0x200 != 0 {
-            text.to_uppercase().encode_utf16().collect()
+        // ASCII case-folding never changes the unit count (unlike full
+        // Unicode casing, e.g. German sharp s), so it can map in place
+        // and skip the UTF-16<->String round trip. FireMonkey's style
+        // system does this call on a handful of short, almost always
+        // ASCII, property names hundreds of thousands of times per
+        // launch (style-object lookups), so this path is hot.
+        if units.iter().all(|&unit| unit < 0x80) {
+            if flags & 0x100 != 0 {
+                for unit in units.iter_mut() {
+                    *unit = u16::from((*unit as u8).to_ascii_lowercase());
+                }
+            } else if flags & 0x200 != 0 {
+                for unit in units.iter_mut() {
+                    *unit = u16::from((*unit as u8).to_ascii_uppercase());
+                }
+            }
         } else {
-            text.encode_utf16().collect()
-        };
+            let text = String::from_utf16_lossy(&units);
+            units = if flags & 0x100 != 0 {
+                text.to_lowercase().encode_utf16().collect()
+            } else if flags & 0x200 != 0 {
+                text.to_uppercase().encode_utf16().collect()
+            } else {
+                text.encode_utf16().collect()
+            };
+        }
         if includes_nul {
             units.push(0);
         }
