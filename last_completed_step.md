@@ -1,4 +1,98 @@
-# Last completed step: database open now qualifies all the way to the real family tree view; two of three performance layers fixed
+# Last completed step: live-desktop use found three real bugs; one fixed (partially), two root-caused but not yet fixed
+
+Continuing the same session as the entry below (database-open
+qualification), the user asked to actually launch RootsMagic 12 as a
+real, visible window and use it — a shift from headless `--click`
+probing to live interactive use, which immediately surfaced real bugs
+headless probing never would have.
+
+## Launching for real use: the user's actual Wine-installed copy, not the scratch directory
+
+The scratch `/tmp/tequila-rootsmagic/app/RootsMagic.exe` this session's
+headless probing built up (see the entry below) has no real file access
+beyond what was manually copied in. The user has a real, already-
+registered RootsMagic 12 install in their normal Wine prefix:
+`~/.wine/drive_c/Program Files (x86)/RootsMagic 12/RootsMagic.exe`, with
+`~/.wine/drive_c/users/rodney/Documents` a real symlink to
+`/home/rodney/Documents`. Launching *that* executable instead (`tequila
+run --display linux "/home/rodney/.wine/drive_c/Program Files
+(x86)/RootsMagic 12/RootsMagic.exe"`) gets `default_c_drive`'s existing
+drive_c auto-detection to map the whole prefix as `C:`, so the real Open
+File dialog can browse to and open any of the user's real `.rmtree`
+files, and the app launches pre-registered with its real Recent Trees
+list — confirmed working: the user opened their real, substantial
+`Genealogy/jose_luis/Jose_Luis.rmtree` (tens of megabytes, unlike the
+near-empty `huffaker.rmtree` test file the earlier headless work used)
+and it rendered correctly.
+
+`DISPLAY=:0` in this environment turned out to be the user's own real,
+live desktop (`wmctrl -l` showed their actual browser windows, including
+this very conversation) — not an isolated test display. Computer-use
+tools (`mcp__computer-use__*`/`mcp__remote-devices__computer_*`) were
+checked via `ToolSearch` and were not available this session, so
+diagnosis relied entirely on the user's own text descriptions of what
+they saw plus Tequila's own logging/tracing, never on directly viewing
+the screen. If computer-use tools are available in a future session, use
+them for this kind of qualification work instead of relying on
+descriptions.
+
+## Three real bugs found; see next_step.md for full detail on each
+
+1. **Font/UI too small**: the user's real display is genuinely HiDPI
+   (`Xft.dpi: 192`, 3840×2400) but Tequila hardcodes `GetDeviceCaps`'s
+   `LOGPIXELSX`/`LOGPIXELSY` to 96 unconditionally
+   (`crates/tequila-runtime/src/behaviors/text.rs:1130`). Root cause
+   confirmed; not fixed (a real DPI-awareness feature across window
+   sizing/GDI/D3D9, not a quick patch — the user explicitly scoped this
+   out of this session).
+
+2. **Double-click sometimes opens the command palette instead of Edit
+   Person**: traced to `tequila-window/src/input.rs`'s `double_click()`
+   using a hardcoded 4-pixel tolerance (correct for real Windows at 96
+   DPI, far too strict given bug 1's effective on-screen scale). Widened
+   to 16px (commit `a5320c0`) — but **confirmed live, after the fix, the
+   misfire still happens intermittently**, which doesn't fit a pure
+   pixel-tolerance explanation cleanly. Not fully root-caused; next_step.md
+   has the specific next diagnostic (log actual delivered coordinates
+   against what the user reports clicking).
+
+3. **"cannot create Direct3D device"**: reproduced live (the user saw it
+   "3 times" in a row). Root cause found by reading
+   `crates/tequila-runtime/src/behaviors/graphics.rs`: every D3D9
+   resource (texture, surface, vertex/index buffer, vertex declaration)
+   Tequila creates is leaked for the process's entire life —
+   `d3d9_resource_method`'s `AddRef`/`Release` (vtable slots 1/2) are
+   `call.set_return_u64(1)` and nothing else, never decrementing a
+   refcount, never removing the resource from `state.d3d9_resources`,
+   never releasing its `VirtualSpace` reservation. Over a long real
+   session, `state.space.reserve(...)` inside `d3d9_create_resource`
+   eventually starts failing (out of address space), which the generic
+   failure path in `d3d9_device_method` reports as `E_OUTOFMEMORY` —
+   FireMonkey's own Direct3D error dialog. Confirmed plausible via
+   temporary diagnostic `eprintln!`s (logging `state.d3d9_resources`'s
+   live count at the `reserve` failure point), then **reverted before
+   committing anything** — not a repro-verified fix yet, just a
+   well-evidenced root cause. The D3D9 *device* itself was checked and
+   is correctly cached/reused across `CreateDevice` calls, so that part
+   is not the leak.
+
+Debugging this lived entirely through repeated live restarts
+(`kill`/relaunch, `ps aux | grep "[t]equila run"` to find the real PID
+versus the `nohup`-wrapping subshell's), since the lightweight D3D9
+`eprintln!` logging (`D3D9-DEVICE method=...`) is deduplicated per
+vtable slot for the process's lifetime — a slot already logged once by
+the main window stays silent for every later call, including whatever a
+newly opened dialog does, and the `d3d9_entry`-based `IDirect3D9`-level
+calls (`CreateDevice`, `CheckDeviceType`, `CheckDeviceFormat`,
+`GetAdapterDisplayMode`) bypass the `--trace` `FlightRecorder`/`Registry`
+mechanism entirely — they are raw `ImportEntry` stubs with no named
+behavior event at all, so even a full `--trace` run captures nothing
+about them without deliberately added logging. This is worth knowing
+before the next live debugging session: plan to add targeted `eprintln!`s
+up front for anything in the D3D9 `d3d9_entry`-based factory methods,
+rather than expecting `--trace` alone to show them.
+
+## Previous completed step: database open now qualifies all the way to the real family tree view; two of three performance layers fixed
 
 Before this session, commit `b165f37` ("Fix RootsMagic rendering and
 input handling") closed out the `CreateGlyphRunAnalysis` work this file
