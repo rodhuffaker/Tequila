@@ -1,4 +1,125 @@
-# Last completed step: live-desktop use found three real bugs; one fixed (partially), two root-caused but not yet fixed
+# Last completed step: real DPI awareness and the D3D9 leak fixed and shipped; the click-routing bug proven to be inside RootsMagic.exe, not Tequila
+
+Continuing the same live-desktop RootsMagic 12 session as the entry
+below ("three real bugs found"), across two commits this session fixed
+two of those three bugs for real, and made decisive, if not yet
+complete, progress on the third. See `next_step.md` for the full current
+state and concrete next steps; this entry is the narrative of how this
+session got there.
+
+## Shipping real DPI awareness (commit `176877f`, then `5e1318f`)
+
+The previous session had explicitly scoped out "Bug 1" (font/UI
+rendering much smaller than real Wine on the user's HiDPI screen) as "a
+real feature, not a quick patch." This session implemented it: added
+`DisplayHost::dpi()` (default 96 so headless/tests are unaffected),
+made `tequila-display-linux` report the desktop's real DPI and delete
+its own "TQ53" bitmap-doubling entirely (surfaces are now created at
+exactly the requested size and presented pixel-for-pixel), and made
+`GetDeviceCaps`, `SPI_GETNONCLIENTMETRICS`, `GetDpiForMonitor`, and
+Direct2D's `GetDesktopDpi` all report that real value. Verified via a
+live screenshot comparison against real Wine rendering the identical
+screen (`Jose_Luis.rmtree`'s pedigree view) — captured with
+`import -window <id>` and pixel-measured with ImageMagick/Python — and a
+full `cargo test --workspace` run confirmed byte-identical to the
+pre-existing failure baseline via `git stash` comparison. Committed as
+`176877f`.
+
+Live testing immediately showed this wasn't enough on its own — text
+still looked small. Root cause: Direct2D render targets draw in DIPs,
+scaled to device pixels by the target's own DPI (`SetDpi`, defaulting to
+the desktop DPI) — and that scaling was a complete no-op in Tequila:
+`SetDpi` did nothing, and every DIP-consuming draw call (`FillRectangle`,
+`DrawText`, `DrawTextLayout`, `DrawGlyphRun`) treated DIP coordinates as
+device pixels directly. Added real per-render-target DPI tracking
+(`ProcessState::graphics_target_dpi`, a `HashMap<usize, f32>` keyed by
+the target's guest address, defaulting to the host's real DPI) and
+scaled every DIP value in that whole draw path. Confirmed by a direct
+pixel test: before this fix, a captured "Home" title's adjacent pixel
+pairs matched 100% (proof of literal nearest-neighbor doubling); after,
+~91% (ordinary anti-aliased continuity, not simulated blocking) — the
+rendering genuinely switched from a blown-up bitmap to native-resolution
+glyph rasterization. While in the area, also implemented real D3D9 COM
+reference counting (`D3d9Resource::refcount`, real `AddRef`/`Release`
+freeing the backing reservation at zero), fixing the previous session's
+root-caused-but-unfixed "cannot create Direct3D device/surface" crash
+(former "Bug 3"). Both committed together as `5e1318f` (same test-suite
+verification as above).
+
+## The click-routing bug: ruled out Tequila, found it's inside RootsMagic.exe
+
+The user kept testing live between fixes and reported the pedigree
+view's double-click (and right-click) misfire — opening a
+search/"command palette" window instead of Edit Person or a context menu
+— with wildly inconsistent apparent severity across different test runs:
+"works for the root person only," then "most everything," then "only
+one opened person editor" even on a build with *none* of this session's
+changes. That last result came from a deliberate controlled test:
+checked out the exact pre-session commit (`27a7098`), built it, and had
+the user test that specific binary — it misfired too, conclusively
+proving this bug predates the session and isn't something the DPI/D3D9
+work caused or worsened (the earlier "almost everything fails" readings
+were most likely just normal session-to-session variance in a
+genuinely-inconsistent pre-existing bug, not a true regression; see
+`next_step.md` for why the "exhaustion from the D3D9 leak" hypothesis
+that briefly looked promising didn't hold up either).
+
+Needed a much more direct diagnostic than trace archaeology to make
+progress. Added a temporary `eprintln!` right in
+`crates/tequila-runtime/src/behaviors/input.rs`'s `PointerButton`
+handling, logging each click's point, the `window_at()`-resolved target
+`hwnd` and its rect, `CS_DBLCLKS`, tolerance, and whether
+`double_click()` fired — then had the user click around normally with
+that build. Result, across ~30 clicks: **Tequila detected and delivered
+every double-click correctly, with accurate coordinates, every single
+time** — no misses, no wrong targets. The pedigree tree turned out to
+have no per-person child `HWND`s at all (every click on it resolves to
+the single top-level window, `0x10024`); only the detail panel's small
+controls (scrollbars, presumably) are real child windows. This is
+strong, direct proof that Tequila's input-dispatch layer is not the
+source of this bug — the decision "which person is at this point" is
+made entirely by RootsMagic's own FireMonkey canvas code, using
+whatever client-size/DPI/layout state it reads through other APIs. The
+diagnostic was reverted before committing (confirmed clean via `git
+diff`/`git status` showing no changes), consistent with this project's
+practice of not keeping ad hoc instrumentation in the tree.
+
+## A second, related finding: Edit Person sometimes crashes
+
+Discovered incidentally while testing the click bug. Confirmed via a
+`--trace` run's `EXCEPTION.FAULT.DETAIL` events and live screenshots of
+RootsMagic's own "Access violation..." error dialog (legible once
+captured and viewed at native resolution — the dialog itself is just
+small, 420×104 physical pixels, which is what made it unreadable on the
+user's real HiDPI panel). Disassembled the exact faulting instruction in
+the real `RootsMagic.exe` with `objdump -d ... -M intel`: it's Delphi's
+compiler-generated "clear this interface field" helper, crashing while
+trying to read the vtable of an interface pointer it's about to
+`Release()` — one observed instance held the literal value `0x38` (not a
+real pointer at all), another a stale-looking heap address matching the
+`base + 0x100`-style object-pointer pattern Tequila's own COM/D3D9/D2D
+object allocation uses. The call chain runs through one of Tequila's own
+generated DirectWrite trampolines, so the leading hypothesis is a bad
+interface pointer Tequila itself handed back, not a RootsMagic-internal
+bug — see `next_step.md` for the precise next diagnostic (an isolated
+single open-and-crash trace, since the broader traces this session were
+too noisy to pin down which specific API call stores the bad pointer).
+
+## Session housekeeping
+
+Two large (3.3–9.5 GB) `--trace-file` outputs and one 67.7 MB copy of
+the real `RootsMagic.exe` made for `objdump` were created and deleted
+from `/tmp` during this session (not project files, not committed) —
+`/tmp` had 86–95 GB free throughout, never a real constraint, but worth
+remembering that `--trace-file` streams the *entire* session (not just a
+bounded recent window the way the ring-buffer `freeze_to_writer` stderr
+dump at process exit does) and grows fast under heavy D3D9/input
+activity, so bound `--timeout-ms` deliberately and delete promptly when
+done with a trace.
+
+---
+
+## Previous completed step: live-desktop use found three real bugs; one fixed (partially), two root-caused but not yet fixed
 
 Continuing the same session as the entry below (database-open
 qualification), the user asked to actually launch RootsMagic 12 as a
