@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 use tequila_host::{HostError, HostMemory, Protection};
 
@@ -168,6 +168,24 @@ impl Allocation {
         }
         true
     }
+
+    /// Whether every page of `[start, end)` is committed with at least
+    /// `required`'s permissions.
+    fn fully_covered(&self, start: usize, end: usize, required: Protection) -> bool {
+        let mut at = start;
+        while at < end {
+            match self.run_at(at) {
+                Some((_, run)) if has_permissions(run.protection, required) => at = run.end,
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Whether `have` grants at least every permission `need` asks for.
+fn has_permissions(have: Protection, need: Protection) -> bool {
+    (!need.read || have.read) && (!need.write || have.write) && (!need.execute || have.execute)
 }
 
 /// Reserved and committed address space, with Windows' semantics: a
@@ -180,7 +198,16 @@ impl Allocation {
 /// here knows Windows constants.
 pub struct VirtualSpace<'h, H: HostMemory> {
     host: &'h H,
-    inner: Mutex<BTreeMap<usize, Allocation>>,
+    // A reader/writer lock, not a plain mutex: `try_read`/`try_write` only
+    // ever read this bookkeeping (the actual guest-memory copy is a raw
+    // pointer access elsewhere, not a mutation of this map), and they run
+    // on every fast-pathed guest memory access -- far more often than the
+    // `commit`/`decommit`/`protect`/`release` writers. A plain mutex would
+    // serialize those frequent readers against each other for no reason;
+    // under a guest with several threads doing memory-heavy work, that
+    // contention was worse than the syscalls the fast path exists to
+    // avoid.
+    inner: RwLock<BTreeMap<usize, Allocation>>,
 }
 
 fn round_up(value: usize, to: usize) -> Option<usize> {
@@ -207,7 +234,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
     pub fn new(host: &'h H) -> Self {
         Self {
             host,
-            inner: Mutex::new(BTreeMap::new()),
+            inner: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -221,7 +248,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
         if size == 0 {
             return Err(SpaceError::InvalidParameter);
         }
-        let mut allocations = self.inner.lock().expect("space mutex");
+        let mut allocations = self.inner.write().expect("space lock");
 
         let (base, len, raw_base, raw_len) = match at {
             Some(at) => {
@@ -287,7 +314,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
         tag: u32,
     ) -> Result<(), SpaceError> {
         let (start, end) = page_span(addr, size)?;
-        let mut allocations = self.inner.lock().expect("space mutex");
+        let mut allocations = self.inner.write().expect("space lock");
         let allocation = containing(&mut allocations, start, end)?;
         self.host.protect(start, end - start, protection)?;
         allocation.set(start, end, Some((protection, tag)));
@@ -299,7 +326,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
     /// reserved-only. Pages not committed are left as they are.
     pub fn decommit(&self, addr: usize, size: usize) -> Result<(), SpaceError> {
         let (start, end) = page_span(addr, size)?;
-        let mut allocations = self.inner.lock().expect("space mutex");
+        let mut allocations = self.inner.write().expect("space lock");
         let allocation = containing(&mut allocations, start, end)?;
         self.host.decommit(start, end - start)?;
         allocation.set(start, end, None);
@@ -311,7 +338,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
     /// [`SpaceError::InvalidParameter`] if it is inside one but is not its
     /// base.
     pub fn release(&self, base: usize) -> Result<(), SpaceError> {
-        let mut allocations = self.inner.lock().expect("space mutex");
+        let mut allocations = self.inner.write().expect("space lock");
         let owner = allocations
             .range(..=base)
             .next_back()
@@ -338,7 +365,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
         tag: u32,
     ) -> Result<u32, SpaceError> {
         let (start, end) = page_span(addr, size)?;
-        let mut allocations = self.inner.lock().expect("space mutex");
+        let mut allocations = self.inner.write().expect("space lock");
         let allocation = containing(&mut allocations, start, end)?;
         if !allocation.fully_committed(start, end) {
             return Err(SpaceError::InvalidAddress);
@@ -351,7 +378,7 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
 
     /// The reservation containing `addr`.
     pub fn reservation_at(&self, addr: usize) -> Option<Reservation> {
-        let allocations = self.inner.lock().expect("space mutex");
+        let allocations = self.inner.read().expect("space lock");
         allocations
             .range(..=addr)
             .next_back()
@@ -362,10 +389,85 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
             })
     }
 
+    /// Copies `out.len()` bytes from `addr` directly, with no syscall, if
+    /// this space's own bookkeeping can vouch for the whole range being
+    /// committed with at least read permission. Returns `false` (`out`
+    /// left untouched) for anything it can't vouch for: unmapped,
+    /// insufficient protection, or simply not reserved through this
+    /// space at all -- notably the main PE image, which `MappedImage`
+    /// owns instead (see `behaviors::memory`'s `protect_image_pages`).
+    /// Callers fall back to the always-safe syscall-based host read for
+    /// a `false` result.
+    pub fn try_read(&self, addr: usize, out: &mut [u8]) -> bool {
+        if out.is_empty() {
+            return true;
+        }
+        let Some(end) = addr.checked_add(out.len()) else {
+            return false;
+        };
+        let allocations = self.inner.read().expect("space lock");
+        let covered = allocations
+            .range(..=addr)
+            .next_back()
+            .map(|(_, a)| a)
+            .filter(|a| end <= a.end())
+            .is_some_and(|a| a.fully_covered(addr, end, Protection::READ));
+        if !covered {
+            return false;
+        }
+        // Safety: `fully_covered` just confirmed every page of
+        // `addr..end` is committed with read permission in this space's
+        // bookkeeping, and `allocations` is still locked -- the same
+        // lock `commit`/`decommit`/`protect`/`release` hold across their
+        // own host-level syscalls -- so no concurrent change to this
+        // range can race the copy below.
+        unsafe {
+            std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), out.len());
+        }
+        true
+    }
+
+    /// Copies `data` to `addr` directly, with no syscall, under the same
+    /// conditions and locking as [`VirtualSpace::try_read`], but
+    /// requiring write permission instead of read.
+    pub fn try_write(&self, addr: usize, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        let Some(end) = addr.checked_add(data.len()) else {
+            return false;
+        };
+        let allocations = self.inner.read().expect("space lock");
+        let covered = allocations
+            .range(..=addr)
+            .next_back()
+            .map(|(_, a)| a)
+            .filter(|a| end <= a.end())
+            .is_some_and(|a| {
+                a.fully_covered(
+                    addr,
+                    end,
+                    Protection {
+                        read: false,
+                        write: true,
+                        execute: false,
+                    },
+                )
+            });
+        if !covered {
+            return false;
+        }
+        // Safety: see `try_read`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len());
+        }
+        true
+    }
+
     /// The committed runs of the reservation based at `base`, as
     /// `(start, end, protection, tag)`; empty if there is none.
     pub fn committed_runs(&self, base: usize) -> Vec<(usize, usize, Protection, u32)> {
-        let allocations = self.inner.lock().expect("space mutex");
+        let allocations = self.inner.read().expect("space lock");
         allocations
             .get(&base)
             .map(|a| {
@@ -789,5 +891,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn try_read_and_try_write_round_trip_on_committed_pages() {
+        let _guard = serial();
+        let host = LinuxHostMemory::new();
+        let space = VirtualSpace::new(&host);
+        let r = space.reserve(None, 0x2000).unwrap();
+        space.commit(r.base, 0x2000, RW, 0).unwrap();
+
+        assert!(space.try_write(r.base + 10, b"hello"));
+        let mut out = [0u8; 5];
+        assert!(space.try_read(r.base + 10, &mut out));
+        assert_eq!(&out, b"hello");
+        // The syscall-based path agrees with what the fast path wrote.
+        let mut via_host = [0u8; 5];
+        host.read(r.base + 10, &mut via_host).unwrap();
+        assert_eq!(via_host, out);
+
+        // An empty access is trivially satisfied without even a lookup.
+        assert!(space.try_read(r.base, &mut []));
+        assert!(space.try_write(r.base, &[]));
+    }
+
+    #[test]
+    fn try_read_and_try_write_refuse_anything_they_cannot_vouch_for() {
+        let _guard = serial();
+        let host = LinuxHostMemory::new();
+        let space = VirtualSpace::new(&host);
+        let r = space.reserve(None, 0x3000).unwrap();
+        // Committed read-only, not read-write.
+        space.commit(r.base, 0x1000, RO, 0).unwrap();
+
+        // Entirely uncommitted (within a real reservation).
+        assert!(!space.try_read(r.base + 0x1000, &mut [0u8; 4]));
+        assert!(!space.try_write(r.base + 0x1000, &[0u8; 4]));
+        // Committed, but not writable.
+        let mut out = [0u8; 4];
+        assert!(space.try_read(r.base, &mut out));
+        assert!(!space.try_write(r.base, b"hack"));
+        // Straddling the committed/uncommitted boundary: refused, not
+        // partially applied.
+        assert!(!space.try_read(r.base + 0xffc, &mut [0u8; 8]));
+        // Not reserved through this space at all (the main PE image's
+        // own pages, for instance): refused, never a host page fault.
+        assert!(!space.try_read(0x1, &mut [0u8; 1]));
+        assert!(!space.try_write(0x1, &[0u8; 1]));
+        // Address arithmetic cannot overflow its way into "covered".
+        assert!(!space.try_read(usize::MAX - 1, &mut [0u8; 4]));
     }
 }

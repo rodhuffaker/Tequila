@@ -12,11 +12,13 @@
 //! bad pointer as an error rather than faulting.
 
 mod error;
+mod fast;
 mod heap;
 mod region;
 mod space;
 
 pub use error::MemoryError;
+pub use fast::FastMemory;
 pub use heap::{HeapError, HeapId, Heaps, HEAP_ALIGNMENT};
 pub use region::MappedRegion;
 pub use space::{Reservation, SpaceError, VirtualSpace, ALLOCATION_GRANULARITY, PAGE_SIZE};

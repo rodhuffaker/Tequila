@@ -8,9 +8,10 @@ use tequila_host::Host;
 use super::{
     state::ProcessState,
     win32::{ERROR_INVALID_PARAMETER, ERROR_NOACCESS},
-    window::{read_bytes, u32_at},
+    window::{read_bytes, u32_at, write_bytes},
 };
 use crate::{evidence::Evidence, registry::Registry};
+use tequila_memory::FastMemory;
 use tequila_pe::ResourceId;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
@@ -1695,7 +1696,7 @@ fn case_buffer<H: Host>(
             })
             .collect::<Vec<_>>()
     };
-    if state.host.write(ptr as usize, &mapped).is_err() {
+    if !write_bytes(state, ptr, &mapped) {
         state.set_last_error(ERROR_NOACCESS);
         return call.set_return_u64(0);
     }
@@ -1719,7 +1720,9 @@ fn case_pointer<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, upp
         return call.set_return_u64(u64::from(encoded.first().copied().unwrap_or(ch as u16)));
     }
     let pointer = value as usize;
-    let Ok(text) = super::guest::read_wide(state.host, pointer, 32_767) else {
+    let Ok(text) =
+        super::guest::read_wide(&FastMemory::new(state.host, &state.space), pointer, 32_767)
+    else {
         state.set_last_error(ERROR_NOACCESS);
         return call.set_return_u64(0);
     };
@@ -1746,7 +1749,7 @@ fn case_pointer<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, upp
         .flat_map(u16::to_le_bytes)
         .chain([0, 0])
         .collect();
-    if state.host.write(pointer, &bytes).is_err() {
+    if !write_bytes(state, pointer as u64, &bytes) {
         state.set_last_error(ERROR_NOACCESS);
         return call.set_return_u64(0);
     }
@@ -1960,7 +1963,11 @@ fn locale_map_wide<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) 
         return call.set_return_u64(0);
     }
     let (mut units, includes_nul) = if source_count == -1 {
-        match super::guest::read_wide(state.host, source as usize, 32767) {
+        match super::guest::read_wide(
+            &FastMemory::new(state.host, &state.space),
+            source as usize,
+            32767,
+        ) {
             Ok(value) => (value.encode_utf16().collect::<Vec<_>>(), true),
             Err(_) => {
                 state.set_last_error(ERROR_NOACCESS);
@@ -2029,7 +2036,7 @@ fn locale_map_wide<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) 
         state.set_last_error(122);
         return call.set_return_u64(0);
     }
-    if state.host.write(destination as usize, &bytes).is_err() {
+    if !write_bytes(state, destination, &bytes) {
         state.set_last_error(ERROR_NOACCESS);
         return call.set_return_u64(0);
     }
