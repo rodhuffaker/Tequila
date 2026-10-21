@@ -40,6 +40,13 @@ struct Options<'a> {
     /// confirming a window actually rendered visible content rather than
     /// a blank surface, without needing a desktop.
     dump_frame: Option<&'a str>,
+    /// `--click X,Y` (repeatable, headless only): injects a left click at
+    /// that point on the most recently created surface, 3 seconds after
+    /// the previous click (or startup, for the first one). A coarse way to
+    /// script past a screen with nothing to wait on besides a fixed delay;
+    /// `tests.rs`'s headless probes wait on a window title appearing
+    /// instead, when the guest gives one to wait on.
+    clicks: Vec<(i32, i32)>,
     /// Everything after a literal `--`: the guest's own arguments, passed
     /// through untouched. `tequila`'s own flags must come before the path;
     /// nothing after `--` is looked at.
@@ -70,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut env = Vec::new();
     let mut display = "headless";
     let mut dump_frame = None;
+    let mut clicks = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -122,6 +130,14 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                         .as_str(),
                 );
             }
+            "--click" => {
+                let spec = iter.next().ok_or("--click needs a value like X,Y")?;
+                let (x, y) = spec.split_once(',').ok_or("bad --click: expected X,Y")?;
+                clicks.push((
+                    x.parse::<i32>().map_err(|_| "bad --click: expected X,Y")?,
+                    y.parse::<i32>().map_err(|_| "bad --click: expected X,Y")?,
+                ));
+            }
             "--" if path.is_some() => {
                 if dump_frame.is_some() && display == "linux" {
                     return Err("--dump-frame needs --display headless (the default)".into());
@@ -135,6 +151,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     display,
                     env,
                     dump_frame,
+                    clicks,
                     guest_args: iter.map(String::as_str).collect(),
                 });
             }
@@ -154,6 +171,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
         display,
         env,
         dump_frame,
+        clicks,
         guest_args: Vec::new(),
     })
 }
@@ -298,6 +316,9 @@ fn map_wine_documents(namespace: &mut Namespace, drive_c: &Path) {
 /// `--dump-frame DIR` (headless display only) writes every live surface's
 /// last presented frame to `DIR` as a PPM on exit, so a headless run can be
 /// checked visually without a desktop.
+/// `--click X,Y` (repeatable, headless only) scripts past screens with no
+/// title or other state to wait on: each one injects a left click at that
+/// point, 3 seconds after the previous click or startup.
 /// Anything after a literal `--` is the guest's own command-line
 /// arguments: `GetCommandLineA`/`W` return `path` followed by them, quoted
 /// (see [`build_command_line`]). Exits the process itself with the guest's
@@ -341,11 +362,42 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     // Built explicitly (rather than left to the registry's own default)
-    // only when `--dump-frame` needs a handle to read surfaces back from
-    // after the run.
-    let headless: Option<Arc<HeadlessDisplay>> = (options.dump_frame.is_some()
+    // only when `--dump-frame` or `--click` needs a handle to read surfaces
+    // back from, or inject into, after/during the run.
+    let headless: Option<Arc<HeadlessDisplay>> = ((options.dump_frame.is_some()
+        || !options.clicks.is_empty())
         && options.display != "linux")
         .then(|| Arc::new(HeadlessDisplay::new()));
+    if !options.clicks.is_empty() {
+        let headless = headless.clone().expect("built above when clicks is set");
+        let clicks = options.clicks.clone();
+        std::thread::spawn(move || {
+            use tequila_host::DisplayEvent;
+            for (x, y) in clicks {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let Some((id, _)) = headless.surfaces().into_iter().last() else {
+                    eprintln!("tequila: --click found no surface");
+                    return;
+                };
+                headless.inject(id, DisplayEvent::PointerMoved { x, y });
+                headless.inject(
+                    id,
+                    DisplayEvent::PointerButton {
+                        button: tequila_host::PointerButton::Left,
+                        pressed: true,
+                    },
+                );
+                headless.inject(
+                    id,
+                    DisplayEvent::PointerButton {
+                        button: tequila_host::PointerButton::Left,
+                        pressed: false,
+                    },
+                );
+                eprintln!("tequila: --click injected at ({x}, {y})");
+            }
+        });
+    }
     let display: Option<Arc<dyn DisplayHost>> = match options.display {
         "linux" => match LinuxDisplay::new() {
             Ok(d) => Some(Arc::new(d)),
@@ -400,7 +452,9 @@ pub fn run(args: &[String]) -> i32 {
         &recorder,
         options.trace,
         options.timeout_ms,
-        headless.map(|h| (h, options.dump_frame.expect("set together").to_string())),
+        options
+            .dump_frame
+            .map(|dir| (headless.expect("built above"), dir.to_string())),
     )
 }
 
@@ -549,7 +603,7 @@ fn dump_frames(headless: &HeadlessDisplay, dir: &str) {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] [--click X,Y]... <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }
