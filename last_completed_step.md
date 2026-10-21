@@ -1,4 +1,228 @@
-# Last completed step: bisected to CreateGlyphRunAnalysis as the real blocker
+# Last completed step: database open now qualifies all the way to the real family tree view; two of three performance layers fixed
+
+Before this session, commit `b165f37` ("Fix RootsMagic rendering and
+input handling") closed out the `CreateGlyphRunAnalysis` work this file
+used to describe as outstanding below — `IDWriteFactory::
+CreateGlyphRunAnalysis` (`write_factory` vtable slot 23 in
+`crates/tequila-runtime/src/behaviors/graphics.rs`) is now a real
+implementation with working `GetAlphaTextureBounds`/`CreateAlphaTexture`,
+confirmed by the `DWRITE-CreateGlyphRunAnalysis`/`DWRITE-
+GetAlphaTextureBounds` trace lines it emits. RootsMagic 12's welcome
+screen genuinely renders: teal header, both version-option rows, icons,
+all legible (`pnmtopng`'d and visually checked, not just exit code). That
+commit is not written up in this file; this entry folds it in as
+confirmed-true background rather than redoing it.
+
+This session's user-facing starting point: "RootsMagic is almost
+working... it needs to be fixed more and optimized... Maybe tequila is
+just slow," later sharpened to "the database loads really slow, that's
+not normal." Both turned out to be real, investigable claims, not vague
+impressions — see below.
+
+## Getting past the welcome screen without touching the live desktop
+
+`crates/tequila-cli/src/run.rs` gained a `--click X,Y` flag (repeatable;
+commit `5340b2d`): 3 seconds after startup (or after the previous click),
+it injects a left click via `HeadlessDisplay::inject` — the same
+mechanism `tests.rs`'s existing headless probes already use to script
+keys, just coarser (a fixed delay instead of waiting on a window title,
+for screens with no title worth polling). This matters because the
+session's X display (`DISPLAY=:0`) turned out to be the user's own real,
+live desktop (`wmctrl -l` showed this very conversation's browser tab
+among the windows) — `xdotool`-driving that would have been genuinely
+disruptive, so everything here stayed headless/off-desktop throughout,
+consistent with this project's own prior practice (see the "Isolated
+native-picker qualification" section of `tests/applications/README.md`:
+"not the user's desktop").
+
+## Getting RootsMagic registered and pointed at a real database
+
+The user has a real registered RootsMagic 12 install, outside this repo,
+in their normal Wine prefix: `~/.wine/drive_c/ProgramData/RootsMagic/
+Version 12/RootsMagicApp.xml` holds the real (encrypted-at-rest)
+`Name`/`Key` registration pair, and `~/.wine/drive_c/users/rodney/
+AppData/Roaming/RootsMagic/Version 12/RootsMagicUser.xml` holds a
+`RecentFiles` list including the user's own
+`C:\users\rodney\Documents\RootsMagic from Windows\Other Windows
+files\Users\rhuffaker-admin\Documents\huffaker.rmtree`.
+
+Tequila resolves `CSIDL_COMMON_APPDATA` (0x23) to `C:\ProgramData` and
+falls back to `C:\users\<name>\AppData\{Roaming,Local}` for
+`APPDATA`/`LOCALAPPDATA` when no environment variable is set (see
+`get_folder` in `crates/tequila-runtime/src/behaviors/shell.rs`), and the
+default `C:` drive is the executable's own directory (no `--drive`
+needed). So copying that same file layout into
+`/tmp/tequila-rootsmagic/app/` makes the guest see itself as already
+registered, with a real Recent Trees entry:
+
+```
+APP=/tmp/tequila-rootsmagic/app
+mkdir -p "$APP/ProgramData/RootsMagic/Version 12"
+cp ~/.wine/drive_c/ProgramData/RootsMagic/"Version 12"/RootsMagicApp.xml \
+   "$APP/ProgramData/RootsMagic/Version 12/RootsMagicApp.xml"
+mkdir -p "$APP/users/rodney/AppData/Roaming/RootsMagic/Version 12"
+mkdir -p "$APP/users/rodney/Documents/RootsMagic from Windows/Other Windows files/Users/rhuffaker-admin/Documents"
+cp ~/Documents/huffaker.rmtree \
+   "$APP/users/rodney/Documents/RootsMagic from Windows/Other Windows files/Users/rhuffaker-admin/Documents/huffaker.rmtree"
+# RootsMagicUser.xml: same shape as the real one, RecentFiles pointing at
+# the path just created above (see git history of this file, or the real
+# one in the Wine prefix, for the exact XML).
+```
+
+With that in place: `--click 150,108` (the "RootsMagic 12 - Full
+Registered Version" row) skips straight past the "Unlock RootsMagic"
+registration screen into Home, which shows a real "Recent Trees" card —
+`huffaker.rmtree`, `Version: 12 • Rodney Huffaker • People`, read
+straight out of the real SQLite file. `--click 240,155` (that card's row)
+opens it.
+
+`huffaker.rmtree` itself (confirmed via `sqlite3 huffaker.rmtree
+.tables`/`select count(*) from ...`) is a near-empty test/demo file: 1
+`PersonTable` row, 0 `EventTable`/`FamilyTable`/`CitationTable`/
+`SourceTable` rows, 240 `PlaceTable` rows (a standard reference place
+list, not user data) — this matters for interpreting every call-count
+number below: a real, populated tree would be worse, not better.
+
+## Three performance layers found; two fixed, one found but untouched
+
+**Layer 1: FireMonkey's style system (fixed, small win).** Tracing the
+welcome screen alone (before any database involvement) showed ~389,000
+events in ~2 seconds, 58% of them `LCMapStringW` (`TEXT.LOCALE.MAP`):
+225,585 calls, 1,337 distinct strings, dominated by FireMonkey style-
+object names (`"background"` ×23,826, `"glyphstyle"` ×15,077, `"text"`
+×14,268, plus scrollbar/switch/filter names like `GaussianBlur`,
+`Switch-style`) — the default UI style sheet being parsed and registered
+once at startup, each named sub-object looked up case-insensitively.
+Commit `cef7963` added an ASCII fast path to `locale_map_wide` (in
+`crates/tequila-runtime/src/behaviors/version.rs`) and the matching
+`case_buffer`: ASCII casing never changes the UTF-16 unit count (unlike
+full Unicode casing), so it can map in place instead of round-tripping
+through `String::to_lowercase`/`to_uppercase`'s Unicode case tables.
+Measured effect: handler-only time for those 225,585 calls dropped from
+505.96ms to 479.55ms (~5%) — confirming, not just assuming, that most of
+the cost was never in Tequila's handler body but in the guest-side
+FireMonkey/style-engine code calling it so often. This is a one-time
+startup cost (not per-frame), and would also cost real (if much smaller)
+time on actual Windows — FireMonkey's style loading is independently
+known to be slow in general.
+
+**Layer 2: `process_vm_readv`/`writev` per guest memory access (fixed,
+real win).** `strace -f -c` against the database-open probe showed
+`getpid` (886,306 calls) and `process_vm_readv`/`process_vm_writev`
+(~267,000 + ~227,000) consuming ~19% of total syscall time. Mechanism:
+Tequila runs guest x86-64 code *natively* — there is no instruction
+emulator — and every import handler's guest memory read/write
+(`crates/tequila-host-linux/src/lib.rs`'s `LinuxHost::read`/`write`)
+deliberately goes through `process_vm_readv`/`writev` on Tequila's own
+PID instead of a plain pointer copy, specifically so an invalid guest
+pointer reports `EFAULT` instead of crashing the host with `SIGSEGV` (a
+real, load-bearing safety property — see the `CreateGlyphRunAnalysis`
+dead end below for a concrete prior incident where skipping an
+equivalent safety net caused a real uncaught host segfault). But it means
+every string-argument read and every result write pays a full kernel
+round-trip, and this database-open probe alone drives ~500,000 of them.
+
+Fix (commit `dd3ab6f`): `tequila-memory`'s `VirtualSpace` (already
+tracking every heap/`VirtualAlloc`'d range's committed bounds and
+protection, for `VirtualProtect`/`VirtualQuery` emulation) gained
+`try_read`/`try_write`: a direct `copy_nonoverlapping` with no syscall
+for any range the space's own bookkeeping can vouch for, checked and
+copied under the same lock `commit`/`decommit`/`protect`/`release` hold
+across their own host-level syscalls (no TOCTOU race with a concurrent
+change to the range), falling through to the existing always-safe
+syscall path for anything it can't vouch for — notably the main PE
+image, which `MappedImage`/`protect_image_pages` own instead (see
+`memory.rs:432`'s comment; this fast path does **not** cover image-
+section reads, a deliberately smaller, lower-risk v1 scope the user
+picked over also integrating `tequila-loader`). A new `FastMemory`
+adapter (`tequila-memory/src/fast.rs`) wraps a `HostMemory` + its
+`VirtualSpace` as a drop-in `HostMemory`, used at `guest::read_wide`'s
+two hottest callers (`locale_map_wide`, `case_pointer`); `window.rs`'s
+`read_bytes` and a new `write_bytes` got the same fast path inline,
+since they already have `state.space` in scope, and cover
+`locale_map_wide`/`case_buffer`'s traffic directly.
+
+**First version used a plain `Mutex` and made things worse, not
+better — a lesson worth re-learning before adding any more locking
+here.** `try_read`/`try_write` only ever *read* `VirtualSpace`'s
+bookkeeping (the guest-memory copy itself is a raw pointer access
+elsewhere, not a mutation of the tracked `BTreeMap`), but the first
+implementation locked it with the same `Mutex` `commit`/`decommit`/
+`protect`/`release` use. Under RootsMagic's several guest threads doing
+memory-heavy work, that serialized the now-very-frequent fast-path
+readers against each other badly enough that `futex` became 74% of
+total syscall time (`strace`) — worse than the `process_vm_*` syscalls
+just removed, even though those dropped as measured. Switching
+`VirtualSpace`'s lock from `Mutex` to `RwLock` (readers use `.read()`,
+the four writers use `.write()`) fixed it: `process_vm_readv` dropped
+from ~267,000 to ~86,000 and `process_vm_writev` from ~227,000 to
+~34,000 for the same probe, with both versions passing the same tests
+(`cargo test -p tequila-memory`: 27 passed, including new tests covering
+the safety-critical cases — uncommitted memory, wrong protection, a
+range straddling committed/uncommitted, an address not reserved through
+`VirtualSpace` at all, address-arithmetic overflow; `cargo test -p
+tequila-runtime --lib`: the same 2 pre-existing failures as every
+baseline this session, confirmed unrelated via `git stash` comparison
+both times).
+
+**Layer 3: critical-section emulation (found, not fixed).** With layer 2
+fixed, overall wall-clock for the database-open probe did not visibly
+improve — `strace -f -c` afterward showed `futex` at 76% of total syscall
+time (109,484 calls), up from negligible before either memory fix. Not
+yet root-caused with the same rigor as layers 1 and 2; see `next_step.md`
+for the specific hypothesis (`crates/tequila-runtime/src/behaviors/
+critsec.rs`'s `get_or_create` taking a plain `Mutex<HashMap<...>>` lock on
+every `EnterCriticalSection`/`LeaveCriticalSection` call, with
+FireMonkey's own allocator apparently wrapping very frequent operations
+in critical sections) and how to confirm it before assuming the fix
+looks like layer 2's.
+
+## The actual qualification result: the real family tree view renders
+
+With the above in place, `--click 150,108 --click 240,155` against
+`/tmp/tequila-rootsmagic/app/RootsMagic.exe` (headless, `--dump-frame`)
+goes all the way from the welcome screen through registration-skip,
+Home, and a real database open into RootsMagic's actual family-tree
+editor: title bar reads `huffaker`, full sidebar nav (Home/File/Places/
+Sources/Media/Tasks/Addresses/Search/Publish), a pedigree chart with
+ancestor-slot boxes and "+" add-parent buttons, and a person panel
+correctly showing "Rodney Huffaker" with Spouses (0)/Parents (0) and a
+search index listing "Huffaker, Rodney" — all rendered through
+RootsMagic's D3D9 backend. Confirmed visually (`pnmtopng` + image read),
+not just by exit code.
+
+This is not fast: a `--timeout-ms 20000` probe's trace showed the new
+window's `DISPLAY.SURFACE.CREATE` not happening until essentially the end
+of that 20-second window, while a separate `--timeout-ms 150000` probe
+captured the fully-rendered tree view at its 150-second timeout, by then
+settled into a normal idle pattern (periodic small `FILE.READ`s on the
+database — SQLite-style header/change-counter re-checks — alternating
+with steady D3D9 redraw activity, the same pattern a genuinely idle,
+correctly-functioning window shows, not a stuck one). So: somewhere
+between roughly 20 and 150 seconds from click to fully open, on a
+database with essentially no real data in it. Real file I/O is not the
+bottleneck — the whole trace of a 20-second probe had only 30 total
+`FILE.READ` events, 21 of them against the database.
+
+This is a genuinely large qualification jump from "one startup screen's
+text renders" (this file's previous framing) to "a real database opens
+and the actual family-tree UI works" — `next_step.md` lays out both
+remaining directions (continue chasing layer 3's speed, or qualify
+further into the now-working tree view) without picking one, since the
+user has been deciding each step of this rather than letting direction
+be assumed.
+
+## Reproducing the RootsMagic repro state
+
+The guest profile this session built lives entirely outside the repo, in
+`/tmp/tequila-rootsmagic/app/` (not version controlled, and `/tmp` is not
+durable across reboots) — see "Getting RootsMagic registered and pointed
+at a real database" above to rebuild it if it's gone. The underlying
+`RootsMagic.exe` and the user's own `huffaker.rmtree` are themselves
+outside the repo too (`~/Documents/huffaker.rmtree`,
+`/tmp/tequila-rootsmagic/app/RootsMagic.exe`).
+
+## Previous completed step: bisected to CreateGlyphRunAnalysis as the real blocker
 
 Bisected the previous step's "fuller font chain" diagnostic to find exactly
 which piece avoids the Scene-nil crash (none of the earlier framing —
