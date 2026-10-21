@@ -426,12 +426,16 @@ pub(super) fn host_event<H: Host>(
                             ws.class(&tequila_window::ClassKey::Atom(window.class_atom))
                         })
                         .map_or(0, |class| class.style);
+                    // SM_CXDOUBLECLK/SM_CYDOUBLECLK: 4 pixels at 96 DPI,
+                    // scaled to the host's real DPI.
+                    let tolerance = tequila_window::metrics::at(4, ws.dpi()).max(1) as u32;
                     if ws.input.double_click(
                         target,
                         vk,
                         point,
                         time,
                         class_style & tequila_window::metrics::CS_DBLCLKS != 0,
+                        tolerance,
                     ) {
                         double_click
                     } else {

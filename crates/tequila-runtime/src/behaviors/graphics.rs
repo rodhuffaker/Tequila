@@ -1488,15 +1488,16 @@ fn initialize_objects<'h, H: Host + Sync>(
     let get_font = add_code_stub(&mut code, base, output_object_stub(2, font, 0));
     let get_first_matching_font = add_code_stub(&mut code, base, output_object_stub(4, font, 0));
     let get_one = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
-    let get_dpi = add_code_stub(
-        &mut code,
-        base,
-        vec![
-            0xc7, 0x02, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [rdx], 96.0f
-            0x41, 0xc7, 0x00, 0x00, 0x00, 0xc0, 0x42, // mov dword ptr [r8], 96.0f
-            0xc3,
-        ],
-    );
+    let get_dpi = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 3, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let dpi = state.display.dpi() as f32;
+            let (dpi_x, dpi_y) = (call.u64(1) as usize, call.u64(2) as usize);
+            let _ = state.host.write(dpi_x, &dpi.to_le_bytes());
+            let _ = state.host.write(dpi_y, &dpi.to_le_bytes());
+        })
+    };
     let get_target_hwnd = add_code_stub(&mut code, base, vec![0x48, 0x8b, 0x41, 0x08, 0xc3]);
     let get_pixel_size = add_code_stub(
         &mut code,

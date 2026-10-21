@@ -534,7 +534,7 @@ fn open_dc<H: Host>(
             // The border too: the window's own edge, drawn in client
             // coordinates, so above and to the left of the client area.
             let w = ws.window(hwnd)?;
-            let inset = metrics::insets(w.style, w.ex_style);
+            let inset = metrics::insets(w.style, w.ex_style, ws.dpi());
             clip = Rect::new(
                 clip.left - inset.left,
                 clip.top - inset.top,
@@ -910,6 +910,11 @@ pub(super) struct Canvas<'s, 'h, H: Host> {
 }
 
 impl<H: Host> Canvas<'_, '_, H> {
+    /// The host's real DPI (`96` = no scaling).
+    pub(super) fn dpi(&self) -> u32 {
+        self.state.display.dpi()
+    }
+
     pub(super) fn fill(&self, rect: &Rect, colorref: u32) {
         fill(self.state, &self.dc, rect, colorref);
     }
@@ -1071,17 +1076,19 @@ fn window_rects<H: Host>(state: &State<'_, H>, hwnd: u64, client: bool) -> Optio
 /// Windows does not know.
 fn system_metric<H: Host>(state: &State<'_, H>, index: u32) -> i32 {
     let (w, h) = state.display.screen_size();
+    let dpi = state.display.dpi();
+    let at = |v| metrics::at(v, dpi);
     match index {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN (approximately)
         1 => h as i32,      // SM_CYSCREEN
-        17 => h as i32 - metrics::CAPTION_HEIGHT, // SM_CYFULLSCREEN
-        4 => metrics::CAPTION_HEIGHT, // SM_CYCAPTION
-        5 | 6 => metrics::BORDER, // SM_CXBORDER, SM_CYBORDER
-        7 | 8 => metrics::FIXED_FRAME, // SM_CXFIXEDFRAME, SM_CYFIXEDFRAME
+        17 => h as i32 - at(metrics::CAPTION_HEIGHT), // SM_CYFULLSCREEN
+        4 => at(metrics::CAPTION_HEIGHT), // SM_CYCAPTION
+        5 | 6 => at(metrics::BORDER), // SM_CXBORDER, SM_CYBORDER
+        7 | 8 => at(metrics::FIXED_FRAME), // SM_CXFIXEDFRAME, SM_CYFIXEDFRAME
         15 => MENU_HEIGHT,  // SM_CYMENU
-        32 | 33 => metrics::SIZE_FRAME - PADDED_BORDER, // SM_CXSIZEFRAME, SM_CYSIZEFRAME
-        45 | 46 => metrics::EDGE, // SM_CXEDGE, SM_CYEDGE
-        92 => PADDED_BORDER, // SM_CXPADDEDBORDER
+        32 | 33 => at(metrics::SIZE_FRAME) - at(PADDED_BORDER), // SM_CXSIZEFRAME, SM_CYSIZEFRAME
+        45 | 46 => at(metrics::EDGE), // SM_CXEDGE, SM_CYEDGE
+        92 => at(PADDED_BORDER), // SM_CXPADDEDBORDER
         _ => 0,
     }
 }
@@ -1556,7 +1563,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some(r) = read_rect(&s, ptr) else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
-                let inset = metrics::insets(style, ex_style);
+                let inset = metrics::insets(style, ex_style, s.display.dpi());
                 let menu = if menu { MENU_HEIGHT } else { 0 };
                 let grown = Rect::new(
                     r.left - inset.left,
@@ -1667,12 +1674,12 @@ pub(super) fn register<'h, H: Host + Sync>(
     }
 
     // A 92-byte LOGFONTW, matching Windows' own default UI font (Segoe UI,
-    // -12 logical units tall at 96 DPI, i.e. 9pt; DEFAULT_CHARSET/PRECIS/
-    // QUALITY/PITCH, so callers that treat any explicit value as a hint
-    // get `0` rather than a guess).
-    fn logfont_bytes(height: i32, weight: i32, face: &str) -> Vec<u8> {
+    // `height` is -12 logical units at 96 DPI, i.e. 9pt, scaled to the
+    // host's real DPI; DEFAULT_CHARSET/PRECIS/QUALITY/PITCH, so callers
+    // that treat any explicit value as a hint get `0` rather than a guess).
+    fn logfont_bytes(height: i32, weight: i32, face: &str, dpi: u32) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(92);
-        bytes.extend(height.to_le_bytes()); // lfHeight
+        bytes.extend(metrics::at(height, dpi).to_le_bytes()); // lfHeight
         bytes.extend(0i32.to_le_bytes()); // lfWidth
         bytes.extend(0i32.to_le_bytes()); // lfEscapement
         bytes.extend(0i32.to_le_bytes()); // lfOrientation
@@ -1689,25 +1696,26 @@ pub(super) fn register<'h, H: Host + Sync>(
     // zeroed struct carries an empty face name and a zero height, which
     // real callers read as "no font available" and stop rather than fall
     // back to anything.
-    fn non_client_metrics() -> Vec<u8> {
+    fn non_client_metrics(dpi: u32) -> Vec<u8> {
+        let at = |v| metrics::at(v, dpi);
         let mut bytes = Vec::with_capacity(504);
         for v in [1i32, 17, 17, 32, 23] {
             // iBorderWidth, iScrollWidth/Height, iCaptionWidth/Height
-            bytes.extend(v.to_le_bytes());
+            bytes.extend(at(v).to_le_bytes());
         }
-        bytes.extend(logfont_bytes(-12, 700, "Segoe UI")); // lfCaptionFont
+        bytes.extend(logfont_bytes(-12, 700, "Segoe UI", dpi)); // lfCaptionFont
         for v in [24i32, 19] {
             // iSmCaptionWidth, iSmCaptionHeight
-            bytes.extend(v.to_le_bytes());
+            bytes.extend(at(v).to_le_bytes());
         }
-        bytes.extend(logfont_bytes(-11, 400, "Segoe UI")); // lfSmCaptionFont
+        bytes.extend(logfont_bytes(-11, 400, "Segoe UI", dpi)); // lfSmCaptionFont
         for v in [120i32, 20] {
             // iMenuWidth, iMenuHeight
-            bytes.extend(v.to_le_bytes());
+            bytes.extend(at(v).to_le_bytes());
         }
-        bytes.extend(logfont_bytes(-12, 400, "Segoe UI")); // lfMenuFont
-        bytes.extend(logfont_bytes(-12, 400, "Segoe UI")); // lfStatusFont
-        bytes.extend(logfont_bytes(-12, 400, "Segoe UI")); // lfMessageFont
+        bytes.extend(logfont_bytes(-12, 400, "Segoe UI", dpi)); // lfMenuFont
+        bytes.extend(logfont_bytes(-12, 400, "Segoe UI", dpi)); // lfStatusFont
+        bytes.extend(logfont_bytes(-12, 400, "Segoe UI", dpi)); // lfMessageFont
         bytes.extend(0i32.to_le_bytes()); // iPaddedBorderWidth
         bytes
     }
@@ -1738,7 +1746,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 // way: no CreateFontIndirectW, no DirectWrite text
                 // layout, no GDI+ DrawString, for the whole process).
                 if action == 0x0029 {
-                    let bytes = non_client_metrics();
+                    let bytes = non_client_metrics(s.display.dpi());
                     let requested = ui_param.max(4).min(bytes.len());
                     if s.host.write(output, &bytes[..requested]).is_err() {
                         return fail(&s, call, 0, ERROR_NOACCESS);
@@ -1784,9 +1792,10 @@ pub(super) fn register<'h, H: Host + Sync>(
             if call.u64(0) != 0x10001 {
                 return call.set_return_u64(0x8007_0006); // E_HANDLE
             }
+            let dpi = s.display.dpi();
             for index in [2, 3] {
                 let output = call.u64(index) as usize;
-                if output == 0 || s.host.write(output, &96u32.to_le_bytes()).is_err() {
+                if output == 0 || s.host.write(output, &dpi.to_le_bytes()).is_err() {
                     return call.set_return_u64(0x8007_0057); // E_INVALIDARG
                 }
             }

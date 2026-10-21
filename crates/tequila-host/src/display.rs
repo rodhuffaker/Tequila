@@ -166,6 +166,16 @@ pub trait DisplayHost: Send + Sync {
     /// and friends report, and what default window sizes derive from.
     fn screen_size(&self) -> (u32, u32);
 
+    /// The host's real DPI: what `GetDeviceCaps`'s `LOGPIXELSX`/`LOGPIXELSY`
+    /// and friends report. A DPI-aware guest scales its own UI and font
+    /// metrics by `dpi() / 96`; Tequila's own rendering assumes the same
+    /// ratio everywhere a size is derived from DPI. Defaults to 96 (no
+    /// scaling) — every backend but a real HiDPI-aware desktop one should
+    /// keep this default.
+    fn dpi(&self) -> u32 {
+        96
+    }
+
     fn create_surface(&self, spec: &SurfaceSpec) -> Result<SurfaceId, DisplayError>;
 
     /// Destroying a surface that does not exist is not an error: it may

@@ -380,6 +380,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
                 super::controls::register_classes(&mut ws);
                 let (w, h) = display.screen_size();
                 ws.set_screen(w, h);
+                ws.set_dpi(display.dpi());
                 ws
             }),
             host_events,

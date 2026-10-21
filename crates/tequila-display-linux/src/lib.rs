@@ -8,16 +8,18 @@
 //! them. If winit cannot do something Tequila needs, this crate can drop
 //! it without anything above the `DisplayHost` trait noticing.
 //!
-//! # Scaling
+//! # DPI
 //!
-//! The program's pixels are *logical* pixels: a window it makes 240 by 260 is
-//! 240 by 260 of them, whatever the screen. On a high-resolution desktop that
-//! would be a tiny window, so each surface has a whole-number scale (the
-//! desktop's scale factor rounded, or `TEQUILA_SCALE` if set): its window is
-//! that many times bigger, each pixel of its frames is shown as a square of
-//! that many, and everything that crosses this crate in either direction is
-//! converted (sizes, positions, the pointer, the screen's size). Nothing
-//! above the [`DisplayHost`] trait sees the scale.
+//! This display reports the desktop's real DPI (the desktop's scale factor
+//! rounded times 96, or `TEQUILA_SCALE` as a multiplier if set) through
+//! [`DisplayHost::dpi`]. A DPI-aware guest reads that and draws at the
+//! screen's real resolution itself; this crate is a thin, non-scaling
+//! presenter — it creates each surface at exactly the size asked for and
+//! shows its frames pixel for pixel, with no bitmap stretching of its own.
+//! A guest that is not DPI-aware simply renders at its native (small) size
+//! on a HiDPI screen, the same as it would under Wine with the registry's
+//! `LogPixels` raised to match; `TEQUILA_SCALE` remains available as a
+//! manual way to force such a guest to report (and draw) bigger.
 //!
 //! winit's event loop wants a thread of its own, and guest threads must
 //! never block on it, so it runs on a host thread this display starts. The
@@ -43,10 +45,10 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::window::{Window, WindowAttributes, WindowId};
 
-/// The whole-number scale for a desktop scale factor: rounded, and never
-/// less than 1 (a factor of 1.5 gives 2, 1.25 gives 1). `TEQUILA_SCALE`
+/// The whole-number DPI multiplier for a desktop scale factor: rounded, and
+/// never less than 1 (a factor of 1.5 gives 2, 1.25 gives 1). `TEQUILA_SCALE`
 /// overrides what the desktop says, for a display that reports it wrongly or
-/// a person who wants a different size.
+/// a person who wants a different DPI reported to the guest.
 fn scale_for(factor: f64) -> u32 {
     if let Some(forced) = std::env::var("TEQUILA_SCALE")
         .ok()
@@ -62,37 +64,16 @@ fn scale_for(factor: f64) -> u32 {
     }
 }
 
-/// A length in logical pixels, as physical ones.
-fn physical(logical: u32, scale: u32) -> u32 {
-    logical.saturating_mul(scale)
-}
-
-/// A physical length as logical pixels (at least 1, so a window is never
-/// reported as empty).
-fn logical(physical: u32, scale: u32) -> u32 {
-    (physical / scale.max(1)).max(1)
-}
-
-/// Shows a BGRA8 frame of `fw` by `fh` logical pixels in `out`, a
-/// `width` by `height` buffer of physical pixels (`0x00RRGGBB`), each pixel
-/// of the frame as a `scale` by `scale` square. What the frame does not
-/// cover, or what does not fit, is left as it is.
-fn scale_into(
-    out: &mut [u32],
-    width: usize,
-    height: usize,
-    frame: &[u8],
-    fw: usize,
-    fh: usize,
-    scale: usize,
-) {
-    let scale = scale.max(1);
-    let (cols, rows) = ((fw * scale).min(width), (fh * scale).min(height));
+/// Copies a BGRA8 frame of `fw` by `fh` pixels into `out`, a `width` by
+/// `height` buffer of `0x00RRGGBB` pixels, pixel for pixel. What the frame
+/// does not cover, or what does not fit, is left as it is.
+fn copy_into(out: &mut [u32], width: usize, height: usize, frame: &[u8], fw: usize, fh: usize) {
+    let (cols, rows) = (fw.min(width), fh.min(height));
     for y in 0..rows {
-        let source = (y / scale) * fw;
+        let source = y * fw;
         let row = &mut out[y * width..y * width + cols];
         for (x, pixel) in row.iter_mut().enumerate() {
-            let at = (source + x / scale) * 4;
+            let at = (source + x) * 4;
             // BGRA8 as 0xAARRGGBB; softbuffer wants 0x00RRGGBB.
             let p = u32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
             *pixel = p & 0x00FF_FFFF;
@@ -117,6 +98,7 @@ enum Command {
 pub struct LinuxDisplay {
     proxy: Mutex<EventLoopProxy<Command>>,
     screen: (u32, u32),
+    dpi: u32,
     next: AtomicU64,
     handler: Arc<Mutex<Option<EventHandler>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -134,12 +116,13 @@ impl LinuxDisplay {
             .name("tequila-display".into())
             .spawn(move || run_loop(ready_tx, for_loop))
             .map_err(|e| DisplayError::Host(e.to_string()))?;
-        let (proxy, screen) = ready_rx
+        let (proxy, screen, dpi) = ready_rx
             .recv()
             .map_err(|_| DisplayError::Host("the display thread ended".into()))??;
         Ok(Self {
             proxy: Mutex::new(proxy),
             screen,
+            dpi,
             next: AtomicU64::new(0),
             handler,
             thread: Mutex::new(Some(thread)),
@@ -167,6 +150,10 @@ impl Drop for LinuxDisplay {
 impl DisplayHost for LinuxDisplay {
     fn screen_size(&self) -> (u32, u32) {
         self.screen
+    }
+
+    fn dpi(&self) -> u32 {
+        self.dpi
     }
 
     fn create_surface(&self, spec: &SurfaceSpec) -> Result<SurfaceId, DisplayError> {
@@ -216,7 +203,7 @@ impl DisplayHost for LinuxDisplay {
     }
 }
 
-type Ready = mpsc::Sender<Result<(EventLoopProxy<Command>, (u32, u32)), DisplayError>>;
+type Ready = mpsc::Sender<Result<(EventLoopProxy<Command>, (u32, u32), u32), DisplayError>>;
 
 /// The event-loop thread: builds the loop, reports back, and runs until
 /// told to shut down.
@@ -247,8 +234,6 @@ struct Surface {
     window: Arc<Window>,
     buffer: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     frame: Option<(u32, u32, Vec<u8>)>,
-    /// Physical pixels per logical one (see the crate docs).
-    scale: u32,
 }
 
 struct App {
@@ -268,33 +253,15 @@ impl App {
     }
 
     fn create(&mut self, event_loop: &ActiveEventLoop, id: u64, spec: SurfaceSpec) {
-        // The scale of the monitor it will most likely open on; corrected
-        // below if the window turns out to be on another.
-        let guess = event_loop
-            .primary_monitor()
-            .map_or(1, |m| scale_for(m.scale_factor()));
         let attributes = WindowAttributes::default()
             .with_title(spec.title)
-            .with_inner_size(PhysicalSize::new(
-                physical(spec.width.max(1), guess),
-                physical(spec.height.max(1), guess),
-            ))
-            .with_position(PhysicalPosition::new(
-                spec.x * guess as i32,
-                spec.y * guess as i32,
-            ))
+            .with_inner_size(PhysicalSize::new(spec.width.max(1), spec.height.max(1)))
+            .with_position(PhysicalPosition::new(spec.x, spec.y))
             .with_visible(spec.visible);
         let Ok(window) = event_loop.create_window(attributes) else {
             return; // no window: this surface's commands will find nothing
         };
         let window = Arc::new(window);
-        let scale = scale_for(window.scale_factor());
-        if scale != guess {
-            let _ = window.request_inner_size(PhysicalSize::new(
-                physical(spec.width.max(1), scale),
-                physical(spec.height.max(1), scale),
-            ));
-        }
         let Ok(context) = softbuffer::Context::new(window.clone()) else {
             return;
         };
@@ -308,13 +275,12 @@ impl App {
                 window,
                 buffer,
                 frame: None,
-                scale,
             },
         );
     }
 
-    /// Shows the surface's last frame, scaled up and clipped or padded with
-    /// black to the window's current size.
+    /// Shows the surface's last frame pixel for pixel, clipped or padded
+    /// with black to the window's current size.
     fn redraw(&mut self, id: u64) {
         let Some(s) = self.windows.get_mut(&id) else {
             return;
@@ -331,14 +297,13 @@ impl App {
         };
         buffer.fill(0);
         if let Some((fw, fh, pixels)) = &s.frame {
-            scale_into(
+            copy_into(
                 &mut buffer,
                 size.width as usize,
                 size.height as usize,
                 pixels,
                 *fw as usize,
                 *fh as usize,
-                s.scale as usize,
             );
         }
         let _ = buffer.present();
@@ -351,17 +316,12 @@ impl ApplicationHandler<Command> for App {
             let monitor = event_loop
                 .primary_monitor()
                 .or_else(|| event_loop.available_monitors().next());
-            // The screen as the program sees it: in logical pixels.
             let scale = monitor.as_ref().map_or(1, |m| scale_for(m.scale_factor()));
+            // The screen as the program sees it: its real physical pixels.
             let screen = monitor
-                .map(|m| {
-                    (
-                        logical(m.size().width, scale),
-                        logical(m.size().height, scale),
-                    )
-                })
+                .map(|m| (m.size().width, m.size().height))
                 .unwrap_or((1024, 768));
-            let _ = ready.send(Ok((proxy, screen)));
+            let _ = ready.send(Ok((proxy, screen, 96 * scale)));
         }
     }
 
@@ -375,17 +335,14 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Resize(id, w, h) => {
                 if let Some(s) = self.windows.get(&id) {
-                    let _ = s.window.request_inner_size(PhysicalSize::new(
-                        physical(w.max(1), s.scale),
-                        physical(h.max(1), s.scale),
-                    ));
+                    let _ = s
+                        .window
+                        .request_inner_size(PhysicalSize::new(w.max(1), h.max(1)));
                 }
             }
             Command::Move(id, x, y) => {
                 if let Some(s) = self.windows.get(&id) {
-                    let k = s.scale as i32;
-                    s.window
-                        .set_outer_position(PhysicalPosition::new(x * k, y * k));
+                    s.window.set_outer_position(PhysicalPosition::new(x, y));
                 }
             }
             Command::Title(id, title) => {
@@ -426,12 +383,11 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::RedrawRequested => self.redraw(id),
             WindowEvent::CloseRequested => self.report(id, DisplayEvent::CloseRequested),
             WindowEvent::Resized(size) => {
-                let scale = self.windows.get(&id).map_or(1, |s| s.scale);
                 self.report(
                     id,
                     DisplayEvent::Resized {
-                        width: logical(size.width, scale),
-                        height: logical(size.height, scale),
+                        width: size.width,
+                        height: size.height,
                     },
                 );
                 if let Some(s) = self.windows.get(&id) {
@@ -452,12 +408,11 @@ impl ApplicationHandler<Command> for App {
                 );
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let scale = f64::from(self.windows.get(&id).map_or(1, |s| s.scale));
                 self.report(
                     id,
                     DisplayEvent::PointerMoved {
-                        x: (position.x / scale).floor() as i32,
-                        y: (position.y / scale).floor() as i32,
+                        x: position.x.floor() as i32,
+                        y: position.y.floor() as i32,
                     },
                 );
             }
@@ -486,33 +441,17 @@ impl ApplicationHandler<Command> for App {
                     .get(&id)
                     .and_then(|s| s.window.inner_position().ok())
                     .unwrap_or(outer);
-                let k = self.windows.get(&id).map_or(1, |s| s.scale as i32);
-                self.report(
-                    id,
-                    DisplayEvent::Moved {
-                        x: at.x.div_euclid(k),
-                        y: at.y.div_euclid(k),
-                    },
-                );
+                self.report(id, DisplayEvent::Moved { x: at.x, y: at.y });
             }
-            // The window went to a monitor of another scale (or the desktop's
-            // setting changed): keep the logical size, and show it at the new
-            // scale.
-            WindowEvent::ScaleFactorChanged {
-                scale_factor,
-                mut inner_size_writer,
-            } => {
-                let Some(s) = self.windows.get_mut(&id) else {
-                    return;
-                };
-                let now = s.window.inner_size();
-                let (w, h) = (logical(now.width, s.scale), logical(now.height, s.scale));
-                s.scale = scale_for(scale_factor);
-                let _ = inner_size_writer.request_inner_size(PhysicalSize::new(
-                    physical(w, s.scale),
-                    physical(h, s.scale),
-                ));
-                s.window.request_redraw();
+            // The window went to a monitor of another scale, or the desktop's
+            // setting changed. Tequila does not model a live DPI change (the
+            // guest was already told the DPI it has; reporting a new one
+            // mid-session has no path to reach it), so just keep showing the
+            // window at its current size and content.
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(s) = self.windows.get(&id) {
+                    s.window.request_redraw();
+                }
             }
             _ => {}
         }
@@ -649,18 +588,6 @@ mod tests {
         assert_eq!(scale_for(1000.0), 16, "and not absurdly large");
     }
 
-    #[test]
-    fn sizes_convert_both_ways_without_ever_being_empty() {
-        assert_eq!((physical(240, 2), physical(260, 2)), (480, 520));
-        assert_eq!(
-            (logical(480, 2), logical(521, 2)),
-            (240, 260),
-            "a partial pixel is dropped"
-        );
-        assert_eq!(logical(1, 2), 1, "a window is never reported as empty");
-        assert_eq!(logical(10, 0), 10, "a scale of 0 is treated as 1");
-    }
-
     /// A 2x2 frame of four different colors (BGRA8).
     fn frame() -> Vec<u8> {
         [
@@ -673,38 +600,23 @@ mod tests {
     }
 
     #[test]
-    fn each_pixel_of_a_frame_becomes_a_square() {
-        let (a, b, c, d) = (0x0030_2010, 0x0031_2111, 0x0032_2212, 0x0033_2313);
-        let mut out = vec![0xDEAD; 4 * 4];
-        scale_into(&mut out, 4, 4, &frame(), 2, 2, 2);
-        #[rustfmt::skip]
-        let want = [
-            a, a, b, b,
-            a, a, b, b,
-            c, c, d, d,
-            c, c, d, d,
-        ];
-        assert_eq!(out, want);
+    fn a_frame_is_copied_pixel_for_pixel() {
+        let mut out = vec![0xDEAD; 2 * 2];
+        copy_into(&mut out, 2, 2, &frame(), 2, 2);
+        assert_eq!(out, [0x0030_2010, 0x0031_2111, 0x0032_2212, 0x0033_2313]);
     }
 
     #[test]
     fn a_frame_is_clipped_to_the_buffer_and_the_rest_is_left_alone() {
-        // A 5 by 3 buffer is wider than the frame's 4 columns and shorter than its 4 rows.
-        let mut out = vec![0xDEAD; 5 * 3];
-        scale_into(&mut out, 5, 3, &frame(), 2, 2, 2);
+        // A 3 by 3 buffer is wider than the frame's 2 columns and taller than its 2 rows.
+        let mut out = vec![0xDEAD; 3 * 3];
+        copy_into(&mut out, 3, 3, &frame(), 2, 2);
+        assert_eq!(&out[..3], &[0x0030_2010, 0x0031_2111, 0xDEAD]);
         assert_eq!(
-            &out[..4],
-            &[0x0030_2010, 0x0030_2010, 0x0031_2111, 0x0031_2111]
+            &out[3..6],
+            &[0x0032_2212, 0x0033_2313, 0xDEAD],
+            "the second buffer row is the frame's second row"
         );
-        assert_eq!(out[4], 0xDEAD, "past the frame's last column");
-        assert_eq!(
-            out[2 * 5],
-            0x0032_2212,
-            "the third row is the second frame row"
-        );
-        // Scale 1 is a plain copy.
-        let mut same = vec![0; 4];
-        scale_into(&mut same, 2, 2, &frame(), 2, 2, 1);
-        assert_eq!(same, [0x0030_2010, 0x0031_2111, 0x0032_2212, 0x0033_2313]);
+        assert_eq!(out[6], 0xDEAD, "past the frame's last row");
     }
 }

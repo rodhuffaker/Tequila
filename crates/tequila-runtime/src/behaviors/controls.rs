@@ -1527,7 +1527,7 @@ fn edit_index<H: Host>(state: &State<'_, H>, hwnd: u64, lparam: u64) -> usize {
 /// Draws a window's own border (`WS_BORDER`, `WS_EX_CLIENTEDGE`), which is
 /// outside its client area.
 pub(super) fn paint_border<H: Host>(c: &Canvas<'_, '_, H>, style: u32, ex_style: u32) {
-    let inset = metrics::insets(style, ex_style);
+    let inset = metrics::insets(style, ex_style, c.dpi());
     if inset.left > 0 {
         let edge = Rect::new(
             -inset.left,

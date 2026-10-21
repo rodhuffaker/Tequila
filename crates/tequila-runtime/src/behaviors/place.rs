@@ -93,7 +93,7 @@ fn size_and_move<H: Host>(state: &State<'_, H>, hwnd: u64) -> Option<(u64, u64)>
     let ws = state.windows.lock().expect("windows mutex");
     let client = ws.client_rect(hwnd)?;
     let w = ws.window(hwnd)?;
-    let inset = metrics::insets(w.style, w.ex_style);
+    let inset = metrics::insets(w.style, w.ex_style, ws.dpi());
     let size = make_lparam(client.width(), client.height());
     let origin = make_lparam(w.rect.left + inset.left, w.rect.top + inset.top);
     Some((size, origin))
@@ -206,7 +206,7 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64>
                     {
                         continue; // an echo of a size the program set
                     }
-                    let inset = metrics::insets(w.style, w.ex_style);
+                    let inset = metrics::insets(w.style, w.ex_style, ws.dpi());
                     Rect::new(
                         w.rect.left,
                         w.rect.top,

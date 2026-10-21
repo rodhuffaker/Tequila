@@ -99,6 +99,8 @@ pub struct WindowSystem {
     queues: HashMap<u32, Queue>,
     /// The screen's size, for default window sizes.
     screen: (u32, u32),
+    /// The host's real DPI, for non-client frame sizes (`96` = no scaling).
+    dpi: u32,
     /// How many top-level windows have taken a default position, for the
     /// cascade.
     cascade: u32,
@@ -124,6 +126,7 @@ impl WindowSystem {
             next_atom: FIRST_ATOM,
             next_hwnd: FIRST_HWND,
             screen: (1024, 768),
+            dpi: 96,
             ..Self::default()
         }
     }
@@ -135,6 +138,15 @@ impl WindowSystem {
 
     pub fn screen(&self) -> (u32, u32) {
         self.screen
+    }
+
+    /// The host's real DPI, as the display reports it (`96` = no scaling).
+    pub fn set_dpi(&mut self, dpi: u32) {
+        self.dpi = dpi;
+    }
+
+    pub fn dpi(&self) -> u32 {
+        self.dpi
     }
 
     // ---- classes -------------------------------------------------------------
@@ -584,7 +596,7 @@ impl WindowSystem {
     /// The client area in client coordinates: `(0, 0)` to its size.
     pub fn client_rect(&self, hwnd: u64) -> Option<Rect> {
         let w = self.window(hwnd)?;
-        let inset = metrics::insets(w.style, w.ex_style);
+        let inset = metrics::insets(w.style, w.ex_style, self.dpi);
         let width = (w.rect.width() - inset.left - inset.right).max(0);
         let height = (w.rect.height() - inset.top - inset.bottom - w.menu_height()).max(0);
         Some(Rect::sized(width, height))
@@ -593,7 +605,7 @@ impl WindowSystem {
     /// Where the client area's top-left corner is in screen coordinates.
     pub fn client_origin(&self, hwnd: u64) -> Option<(i32, i32)> {
         let w = self.window(hwnd)?;
-        let inset = metrics::insets(w.style, w.ex_style);
+        let inset = metrics::insets(w.style, w.ex_style, self.dpi);
         let (px, py) = if w.parent == 0 {
             (0, 0)
         } else {

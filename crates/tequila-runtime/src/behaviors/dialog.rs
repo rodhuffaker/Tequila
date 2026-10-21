@@ -960,7 +960,7 @@ pub(super) fn create<H: Host>(
     let menu = if child { 0 } else { menu };
 
     // The template's rectangle is the client area, in dialog units.
-    let inset = metrics::insets(style, ex_style);
+    let inset = metrics::insets(style, ex_style, state.display.dpi());
     let bar = if menu != 0 { paint_menu_height() } else { 0 };
     let width = px_x(template.cx) + inset.left + inset.right;
     let height = px_y(template.cy) + inset.top + inset.bottom + bar;

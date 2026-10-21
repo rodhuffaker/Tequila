@@ -41,27 +41,38 @@ pub const BORDER: i32 = 1;
 /// `SM_CXEDGE`: `WS_EX_CLIENTEDGE`'s sunken edge.
 pub const EDGE: i32 = 2;
 
+/// A 96-dpi constant, scaled to `dpi` (never less than 1 if the constant
+/// itself is positive). The same scaling `GetSystemMetricsForDpi` applies.
+pub fn at(value: i32, dpi: u32) -> i32 {
+    let scaled = value * dpi as i32 / 96;
+    if value > 0 {
+        scaled.max(1)
+    } else {
+        scaled
+    }
+}
+
 /// How far the client area is inset from the window's edges on each side
-/// (left, top, right, bottom), for a window of this style: what
-/// `AdjustWindowRectEx` adds. A scroll bar (`WS_VSCROLL`, `WS_HSCROLL`)
-/// is part of it.
-pub fn insets(style: u32, ex_style: u32) -> Rect {
+/// (left, top, right, bottom), for a window of this style at this DPI: what
+/// `AdjustWindowRectEx` adds, scaled for `GetSystemMetricsForDpi`. A scroll
+/// bar (`WS_VSCROLL`, `WS_HSCROLL`) is part of it.
+pub fn insets(style: u32, ex_style: u32, dpi: u32) -> Rect {
     let frame = if style & WS_THICKFRAME != 0 {
-        SIZE_FRAME
+        at(SIZE_FRAME, dpi)
     } else if style & WS_DLGFRAME != 0 {
-        FIXED_FRAME
+        at(FIXED_FRAME, dpi)
     } else if style & WS_BORDER != 0 {
-        BORDER
+        at(BORDER, dpi)
     } else {
         0
     };
     let edge = if ex_style & WS_EX_CLIENTEDGE != 0 {
-        EDGE
+        at(EDGE, dpi)
     } else {
         0
     };
     let caption = if style & WS_CAPTION == WS_CAPTION {
-        CAPTION_HEIGHT
+        at(CAPTION_HEIGHT, dpi)
     } else {
         0
     };
@@ -69,12 +80,12 @@ pub fn insets(style: u32, ex_style: u32) -> Rect {
     // A scroll bar takes room from the client area, on the right for a
     // vertical one and at the bottom for a horizontal one.
     let vertical = if style & WS_VSCROLL != 0 {
-        SCROLL_BAR
+        at(SCROLL_BAR, dpi)
     } else {
         0
     };
     let horizontal = if style & WS_HSCROLL != 0 {
-        SCROLL_BAR
+        at(SCROLL_BAR, dpi)
     } else {
         0
     };

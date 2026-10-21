@@ -835,7 +835,7 @@ fn scroll_bars_take_room_from_the_client_area() {
     assert_eq!(size(&ws, v), (84, 80), "a vertical bar is on the right");
     assert_eq!(size(&ws, h), (100, 64), "a horizontal one at the bottom");
     assert_eq!(size(&ws, both), (84, 64));
-    let inset = metrics::insets(metrics::WS_POPUP | metrics::WS_VSCROLL, 0);
+    let inset = metrics::insets(metrics::WS_POPUP | metrics::WS_VSCROLL, 0, 96);
     assert_eq!(
         (inset.left, inset.top, inset.right, inset.bottom),
         (0, 0, 16, 0)

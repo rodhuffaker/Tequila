@@ -1095,7 +1095,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
-    // int GetDeviceCaps(HDC, int index): a 96-dpi, 32-bit display of the
+    // int GetDeviceCaps(HDC, int index): the host's real DPI and the
     // screen's size.
     let s = state.clone();
     registry.register(
@@ -1109,25 +1109,27 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
             }
             let (w, h) = s.display.screen_size();
-            let mm = |px: u32| (i64::from(px) * 254 / 960) as i64; // at 96 dpi
+            let dpi = s.display.dpi();
+            // Millimeters for a pixel count at the host's real DPI.
+            let mm = |px: u32| (i64::from(px) * 254 / (i64::from(dpi) * 10)) as i64;
             let v: i64 = match call.u64(1) as i32 {
-                0 => 0x400,         // DRIVERVERSION
-                2 => 1,             // TECHNOLOGY: DT_RASDISPLAY
-                4 => mm(w),         // HORZSIZE
-                6 => mm(h),         // VERTSIZE
-                8 => i64::from(w),  // HORZRES
-                10 => i64::from(h), // VERTRES
-                12 => 32,           // BITSPIXEL
-                14 => 1,            // PLANES
-                16 | 18 | 24 => -1, // NUMBRUSHES, NUMPENS, NUMCOLORS
-                22 => 0,            // NUMFONTS
-                26 => 0,            // PDEVICESIZE
-                28..=34 => 0xFF,    // CURVECAPS, LINECAPS, POLYGONALCAPS
-                36 => 1,            // CLIPCAPS
+                0 => 0x400,                // DRIVERVERSION
+                2 => 1,                    // TECHNOLOGY: DT_RASDISPLAY
+                4 => mm(w),                // HORZSIZE
+                6 => mm(h),                // VERTSIZE
+                8 => i64::from(w),         // HORZRES
+                10 => i64::from(h),        // VERTRES
+                12 => 32,                  // BITSPIXEL
+                14 => 1,                   // PLANES
+                16 | 18 | 24 => -1,        // NUMBRUSHES, NUMPENS, NUMCOLORS
+                22 => 0,                   // NUMFONTS
+                26 => 0,                   // PDEVICESIZE
+                28..=34 => 0xFF,           // CURVECAPS, LINECAPS, POLYGONALCAPS
+                36 => 1,                   // CLIPCAPS
                 38 => 0xA89, // RASTERCAPS: BITBLT | BITMAP64 | DI_BITMAP | DIBTODEV | STRETCHBLT
                 40 | 42 => 36, // ASPECTX, ASPECTY
                 44 => 51,    // ASPECTXY
-                88 | 90 => 96, // LOGPIXELSX, LOGPIXELSY
+                88 | 90 => i64::from(dpi), // LOGPIXELSX, LOGPIXELSY
                 104 | 106 => 0, // SIZEPALETTE, NUMRESERVED
                 108 => 24,   // COLORRES
                 _ => 0,
