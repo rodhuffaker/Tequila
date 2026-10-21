@@ -41,8 +41,22 @@ impl Default for InputState {
 }
 
 impl InputState {
+    /// Real Windows' default double-click rectangle, `SM_CXDOUBLECLK`/
+    /// `SM_CYDOUBLECLK`: 4 pixels at 96 DPI, scaled by the system's real
+    /// DPI (`GetSystemMetricsForDpi`). Tequila does not yet report or
+    /// scale for the host's real DPI (`GetDeviceCaps`'s `LOGPIXELSX`/`Y`
+    /// are hardcoded to 96 regardless of the host display), so on a real
+    /// HiDPI screen everything renders much smaller on-screen than it
+    /// should, making 4 *physical* pixels a far stricter target than two
+    /// real clicks can reliably land within — observed in practice as a
+    /// double-click going undetected and misfiring as two independent
+    /// single clicks instead. Until Tequila knows the host's real DPI,
+    /// use a fixed, more forgiving radius instead of the bare 96-DPI
+    /// value.
+    const DOUBLE_CLICK_TOLERANCE: u32 = 16;
+
     /// Whether this press completes a double click for a class that opts in.
-    /// Windows uses a 500 ms default interval and a four-pixel rectangle.
+    /// Windows uses a 500 ms default interval.
     pub fn double_click(
         &mut self,
         hwnd: u64,
@@ -57,8 +71,8 @@ impl InputState {
                 old_hwnd == hwnd
                     && old_button == button
                     && time.wrapping_sub(old_time) <= 500
-                    && point.0.abs_diff(old_point.0) <= 4
-                    && point.1.abs_diff(old_point.1) <= 4
+                    && point.0.abs_diff(old_point.0) <= Self::DOUBLE_CLICK_TOLERANCE
+                    && point.1.abs_diff(old_point.1) <= Self::DOUBLE_CLICK_TOLERANCE
             });
         if enabled && !is_double {
             self.last_click = Some((hwnd, button, point, time));
