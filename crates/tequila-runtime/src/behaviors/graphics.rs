@@ -13,7 +13,7 @@ use super::state::ProcessState;
 use crate::{evidence::Evidence, registry::Registry};
 
 const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
-const PAGE_COUNT: usize = 64;
+const PAGE_COUNT: usize = 512;
 const FACTORY_OBJECT: usize = 0x100;
 const TARGET_OBJECT: usize = 0x120;
 const DC_TARGET_OBJECT: usize = 0x1a0;
@@ -22,6 +22,12 @@ const WRITE_FACTORY_OBJECT: usize = 0x140;
 const FALLBACK_BUILDER_OBJECT: usize = 0x150;
 const FONT_COLLECTION_OBJECT: usize = 0x160;
 const FONT_FAMILY_OBJECT: usize = 0x170;
+const FONT_OBJECT: usize = 0x180;
+const FONT_FACE_OBJECT: usize = 0x190;
+const FONT_NAMES_OBJECT: usize = 0x1C0;
+const FONT_FILE_OBJECT: usize = 0x1D0;
+const FONT_FILE_LOADER_OBJECT: usize = 0x1E0;
+const FONT_FILE_STREAM_OBJECT: usize = 0x1F0;
 const FACTORY_VTABLE: usize = 0x200;
 const TARGET_VTABLE: usize = 0x300;
 const DC_TARGET_VTABLE: usize = 0xa00;
@@ -31,9 +37,27 @@ const FALLBACK_BUILDER_VTABLE: usize = 0x700;
 const FONT_COLLECTION_VTABLE: usize = 0x800;
 const FONT_FAMILY_VTABLE: usize = 0x900;
 const BRUSHES_OFFSET: usize = 0xB00;
+const FONT_VTABLE: usize = 0xA80;
+const FONT_FACE_VTABLE: usize = 0xC00;
+const GLYPH_ANALYSIS_VTABLE: usize = 0xE00;
+const FONT_NAMES_VTABLE: usize = 0xF00;
+const FONT_FILE_VTABLE: usize = 0xF50;
+const FONT_FILE_LOADER_VTABLE: usize = 0xF90;
+const FONT_FILE_STREAM_VTABLE: usize = 0xFC0;
+const GLYPH_ANALYSIS_OFFSET: usize = 0x100000;
+const GLYPH_ANALYSIS_CAPACITY: usize = 16_384;
+const FONT_FILE_DATA_OFFSET: usize = 0x40000;
 const TEXT_FORMATS_OFFSET: usize = 0x10000;
 const TEXT_LAYOUTS_OFFSET: usize = 0x12000;
 const CODE_OFFSET: usize = PAGE_SIZE;
+
+#[derive(Clone, Debug)]
+pub(crate) struct GlyphAnalysis {
+    glyph_run: GlyphRunData,
+    pixels_per_dip: f32,
+    baseline_x: f32,
+    baseline_y: f32,
+}
 
 #[derive(Clone, Copy)]
 struct GuestObjects {
@@ -438,6 +462,17 @@ pub(crate) struct D3d9RenderState {
 /// mask atlases.
 const D3DFMT_A8: u32 = 28;
 
+static DWRITE_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_RENDER_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_DIAG_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_GLYPH_LOGS: AtomicU64 = AtomicU64::new(0);
+
+fn trace_dwrite_draw(renderer: &str, text: &str) {
+    if DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        eprintln!("DWRITE-DRAW renderer={renderer} text={text:?}");
+    }
+}
+
 fn d3d9_device_method<H: Host + Sync>(
     state: &Arc<ProcessState<'_, H>>,
     device: usize,
@@ -467,7 +502,11 @@ fn d3d9_device_method<H: Host + Sync>(
             D3d9ResourceKind::Texture,
             (call.u64(1) as u32 as usize)
                 .saturating_mul(call.u64(2) as u32 as usize)
-                .saturating_mul(if call.u64(5) as u32 == D3DFMT_A8 { 1 } else { 4 }),
+                .saturating_mul(if call.u64(5) as u32 == D3DFMT_A8 {
+                    1
+                } else {
+                    4
+                }),
             call.u64(1) as u32,
             call.u64(2) as u32,
             call.u64(5) as u32,
@@ -599,12 +638,7 @@ fn d3d9_resource(state: &ProcessState<'_, impl Host>, object: usize) -> Option<D
 /// first top-level window that does (INFERRED: there is normally exactly
 /// one visible top-level window this early in startup).
 fn d3d9_target_hwnd<H: Host + Sync>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
-    if state
-        .surfaces
-        .lock()
-        .ok()?
-        .contains_key(&hwnd)
-    {
+    if state.surfaces.lock().ok()?.contains_key(&hwnd) {
         return Some(hwnd);
     }
     state
@@ -921,7 +955,9 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
             &clip,
             &triangle,
             uv_offset.is_some(),
-            texture_bytes.as_ref().map(|(info, bytes)| (info, bytes.as_slice())),
+            texture_bytes
+                .as_ref()
+                .map(|(info, bytes)| (info, bytes.as_slice())),
         );
     }
     surface.last_presented_hash = None;
@@ -939,17 +975,9 @@ fn rasterize_triangle(
     let (p1, c1, uv1) = triangle[1];
     let (p2, c2, uv2) = triangle[2];
     let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(clip.left as f32) as i32;
-    let max_x = p0[0]
-        .max(p1[0])
-        .max(p2[0])
-        .ceil()
-        .min(clip.right as f32) as i32;
+    let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().min(clip.right as f32) as i32;
     let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(clip.top as f32) as i32;
-    let max_y = p0[1]
-        .max(p1[1])
-        .max(p2[1])
-        .ceil()
-        .min(clip.bottom as f32) as i32;
+    let max_y = p0[1].max(p1[1]).max(p2[1]).ceil().min(clip.bottom as f32) as i32;
     if min_x >= max_x || min_y >= max_y {
         return;
     }
@@ -980,10 +1008,12 @@ fn rasterize_triangle(
                     let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
                     let tx = (u * info.width as f32)
                         .floor()
-                        .clamp(0.0, (info.width.max(1) - 1) as f32) as u32;
+                        .clamp(0.0, (info.width.max(1) - 1) as f32)
+                        as u32;
                     let ty = (v * info.height as f32)
                         .floor()
-                        .clamp(0.0, (info.height.max(1) - 1) as f32) as u32;
+                        .clamp(0.0, (info.height.max(1) - 1) as f32)
+                        as u32;
                     color = if info.format == D3DFMT_A8 {
                         let offset = (ty * info.width + tx) as usize;
                         let alpha = bytes.get(offset).copied().unwrap_or(0) as u32;
@@ -1314,6 +1344,23 @@ fn initialize_objects<'h, H: Host + Sync>(
     let fallback_builder = base + FALLBACK_BUILDER_OBJECT;
     let font_collection = base + FONT_COLLECTION_OBJECT;
     let font_family = base + FONT_FAMILY_OBJECT;
+    let font = base + FONT_OBJECT;
+    let font_face = base + FONT_FACE_OBJECT;
+    let font_names = base + FONT_NAMES_OBJECT;
+    let font_file = base + FONT_FILE_OBJECT;
+    let font_file_loader = base + FONT_FILE_LOADER_OBJECT;
+    let font_file_stream = base + FONT_FILE_STREAM_OBJECT;
+    let selected_font = tequila_gdi::Font::create(-16, 0, 400, false, false, false, 0, "Segoe UI");
+    let font_bytes: Arc<[u8]> = super::text::font_data(&selected_font).ok_or(())?.into();
+    if FONT_FILE_DATA_OFFSET + font_bytes.len() > PAGE_SIZE * PAGE_COUNT
+        || state
+            .host
+            .write(base + FONT_FILE_DATA_OFFSET, &font_bytes)
+            .is_err()
+    {
+        return Err(());
+    }
+    let font_file_size = font_bytes.len() as u64;
     let mut code = Vec::new();
 
     let no_op = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]); // xor eax,eax; ret
@@ -1327,6 +1374,78 @@ fn initialize_objects<'h, H: Host + Sync>(
     let qi_font_collection =
         add_code_stub(&mut code, base, output_object_stub(2, font_collection, 0));
     let qi_font_family = add_code_stub(&mut code, base, output_object_stub(2, font_family, 0));
+    let weak = Arc::downgrade(state);
+    let qi_font = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let iid_ptr = call.u64(1) as usize;
+        let output = call.u64(2) as usize;
+        if iid_ptr == 0 || output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let mut iid = [0u8; 16];
+        if state.host.read(iid_ptr, &mut iid).is_err() {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        if DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+            eprintln!("DWRITE-QI face iid={iid:02x?}");
+        }
+        const IID_FONT_FACE5: [u8; 16] = [
+            0xa5, 0xf3, 0xef, 0x98, 0x67, 0xb6, 0x9a, 0x47, 0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f,
+            0xdc, 0x29,
+        ];
+        if iid == IID_FONT_FACE5 {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+            call.set_return_u64(0x8000_4002);
+        } else if state
+            .host
+            .write(output, &(font as u64).to_le_bytes())
+            .is_ok()
+        {
+            call.set_return_u64(0);
+        } else {
+            call.set_return_u64(0x8007_0057);
+        }
+    });
+    let weak = Arc::downgrade(state);
+    let qi_font_face = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let iid_ptr = call.u64(1) as usize;
+        let output = call.u64(2) as usize;
+        if iid_ptr == 0 || output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let mut iid = [0u8; 16];
+        if state.host.read(iid_ptr, &mut iid).is_err() {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        if DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+            eprintln!("DWRITE-QI font_face iid={iid:02x?}");
+        }
+        // IDWriteFontFace5 has methods beyond the vtable we implement. Do
+        // not claim support: Skia checks this HRESULT and falls back to the
+        // IDWriteFontFace3 methods that this object provides.
+        const IID_FONT_FACE5: [u8; 16] = [
+            0xa5, 0xf3, 0xef, 0x98, 0x67, 0xb6, 0x9a, 0x47, 0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f,
+            0xdc, 0x29,
+        ];
+        if iid == IID_FONT_FACE5 {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+            call.set_return_u64(0x8000_4002);
+        } else if state
+            .host
+            .write(output, &(font_face as u64).to_le_bytes())
+            .is_ok()
+        {
+            call.set_return_u64(0);
+        } else {
+            call.set_return_u64(0x8007_0057);
+        }
+    });
+    let qi_font_names = add_code_stub(&mut code, base, output_object_stub(2, font_names, 0));
     let get_factory = add_code_stub(&mut code, base, output_object_stub(1, factory, 0));
     let create_text_format = graphics_entry(state, base, &mut code, 9, {
         let weak = Arc::downgrade(state);
@@ -1366,9 +1485,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     let get_font_family = add_code_stub(&mut code, base, output_object_stub(2, font_family, 0));
     let get_font_collection =
         add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
-    let get_font = add_code_stub(&mut code, base, output_object_stub(2, resource, 0));
-    let get_first_matching_font =
-        add_code_stub(&mut code, base, output_object_stub(4, resource, 0));
+    let get_font = add_code_stub(&mut code, base, output_object_stub(2, font, 0));
+    let get_first_matching_font = add_code_stub(&mut code, base, output_object_stub(4, font, 0));
     let get_one = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
     let get_dpi = add_code_stub(
         &mut code,
@@ -1515,6 +1633,10 @@ fn initialize_objects<'h, H: Host + Sync>(
         base + FALLBACK_BUILDER_VTABLE,
         base + FONT_COLLECTION_VTABLE,
         base + FONT_FAMILY_VTABLE,
+        base + FONT_VTABLE,
+        base + FONT_FACE_VTABLE,
+        base + GLYPH_ANALYSIS_VTABLE,
+        base + FONT_NAMES_VTABLE,
     ] {
         // Delphi's interface cleanup helper calls the fourth negative vtable
         // slot with a release flag. Keep that private slot valid alongside
@@ -1765,6 +1887,465 @@ fn initialize_objects<'h, H: Host + Sync>(
     resource_vtable[11] = get_metrics;
     put_vtable(state, base + RESOURCE_VTABLE, &resource_vtable)?;
 
+    // Expose the selected host font through distinct IDWriteFont and
+    // IDWriteFontFace objects. Their vtables are not interchangeable: slot 13
+    // is CreateFontFace on IDWriteFont and ReleaseFontTable on IDWriteFontFace.
+    let mut font_vtable: Vec<usize> = (0..14)
+        .map(|i| logged_no_op(state, base, &mut code, "font", i))
+        .collect();
+    font_vtable[0] = qi_font;
+    font_vtable[1] = add_ref;
+    font_vtable[2] = add_ref;
+    font_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, font_family, 0));
+    font_vtable[4] = add_code_stub(&mut code, base, vec![0xb8, 0x90, 0x01, 0, 0, 0xc3]);
+    font_vtable[5] = add_code_stub(&mut code, base, vec![0xb8, 5, 0, 0, 0, 0xc3]);
+    font_vtable[6] = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
+    font_vtable[7] = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
+    // IDWriteFont::GetFaceNames(this, names**) has its output in argument 1.
+    // Writing argument 2 leaves the caller's pointer uninitialized and turns
+    // a successful family lookup into a later access violation in FireMonkey.
+    font_vtable[8] = add_code_stub(&mut code, base, output_object_stub(1, font_names, 0));
+    let weak = Arc::downgrade(state);
+    font_vtable[9] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let names_out = call.u64(2) as usize;
+        let exists_out = call.u64(3) as usize;
+        if names_out == 0 || exists_out == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let ok = state
+            .host
+            .write(names_out, &(font_names as u64).to_le_bytes())
+            .is_ok()
+            && state.host.write(exists_out, &1u32.to_le_bytes()).is_ok();
+        call.set_return_u64(if ok { 0 } else { 0x8007_0057 });
+    });
+    font_vtable[10] = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
+    font_vtable[11] = get_metrics;
+    let weak = Arc::downgrade(state);
+    font_vtable[12] = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let codepoint = call.u64(1) as u32;
+        let exists = char::from_u32(codepoint)
+            .and_then(|ch| host_font().and_then(|face| face.glyph_index(ch)))
+            .is_some();
+        let output = call.u64(2) as usize;
+        if output == 0
+            || state
+                .host
+                .write(output, &u32::from(exists).to_le_bytes())
+                .is_err()
+        {
+            call.set_return_u64(0x8000_4003);
+        } else {
+            call.set_return_u64(0);
+        }
+    });
+    font_vtable[13] = add_code_stub(&mut code, base, output_object_stub(1, font_face, 0));
+    put_vtable(state, base + FONT_VTABLE, &font_vtable)?;
+
+    let table_font_bytes = font_bytes.clone();
+    let weak = Arc::downgrade(state);
+    let try_get_font_table = graphics_entry(state, base, &mut code, 6, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (data_ptr, size_ptr, context_ptr, exists_ptr) = (
+            call.u64(2) as usize,
+            call.u64(3) as usize,
+            call.u64(4) as usize,
+            call.u64(5) as usize,
+        );
+        if [data_ptr, size_ptr, context_ptr, exists_ptr].contains(&0) {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let _ = state.host.write(data_ptr, &0u64.to_le_bytes());
+        let _ = state.host.write(size_ptr, &0u32.to_le_bytes());
+        let _ = state.host.write(context_ptr, &0u64.to_le_bytes());
+        let _ = state.host.write(exists_ptr, &0u32.to_le_bytes());
+        let windows_tag = call.u64(1) as u32;
+        // DWRITE_FONT_FACE::TryGetFontTable uses the four character tag in
+        // big endian form (same representation as an OpenType table tag).
+        let Some((table_offset, table_size)) =
+            sfnt_table_range(&table_font_bytes, windows_tag.to_be_bytes())
+        else {
+            call.set_return_u64(0);
+            return;
+        };
+        // Tables point into the same immutable font image returned by the
+        // font-file stream. Keep their original offsets and full lengths:
+        // small hash slots truncated large tables such as cmap and collided
+        // when Skia retained several table pointers at once.
+        let table_address = base + FONT_FILE_DATA_OFFSET + table_offset;
+        if state
+            .host
+            .write(data_ptr, &(table_address as u64).to_le_bytes())
+            .is_err()
+            || state
+                .host
+                .write(size_ptr, &(table_size as u32).to_le_bytes())
+                .is_err()
+            || state.host.write(exists_ptr, &1u32.to_le_bytes()).is_err()
+        {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        call.set_return_u64(0);
+    });
+    // FireMonkey queries newer IDWriteFontFace interfaces as well. Their
+    // inherited vtable can be used through slot 25 (byte offset 0xC8), so
+    // keep valid handlers across the complete IDWriteFontFace3 surface even
+    // though the newer methods are currently conservative stubs.
+    let mut font_face_vtable: Vec<usize> = (0..58)
+        .map(|i| logged_no_op(state, base, &mut code, "font_face", i))
+        .collect();
+    font_face_vtable[0] = qi_font_face;
+    font_face_vtable[1] = add_ref;
+    font_face_vtable[2] = add_ref;
+    font_face_vtable[8] = get_metrics;
+    let weak = Arc::downgrade(state);
+    font_face_vtable[4] = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (count_out, files_out) = (call.u64(1) as usize, call.u64(2) as usize);
+        if DWRITE_GLYPH_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+            eprintln!("DWRITE-GetFiles count_out={count_out:#x} files_out={files_out:#x}");
+        }
+        if count_out == 0 {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        if state.host.write(count_out, &1u32.to_le_bytes()).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        if files_out != 0 {
+            if state
+                .host
+                .write(files_out, &(font_file as u64).to_le_bytes())
+                .is_err()
+            {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+        }
+        call.set_return_u64(0);
+    });
+    let glyph_count = host_font().map(|face| face.number_of_glyphs()).unwrap_or(0);
+    let mut get_glyph_count = vec![0xb8]; // mov eax, glyph_count
+    get_glyph_count.extend_from_slice(&(glyph_count as u32).to_le_bytes());
+    get_glyph_count.push(0xc3);
+    font_face_vtable[9] = add_code_stub(&mut code, base, get_glyph_count);
+    let weak = Arc::downgrade(state);
+    font_face_vtable[10] = graphics_entry(state, base, &mut code, 5, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (glyphs_ptr, count, metrics_ptr) = (
+            call.u64(1) as usize,
+            (call.u64(2) as usize).min(65_536),
+            call.u64(3) as usize,
+        );
+        if count != 0 && (glyphs_ptr == 0 || metrics_ptr == 0) {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let Some(face) = host_font() else {
+            call.set_return_u64(0x8000_4005);
+            return;
+        };
+        let mut glyph_bytes = vec![0; count * 2];
+        if !glyph_bytes.is_empty() && state.host.read(glyphs_ptr, &mut glyph_bytes).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let units_per_em = i32::from(face.units_per_em());
+        let mut metrics = Vec::with_capacity(count * 28);
+        for bytes in glyph_bytes.chunks_exact(2) {
+            let id = ttf_parser::GlyphId(u16::from_le_bytes([bytes[0], bytes[1]]));
+            let advance = i32::from(face.glyph_hor_advance(id).unwrap_or(0));
+            let bounds = face.glyph_bounding_box(id);
+            let (left, top, right, bottom) = bounds
+                .map(|bounds| {
+                    (
+                        i32::from(bounds.x_min),
+                        i32::from(bounds.y_max),
+                        i32::from(bounds.x_max),
+                        i32::from(bounds.y_min),
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0));
+            for value in [
+                left,
+                advance as u32 as i32,
+                advance - right,
+                units_per_em - top,
+                units_per_em as u32 as i32,
+                bottom,
+                top,
+            ] {
+                metrics.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        if state.host.write(metrics_ptr, &metrics).is_err() {
+            call.set_return_u64(0x8007_0057);
+        } else {
+            call.set_return_u64(0);
+        }
+    });
+    let weak = Arc::downgrade(state);
+    font_face_vtable[11] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (codepoints_ptr, count, glyphs_ptr) = (
+            call.u64(1) as usize,
+            (call.u64(2) as usize).min(65_536),
+            call.u64(3) as usize,
+        );
+        if count != 0 && (codepoints_ptr == 0 || glyphs_ptr == 0) {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let Some(face) = host_font() else {
+            call.set_return_u64(0x8000_4005);
+            return;
+        };
+        let mut codepoint_bytes = vec![0; count * 4];
+        if !codepoint_bytes.is_empty()
+            && state
+                .host
+                .read(codepoints_ptr, &mut codepoint_bytes)
+                .is_err()
+        {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let mut glyphs = Vec::with_capacity(count * 2);
+        for bytes in codepoint_bytes.chunks_exact(4) {
+            let codepoint = u32::from_le_bytes(bytes.try_into().unwrap());
+            let glyph = char::from_u32(codepoint)
+                .and_then(|character| face.glyph_index(character))
+                .map_or(0, |glyph| glyph.0);
+            glyphs.extend_from_slice(&glyph.to_le_bytes());
+        }
+        if state.host.write(glyphs_ptr, &glyphs).is_err() {
+            call.set_return_u64(0x8007_0057);
+        } else {
+            call.set_return_u64(0);
+        }
+    });
+    font_face_vtable[12] = try_get_font_table;
+    font_face_vtable[13] = no_op;
+    // Skia probes the DirectWrite variable-font path at slot 55. This face is
+    // backed by a static DejaVu font, so return the successful false/empty
+    // result and let Skia continue with the ordinary glyph methods. A null
+    // vtable entry turns this optional probe into an access violation.
+    let weak = Arc::downgrade(state);
+    font_face_vtable[55] = graphics_entry(state, base, &mut code, 1, move |call| {
+        if weak.upgrade().is_some() && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
+            eprintln!("DWRITE-FACE5 slot55 static-font fallback");
+        }
+        call.set_return_u64(0);
+    });
+    put_vtable(state, base + FONT_FACE_VTABLE, &font_face_vtable)?;
+
+    let qi_font_file = add_code_stub(&mut code, base, output_object_stub(2, font_file, 0));
+    let qi_font_file_stream =
+        add_code_stub(&mut code, base, output_object_stub(2, font_file_stream, 0));
+    let weak = Arc::downgrade(state);
+    let mut file_vtable: Vec<usize> = (0..6)
+        .map(|i| logged_no_op(state, base, &mut code, "font_file", i))
+        .collect();
+    file_vtable[0] = qi_font_file;
+    file_vtable[1] = add_ref;
+    file_vtable[2] = add_ref;
+    file_vtable[3] = graphics_entry(state, base, &mut code, 3, {
+        let weak = weak.clone();
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let (key_out, size_out) = (call.u64(1) as usize, call.u64(2) as usize);
+            if DWRITE_DIAG_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+                eprintln!("DWRITE-GetReferenceKey key_out={key_out:#x} size_out={size_out:#x}");
+            }
+            if key_out == 0 || size_out == 0 {
+                call.set_return_u64(0x8000_4003);
+                return;
+            }
+            let key = (base + FONT_FILE_DATA_OFFSET) as u64;
+            let ok = state.host.write(key_out, &key.to_le_bytes()).is_ok()
+                && state
+                    .host
+                    .write(size_out, &(font_file_size as u32).to_le_bytes())
+                    .is_ok();
+            call.set_return_u64(if ok { 0 } else { 0x8007_0057 });
+        }
+    });
+    file_vtable[4] = graphics_entry(state, base, &mut code, 2, {
+        let weak = weak.clone();
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(1) as usize;
+            let ok = output != 0
+                && state
+                    .host
+                    .write(output, &(font_file_loader as u64).to_le_bytes())
+                    .is_ok();
+            call.set_return_u64(if ok { 0 } else { 0x8000_4003 });
+        }
+    });
+    file_vtable[5] = graphics_entry(state, base, &mut code, 5, {
+        let weak = weak.clone();
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let outputs = [call.u64(1), call.u64(2), call.u64(3), call.u64(4)];
+            let values = [1u32, 2u32, 2u32, 1u32];
+            let ok = outputs.into_iter().zip(values).all(|(ptr, value)| {
+                ptr != 0 && state.host.write(ptr as usize, &value.to_le_bytes()).is_ok()
+            });
+            call.set_return_u64(if ok { 0 } else { 0x8000_4003 });
+        }
+    });
+    put_vtable(state, base + FONT_FILE_VTABLE, &file_vtable)?;
+
+    let weak = Arc::downgrade(state);
+    let mut loader_vtable: Vec<usize> = (0..4)
+        .map(|i| logged_no_op(state, base, &mut code, "font_file_loader", i))
+        .collect();
+    loader_vtable[0] = add_code_stub(&mut code, base, output_object_stub(2, font_file_loader, 0));
+    loader_vtable[1] = add_ref;
+    loader_vtable[2] = add_ref;
+    loader_vtable[3] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (key, key_size, output) = (
+            call.u64(1) as usize,
+            call.u64(2) as usize,
+            call.u64(3) as usize,
+        );
+        if output == 0 || key == 0 || key_size == 0 {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let ok = state
+            .host
+            .write(output, &(font_file_stream as u64).to_le_bytes())
+            .is_ok();
+        call.set_return_u64(if ok { 0 } else { 0x8007_0057 });
+    });
+    put_vtable(state, base + FONT_FILE_LOADER_VTABLE, &loader_vtable)?;
+
+    let weak = Arc::downgrade(state);
+    let mut stream_vtable: Vec<usize> = (0..7)
+        .map(|i| logged_no_op(state, base, &mut code, "font_file_stream", i))
+        .collect();
+    stream_vtable[0] = qi_font_file_stream;
+    stream_vtable[1] = add_ref;
+    stream_vtable[2] = add_ref;
+    stream_vtable[3] = graphics_entry(state, base, &mut code, 5, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let (fragment_out, offset, size, context_out) = (
+            call.u64(1) as usize,
+            call.u64(2),
+            call.u64(3),
+            call.u64(4) as usize,
+        );
+        if fragment_out == 0
+            || offset
+                .checked_add(size)
+                .is_none_or(|end| end > font_file_size)
+        {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let fragment = (base + FONT_FILE_DATA_OFFSET) as u64 + offset;
+        let ok = state
+            .host
+            .write(fragment_out, &fragment.to_le_bytes())
+            .is_ok()
+            && (context_out == 0 || state.host.write(context_out, &0u64.to_le_bytes()).is_ok());
+        call.set_return_u64(if ok { 0 } else { 0x8007_0057 });
+    });
+    stream_vtable[4] = add_code_stub(&mut code, base, vec![0xc3]);
+    let weak = Arc::downgrade(state);
+    stream_vtable[5] = graphics_entry(state, base, &mut code, 2, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(1) as usize;
+        let ok = output != 0
+            && state
+                .host
+                .write(output, &font_file_size.to_le_bytes())
+                .is_ok();
+        call.set_return_u64(if ok { 0 } else { 0x8000_4003 });
+    });
+    let weak = Arc::downgrade(state);
+    stream_vtable[6] = graphics_entry(state, base, &mut code, 2, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(1) as usize;
+        let ok = output != 0 && state.host.write(output, &0u64.to_le_bytes()).is_ok();
+        call.set_return_u64(if ok { 0 } else { 0x8000_4003 });
+    });
+    put_vtable(state, base + FONT_FILE_STREAM_VTABLE, &stream_vtable)?;
+
+    let mut names_vtable: Vec<usize> = (0..9)
+        .map(|i| logged_no_op(state, base, &mut code, "font_names", i))
+        .collect();
+    names_vtable[0] = qi_font_names;
+    names_vtable[1] = add_ref;
+    names_vtable[2] = add_ref;
+    names_vtable[3] = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
+    let weak = Arc::downgrade(state);
+    names_vtable[4] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let index_ptr = call.u64(2) as usize;
+        let exists_ptr = call.u64(3) as usize;
+        if index_ptr != 0 {
+            let _ = state.host.write(index_ptr, &0u32.to_le_bytes());
+        }
+        if exists_ptr != 0 {
+            let _ = state.host.write(exists_ptr, &1u32.to_le_bytes());
+        }
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    names_vtable[5] = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let ptr = call.u64(2) as usize;
+        if ptr != 0 {
+            let _ = state.host.write(ptr, &2u32.to_le_bytes());
+        }
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    names_vtable[6] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let ptr = call.u64(2) as usize;
+        let size = call.u64(3) as usize;
+        if ptr != 0 && size >= 6 {
+            let _ = state.host.write(ptr, &[b'e', 0, b'n', 0, 0, 0]);
+        }
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    names_vtable[7] = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let ptr = call.u64(2) as usize;
+        if ptr != 0 {
+            let _ = state.host.write(ptr, &11u32.to_le_bytes());
+        }
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    names_vtable[8] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let ptr = call.u64(2) as usize;
+        let size = call.u64(3) as usize;
+        if ptr != 0 && size >= 12 {
+            let bytes: Vec<u8> = "Trebuchet MS"
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            let _ = state.host.write(ptr, &bytes);
+        }
+        call.set_return_u64(0);
+    });
+    put_vtable(state, base + FONT_NAMES_VTABLE, &names_vtable)?;
+
     // Text format and layout objects store the small subset of DirectWrite
     // metadata needed by the software render target.
     // IDWriteFactory2 extends the original factory through slot 28. Skia
@@ -1798,7 +2379,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     // that is the Windows-realistic outcome and gets furthest (loads the
     // real database, shows the tree, no crash); wherever Skia actually
     // gets glyph data from remains unidentified.
-    write_factory_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
+    write_factory_vtable[3] =
+        add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
     write_factory_vtable[15] = create_text_format;
     write_factory_vtable[18] = create_text_layout;
     write_factory_vtable[19] = create_gdi_text_layout;
@@ -1816,7 +2398,217 @@ fn initialize_objects<'h, H: Host + Sync>(
     // whatever condition the loop is building toward. Hand back `resource`
     // like the other object-returning slots instead of nothing.
     write_factory_vtable[22] = add_code_stub(&mut code, base, output_object_stub(4, resource, 0));
+    let weak = Arc::downgrade(state);
+    write_factory_vtable[23] = graphics_entry(state, base, &mut code, 9, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(8) as usize;
+        eprintln!(
+            "DWRITE-CreateGlyphRunAnalysis this={:#x} glyph_run={:#x} ppd={:?} transform={:#x} rendering={} measuring={} baseline=({:?},{:?}) output={output:#x} return={:#x}",
+            call.u64(0),
+            call.u64(1),
+            call.f32(2),
+            call.u64(3),
+            call.u64(4),
+            call.u64(5),
+            call.f32(6),
+            call.f32(7),
+            call.return_address()
+        );
+        if output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let index = state
+            .graphics_glyph_analysis_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+        if index >= GLYPH_ANALYSIS_CAPACITY {
+            call.set_return_u64(0x8007_000E);
+            return;
+        }
+        let object = base + GLYPH_ANALYSIS_OFFSET + index * 16;
+        let Some(glyph_run) = read_glyph_run(&state, call.u64(1) as usize) else {
+            call.set_return_u64(0x8007_0057);
+            return;
+        };
+        let analysis = GlyphAnalysis {
+            glyph_run,
+            pixels_per_dip: call.f32(2).clamp(0.25, 8.0),
+            baseline_x: call.f32(6),
+            baseline_y: call.f32(7),
+        };
+        if state
+            .host
+            .write(
+                object,
+                &((base + GLYPH_ANALYSIS_VTABLE) as u64).to_le_bytes(),
+            )
+            .is_err()
+        {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        if let Ok(mut analyses) = state.graphics_glyph_analyses.lock() {
+            analyses.insert(object, analysis);
+        }
+        if state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+        {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        call.set_return_u64(0);
+    });
+    // IDWriteFactory3 adds an overload of CreateGlyphRunAnalysis at slot 30.
+    // FireMonkey prefers this overload; returning S_OK from the diagnostic
+    // no-op left its output pointer null and Skia dereferenced it.
+    let weak = Arc::downgrade(state);
+    write_factory_vtable[30] = graphics_entry(state, base, &mut code, 10, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(9) as usize;
+        let glyph_run = call.u64(1) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let index = state
+            .graphics_glyph_analysis_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+        if index >= GLYPH_ANALYSIS_CAPACITY {
+            call.set_return_u64(0x8007_000E);
+            return;
+        }
+        let object = base + GLYPH_ANALYSIS_OFFSET + index * 16;
+        let Some(glyph_run) = read_glyph_run(&state, glyph_run) else {
+            call.set_return_u64(0x8007_0057);
+            return;
+        };
+        let analysis = GlyphAnalysis {
+            glyph_run,
+            pixels_per_dip: 1.0,
+            baseline_x: call.f32(7),
+            baseline_y: call.f32(8),
+        };
+        if state
+            .host
+            .write(
+                object,
+                &((base + GLYPH_ANALYSIS_VTABLE) as u64).to_le_bytes(),
+            )
+            .is_err()
+        {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        if let Ok(mut analyses) = state.graphics_glyph_analyses.lock() {
+            analyses.insert(object, analysis);
+        }
+        if state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+        {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        call.set_return_u64(0);
+    });
     put_vtable(state, base + WRITE_FACTORY_VTABLE, &write_factory_vtable)?;
+
+    let weak = Arc::downgrade(state);
+    let qi_analysis = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(2) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let _ = state.host.write(output, &call.u64(0).to_le_bytes());
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    let get_alpha_texture_bounds = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(2) as usize;
+        if DWRITE_GLYPH_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+            eprintln!(
+                "DWRITE-GetAlphaTextureBounds this={:#x} output={output:#x}",
+                call.u64(0)
+            );
+        }
+        if output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let analysis = state
+            .graphics_glyph_analyses
+            .lock()
+            .ok()
+            .and_then(|analyses| analyses.get(&(call.u64(0) as usize)).cloned());
+        let Some(bounds) = analysis.as_ref().and_then(glyph_run_bounds) else {
+            call.set_return_u64(0x8007_0057);
+            return;
+        };
+        let mut bytes = [0u8; 16];
+        for (index, value) in bounds.iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        if state.host.write(output, &bytes).is_err() {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    let create_alpha_texture = graphics_entry(state, base, &mut code, 5, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let bounds_ptr = call.u64(2) as usize;
+        let texture_ptr = call.u64(3) as usize;
+        if bounds_ptr == 0 || texture_ptr == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        let mut bounds_bytes = [0u8; 16];
+        if state.host.read(bounds_ptr, &mut bounds_bytes).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let bounds = std::array::from_fn(|index| {
+            i32::from_le_bytes(bounds_bytes[index * 4..index * 4 + 4].try_into().unwrap())
+        });
+        let analysis = state
+            .graphics_glyph_analyses
+            .lock()
+            .ok()
+            .and_then(|analyses| analyses.get(&(call.u64(0) as usize)).cloned());
+        let Some(analysis) = analysis else {
+            call.set_return_u64(0x8007_0057);
+            return;
+        };
+        let texture_type = call.u64(1) as u32;
+        let Some(bytes) = render_glyph_run_alpha(&analysis, bounds, texture_type) else {
+            call.set_return_u64(0x8007_0057);
+            return;
+        };
+        let buffer_size = call.u64(4) as u32 as usize;
+        if buffer_size < bytes.len() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        if state.host.write(texture_ptr, &bytes).is_err() {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+        call.set_return_u64(0);
+    });
+    let mut analysis_vtable = vec![no_op; 5];
+    analysis_vtable[0] = qi_analysis;
+    analysis_vtable[1] = add_ref;
+    analysis_vtable[2] = add_ref;
+    analysis_vtable[3] = get_alpha_texture_bounds;
+    analysis_vtable[4] = create_alpha_texture;
+    put_vtable(state, base + GLYPH_ANALYSIS_VTABLE, &analysis_vtable)?;
 
     let mut fallback_builder_vtable: Vec<usize> = (0..8)
         .map(|i| logged_no_op(state, base, &mut code, "fallback_builder", i))
@@ -1841,35 +2633,63 @@ fn initialize_objects<'h, H: Host + Sync>(
     // GetFontFamilyCount (slot 3) reports zero families: an empty, valid
     // collection, not a family whose properties are themselves unimplemented
     // stubs. A caller that reads the family index FireMonkey asked for
-    // crashed on a null/garbage pointer once a stub "family" claimed to
-    // exist (CONFIRMED: a real RootsMagic run reached an EAccessViolation
-    // in its own code reading near address 0x18, right after this
-    // succeeded). "No fonts installed" is a state real apps must already
-    // handle defensively; "one family with no real data" is not.
+    // Collection family lookups must match the host face that backs our
+    // DirectWrite objects. RootsMagic asks for Segoe UI, which this Wine
+    // prefix lacks; resolve it to the installed Trebuchet MS face.
     let mut font_collection_vtable: Vec<usize> = (0..8)
         .map(|i| logged_no_op(state, base, &mut code, "font_collection", i))
         .collect();
     font_collection_vtable[0] = qi_font_collection;
     font_collection_vtable[1] = add_ref;
     font_collection_vtable[2] = add_ref;
+    font_collection_vtable[3] = get_one;
     font_collection_vtable[4] = get_font_family;
-    // IDWriteFontCollection::FindFamilyName(name, index*, exists*): honestly
-    // report "not found" (CONFIRMED FireMonkey calls this, from DWRITE-DEBUG
-    // logging: `font_collection[5]`, with a name pointer and two adjacent
-    // small-stack output-pointer args). Leaving `exists` unset let the
-    // caller read whatever garbage was already on its stack there, which
-    // can easily look like "found" and send it chasing a fake index into a
-    // collection that doesn't really have the family — a well-handled,
-    // normal case for a real app, unlike a null object reference.
+    // IDWriteFontCollection::FindFamilyName(name, index*, exists*).
     let weak = Arc::downgrade(state);
     let find_family_name = graphics_entry(state, base, &mut code, 4, move |call| {
         let Some(state) = weak.upgrade() else { return };
+        let name_ptr = call.u64(1) as usize;
         let (index_ptr, exists_ptr) = (call.u64(2) as usize, call.u64(3) as usize);
+        let mut name_bytes = Vec::new();
+        if name_ptr != 0 {
+            for index in 0..128 {
+                let mut unit = [0u8; 2];
+                if state.host.read(name_ptr + index * 2, &mut unit).is_err() {
+                    break;
+                }
+                if unit == [0, 0] {
+                    break;
+                }
+                name_bytes.extend_from_slice(&unit);
+            }
+        }
+        let requested = String::from_utf16_lossy(
+            &name_bytes
+                .chunks_exact(2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect::<Vec<_>>(),
+        );
+        if DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+            eprintln!("DWRITE-FAMILY requested={requested:?}");
+        }
+        let found = [
+            "Trebuchet MS",
+            "Arial",
+            "Segoe UI",
+            "goe UI",
+            "DejaVu Sans",
+            "sans-serif",
+        ]
+        .iter()
+        .any(|family| requested.eq_ignore_ascii_case(family));
         if index_ptr != 0 {
-            let _ = state.host.write(index_ptr, &0u32.to_le_bytes());
+            let _ = state.host.write(
+                index_ptr,
+                &(if found { 0u32 } else { u32::MAX }).to_le_bytes(),
+            );
         }
         if exists_ptr != 0 {
-            let _ = state.host.write(exists_ptr, &0u32.to_le_bytes()); // FALSE
+            let _ = state.host.write(exists_ptr, &(found as u32).to_le_bytes());
         }
         call.set_return_u64(0);
     });
@@ -1889,7 +2709,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     font_family_vtable[3] = get_font_collection;
     font_family_vtable[4] = get_one;
     font_family_vtable[5] = get_font;
-    font_family_vtable[6] = add_code_stub(&mut code, base, output_object_stub(1, resource, 0));
+    font_family_vtable[6] = add_code_stub(&mut code, base, output_object_stub(1, font_names, 0));
     font_family_vtable[7] = get_first_matching_font;
     put_vtable(state, base + FONT_FAMILY_VTABLE, &font_family_vtable)?;
 
@@ -1902,6 +2722,12 @@ fn initialize_objects<'h, H: Host + Sync>(
         (fallback_builder, base + FALLBACK_BUILDER_VTABLE),
         (font_collection, base + FONT_COLLECTION_VTABLE),
         (font_family, base + FONT_FAMILY_VTABLE),
+        (font, base + FONT_VTABLE),
+        (font_face, base + FONT_FACE_VTABLE),
+        (font_names, base + FONT_NAMES_VTABLE),
+        (font_file, base + FONT_FILE_VTABLE),
+        (font_file_loader, base + FONT_FILE_LOADER_VTABLE),
+        (font_file_stream, base + FONT_FILE_STREAM_VTABLE),
     ] {
         state
             .host
@@ -1946,8 +2772,9 @@ fn logged_no_op<'h, H: Host + Sync>(
     label: &'static str,
     slot: usize,
 ) -> usize {
-    static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(&'static str, usize)>>> =
-        std::sync::OnceLock::new();
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(&'static str, usize)>>,
+    > = std::sync::OnceLock::new();
     graphics_entry(state, base, code, 8, move |call| {
         let seen = LOGGED.get_or_init(Default::default);
         if seen.lock().unwrap().insert((label, slot)) {
@@ -2034,18 +2861,10 @@ fn host_font() -> Option<&'static ttf_parser::Face<'static>> {
     static FONT: std::sync::OnceLock<Option<ttf_parser::Face<'static>>> =
         std::sync::OnceLock::new();
     FONT.get_or_init(|| {
-        for path in [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ] {
-            if let Ok(bytes) = std::fs::read(path) {
-                let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                if let Ok(face) = ttf_parser::Face::parse(leaked, 0) {
-                    return Some(face);
-                }
-            }
-        }
-        None
+        let font = tequila_gdi::Font::create(-16, 0, 400, false, false, false, 0, "Segoe UI");
+        let bytes = super::text::font_data(&font)?;
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        ttf_parser::Face::parse(leaked, 0).ok()
     })
     .as_ref()
 }
@@ -2102,6 +2921,205 @@ fn dwrite_font<'h, H: Host + Sync>(
     tequila_gdi::Font::create(-size, 0, weight, style != 0, false, false, 0, "Segoe UI")
 }
 
+#[derive(Clone, Debug)]
+struct GlyphRunData {
+    em_size: f32,
+    glyphs: Vec<u16>,
+    advances: Vec<f32>,
+    offsets: Vec<(f32, f32)>,
+}
+
+fn read_glyph_run<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    glyph_run: usize,
+) -> Option<GlyphRunData> {
+    if glyph_run == 0 {
+        return None;
+    }
+    let mut raw = [0u8; 48];
+    state.host.read(glyph_run, &mut raw).ok()?;
+    let em_size = f32::from_le_bytes(raw[8..12].try_into().ok()?).clamp(4.0, 256.0);
+    let count = (u32::from_le_bytes(raw[12..16].try_into().ok()?) as usize).min(4096);
+    let indices = u64::from_le_bytes(raw[16..24].try_into().ok()?) as usize;
+    let advances_ptr = u64::from_le_bytes(raw[24..32].try_into().ok()?) as usize;
+    let offsets_ptr = u64::from_le_bytes(raw[32..40].try_into().ok()?) as usize;
+    if count > 0 && indices == 0 {
+        return None;
+    }
+    let mut glyph_bytes = vec![0; count.saturating_mul(2)];
+    if !glyph_bytes.is_empty() {
+        state.host.read(indices, &mut glyph_bytes).ok()?;
+    }
+    let glyphs = glyph_bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let mut advances = vec![0.0; count];
+    if advances_ptr != 0 && count != 0 {
+        let mut bytes = vec![0; count.saturating_mul(4)];
+        state.host.read(advances_ptr, &mut bytes).ok()?;
+        for (advance, bytes) in advances.iter_mut().zip(bytes.chunks_exact(4)) {
+            *advance = f32::from_le_bytes(bytes.try_into().ok()?);
+        }
+    }
+    let mut offsets = vec![(0.0, 0.0); count];
+    if offsets_ptr != 0 && count != 0 {
+        let mut bytes = vec![0; count.saturating_mul(8)];
+        state.host.read(offsets_ptr, &mut bytes).ok()?;
+        for (offset, bytes) in offsets.iter_mut().zip(bytes.chunks_exact(8)) {
+            *offset = (
+                f32::from_le_bytes(bytes[0..4].try_into().ok()?),
+                f32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            );
+        }
+    }
+    Some(GlyphRunData {
+        em_size,
+        glyphs,
+        advances,
+        offsets,
+    })
+}
+
+fn sfnt_table_range(font: &[u8], tag: [u8; 4]) -> Option<(usize, usize)> {
+    let count = u16::from_be_bytes(font.get(4..6)?.try_into().ok()?) as usize;
+    for index in 0..count {
+        let start = 12usize.checked_add(index.checked_mul(16)?)?;
+        let record = font.get(start..start.checked_add(16)?)?;
+        if record[..4] != tag {
+            continue;
+        }
+        let offset = u32::from_be_bytes(record[8..12].try_into().ok()?) as usize;
+        let size = u32::from_be_bytes(record[12..16].try_into().ok()?) as usize;
+        font.get(offset..offset.checked_add(size)?)?;
+        return Some((offset, size));
+    }
+    None
+}
+
+fn glyph_char(glyph: u16) -> char {
+    let Some(face) = host_font() else {
+        return '?';
+    };
+    // RootsMagic's DirectWrite font face is backed by the host face exposed
+    // below. Reverse the common BMP ranges to turn its glyph IDs back into
+    // the characters the software alpha-texture rasterizer can draw.
+    (0x20u32..=0x024f)
+        .chain(0x2000..=0x206f)
+        .filter_map(char::from_u32)
+        .find(|ch| face.glyph_index(*ch).map(|id| id.0) == Some(glyph))
+        .unwrap_or('?')
+}
+
+fn glyph_run_bounds(analysis: &GlyphAnalysis) -> Option<[i32; 4]> {
+    let run = &analysis.glyph_run;
+    let face = host_font()?;
+    let scale =
+        run.em_size * analysis.pixels_per_dip.clamp(0.25, 8.0) / f32::from(face.units_per_em());
+    let ppd = analysis.pixels_per_dip.clamp(0.25, 8.0);
+    let mut pen_x = 0.0f32;
+    let (mut left, mut top, mut right, mut bottom) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for (index, glyph) in run.glyphs.iter().enumerate() {
+        let (x_offset, y_offset) = run.offsets[index];
+        if let Some(box_) = face.glyph_bounding_box(ttf_parser::GlyphId(*glyph)) {
+            let glyph_left = analysis.baseline_x + pen_x + x_offset * ppd;
+            let glyph_top = analysis.baseline_y - y_offset * ppd;
+            left = left.min(glyph_left + f32::from(box_.x_min) * scale);
+            right = right.max(glyph_left + f32::from(box_.x_max) * scale);
+            top = top.min(glyph_top - f32::from(box_.y_max) * scale);
+            bottom = bottom.max(glyph_top - f32::from(box_.y_min) * scale);
+        }
+        let advance = if run.advances[index] == 0.0 {
+            face.glyph_hor_advance(ttf_parser::GlyphId(*glyph))
+                .map_or(0.0, |value| f32::from(value) * scale)
+        } else {
+            run.advances[index] * ppd
+        };
+        pen_x += advance;
+    }
+    if !left.is_finite() {
+        let baseline_x = analysis.baseline_x;
+        let baseline_y = analysis.baseline_y;
+        return Some([
+            baseline_x.floor() as i32,
+            baseline_y.floor() as i32,
+            (baseline_x + pen_x).ceil() as i32,
+            baseline_y.floor() as i32,
+        ]);
+    }
+    Some([
+        left.floor() as i32,
+        top.floor() as i32,
+        right.ceil() as i32,
+        bottom.ceil() as i32,
+    ])
+}
+
+fn render_glyph_run_alpha(
+    analysis: &GlyphAnalysis,
+    bounds: [i32; 4],
+    texture_type: u32,
+) -> Option<Vec<u8>> {
+    let run = &analysis.glyph_run;
+    let width = bounds[2].checked_sub(bounds[0])? as usize;
+    let height = bounds[3].checked_sub(bounds[1])? as usize;
+    let len = width.checked_mul(height)?;
+    if width == 0 || height == 0 {
+        return Some(Vec::new());
+    }
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let scale = analysis.pixels_per_dip.clamp(0.25, 8.0);
+    let size = (run.em_size * scale).ceil().clamp(4.0, 256.0) as i32;
+    let font = tequila_gdi::Font::create(-size, 0, 400, false, false, false, 0, "Segoe UI");
+    let font_data = super::text::font_data(&font);
+    let mut bitmap = tequila_gdi::Bitmap::new(width as u32, height as u32, 0);
+    let clip = bitmap.bounds();
+    let mut x = analysis.baseline_x;
+    let baseline_y = analysis.baseline_y;
+    for (index, glyph) in run.glyphs.iter().enumerate() {
+        let (x_offset, y_offset) = run.offsets[index];
+        let char = glyph_char(*glyph);
+        let left = (x + x_offset * scale).floor() as i32 - bounds[0];
+        let top = (baseline_y - y_offset * scale - font.ascent() as f32).floor() as i32 - bounds[1];
+        let character = char.to_string();
+        if !font_data.as_deref().is_some_and(|data| {
+            bitmap.text_with_ttf(&font, data, left, top, &character, &clip, 0xffff_ffff, None)
+        }) {
+            bitmap.text_in(&font, left, top, &character, &clip, 0xffff_ffff, None);
+        }
+        let advance = run.advances[index];
+        x += if advance == 0.0 {
+            host_font()
+                .and_then(|face| face.glyph_hor_advance(ttf_parser::GlyphId(*glyph)))
+                .map_or(0.0, |value| {
+                    f32::from(value) * run.em_size / f32::from(host_font().unwrap().units_per_em())
+                })
+        } else {
+            advance
+        } * scale;
+    }
+    let channels = if texture_type == 1 { 3 } else { 1 };
+    let mut alpha = Vec::with_capacity(len.saturating_mul(channels));
+    for y in 0..height as i32 {
+        for x in 0..width as i32 {
+            // DirectWrite's alpha textures carry per-pixel coverage. Keeping
+            // the rasterizer's coverage values preserves antialiased edges;
+            // thresholding them to 0/255 made small glyph strokes disappear
+            // or look broken after FireMonkey scaled the atlas.
+            let value = (bitmap.pixel(x, y).unwrap_or(0) >> 24) as u8;
+            alpha.extend(std::iter::repeat_n(value, channels));
+        }
+    }
+    Some(alpha)
+}
+
 fn render_text<'h, H: Host + Sync>(
     state: &ProcessState<'h, H>,
     target: usize,
@@ -2114,6 +3132,7 @@ fn render_text<'h, H: Host + Sync>(
         return;
     };
     let font = dwrite_font(state, format);
+    let font_data = super::text::font_data(&font);
     let color = read_color(state, brush).unwrap_or(0xff00_0000);
     let lines = tequila_gdi::layout(
         &font,
@@ -2139,9 +3158,15 @@ fn render_text<'h, H: Host + Sync>(
                 if y >= rect.bottom {
                     break;
                 }
-                surface
-                    .bitmap
-                    .text_in(&font, rect.left, y, &line.text, &clip, color, None);
+                if !font_data.as_deref().is_some_and(|data| {
+                    surface
+                        .bitmap
+                        .text_with_ttf(&font, data, rect.left, y, &line.text, &clip, color, None)
+                }) {
+                    surface
+                        .bitmap
+                        .text_in(&font, rect.left, y, &line.text, &clip, color, None);
+                }
                 y = y.saturating_add(font.height);
             }
             surface.last_presented_hash = None;
@@ -2171,6 +3196,7 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect::<Vec<_>>(),
     );
+    trace_dwrite_draw("DrawText", &text);
     let mut raw = [0u8; 16];
     if state.host.read(rect_ptr, &mut raw).is_err() {
         return;
@@ -2221,6 +3247,7 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect::<Vec<_>>(),
     );
+    trace_dwrite_draw("DrawTextLayout", &text);
     render_text(
         state,
         target,
@@ -2248,14 +3275,15 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     if state.host.read(glyph_run, &mut raw).is_err() {
         return;
     }
-    let format = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+    let em_size = f32::from_le_bytes(raw[8..12].try_into().unwrap()).clamp(4.0, 256.0);
     let count = (u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize).min(2000);
     let indices = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
     let advances = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
     let offsets = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
-    if indices == 0 || format == 0 {
+    if indices == 0 {
         return;
     }
+    trace_dwrite_draw("DrawGlyphRun", &format!("{count} glyphs"));
 
     let mut glyph_bytes = vec![0; count.saturating_mul(2)];
     if state.host.read(indices, &mut glyph_bytes).is_err() {
@@ -2270,12 +3298,22 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
         return;
     }
 
-    let font = dwrite_font(state, format);
+    let font = tequila_gdi::Font::create(
+        -(em_size.ceil() as i32),
+        0,
+        400,
+        false,
+        false,
+        false,
+        0,
+        "Segoe UI",
+    );
+    let font_data = super::text::font_data(&font);
     let color = read_color(state, brush).unwrap_or(0xff00_0000);
     let origin_x = f32::from_bits(baseline as u32);
     let origin_y = f32::from_bits((baseline >> 32) as u32);
     let mut x = origin_x;
-    let y = origin_y - font.height as f32 * 0.8;
+    let y = origin_y - font.ascent() as f32;
     let Some(hwnd) = target_hwnd(state, target) else {
         return;
     };
@@ -2287,7 +3325,7 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
         for i in 0..count {
             let start = i * 2;
             let glyph = u16::from_le_bytes([glyph_bytes[start], glyph_bytes[start + 1]]);
-            let ch = char::from_u32(glyph as u32).unwrap_or('?');
+            let ch = glyph_char(glyph);
             let (advance, x_offset, y_offset) = if advances != 0 {
                 let start = i * 4;
                 let advance =
@@ -2305,15 +3343,18 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
             } else {
                 (font.advance as f32, 0.0, 0.0)
             };
-            surface.bitmap.text_in(
-                &font,
-                (x + x_offset).round() as i32,
-                (y - y_offset).round() as i32,
-                &ch.to_string(),
-                &clip,
-                color,
-                None,
-            );
+            let character = ch.to_string();
+            let glyph_x = (x + x_offset).round() as i32;
+            let glyph_y = (y - y_offset).round() as i32;
+            if !font_data.as_deref().is_some_and(|data| {
+                surface.bitmap.text_with_ttf(
+                    &font, data, glyph_x, glyph_y, &character, &clip, color, None,
+                )
+            }) {
+                surface
+                    .bitmap
+                    .text_in(&font, glyph_x, glyph_y, &character, &clip, color, None);
+            }
             x += advance;
         }
         surface.last_presented_hash = None;
@@ -2351,21 +3392,30 @@ fn read_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, address: usize) -
 fn output_object_stub(arg_index: usize, object: usize, result: u32) -> Vec<u8> {
     let mut code = Vec::new();
     match arg_index {
-        1 => code.extend_from_slice(&[0x48, 0x89, 0x02]), // [rdx] = rax
-        2 => code.extend_from_slice(&[0x49, 0x89, 0x00]), // [r8] = rax
-        3 => code.extend_from_slice(&[0x49, 0x89, 0x01]), // [r9] = rax
+        1 => code.extend_from_slice(&[0x4c, 0x8b, 0xda]), // r11 = rdx
+        2 => code.extend_from_slice(&[0x4d, 0x8b, 0xd8]), // r11 = r8
+        3 => code.extend_from_slice(&[0x4d, 0x8b, 0xd9]), // r11 = r9
         index => {
             let displacement = 0x28 + (index - 4) * 8;
-            code.extend_from_slice(&[0x4c, 0x8b, 0x54, 0x24, displacement as u8]); // r10 = [rsp+disp]
-            code.extend_from_slice(&[0x49, 0x89, 0x02]); // [r10] = rax
+            code.extend_from_slice(&[0x4c, 0x8b, 0x5c, 0x24, displacement as u8]);
+            // r11 = [rsp+disp]
         }
     }
-    // The caller preloads RAX with the resource address for output methods.
-    // Patch the prologue here so every method is self contained.
-    let store = code;
-    let mut result_code = vec![0x48, 0xb8];
+    // COM methods return E_POINTER when their required output argument is null.
+    // Check it before writing the object so callers can safely probe methods.
+    // Move the output-pointer load ahead of the object load, preserve it in r11,
+    // then branch to the normal object store only when it is non-null.
+    let pointer_load = code;
+    let mut result_code = Vec::new();
+    result_code.extend(pointer_load);
+    result_code.extend_from_slice(&[0x4d, 0x85, 0xdb]); // test r11, r11
+    result_code.extend_from_slice(&[0x75, 0x06]); // jne over E_POINTER return
+    result_code.push(0xb8);
+    result_code.extend_from_slice(&0x8000_4003u32.to_le_bytes()); // E_POINTER
+    result_code.push(0xc3);
+    result_code.extend_from_slice(&[0x48, 0xb8]);
     result_code.extend_from_slice(&(object as u64).to_le_bytes());
-    result_code.extend(store);
+    result_code.extend_from_slice(&[0x49, 0x89, 0x03]); // [r11] = rax
     result_code.push(0xb8);
     result_code.extend_from_slice(&result.to_le_bytes());
     result_code.push(0xc3);

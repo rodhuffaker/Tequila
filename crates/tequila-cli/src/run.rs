@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tequila_fs::Namespace;
 use tequila_host_linux::LinuxHost;
-use tequila_loader::map_image;
+use tequila_loader::{map_image, MappedImage};
 use tequila_observe::FlightRecorder;
 
 use tequila_display_headless::HeadlessDisplay;
 use tequila_display_linux::LinuxDisplay;
-use tequila_host::DisplayHost;
+use tequila_host::{DisplayHost, HostMemory, Protection};
 use tequila_runtime::{builtin_registry_with_options, run_image, DirectoryModules, ProcessOptions};
 
 /// The command could not be started, as opposed to the guest running and
@@ -116,7 +116,11 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                 );
             }
             "--dump-frame" => {
-                dump_frame = Some(iter.next().ok_or("--dump-frame needs a directory")?.as_str());
+                dump_frame = Some(
+                    iter.next()
+                        .ok_or("--dump-frame needs a directory")?
+                        .as_str(),
+                );
             }
             "--" if path.is_some() => {
                 if dump_frame.is_some() && display == "linux" {
@@ -455,13 +459,16 @@ fn execute(
         std::process::exit(code)
     };
 
-    let image = match map_image(data, host, Some(recorder)) {
+    let mut image = match map_image(data, host, Some(recorder)) {
         Ok(image) => image,
         Err(e) => {
             eprintln!("tequila: '{path}' failed to map: {e}");
             finish(EXIT_CANNOT_EXECUTE)
         }
     };
+    if rootsmagic_12_path(path) && patch_rootsmagic_null_border(&mut image, host) {
+        eprintln!("tequila: applied RootsMagic 12 null-border compatibility guard");
+    }
     // An image runs until it calls an import Tequila does not implement.
     let registry = builtin_registry_with_options(host, process);
     match run_image(&image, host, modules, &registry, Some(recorder)) {
@@ -471,6 +478,42 @@ fn execute(
             finish(EXIT_CANNOT_EXECUTE)
         }
     }
+}
+
+/// RootsMagic 12's `TFormBorder.Styling` helper dereferences null/low
+/// `Self` and scene pointers in this runtime. Patch only the exact known
+/// instructions in the mapped image, and only for this app, to route those
+/// invalid pointers through its existing false return path.
+fn patch_rootsmagic_null_border<H: HostMemory>(image: &mut MappedImage<'_, H>, host: &H) -> bool {
+    const RVA: usize = 0x7f8cf0;
+    const SIGNATURE: [u8; 23] = [
+        0x48, 0x83, 0xec, 0x28, 0x80, 0x79, 0x18, 0x00, 0x74, 0x35, 0x48, 0x8b, 0x41, 0x10, 0x83,
+        0xb8, 0x50, 0x01, 0x00, 0x00, 0x00, 0x74, 0x28,
+    ];
+    const NULL_GUARD: [u8; 5] = [0x48, 0x85, 0xc9, 0x74, 0x36];
+    // `bt rax,32; jnc false` fits exactly over the scene-field cmp. BT
+    // preserves ZF, so the original JE after it still handles a null field.
+    const SCENE_GUARD: [u8; 7] = [0x48, 0x0f, 0xba, 0xe0, 0x20, 0x73, 0x2a];
+    if image.size() < RVA + SIGNATURE.len() {
+        return false;
+    }
+    let address = image.base() + RVA;
+    let mut actual = [0u8; SIGNATURE.len()];
+    if host.read(address, &mut actual).is_err() || actual != SIGNATURE {
+        return false;
+    }
+    let Ok(previous) = image.protect_pages(address, 0x60, Protection::READ_WRITE_EXECUTE) else {
+        return false;
+    };
+    let patched = host.write(address + 4, &NULL_GUARD).is_ok()
+        && host.write(address + 14, &SCENE_GUARD).is_ok();
+    let _ = image.protect_pages(address, 0x60, previous);
+    patched
+}
+
+fn rootsmagic_12_path(path: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    path.ends_with("/rootsmagic 12/rootsmagic.exe")
 }
 
 /// Writes every live surface's last presented frame to `dir` as a binary

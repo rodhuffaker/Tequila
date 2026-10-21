@@ -10,6 +10,7 @@
 
 use crate::draw::glyph;
 use crate::{Bitmap, Rect, GLYPH_HEIGHT, GLYPH_WIDTH};
+use ab_glyph::{point, Font as _, FontArc, PxScale, ScaleFont};
 
 /// `FW_BOLD`: a weight at or above this is drawn bold.
 const BOLD_WEIGHT: i32 = 600;
@@ -152,6 +153,100 @@ impl Font {
 }
 
 impl Bitmap {
+    /// Draws a TrueType/OpenType face into this bitmap. `y` is the top of the
+    /// font cell, matching `text_in`; glyph contours are rasterized by
+    /// `ab_glyph` and alpha-composited over the destination.
+    pub fn text_with_ttf(
+        &mut self,
+        font: &Font,
+        font_data: &[u8],
+        x: i32,
+        y: i32,
+        text: &str,
+        clip: &Rect,
+        fg: u32,
+        bg: Option<u32>,
+    ) -> bool {
+        let Ok(face) = FontArc::try_from_vec(font_data.to_vec()) else {
+            return false;
+        };
+        let size = if font.requested_height < 0 {
+            font.requested_height.unsigned_abs() as f32
+        } else {
+            font.height as f32
+        }
+        .clamp(4.0, 512.0);
+        let scaled = face.as_scaled(PxScale::from(size));
+        let ascent = scaled.ascent();
+        let mut pen_x = x as f32;
+        if let Some(background) = bg {
+            let width = text
+                .chars()
+                .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+                .sum::<f32>()
+                .ceil() as i32;
+            self.fill(
+                &Rect::new(x, y, x.saturating_add(width), y.saturating_add(font.height)),
+                clip,
+                background,
+            );
+        }
+        for ch in text.chars() {
+            let id = scaled.glyph_id(ch);
+            let advance = scaled.h_advance(id);
+            let mut glyph = scaled.scaled_glyph(ch);
+            glyph.position = point(pen_x, y as f32 + ascent);
+            if let Some(outlined) = face.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let left = bounds.min.x.floor() as i32;
+                let top = bounds.min.y.floor() as i32;
+                outlined.draw(|gx, gy, coverage| {
+                    let alpha = (((fg >> 24) as f32) * coverage).round().clamp(0.0, 255.0) as u32;
+                    if alpha != 0 {
+                        self.blend_pixel(
+                            left.saturating_add(gx as i32),
+                            top.saturating_add(gy as i32),
+                            clip,
+                            (alpha << 24) | (fg & 0x00ff_ffff),
+                        );
+                    }
+                });
+            }
+            pen_x += advance;
+        }
+        if font.underline || font.strike_out {
+            let width = (pen_x - x as f32).ceil() as i32;
+            let thickness = (font.height / 16).max(1);
+            if font.underline {
+                let line_y = y.saturating_add(font.ascent()).saturating_add(1);
+                self.fill(
+                    &Rect::new(
+                        x,
+                        line_y,
+                        x.saturating_add(width),
+                        line_y.saturating_add(thickness),
+                    ),
+                    clip,
+                    fg,
+                );
+            }
+            if font.strike_out {
+                let line_y = y.saturating_add(font.height / 2);
+                self.fill(
+                    &Rect::new(
+                        x,
+                        line_y,
+                        x.saturating_add(width),
+                        line_y.saturating_add(thickness),
+                    ),
+                    clip,
+                    fg,
+                );
+            }
+        }
+        true
+    }
+
     /// Draws `text` in `font` with its top-left corner at (`x`, `y`), as
     /// [`Bitmap::text`] does for the stock font: glyph pixels in `fg`, the
     /// cell behind them in `bg` if there is one.

@@ -25,6 +25,8 @@ const SOLID_BRUSH: u64 = 0x5445_5155_494c_4252;
 const PEN: u64 = 0x5445_5155_494c_504e;
 const FONT_FAMILY: u64 = 0x5445_5155_494c_4641;
 const FONT: u64 = 0x5445_5155_494c_464f;
+const PATH: u64 = 0x5445_5155_494c_5054;
+const PATH_CAPACITY: usize = 64 * 1024;
 
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
@@ -216,6 +218,194 @@ pub(super) fn register<'h, H: Host + Sync>(
             1,
             move |call| {
                 delete_object(&s, call.u64(0) as usize, magic);
+                call.set_return_u64(OK);
+            },
+        );
+    }
+
+    // FireMonkey turns text into GDI+ path geometry and fills that path.
+    // Keep the UTF-16 runs in the guest path object, then rasterize them with
+    // the same host font face used by the GDI text APIs when the path is filled.
+    for (name, integer) in [("GdipAddPathString", false), ("GdipAddPathStringI", true)] {
+        let s = state.clone();
+        registry.register(
+            "GDI.PLUS.PATH.ADD_STRING",
+            Evidence::Inferred,
+            DLLS,
+            name,
+            8,
+            move |call| {
+                let path = call.u64(0) as usize;
+                let pointer = call.u64(1) as usize;
+                let length = call.u64(2) as i32;
+                let size = call.f32(5);
+                let rect_pointer = call.u64(6) as usize;
+                let mut tag = [0u8; 8];
+                if path == 0
+                    || s.host.read(path, &mut tag).is_err()
+                    || u64::from_le_bytes(tag) != PATH
+                    || pointer == 0
+                    || !size.is_finite()
+                    || size <= 0.0
+                {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                }
+                let text = match read_text(&s, pointer, length) {
+                    Some(text) => text,
+                    None => return call.set_return_u64(INVALID_PARAMETER),
+                };
+                let mut rect = [0u8; 16];
+                let rect = if rect_pointer == 0 || s.host.read(rect_pointer, &mut rect).is_err() {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                } else if integer {
+                    let mut raw = [0u8; 16];
+                    if s.host.read(rect_pointer, &mut raw).is_err() {
+                        return call.set_return_u64(INVALID_PARAMETER);
+                    }
+                    [
+                        i32::from_le_bytes(raw[0..4].try_into().unwrap()) as f32,
+                        i32::from_le_bytes(raw[4..8].try_into().unwrap()) as f32,
+                        i32::from_le_bytes(raw[8..12].try_into().unwrap()) as f32,
+                        i32::from_le_bytes(raw[12..16].try_into().unwrap()) as f32,
+                    ]
+                } else {
+                    std::array::from_fn(|i| {
+                        f32::from_le_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap())
+                    })
+                };
+                let mut header = [0u8; 8];
+                if s.host.read(path + 8, &mut header).is_err() {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                }
+                let cursor = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+                let text: Vec<u16> = text.encode_utf16().collect();
+                let Some(end) = cursor.checked_add(28 + text.len() * 2) else {
+                    return call.set_return_u64(OUT_OF_MEMORY);
+                };
+                if cursor < 16 || end > PATH_CAPACITY || text.len() > 4096 {
+                    return call.set_return_u64(OUT_OF_MEMORY);
+                }
+                let mut record = Vec::with_capacity(28 + text.len() * 2);
+                for value in rect.into_iter().chain([size, call.u64(4) as u32 as f32]) {
+                    record.extend_from_slice(&value.to_le_bytes());
+                }
+                record.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                for unit in text {
+                    record.extend_from_slice(&unit.to_le_bytes());
+                }
+                if s.host.write(path + cursor, &record).is_err()
+                    || s.host.write(path + 8, &(end as u32).to_le_bytes()).is_err()
+                {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                }
+                call.set_return_u64(OK);
+            },
+        );
+    }
+
+    let s = state.clone();
+    registry.register(
+        "GDI.PLUS.PATH.CREATE",
+        Evidence::Inferred,
+        DLLS,
+        "GdipCreatePath",
+        2,
+        move |call| {
+            let output = call.u64(1) as usize;
+            if output == 0 {
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            let Ok(heap) = s.heaps.process_heap() else {
+                return call.set_return_u64(OUT_OF_MEMORY);
+            };
+            let Ok(path) = s.heaps.alloc(heap, PATH_CAPACITY, true) else {
+                return call.set_return_u64(OUT_OF_MEMORY);
+            };
+            let mut header = [0u8; 16];
+            header[..8].copy_from_slice(&PATH.to_le_bytes());
+            header[8..12].copy_from_slice(&16u32.to_le_bytes());
+            if s.host.write(path, &header).is_err()
+                || s.host.write(output, &(path as u64).to_le_bytes()).is_err()
+            {
+                let _ = s.heaps.free(heap, path);
+                return call.set_return_u64(INVALID_PARAMETER);
+            }
+            call.set_return_u64(OK);
+        },
+    );
+
+    for name in ["GdipFillPath", "GdipDrawPath"] {
+        let s = state.clone();
+        let fill = name == "GdipFillPath";
+        registry.register(
+            "GDI.PLUS.PATH.DRAW",
+            Evidence::Inferred,
+            DLLS,
+            name,
+            3,
+            move |call| {
+                let graphics = call.u64(0) as usize;
+                let style = call.u64(1) as usize;
+                let path = call.u64(2) as usize;
+                let Some(color) = object_color(&s, style, if fill { SOLID_BRUSH } else { PEN })
+                else {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                };
+                let mut header = [0u8; 16];
+                if path == 0
+                    || s.host.read(path, &mut header).is_err()
+                    || u64::from_le_bytes(header[..8].try_into().unwrap()) != PATH
+                {
+                    return call.set_return_u64(INVALID_PARAMETER);
+                }
+                let end = (u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize)
+                    .min(PATH_CAPACITY);
+                let mut records = Vec::new();
+                let mut cursor = 16usize;
+                while cursor + 28 <= end {
+                    let mut meta = [0u8; 28];
+                    if s.host.read(path + cursor, &mut meta).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(meta[24..28].try_into().unwrap()) as usize;
+                    if len > 4096 || cursor + 28 + len * 2 > end {
+                        break;
+                    }
+                    let mut raw = vec![0u8; len * 2];
+                    if !raw.is_empty() && s.host.read(path + cursor + 28, &mut raw).is_err() {
+                        break;
+                    }
+                    let units: Vec<u16> = raw
+                        .chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .collect();
+                    let text = String::from_utf16_lossy(&units);
+                    records.push((
+                        f32::from_le_bytes(meta[0..4].try_into().unwrap()).floor() as i32,
+                        f32::from_le_bytes(meta[4..8].try_into().unwrap()).floor() as i32,
+                        f32::from_le_bytes(meta[8..12].try_into().unwrap()).ceil() as i32,
+                        f32::from_le_bytes(meta[12..16].try_into().unwrap()).ceil() as i32,
+                        f32::from_le_bytes(meta[16..20].try_into().unwrap()),
+                        f32::from_le_bytes(meta[20..24].try_into().unwrap()) as u32,
+                        text,
+                    ));
+                    cursor += 28 + len * 2;
+                }
+                let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
+                    for (x, y, _width, _height, size, style, text) in &records {
+                        let font = Font::create(
+                            -(size.round() as i32).clamp(6, 96),
+                            0,
+                            if style & 1 != 0 { 700 } else { 400 },
+                            style & 2 != 0,
+                            false,
+                            false,
+                            0,
+                            "Segoe UI",
+                        );
+                        bitmap.text_in(&font, x + origin.0, y + origin.1, text, clip, color, None);
+                    }
+                });
                 call.set_return_u64(OK);
             },
         );

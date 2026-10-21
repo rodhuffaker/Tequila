@@ -22,6 +22,8 @@ pub const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 /// Class styles: repaint all of a window when its width / height changes.
 pub const CS_VREDRAW: u32 = 0x0001;
 pub const CS_HREDRAW: u32 = 0x0002;
+/// The window class wants a double-click message after two close presses.
+pub const CS_DBLCLKS: u32 = 0x0008;
 
 /// `CW_USEDEFAULT`, as the `int` `CreateWindowEx` receives.
 pub const CW_USEDEFAULT: i32 = i32::MIN;

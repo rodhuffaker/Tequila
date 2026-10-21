@@ -217,6 +217,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) graphics_text_format_count: AtomicU32,
     /// Number of DirectWrite text layout objects allocated in the graphics arena.
     pub(crate) graphics_text_layout_count: AtomicU32,
+    /// Number of DirectWrite glyph analysis objects allocated in the graphics arena.
+    pub(crate) graphics_glyph_analysis_count: AtomicU32,
+    /// Arguments retained by IDWriteGlyphRunAnalysis stand-ins.
+    pub(crate) graphics_glyph_analyses: Mutex<HashMap<usize, super::graphics::GlyphAnalysis>>,
     /// Created D3D9 resources' backing memory, by guest object pointer.
     pub(crate) d3d9_resources: Mutex<HashMap<usize, super::graphics::D3d9Resource>>,
     /// Parsed `D3DVERTEXELEMENT9` arrays from `CreateVertexDeclaration`, by
@@ -400,6 +404,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_brush_count: AtomicU32::new(0),
             graphics_text_format_count: AtomicU32::new(0),
             graphics_text_layout_count: AtomicU32::new(0),
+            graphics_glyph_analysis_count: AtomicU32::new(0),
+            graphics_glyph_analyses: Mutex::new(HashMap::new()),
             d3d9_resources: Mutex::new(HashMap::new()),
             d3d9_decls: Mutex::new(HashMap::new()),
             d3d9_render: Mutex::new(super::graphics::D3d9RenderState::default()),

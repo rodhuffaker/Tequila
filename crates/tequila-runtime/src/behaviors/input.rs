@@ -52,9 +52,12 @@ const WM_SYSCHAR: u32 = 0x0106;
 pub(super) const WM_MOUSEMOVE: u32 = 0x0200;
 pub(super) const WM_LBUTTONDOWN: u32 = 0x0201;
 pub(super) const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONDOWN: u32 = 0x0204;
-const WM_RBUTTONUP: u32 = 0x0205;
+const WM_RBUTTONDBLCLK: u32 = 0x0206;
 const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONDBLCLK: u32 = 0x0209;
+const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MBUTTONUP: u32 = 0x0208;
 pub(super) const WM_MOUSEWHEEL: u32 = 0x020A;
 pub(super) const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -398,15 +401,46 @@ pub(super) fn host_event<H: Host>(
             }
         }
         DisplayEvent::PointerButton { button, pressed } => {
-            let (vk, down, up) = match button {
-                PointerButton::Left => (VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP),
-                PointerButton::Right => (VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP),
-                PointerButton::Middle => (VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP),
+            let (vk, down, up, double_click) = match button {
+                PointerButton::Left => (VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK),
+                PointerButton::Right => {
+                    (VK_RBUTTON, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK)
+                }
+                PointerButton::Middle => {
+                    (VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK)
+                }
             };
             let redraw = {
                 let mut ws = state.windows.lock().expect("windows mutex");
                 ws.input.set_key(vk, pressed);
-                post_mouse(state, &mut ws, top, if pressed { down } else { up }, time)
+                let message = if pressed {
+                    let point = ws.input.cursor;
+                    let target = if ws.input.capture != 0 {
+                        ws.input.capture
+                    } else {
+                        ws.window_at(top, point.0, point.1)
+                    };
+                    let class_style = ws
+                        .window(target)
+                        .and_then(|window| {
+                            ws.class(&tequila_window::ClassKey::Atom(window.class_atom))
+                        })
+                        .map_or(0, |class| class.style);
+                    if ws.input.double_click(
+                        target,
+                        vk,
+                        point,
+                        time,
+                        class_style & tequila_window::metrics::CS_DBLCLKS != 0,
+                    ) {
+                        double_click
+                    } else {
+                        down
+                    }
+                } else {
+                    up
+                };
+                post_mouse(state, &mut ws, top, message, time)
             };
             if redraw {
                 super::paint::present(state, top);

@@ -545,7 +545,24 @@ fn unhandled<H: Host>(
             1 => "write to",
             _ => "execution of",
         };
-        format!(" ({what} {:#x})", quad(40))
+        // Preserve the faulting register state in the diagnostic. This is
+        // essential for distinguishing a bad guest object from a bad address
+        // calculation when an unhandled access violation ends the process.
+        let reg = |offset: usize| {
+            u64::from_le_bytes(context[offset..offset + 8].try_into().expect("8 bytes"))
+        };
+        format!(
+            " ({what} {:#x}; rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rsp={:#x} rbp={:#x})",
+            quad(40),
+            reg(0x78),
+            reg(0x90),
+            reg(0x80),
+            reg(0x88),
+            reg(0xa8),
+            reg(0xb0),
+            reg(0x98),
+            reg(0xa0),
+        )
     } else {
         String::new()
     };
@@ -574,6 +591,34 @@ fn raise<H: Host>(
     mut record: GuestRecord,
     context: Vec<u8>,
 ) {
+    let operation = u64::from_le_bytes(record.0[32..40].try_into().expect("8 bytes"));
+    let fault_address = u64::from_le_bytes(record.0[40..48].try_into().expect("8 bytes"));
+    if record.code() == 0xC000_0005 {
+        let registers = context_from_bytes(&context);
+        let mut return_bytes = [0u8; 8];
+        let _ = s.host.read(registers.gpr[4] as usize, &mut return_bytes);
+        let caller = u64::from_le_bytes(return_bytes);
+        let read_quad = |address: u64| {
+            let mut bytes = [0u8; 8];
+            if s.host.read(address as usize, &mut bytes).is_ok() {
+                u64::from_le_bytes(bytes)
+            } else {
+                0
+            }
+        };
+        let r14 = registers.gpr[14];
+        let interface = read_quad(r14 + 0x38);
+        let vtable = read_quad(interface);
+        let slot23 = read_quad(vtable + 23 * 8);
+        eprintln!(
+            "tequila: first-chance access violation operation={operation} address={fault_address:#x} rip={:#x} caller={caller:#x} rsp={:#x} rax={:#x} rcx={:#x} rdx={:#x} r14={r14:#x} interface={interface:#x} vtable={vtable:#x} slot23={slot23:#x}",
+            registers.rip,
+            registers.gpr[4],
+            registers.gpr[0],
+            registers.gpr[1],
+            registers.gpr[2],
+        );
+    }
     match dispatch(s, &mut record, &context) {
         Dispatched::Continue => {
             let mut bytes = [0u8; CONTEXT_SIZE];

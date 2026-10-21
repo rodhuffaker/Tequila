@@ -52,6 +52,7 @@ mod registry;
 mod resource;
 mod richedit;
 mod scrollbar;
+mod security;
 mod seh;
 mod shell;
 mod state;
@@ -307,6 +308,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     sync::register(&mut registry, &state);
     critsec::register(&mut registry, &state);
     self::registry::register(&mut registry, &state);
+    security::register(&mut registry, &state);
     self::environment::register(&mut registry, &state);
     window::register(&mut registry, &state);
     paint::register(&mut registry, &state);

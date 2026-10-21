@@ -5,4 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ab_glyph = "0.2.32"
 font8x8 = "0.3.1"

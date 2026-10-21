@@ -20,6 +20,9 @@ pub struct InputState {
     pub capture: u64,
     /// The cursor's position on the screen.
     pub cursor: (i32, i32),
+    /// Last click eligible to begin a Windows double click: target, button,
+    /// screen point, and `GetTickCount` time.
+    last_click: Option<(u64, u8, (i32, i32), u32)>,
     /// Per virtual-key code: bit 7 down, bit 0 toggled.
     keys: [u8; 256],
 }
@@ -31,12 +34,38 @@ impl Default for InputState {
             active: 0,
             capture: 0,
             cursor: (0, 0),
+            last_click: None,
             keys: [0; 256],
         }
     }
 }
 
 impl InputState {
+    /// Whether this press completes a double click for a class that opts in.
+    /// Windows uses a 500 ms default interval and a four-pixel rectangle.
+    pub fn double_click(
+        &mut self,
+        hwnd: u64,
+        button: u8,
+        point: (i32, i32),
+        time: u32,
+        enabled: bool,
+    ) -> bool {
+        let previous = self.last_click.take();
+        let is_double = enabled
+            && previous.is_some_and(|(old_hwnd, old_button, old_point, old_time)| {
+                old_hwnd == hwnd
+                    && old_button == button
+                    && time.wrapping_sub(old_time) <= 500
+                    && point.0.abs_diff(old_point.0) <= 4
+                    && point.1.abs_diff(old_point.1) <= 4
+            });
+        if enabled && !is_double {
+            self.last_click = Some((hwnd, button, point, time));
+        }
+        is_double
+    }
+
     pub fn is_down(&self, vk: u8) -> bool {
         self.keys[vk as usize] & 0x80 != 0
     }

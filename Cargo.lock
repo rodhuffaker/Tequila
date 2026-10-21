@@ -1423,6 +1423,7 @@ dependencies = [
 name = "tequila-gdi"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "font8x8",
 ]
 

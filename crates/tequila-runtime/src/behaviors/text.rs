@@ -6,6 +6,7 @@
 //! (`tequila_gdi::Font`); every number a program lays itself out by comes
 //! from the same font that is drawn.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tequila_gdi::{layout, pixel_of, Font, LayoutFlags, Rect};
@@ -28,6 +29,13 @@ pub const OBJECT_GET: &str = "OBJECT.GET";
 pub const MATH_MULDIV: &str = "MATH.MULDIV";
 
 const GDI32: &[&str] = &["gdi32.dll"];
+static GDI_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+fn trace_gdi_text(renderer: &str, text: &str) {
+    if GDI_TEXT_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
+        eprintln!("GDI-TEXT renderer={renderer} text={text:?}");
+    }
+}
 const USER32: &[&str] = &["user32.dll"];
 const KERNEL32: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 
@@ -139,30 +147,69 @@ fn text_metrics_bytes(font: &Font, wide: bool) -> Vec<u8> {
     b
 }
 
-fn font_data(font: &Font) -> Option<Vec<u8>> {
+pub(super) fn font_data(font: &Font) -> Option<Vec<u8>> {
     let face = font.face.to_ascii_lowercase();
-    let stem = if face.contains("mono") || face.contains("courier") {
-        "DejaVuSansMono"
+    let stems: &[&str] = if face.contains("mono") || face.contains("courier") {
+        &["DejaVuSansMono"]
     } else if face.contains("serif") || face.contains("times") {
-        "DejaVuSerif"
+        &["times", "LiberationSerif", "DejaVuSerif"]
+    } else if face.contains("segoe") || face.contains("goe ui") {
+        // Segoe UI is not installed in this prefix. Trebuchet MS is the closest
+        // available humanist Windows UI face; its glyph tables also drive the
+        // DirectWrite analysis path below.
+        &["trebuc", "arial", "LiberationSans", "DejaVuSans"]
+    } else if face.contains("arial") {
+        &["arial", "LiberationSans", "DejaVuSans"]
+    } else if face.contains("sans") {
+        &["arial", "LiberationSans", "DejaVuSans"]
     } else {
-        "DejaVuSans"
+        &["arial", "LiberationSans", "DejaVuSans"]
     };
-    let suffix = match (font.weight >= 600, font.italic) {
-        (true, true) => "-BoldOblique",
-        (true, false) => "-Bold",
-        (false, true) => "-Oblique",
-        (false, false) => "",
+    let styles: &[&str] = match (font.weight >= 600, font.italic) {
+        (true, true) => &["bi", "-BoldItalic", "-BoldOblique"],
+        (true, false) => &["bd", "-Bold", "-Bold"],
+        (false, true) => &["i", "-Italic", "-Oblique"],
+        (false, false) => &["", "-Regular", ""],
     };
-    let file = format!("{stem}{suffix}.ttf");
-    [
-        "/usr/share/fonts/truetype/dejavu",
-        "/usr/local/share/fonts",
-        "/usr/share/fonts/truetype/liberation",
-    ]
-    .iter()
-    .map(|dir| std::path::Path::new(dir).join(&file))
-    .find_map(|path| std::fs::read(path).ok())
+    let mut dirs = Vec::new();
+    if let Some(prefix) = std::env::var_os("WINEPREFIX") {
+        dirs.push(std::path::PathBuf::from(prefix).join("drive_c/windows/Fonts"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".wine/drive_c/windows/Fonts"));
+    }
+    dirs.extend([
+        "/usr/share/fonts/truetype/dejavu".into(),
+        "/usr/local/share/fonts".into(),
+        "/usr/share/fonts/truetype/liberation".into(),
+    ]);
+    for stem in stems {
+        for suffix in styles {
+            let file = match (*stem, *suffix) {
+                ("arial", "bd") => "arialbd.ttf".to_owned(),
+                ("arial", "i") => "ariali.ttf".to_owned(),
+                ("arial", "bi") => "arialbi.ttf".to_owned(),
+                ("trebuc", "i") => "trebucit.ttf".to_owned(),
+                ("trebuc", "bi") => "trebucbi.ttf".to_owned(),
+                ("times", "bd") => "timesbd.ttf".to_owned(),
+                ("times", "i") => "timesi.ttf".to_owned(),
+                ("times", "bi") => "timesbi.ttf".to_owned(),
+                ("LiberationSans", "") => "LiberationSans-Regular.ttf".to_owned(),
+                ("LiberationSerif", "") => "LiberationSerif-Regular.ttf".to_owned(),
+                ("LiberationSans", "-BoldItalic") => "LiberationSans-BoldItalic.ttf".to_owned(),
+                ("LiberationSerif", "-BoldItalic") => "LiberationSerif-BoldItalic.ttf".to_owned(),
+                ("LiberationSans", "-Italic") => "LiberationSans-Italic.ttf".to_owned(),
+                ("LiberationSerif", "-Italic") => "LiberationSerif-Italic.ttf".to_owned(),
+                _ => format!("{stem}{suffix}.ttf"),
+            };
+            for dir in &dirs {
+                if let Ok(bytes) = std::fs::read(dir.join(&file)) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn sfnt_table_range(data: &[u8], table: u32) -> Option<(usize, usize)> {
@@ -218,11 +265,17 @@ fn draw_line<H: Host>(
     );
     let (sx, sy) = (left + dc.origin.0, top + dc.origin.1);
     let opaque = opaque_rect.map(|r| r.offset(dc.origin.0, dc.origin.1));
+    let ttf = font_data(font);
     draw(s, dc, |bitmap| {
         if let Some(r) = opaque {
             bitmap.fill(&r, &clip, pixel_of(dc.bk_color));
         }
-        bitmap.text_in(font, sx, sy, text, &clip, fg, bg);
+        if !ttf
+            .as_deref()
+            .is_some_and(|data| bitmap.text_with_ttf(font, data, sx, sy, text, &clip, fg, bg))
+        {
+            bitmap.text_in(font, sx, sy, text, &clip, fg, bg);
+        }
     });
     width
 }
@@ -742,8 +795,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             function,
             7,
             move |call| {
-                let (hdc, uchar, uformat) =
-                    (call.u64(0), call.u64(1) as u32, call.u64(2) as u32);
+                let (hdc, uchar, uformat) = (call.u64(0), call.u64(1) as u32, call.u64(2) as u32);
                 let (metrics_ptr, buffer_size, buffer_ptr) =
                     (call.u64(3), call.u64(4) as usize, call.u64(5));
                 let Some(dc) = dc_of(&s, hdc) else {
@@ -872,6 +924,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
+                trace_gdi_text(function, &text);
                 let font = font_of(&s, &dc);
                 let (x, y) = if dc.text_align & TA_UPDATECP != 0 {
                     dc.position
@@ -916,6 +969,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                         None => return fail(&s, call, 0, ERROR_NOACCESS),
                     }
                 };
+                trace_gdi_text(function, &text);
                 let font = font_of(&s, &dc);
                 let opaque = (options & ETO_OPAQUE != 0).then_some(rect).flatten();
                 let clip = match (options & ETO_CLIPPED != 0, rect) {
@@ -966,6 +1020,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some(text) = text_arg(&s, ptr, count, wide) else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
+                trace_gdi_text(function, &text);
                 let font = font_of(&s, &dc);
                 let width = rect.right - rect.left;
                 let flags = LayoutFlags {
