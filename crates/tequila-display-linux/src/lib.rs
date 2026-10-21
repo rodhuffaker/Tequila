@@ -234,7 +234,22 @@ struct Surface {
     window: Arc<Window>,
     buffer: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     frame: Option<(u32, u32, Vec<u8>)>,
+    /// When this surface's focus last changed, to filter out the phantom
+    /// key event some host window managers/compositors deliver right along
+    /// with a focus change (observed on this project's own dev X11 session:
+    /// an F2 press-then-release arriving within 1-2ms of every single
+    /// `Focused` transition, confirmed with a minimal winit-only probe with
+    /// no Tequila code involved at all, so it is a host/winit quirk, not
+    /// anything guest- or Tequila-side). No real keystroke follows a focus
+    /// change this fast, so a key event within [`FOCUS_KEY_GUARD`] of the
+    /// last focus change is dropped rather than delivered to the guest.
+    last_focus_change: Option<std::time::Instant>,
 }
+
+/// How long after a focus change to distrust a key event (see
+/// [`Surface::last_focus_change`]). Generous relative to the observed 1-2ms
+/// phantom-key gap, nowhere close to plausible human reaction time.
+const FOCUS_KEY_GUARD: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct App {
     /// Until the loop is running: where to report that it is.
@@ -275,6 +290,7 @@ impl App {
                 window,
                 buffer,
                 frame: None,
+                last_focus_change: None,
             },
         );
     }
@@ -394,8 +410,20 @@ impl ApplicationHandler<Command> for App {
                     s.window.request_redraw();
                 }
             }
-            WindowEvent::Focused(focused) => self.report(id, DisplayEvent::Focus { focused }),
+            WindowEvent::Focused(focused) => {
+                if let Some(s) = self.windows.get_mut(&id) {
+                    s.last_focus_change = Some(std::time::Instant::now());
+                }
+                self.report(id, DisplayEvent::Focus { focused });
+            }
             WindowEvent::KeyboardInput { event, .. } => {
+                let guarded = self.windows.get(&id).is_some_and(|s| {
+                    s.last_focus_change
+                        .is_some_and(|t| t.elapsed() < FOCUS_KEY_GUARD)
+                });
+                if guarded {
+                    return;
+                }
                 let key = key_of(event.physical_key);
                 self.report(
                     id,
