@@ -287,16 +287,20 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
                     hwnd = u64::from_le_bytes(bytes);
                 }
             }
-            if let Ok(mut render) = state.d3d9_render.lock() {
-                render.hwnd = Some(hwnd);
-            }
-            let Some(device) = d3d9_device(&state) else {
+            let Some(device) = d3d9_device(&state, hwnd) else {
                 if output != 0 {
                     let _ = state.host.write(output, &0u64.to_le_bytes());
                 }
                 call.set_return_u64(0x8007_000e); // E_OUTOFMEMORY
                 return;
             };
+            state
+                .d3d9_render
+                .lock()
+                .expect("d3d9 render mutex")
+                .entry(device)
+                .or_default()
+                .hwnd = Some(hwnd);
             if output == 0
                 || state
                     .host
@@ -336,18 +340,31 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     Some(object)
 }
 
-/// Create the guest COM device object. The method thunks currently provide
-/// the D3D9 call surface. Method logging is bounded to one message per
-/// vtable slot so the call stream stays readable while the renderer is built.
-fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<usize> {
+/// Create `hwnd`'s guest COM device object, one per top-level window (real
+/// D3D9 apps create a separate device per window they render to; a shared
+/// device's render state leaking between windows produced a blank second
+/// window). The method thunks currently provide the D3D9 call surface.
+/// Method logging is bounded to one message per vtable slot so the call
+/// stream stays readable while the renderer is built.
+fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>, hwnd: u64) -> Option<usize> {
     const METHOD_COUNT: usize = 119;
     static LOGGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-    let mut stored = state.d3d9_device.lock().ok()?;
-    if let Some(device) = *stored {
+    let mut stored = state.d3d9_devices.lock().ok()?;
+    if let Some(&device) = stored.get(&hwnd) {
         return Some(device);
     }
-    let reservation = state.space.reserve(None, PAGE_SIZE * 2).ok()?;
+    // Like `d3d9_create_resource`, retries once against reclaimed
+    // zero-refcount resources before giving up — a device's own small
+    // reservation can just as easily be the one that finds the guest
+    // address space tight after a long session of unreleased resources.
+    let reservation = match state.space.reserve(None, PAGE_SIZE * 2) {
+        Ok(reservation) => reservation,
+        Err(_) => {
+            reclaim_unreferenced_d3d9_resources(state);
+            state.space.reserve(None, PAGE_SIZE * 2).ok()?
+        }
+    };
     let base = reservation.base;
     if state
         .space
@@ -403,11 +420,11 @@ fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<u
         let _ = state.space.release(base);
         return None;
     }
-    *stored = Some(object);
+    stored.insert(hwnd, object);
     Some(object)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum D3d9ResourceKind {
     Texture,
     Surface,
@@ -541,13 +558,13 @@ fn d3d9_device_method<H: Host + Sync>(
         38 | 40 => (D3d9ResourceKind::Surface, 4, 1, 1, 0),
         86 => (D3d9ResourceKind::VertexDeclaration, 0, 0, 0, 0),
         91 | 106 => (D3d9ResourceKind::Shader, 0, 0, 0, 0),
-        43 => return d3d9_clear(state, call),
-        47 => return d3d9_set_viewport(state, call),
-        65 => return d3d9_set_texture(state, call),
-        82 => return d3d9_draw_indexed_primitive(state, call),
-        87 => return d3d9_set_vertex_declaration(state, call),
-        100 => return d3d9_set_stream_source(state, call),
-        104 => return d3d9_set_indices(state, call),
+        43 => return d3d9_clear(state, device, call),
+        47 => return d3d9_set_viewport(state, device, call),
+        65 => return d3d9_set_texture(state, device, call),
+        82 => return d3d9_draw_indexed_primitive(state, device, call),
+        87 => return d3d9_set_vertex_declaration(state, device, call),
+        100 => return d3d9_set_stream_source(state, device, call),
+        104 => return d3d9_set_indices(state, device, call),
         _ => {
             match index {
                 1 => call.set_return_u64(1), // AddRef
@@ -579,7 +596,7 @@ fn d3d9_device_method<H: Host + Sync>(
                         .d3d9_render
                         .lock()
                         .ok()
-                        .and_then(|render| render.viewport)
+                        .and_then(|render| render.get(&device).and_then(|r| r.viewport))
                         .unwrap_or((0, 0, 1920, 1080));
                     let mut bytes = [0u8; 24];
                     bytes[0..4].copy_from_slice(&x.to_le_bytes());
@@ -659,7 +676,11 @@ fn d3d9_target_hwnd<H: Host + Sync>(state: &ProcessState<'_, H>, hwnd: u64) -> O
         })
 }
 
-fn d3d9_clear<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+fn d3d9_clear<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
     const D3DCLEAR_TARGET: u32 = 1;
     let flags = call.u64(3) as u32;
     call.set_return_u64(0);
@@ -671,7 +692,7 @@ fn d3d9_clear<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut Impor
         .d3d9_render
         .lock()
         .ok()
-        .and_then(|r| r.hwnd)
+        .and_then(|r| r.get(&device).and_then(|r| r.hwnd))
         .and_then(|hwnd| d3d9_target_hwnd(state, hwnd))
     else {
         return;
@@ -685,7 +706,11 @@ fn d3d9_clear<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut Impor
     }
 }
 
-fn d3d9_set_viewport<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+fn d3d9_set_viewport<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
     call.set_return_u64(0);
     let ptr = call.u64(1) as usize;
     let mut bytes = [0u8; 16];
@@ -695,23 +720,40 @@ fn d3d9_set_viewport<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mu
     let field = |i: usize| i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
     let viewport = (field(0), field(1), field(2) as u32, field(3) as u32);
     if let Ok(mut render) = state.d3d9_render.lock() {
-        render.viewport = Some(viewport);
+        render.entry(device).or_default().viewport = Some(viewport);
     }
 }
 
-fn d3d9_set_texture<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+fn d3d9_set_texture<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
     call.set_return_u64(0);
     let stage = call.u64(1) as usize;
     if stage >= 4 {
         return;
     }
     let texture = call.u64(2) as usize;
-    if let Ok(mut render) = state.d3d9_render.lock() {
-        render.textures[stage] = if texture == 0 { None } else { Some(texture) };
-    }
+    let new_value = if texture == 0 { None } else { Some(texture) };
+    let old = {
+        let mut render = match state.d3d9_render.lock() {
+            Ok(render) => render,
+            Err(_) => return,
+        };
+        std::mem::replace(
+            &mut render.entry(device).or_default().textures[stage],
+            new_value,
+        )
+    };
+    d3d9_rebind(state, old, new_value);
 }
 
-fn d3d9_set_stream_source<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+fn d3d9_set_stream_source<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
     call.set_return_u64(0);
     if call.u64(1) != 0 {
         return; // only stream 0 is used by FireMonkey's 2D canvas
@@ -719,20 +761,111 @@ fn d3d9_set_stream_source<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call
     let buffer = call.u64(2) as usize;
     let offset = call.u64(3) as u32;
     let stride = call.u64(4) as u32;
-    if let Ok(mut render) = state.d3d9_render.lock() {
-        render.stream0 = if buffer == 0 {
-            None
-        } else {
-            Some((buffer, offset, stride))
+    let new_value = if buffer == 0 {
+        None
+    } else {
+        Some((buffer, offset, stride))
+    };
+    let old = {
+        let mut render = match state.d3d9_render.lock() {
+            Ok(render) => render,
+            Err(_) => return,
         };
+        std::mem::replace(&mut render.entry(device).or_default().stream0, new_value)
+    };
+    d3d9_rebind(state, old.map(|(b, ..)| b), new_value.map(|(b, ..)| b));
+}
+
+fn d3d9_set_indices<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
+    call.set_return_u64(0);
+    let buffer = call.u64(1) as usize;
+    let new_value = if buffer == 0 { None } else { Some(buffer) };
+    let old = {
+        let mut render = match state.d3d9_render.lock() {
+            Ok(render) => render,
+            Err(_) => return,
+        };
+        std::mem::replace(&mut render.entry(device).or_default().indices, new_value)
+    };
+    d3d9_rebind(state, old, new_value);
+}
+
+/// The device's own implicit reference to whatever is bound at a slot
+/// (texture stage, stream, index buffer): `AddRef`s the newly bound
+/// resource and `Release`s the one it replaces, matching real D3D9 — a
+/// resource an app has otherwise dropped its own reference to must stay
+/// alive while the device still has it bound. Without this, the resource
+/// could be freed (by the app's own matching `Release`) while still bound,
+/// and the next draw call would read freed memory.
+fn d3d9_rebind<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    old: Option<usize>,
+    new: Option<usize>,
+) {
+    if old == new {
+        return;
+    }
+    if let Some(object) = new {
+        d3d9_resource_addref(state, object);
+    }
+    if let Some(object) = old {
+        d3d9_resource_release(state, object);
     }
 }
 
-fn d3d9_set_indices<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
-    call.set_return_u64(0);
-    let buffer = call.u64(1) as usize;
-    if let Ok(mut render) = state.d3d9_render.lock() {
-        render.indices = if buffer == 0 { None } else { Some(buffer) };
+/// Increments a D3D9 resource's reference count (the device's own implicit
+/// reference while it is bound — see [`d3d9_rebind`]) and returns the new
+/// count (1 if `object` is not a tracked resource).
+fn d3d9_resource_addref<H: Host + Sync>(state: &ProcessState<'_, H>, object: usize) -> u32 {
+    let mut resources = state.d3d9_resources.lock().expect("d3d9 resources mutex");
+    match resources.get_mut(&object) {
+        Some(resource) => {
+            resource.refcount = resource.refcount.saturating_add(1);
+            resource.refcount
+        }
+        None => 1,
+    }
+}
+
+/// Decrements a D3D9 resource's reference count and returns the new count
+/// (0 if `object` is not a tracked resource). Does *not* free it at zero —
+/// see [`reclaim_unreferenced_d3d9_resources`] for why and when it is
+/// actually freed.
+fn d3d9_resource_release<H: Host + Sync>(state: &ProcessState<'_, H>, object: usize) -> u32 {
+    let mut resources = state.d3d9_resources.lock().expect("d3d9 resources mutex");
+    match resources.get_mut(&object) {
+        Some(resource) => {
+            resource.refcount = resource.refcount.saturating_sub(1);
+            resource.refcount
+        }
+        None => 0,
+    }
+}
+
+/// Frees every D3D9 resource whose refcount has reached zero. Called only
+/// when a new resource's own `reserve` has already failed — see the comment
+/// at that call site in `d3d9_create_resource` for why reclaiming isn't
+/// done the instant a refcount hits zero instead.
+fn reclaim_unreferenced_d3d9_resources<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>) {
+    let unreferenced: Vec<usize> = state
+        .d3d9_resources
+        .lock()
+        .expect("d3d9 resources mutex")
+        .iter()
+        .filter(|(_, resource)| resource.refcount == 0)
+        .map(|(&object, _)| object)
+        .collect();
+    for object in unreferenced {
+        state
+            .d3d9_resources
+            .lock()
+            .expect("d3d9 resources mutex")
+            .remove(&object);
+        let _ = state.space.release(object - D3D9_RESOURCE_OBJECT);
     }
 }
 
@@ -768,6 +901,7 @@ fn d3d9_store_vertex_declaration<H: Host + Sync>(
 
 fn d3d9_set_vertex_declaration<H: Host + Sync>(
     state: &Arc<ProcessState<'_, H>>,
+    device: usize,
     call: &mut ImportCall,
 ) {
     call.set_return_u64(0);
@@ -783,7 +917,7 @@ fn d3d9_set_vertex_declaration<H: Host + Sync>(
             .unwrap_or_default()
     };
     if let Ok(mut render) = state.d3d9_render.lock() {
-        render.decl = elements;
+        render.entry(device).or_default().decl = elements;
     }
 }
 
@@ -817,6 +951,7 @@ fn modulate_color(a: u32, b: u32) -> u32 {
 /// images and glyph atlases alike (INFERRED).
 fn d3d9_draw_indexed_primitive<H: Host + Sync>(
     state: &Arc<ProcessState<'_, H>>,
+    device: usize,
     call: &mut ImportCall,
 ) {
     call.set_return_u64(0);
@@ -830,6 +965,9 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
 
     let (hwnd, stream0, indices, decl, texture_slot, viewport) = {
         let Ok(render) = state.d3d9_render.lock() else {
+            return;
+        };
+        let Some(render) = render.get(&device) else {
             return;
         };
         (
@@ -1065,7 +1203,23 @@ fn d3d9_create_resource<H: Host + Sync>(
     let backing_size = requested_size.max(4096).min(16 * 1024 * 1024);
     let backing_pages = backing_size.div_ceil(PAGE_SIZE);
     let total_pages = 2 + backing_pages;
-    let reservation = state.space.reserve(None, total_pages * PAGE_SIZE).ok()?;
+    let reservation = match state.space.reserve(None, total_pages * PAGE_SIZE) {
+        Ok(reservation) => reservation,
+        // Out of address space: real D3D9 apps commonly keep a resource
+        // alive past their own last `Release` by relying on it staying
+        // bound (or on some other reference pattern Tequila's binding-only
+        // AddRef/Release in `d3d9_rebind` doesn't capture) — freeing the
+        // instant a tracked refcount hits zero proved to free resources
+        // the app still expected to use, a worse bug than the leak this
+        // was meant to fix. So a zero-refcount resource is left allocated
+        // (matching every other resource until the user's own session
+        // genuinely runs out of room), and only reclaimed here, lazily,
+        // under real address-space pressure.
+        Err(_) => {
+            reclaim_unreferenced_d3d9_resources(state);
+            state.space.reserve(None, total_pages * PAGE_SIZE).ok()?
+        }
+    };
     let base = reservation.base;
     if state
         .space
@@ -1186,37 +1340,11 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
-        1 => {
-            // AddRef.
-            let mut resources = state.d3d9_resources.lock().expect("d3d9 resources mutex");
-            let count = match resources.get_mut(&object) {
-                Some(resource) => {
-                    resource.refcount = resource.refcount.saturating_add(1);
-                    resource.refcount
-                }
-                None => 1,
-            };
-            call.set_return_u64(u64::from(count));
-        }
+        1 => call.set_return_u64(u64::from(d3d9_resource_addref(state, object))),
         2 => {
-            // Release: at zero, free the backing reservation (object,
-            // vtable and data all live in the one reservation this
-            // resource's `Create*` made) so a long session doesn't exhaust
-            // guest address space one leaked resource at a time.
-            let mut resources = state.d3d9_resources.lock().expect("d3d9 resources mutex");
-            let count = match resources.get_mut(&object) {
-                Some(resource) => {
-                    resource.refcount = resource.refcount.saturating_sub(1);
-                    resource.refcount
-                }
-                None => 0,
-            };
-            if count == 0 {
-                resources.remove(&object);
-                drop(resources);
-                let _ = state.space.release(object - D3D9_RESOURCE_OBJECT);
-            }
-            call.set_return_u64(u64::from(count));
+            // Release. Does not free the resource immediately at zero —
+            // see `reclaim_unreferenced_d3d9_resources` for why.
+            call.set_return_u64(u64::from(d3d9_resource_release(state, object)));
         }
         3 => {
             if output_pointer(1, &(device as u64).to_le_bytes()) {

@@ -208,8 +208,13 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) graphics_objects: Mutex<Option<usize>>,
     /// Guest-side IDirect3D9 object used by RootsMagic's renderer probes.
     pub(crate) d3d9_object: Mutex<Option<usize>>,
-    /// Guest-side IDirect3DDevice9 object selected by RootsMagic at startup.
-    pub(crate) d3d9_device: Mutex<Option<usize>>,
+    /// Guest-side IDirect3DDevice9 object, by the top-level window (`hwnd`)
+    /// it was created for. Real D3D9 apps create one device per window they
+    /// render to; sharing a single device (and its render state, see
+    /// `d3d9_render`) across windows left a second window's draws using the
+    /// first window's leftover bindings — confirmed live as a blank Edit
+    /// Person dialog.
+    pub(crate) d3d9_devices: Mutex<HashMap<u64, usize>>,
     /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
@@ -232,8 +237,9 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Parsed `D3DVERTEXELEMENT9` arrays from `CreateVertexDeclaration`, by
     /// the guest vertex declaration object pointer.
     pub(crate) d3d9_decls: Mutex<HashMap<usize, Vec<super::graphics::D3d9VertexElement>>>,
-    /// The single D3D9 device's current drawing state.
-    pub(crate) d3d9_render: Mutex<super::graphics::D3d9RenderState>,
+    /// Each D3D9 device's current drawing state, by its guest object
+    /// pointer (see `d3d9_devices`).
+    pub(crate) d3d9_render: Mutex<HashMap<usize, super::graphics::D3d9RenderState>>,
     /// Input method contexts associated with top-level windows.
     pub(crate) imm_contexts: Mutex<HashMap<u64, u64>>,
     pub(crate) global_atoms: Mutex<GlobalAtoms>,
@@ -406,7 +412,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             condition_variables: Mutex::new(HashMap::new()),
             graphics_objects: Mutex::new(None),
             d3d9_object: Mutex::new(None),
-            d3d9_device: Mutex::new(None),
+            d3d9_devices: Mutex::new(HashMap::new()),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
             graphics_text_format_count: AtomicU32::new(0),
@@ -416,7 +422,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_target_dpi: Mutex::new(HashMap::new()),
             d3d9_resources: Mutex::new(HashMap::new()),
             d3d9_decls: Mutex::new(HashMap::new()),
-            d3d9_render: Mutex::new(super::graphics::D3d9RenderState::default()),
+            d3d9_render: Mutex::new(HashMap::new()),
             imm_contexts: Mutex::new(HashMap::new()),
             global_atoms: Mutex::new(GlobalAtoms {
                 by_name: HashMap::new(),
