@@ -120,6 +120,10 @@ impl Bitmap {
         rop: Rop,
         pattern: u32,
     ) {
+        if rop == Rop::SrcCopy {
+            self.blit_src_copy(dest, clip, src, (src_x, src_y));
+            return;
+        }
         let r = dest.intersect(clip).intersect(&self.bounds());
         for y in r.top..r.bottom {
             for x in r.left..r.right {

@@ -62,6 +62,50 @@ impl Bitmap {
         }
     }
 
+    /// Fast clipped `SRCCOPY` for `BitBlt`. Computes clipping once, then
+    /// walks contiguous rows instead of rechecking bounds and filling a
+    /// one-pixel rectangle for every output pixel.
+    pub(crate) fn blit_src_copy(
+        &mut self,
+        dest: &Rect,
+        clip: &Rect,
+        src: &Bitmap,
+        (src_x, src_y): (i32, i32),
+    ) {
+        let visible = dest.intersect(clip).intersect(&self.bounds());
+        if visible.is_empty() {
+            return;
+        }
+
+        // Intersect destination coordinates with the source rectangle,
+        // doing the translation in i64 so extreme source offsets cannot
+        // overflow before they are clipped.
+        let left = (visible.left as i64).max(dest.left as i64 - src_x as i64);
+        let top = (visible.top as i64).max(dest.top as i64 - src_y as i64);
+        let right = (visible.right as i64).min(dest.left as i64 + src.width as i64 - src_x as i64);
+        let bottom =
+            (visible.bottom as i64).min(dest.top as i64 + src.height as i64 - src_y as i64);
+        if left >= right || top >= bottom {
+            return;
+        }
+
+        let width = (right - left) as usize;
+        let left = left as usize;
+        for y in top..bottom {
+            let source_y = (src_y as i64 + y - dest.top as i64) as usize;
+            let source_x = (src_x as i64 + left as i64 - dest.left as i64) as usize;
+            let source_start = source_y * src.width as usize + source_x;
+            let dest_start = y as usize * self.width as usize + left;
+            let source = &src.pixels[source_start..source_start + width];
+            let target = &mut self.pixels[dest_start..dest_start + width];
+            for (target, source) in target.iter_mut().zip(source) {
+                // Rop::apply makes every raster result opaque and ignores
+                // the source alpha channel.
+                *target = 0xff00_0000 | (source & 0x00ff_ffff);
+            }
+        }
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }

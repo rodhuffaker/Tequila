@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use tequila_host::{HostError, HostMemory, Protection};
@@ -79,6 +79,9 @@ struct Heap {
     chunks: Vec<(usize, usize)>,
     /// Every block of every chunk, by address, allocated or free.
     blocks: BTreeMap<usize, Block>,
+    /// Free blocks ordered by capacity so allocation does not scan every
+    /// live block from the start of the address map.
+    free_blocks: BTreeSet<(usize, usize)>,
     /// Whether it may take more address space when full.
     growable: bool,
     process_heap: bool,
@@ -128,6 +131,7 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
         let mut heap = Heap {
             chunks: vec![(base, first)],
             blocks: BTreeMap::new(),
+            free_blocks: BTreeSet::from([(first, base)]),
             growable: maximum == 0,
             process_heap: false,
         };
@@ -192,7 +196,10 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
         let mut state = self.state.lock().expect("heap mutex");
         let h = state.heaps.get_mut(&heap).ok_or(HeapError::InvalidHeap)?;
         match h.blocks.get_mut(&ptr) {
-            Some(b) if !b.free => b.free = true,
+            Some(b) if !b.free => {
+                b.free = true;
+                h.free_blocks.insert((b.capacity, ptr));
+            }
             _ => return Err(HeapError::InvalidPointer),
         }
         coalesce(h, ptr);
@@ -250,7 +257,9 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
         if zero && size > old_size {
             self.zero(new + old_size, size - old_size)?;
         }
-        h.blocks.get_mut(&ptr).expect("checked").free = true;
+        let block = h.blocks.get_mut(&ptr).expect("checked");
+        block.free = true;
+        h.free_blocks.insert((block.capacity, ptr));
         coalesce(h, ptr);
         Ok(new)
     }
@@ -262,13 +271,13 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
         }
         let need = round_up(size.max(1), HEAP_ALIGNMENT);
 
-        let found = h
-            .blocks
-            .iter()
-            .find(|(_, b)| b.free && b.capacity >= need)
-            .map(|(&a, _)| a);
+        let found = h.free_blocks.range((need, 0)..).next().map(|&(_, a)| a);
         let address = match found {
-            Some(address) => address,
+            Some(address) => {
+                let capacity = h.blocks[&address].capacity;
+                h.free_blocks.remove(&(capacity, address));
+                address
+            }
             None => {
                 if !h.growable {
                     return Err(HeapError::OutOfMemory);
@@ -285,6 +294,8 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
                         chunk: h.chunks.len() - 1,
                     },
                 );
+                h.free_blocks.insert((chunk_size, base));
+                h.free_blocks.remove(&(chunk_size, base));
                 base
             }
         };
@@ -305,6 +316,7 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
                     chunk,
                 },
             );
+            h.free_blocks.insert((remainder, address + need));
         } else {
             h.blocks.get_mut(&address).expect("present").capacity += remainder;
         }
@@ -336,23 +348,30 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
 /// Merges the free block at `at` with free neighbors in the same chunk.
 fn coalesce(h: &mut Heap, at: usize) {
     let mut start = at;
+    let mut capacity = h.blocks[&at].capacity;
+    let chunk = h.blocks[&at].chunk;
+    h.free_blocks.remove(&(capacity, at));
     if let Some((&prev, b)) = h.blocks.range(..at).next_back() {
-        let this_chunk = h.blocks[&at].chunk;
-        if b.free && b.chunk == this_chunk && prev + b.capacity == at {
-            let merged = h.blocks.remove(&at).expect("present").capacity;
-            h.blocks.get_mut(&prev).expect("present").capacity += merged;
+        if b.free && b.chunk == chunk && prev + b.capacity == at {
+            let previous_capacity = b.capacity;
+            h.free_blocks.remove(&(previous_capacity, prev));
+            h.blocks.remove(&at).expect("present");
+            capacity += previous_capacity;
             start = prev;
+            h.blocks.get_mut(&start).expect("present").capacity = capacity;
         }
     }
-    let (capacity, chunk) = {
-        let b = &h.blocks[&start];
-        (b.capacity, b.chunk)
-    };
+    h.free_blocks.insert((capacity, start));
     let next = start + capacity;
     if let Some(n) = h.blocks.get(&next) {
         if n.free && n.chunk == chunk {
-            let merged = h.blocks.remove(&next).expect("present").capacity;
-            h.blocks.get_mut(&start).expect("present").capacity += merged;
+            let next_capacity = n.capacity;
+            h.free_blocks.remove(&(capacity, start));
+            h.free_blocks.remove(&(next_capacity, next));
+            h.blocks.remove(&next).expect("present");
+            capacity += next_capacity;
+            h.blocks.get_mut(&start).expect("present").capacity = capacity;
+            h.free_blocks.insert((capacity, start));
         }
     }
 }
