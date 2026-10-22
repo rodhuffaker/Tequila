@@ -292,10 +292,18 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
         move |call| {
             let Some(state) = weak.upgrade() else { return };
             let output = call.u64(2) as usize;
-            // D3DDISPLAYMODE: width, height, refresh rate, D3DFORMAT.
+            // D3DDISPLAYMODE: width, height, refresh rate, D3DFORMAT. The
+            // real screen size, not a hardcoded 1920x1080 — RootsMagic 12
+            // sizes its own main window off this call rather than
+            // `GetSystemMetrics` (which already reports the real size
+            // correctly), so a hardcoded value here left the window
+            // itself, not just its DPI/text scaling, stuck at 1920-wide
+            // on any real screen bigger than that — confirmed live
+            // against a 3840x2400 panel.
+            let (width, height) = state.display.screen_size();
             let mut mode = [0u8; 16];
-            mode[0..4].copy_from_slice(&1920u32.to_le_bytes());
-            mode[4..8].copy_from_slice(&1080u32.to_le_bytes());
+            mode[0..4].copy_from_slice(&width.to_le_bytes());
+            mode[4..8].copy_from_slice(&height.to_le_bytes());
             mode[8..12].copy_from_slice(&60u32.to_le_bytes());
             mode[12..16].copy_from_slice(&22u32.to_le_bytes()); // X8R8G8B8
             if output == 0 || state.host.write(output, &mode).is_err() {
@@ -2961,9 +2969,35 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
             return;
         };
+        // This `IDWriteFactory3` overload has no separate `pixelsPerDip`
+        // argument (unlike the original `CreateGlyphRunAnalysis`, handled
+        // above) — the caller folds its DPI scale into `transform`
+        // (`DWRITE_MATRIX`: m11, m12, m21, m22, dx, dy) instead, the same
+        // place a rotation or skew would go. Tequila does not support a
+        // real rotate/skew text transform, so only the uniform-scale case
+        // (m11) is read; a null transform is the documented identity
+        // matrix (no DPI info at all, hence the 1.0 fallback it already
+        // had) — confirmed live as why RootsMagic 12's on-screen text
+        // stayed stuck at 96 DPI size even after its surrounding layout
+        // (built from other, already-DPI-correct calls) scaled up fully.
+        let transform = call.u64(2) as usize;
+        let pixels_per_dip = if transform != 0 {
+            let mut m11 = [0u8; 4];
+            if state.host.read(transform, &mut m11).is_ok() {
+                f32::from_le_bytes(m11)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
         let analysis = GlyphAnalysis {
             glyph_run,
-            pixels_per_dip: 1.0,
+            pixels_per_dip: if pixels_per_dip.is_finite() && pixels_per_dip > 0.0 {
+                pixels_per_dip
+            } else {
+                1.0
+            },
             baseline_x: call.f32(7),
             baseline_y: call.f32(8),
         };
