@@ -144,6 +144,19 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // `dxgi.dll`/`d3d10.dll`/`d3d10_1.dll`/`d3d11.dll` report as present
+    // (matching real Windows, where the D3D10/D3D11 runtime DLLs ship with
+    // the OS itself and are always loadable even on D3D10-incapable
+    // hardware) but every device/factory entry point fails with
+    // `DXGI_ERROR_UNSUPPORTED`, matching what real hardware without
+    // driver-level D3D10/D3D11 support reports. Making these DLLs
+    // unloadable instead (tried live against RootsMagic 12) does not help:
+    // RootsMagic's secondary-window (Edit Person) D3D context setup has no
+    // D3D9 fallback either way, and an absent DLL just produces an even
+    // less specific "cannot determine D3D support level" failure instead
+    // of "cannot create Direct3D device" — getting that window to render
+    // needs a real (if minimal) D3D10 device, not a different flavor of
+    // "D3D10 isn't there."
     for (name, argc, output) in [
         ("CreateDXGIFactory", 2, 1),
         ("CreateDXGIFactory1", 2, 1),
@@ -161,8 +174,6 @@ pub(super) fn register<'h, H: Host + Sync>(
     }
     for (name, argc, outputs) in [
         ("D3D11CreateDevice", 10, (1 << 7) | (1 << 8) | (1 << 9)),
-        ("D3D10CreateDevice", 6, 1 << 5),
-        ("D3D10CreateDevice1", 7, 1 << 6),
         ("D3D10CreateDeviceAndSwapChain", 8, (1 << 6) | (1 << 7)),
         ("D3D10CreateDeviceAndSwapChain1", 9, (1 << 7) | (1 << 8)),
     ] {
@@ -180,6 +191,38 @@ pub(super) fn register<'h, H: Host + Sync>(
             DXGI_ERROR_UNSUPPORTED,
         );
     }
+    // Unlike the D3D11/`...AndSwapChain` entry points above (never observed
+    // called by RootsMagic 12, so left as graceful failures), plain
+    // `D3D10CreateDevice`/`D3D10CreateDevice1` are what RootsMagic's second
+    // top-level window (Edit Person) actually probes to "determine D3D
+    // support level" before building its own render context — confirmed
+    // live. A real (if minimal) `ID3D10Device` is handed back so that
+    // probe succeeds instead of leaving the window's whole context
+    // creation to fail outright.
+    let s = state.clone();
+    registry.register(
+        "GRAPHICS.D3D10.CREATE",
+        Evidence::Inferred,
+        &["d3d10.dll"],
+        "D3D10CreateDevice",
+        6,
+        move |call| {
+            let output = call.u64(5) as usize;
+            d3d10_create_device(&s, output, call);
+        },
+    );
+    let s = state.clone();
+    registry.register(
+        "GRAPHICS.D3D10.CREATE",
+        Evidence::Inferred,
+        &["d3d10_1.dll"],
+        "D3D10CreateDevice1",
+        7,
+        move |call| {
+            let output = call.u64(6) as usize;
+            d3d10_create_device(&s, output, call);
+        },
+    );
 
     let s = state.clone();
     registry.register(
@@ -321,6 +364,18 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     methods[9] = check_device_type;
     methods[10] = check_device_format;
     methods[16] = create_device;
+    methods[14] = d3d9_entry(state, base, &mut code, 4, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(3) as usize;
+            if output == 0 || state.host.write(output, &d3d9_caps9_bytes()).is_err() {
+                call.set_return_u64(0x8007_0057); // E_INVALIDARG
+            } else {
+                call.set_return_u64(0);
+            }
+        }
+    });
 
     let vtable_bytes: Vec<u8> = methods
         .iter()
@@ -421,6 +476,102 @@ fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>, hwnd: u64) 
         return None;
     }
     stored.insert(hwnd, object);
+    Some(object)
+}
+
+/// Handles `D3D10CreateDevice`/`D3D10CreateDevice1`: writes the shared
+/// `d3d10_device()` object to `output` (the caller's `ppDevice`) and sets
+/// the call's return value, the same contract both entry points share
+/// (only the output argument's position differs between them).
+fn d3d10_create_device<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    output: usize,
+    call: &mut ImportCall,
+) {
+    let Some(device) = d3d10_device(state) else {
+        if output != 0 {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+        }
+        call.set_return_u64(0x8007_000e); // E_OUTOFMEMORY
+        return;
+    };
+    if output == 0 || state.host.write(output, &(device as u64).to_le_bytes()).is_err() {
+        call.set_return_u64(0x8007_0057); // E_INVALIDARG
+    } else {
+        call.set_return_u64(0);
+    }
+}
+
+/// Build the single shared guest `ID3D10Device`/`ID3D10Device1` object used
+/// to answer `D3D10CreateDevice`/`D3D10CreateDevice1`. RootsMagic 12 only
+/// calls these to "determine D3D support level" when opening a second
+/// top-level window (its main window never probes D3D10 at all, going
+/// straight to D3D9) — confirmed live, no method beyond `QueryInterface`/
+/// `AddRef`/`Release` observed called yet, so every other vtable slot
+/// (every index up to `ID3D10Device1`'s full 117, the stable count since
+/// Direct3D 10's 2006 introduction: `ID3D10Device`'s 116 plus
+/// `ID3D10Device1::GetFeatureLevel`) is left on the same shared
+/// "xor eax,eax; ret" S_OK stub `d3d9_factory` uses for its own unmapped
+/// slots, exactly as unqualified as D3D9's own sparse coverage started.
+fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<usize> {
+    const METHOD_COUNT: usize = 117;
+
+    let mut stored = state.d3d10_device.lock().ok()?;
+    if let Some(object) = *stored {
+        return Some(object);
+    }
+    let reservation = state.space.reserve(None, PAGE_SIZE * 2).ok()?;
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, reservation.size, Protection::READ_WRITE_EXECUTE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+
+    let object = base + 0x100;
+    let vtable = base + 0x200;
+    let mut code = vec![0x31, 0xc0, 0xc3]; // xor eax,eax; ret (S_OK)
+    let mut methods = vec![base + PAGE_SIZE; METHOD_COUNT];
+    let query = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(2) as usize;
+            if output == 0
+                || state
+                    .host
+                    .write(output, &(object as u64).to_le_bytes())
+                    .is_err()
+            {
+                call.set_return_u64(0x8000_4002); // E_NOINTERFACE
+            } else {
+                call.set_return_u64(0);
+            }
+        }
+    });
+    let count = d3d9_entry(state, base, &mut code, 1, |call| call.set_return_u64(1));
+    methods[0] = query;
+    methods[1] = count;
+    methods[2] = count;
+
+    let vtable_bytes: Vec<u8> = methods
+        .iter()
+        .flat_map(|address| (*address as u64).to_le_bytes())
+        .collect();
+    if state
+        .host
+        .write(object, &(vtable as u64).to_le_bytes())
+        .is_err()
+        || state.host.write(vtable, &vtable_bytes).is_err()
+        || state.host.write(base + PAGE_SIZE, &code).is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    *stored = Some(object);
     Some(object)
 }
 
@@ -1450,6 +1601,126 @@ fn d3d9_resource_method<H: Host + Sync>(
         }
         _ => call.set_return_u64(0),
     }
+}
+
+/// A `D3DCAPS9` reporting a generic, generously capable Shader-Model-3 HAL
+/// device: real D3D9 apps (FireMonkey's `FMX.Context.DX9` among them) read
+/// this once at startup and gate later device/context creation on it, so a
+/// caps struct left zeroed (the previous behavior, since this vtable slot
+/// was unimplemented and fell through to the generic "xor eax,eax; ret
+/// S_OK" stub shared by every unmapped `IDirect3D9` method) silently told
+/// the guest no texture, shader, or multi-render-target capability
+/// exists — confirmed live as the cause of RootsMagic 12's "Cannot create
+/// Direct3D device" error when opening a second top-level window (Edit
+/// Person), which validates against these cached-at-startup caps before
+/// ever calling `CreateDevice` again. Bit-flag fields report every bit set
+/// (claim support for everything Tequila doesn't itself refuse elsewhere,
+/// e.g. in `check_device_type`/`check_device_format`); numeric limit
+/// fields use generous, internally-consistent real-GPU-like values. Field
+/// order and sizes follow the stable, unchanged-since-DirectX-9.0
+/// `D3DCAPS9` layout (`d3d9caps.h`), which is pointer-free and so has an
+/// identical layout on x86 and x64.
+fn d3d9_caps9_bytes() -> [u8; 300] {
+    const ALL_BITS: u32 = 0xffff_ffff;
+    let ints: [u32; 64] = [
+        1,             // DeviceType = D3DDEVTYPE_HAL
+        0,             // AdapterOrdinal
+        ALL_BITS,      // Caps
+        ALL_BITS,      // Caps2
+        ALL_BITS,      // Caps3
+        ALL_BITS,      // PresentationIntervals
+        ALL_BITS,      // CursorCaps
+        ALL_BITS,      // DevCaps
+        ALL_BITS,      // PrimitiveMiscCaps
+        ALL_BITS,      // RasterCaps
+        ALL_BITS,      // ZCmpCaps
+        ALL_BITS,      // SrcBlendCaps
+        ALL_BITS,      // DestBlendCaps
+        ALL_BITS,      // AlphaCmpCaps
+        ALL_BITS,      // ShadeCaps
+        ALL_BITS,      // TextureCaps
+        ALL_BITS,      // TextureFilterCaps
+        ALL_BITS,      // CubeTextureFilterCaps
+        ALL_BITS,      // VolumeTextureFilterCaps
+        ALL_BITS,      // TextureAddressCaps
+        ALL_BITS,      // VolumeTextureAddressCaps
+        ALL_BITS,      // LineCaps
+        8192,          // MaxTextureWidth
+        8192,          // MaxTextureHeight
+        2048,          // MaxVolumeExtent
+        8192,          // MaxTextureRepeat
+        8192,          // MaxTextureAspectRatio
+        16,            // MaxAnisotropy
+        // MaxVertexW, GuardBand{Left,Top,Right,Bottom}, ExtentsAdjust: floats, filled below
+        0, 0, 0, 0, 0, 0,
+        ALL_BITS,      // StencilCaps
+        ALL_BITS,      // FVFCaps
+        ALL_BITS,      // TextureOpCaps
+        8,             // MaxTextureBlendStages
+        16,            // MaxSimultaneousTextures
+        ALL_BITS,      // VertexProcessingCaps
+        8,             // MaxActiveLights
+        6,             // MaxUserClipPlanes
+        4,             // MaxVertexBlendMatrices
+        8,             // MaxVertexBlendMatrixIndex
+        0,             // MaxPointSize: float, filled below
+        0x000f_ffff,   // MaxPrimitiveCount
+        0x00ff_ffff,   // MaxVertexIndex
+        16,            // MaxStreams
+        508,           // MaxStreamStride
+        0xffff_0300,   // VertexShaderVersion = D3DVS_VERSION(3,0)
+        256,           // MaxVertexShaderConst
+        0xffff_0300,   // PixelShaderVersion = D3DPS_VERSION(3,0)
+        0,             // PixelShader1xMaxValue: float, filled below
+        ALL_BITS,      // DevCaps2
+        0,             // MaxNpatchTessellationLevel: float, filled below
+        0,             // Reserved5
+        0,             // MasterAdapterOrdinal
+        0,             // AdapterOrdinalInGroup
+        1,             // NumberOfAdaptersInGroup
+        ALL_BITS,      // DeclTypes
+        4,             // NumSimultaneousRTs
+        ALL_BITS,      // StretchRectFilterCaps
+        ALL_BITS,      // VS20Caps.Caps
+        24,            // VS20Caps.DynamicFlowControlDepth
+    ];
+    let floats: [(usize, f32); 7] = [
+        (28, 1.0e10),  // MaxVertexW
+        (29, 1.0e4),   // GuardBandLeft
+        (30, 1.0e4),   // GuardBandTop
+        (31, 1.0e4),   // GuardBandRight
+        (32, 1.0e4),   // GuardBandBottom
+        (33, 0.0),     // ExtentsAdjust
+        (44, 256.0),   // MaxPointSize
+    ];
+    let mut words = ints.to_vec();
+    for (index, value) in floats {
+        words[index] = value.to_bits();
+    }
+    words[52] = (65504.0f32).to_bits(); // PixelShader1xMaxValue
+    words[54] = (1.0f32).to_bits(); // MaxNpatchTessellationLevel
+    // VS20Caps.{NumTemps, StaticFlowControlDepth}, MaxVShaderInstructionsExecuted,
+    // MaxVertexShader30InstructionSlots, PS20Caps.{Caps, DynamicFlowControlDepth,
+    // NumTemps, StaticFlowControlDepth, NumInstructionSlots},
+    // MaxPShaderInstructionsExecuted, MaxPixelShader30InstructionSlots.
+    words.extend_from_slice(&[
+        32,          // VS20Caps.NumTemps
+        4,           // VS20Caps.StaticFlowControlDepth
+        0xffff,      // MaxVShaderInstructionsExecuted
+        32768,       // MaxVertexShader30InstructionSlots
+        ALL_BITS,    // PS20Caps.Caps
+        24,          // PS20Caps.DynamicFlowControlDepth
+        32,          // PS20Caps.NumTemps
+        4,           // PS20Caps.StaticFlowControlDepth
+        512,         // PS20Caps.NumInstructionSlots
+        0xffff,      // MaxPShaderInstructionsExecuted
+        32768,       // MaxPixelShader30InstructionSlots
+    ]);
+    let mut bytes = [0u8; 300];
+    for (index, word) in words.iter().enumerate() {
+        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
 }
 
 fn d3d9_entry<'h, H: Host + Sync>(

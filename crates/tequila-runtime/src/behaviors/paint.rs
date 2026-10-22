@@ -1307,6 +1307,85 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // BOOL UpdateLayeredWindow(HWND hWnd, HDC hdcDst, POINT *pptDst,
+    // SIZE *psize, HDC hdcSrc, POINT *pptSrc, COLORREF crKey,
+    // BLENDFUNCTION *pblend, DWORD dwFlags): how a `WS_EX_LAYERED` window
+    // shows content, instead of `WM_PAINT` — confirmed live as RootsMagic
+    // 12's own path for a field-level popup, which crashed the whole guest
+    // (an unresolved import is fatal) until this was added. `hdcSrc`'s
+    // pixels are copied straight onto `hWnd`'s own surface and presented,
+    // reusing the same `blit`/`present` machinery as `BitBlt`/`ReleaseDC`.
+    // `hdcDst` and `crKey` are ignored (no separate "screen DC" concept, no
+    // color-key transparency path), and `pblend`'s per-pixel/constant
+    // alpha is not applied — a source DC with real alpha coverage (the
+    // common case for a drop shadow or anti-aliased edge) still composites
+    // correctly through the window's own presented bitmap, but a window
+    // relying on `pblend`'s separate constant-alpha multiplier for a fade
+    // effect shows full opacity instead. `pptDst` (repositioning the
+    // window) is not implemented, unqualified since no probe has needed
+    // it yet.
+    let s = state.clone();
+    registry.register(
+        "WINDOW.LAYERED.UPDATE",
+        Evidence::Documented,
+        USER32,
+        "UpdateLayeredWindow",
+        9,
+        move |call| {
+            let hwnd = call.u64(0);
+            let hdc_src = call.u64(4);
+            if hdc_src == 0 {
+                return call.set_return_u64(1);
+            }
+            let Some(src_dc) = dc_of(&s, hdc_src) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let read_point = |ptr: u64| -> Option<(i32, i32)> {
+                if ptr == 0 {
+                    return None;
+                }
+                let mut b = [0u8; 8];
+                s.host.read(ptr as usize, &mut b).ok()?;
+                Some((
+                    i32::from_le_bytes(b[0..4].try_into().expect("4 bytes")),
+                    i32::from_le_bytes(b[4..8].try_into().expect("4 bytes")),
+                ))
+            };
+            let src_point = read_point(call.u64(5)).unwrap_or((0, 0));
+            let size = read_point(call.u64(3)).or_else(|| {
+                s.windows
+                    .lock()
+                    .expect("windows mutex")
+                    .client_rect(hwnd)
+                    .map(|r| (r.width(), r.height()))
+            });
+            let Some((width, height)) = size else {
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            };
+            if width <= 0 || height <= 0 {
+                return call.set_return_u64(1);
+            }
+            let Some(source) = snapshot(&s, &src_dc) else {
+                return call.set_return_u64(1);
+            };
+            let from = (
+                src_dc.origin.0 + src_point.0,
+                src_dc.origin.1 + src_point.1,
+            );
+            let Some(dest) = open_dc(&s, hwnd, None, false) else {
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            };
+            if let Some(dc) = dc_of(&s, dest) {
+                let target = Rect::new(0, 0, width, height).offset(dc.origin.0, dc.origin.1);
+                draw(&s, &dc, |bm| {
+                    bm.blit(&target, &dc.clip, &source, from, Rop::SrcCopy, 0)
+                });
+            }
+            close_dc(&s, dest);
+            call.set_return_u64(1);
+        },
+    );
+
     // int FillRect(HDC, const RECT *, HBRUSH)
     let s = state.clone();
     registry.register(

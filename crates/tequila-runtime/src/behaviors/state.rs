@@ -215,6 +215,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// first window's leftover bindings — confirmed live as a blank Edit
     /// Person dialog.
     pub(crate) d3d9_devices: Mutex<HashMap<u64, usize>>,
+    /// Guest-side ID3D10Device/ID3D10Device1 object: a single shared
+    /// instance is enough since, unlike D3D9, nothing here renders through
+    /// it yet (see `d3d10_device` in `graphics.rs`).
+    pub(crate) d3d10_device: Mutex<Option<usize>>,
     /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
@@ -413,6 +417,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_objects: Mutex::new(None),
             d3d9_object: Mutex::new(None),
             d3d9_devices: Mutex::new(HashMap::new()),
+            d3d10_device: Mutex::new(None),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
             graphics_text_format_count: AtomicU32::new(0),
