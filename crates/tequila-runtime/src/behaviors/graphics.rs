@@ -49,6 +49,9 @@ const GLYPH_ANALYSIS_CAPACITY: usize = 16_384;
 const FONT_FILE_DATA_OFFSET: usize = 0x40000;
 const TEXT_FORMATS_OFFSET: usize = 0x10000;
 const TEXT_LAYOUTS_OFFSET: usize = 0x12000;
+// Keep layouts below the glyph-analysis area at 0x100000. Each layout gets
+// one 4 KiB slot, enough for its metadata and up to 2,000 UTF-16 code units.
+const TEXT_LAYOUT_CAPACITY: usize = 224;
 const CODE_OFFSET: usize = PAGE_SIZE;
 
 #[derive(Clone, Debug)]
@@ -345,13 +348,13 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
                 call.set_return_u64(0x8007_000e); // E_OUTOFMEMORY
                 return;
             };
-            state
-                .d3d9_render
-                .lock()
-                .expect("d3d9 render mutex")
-                .entry(device)
-                .or_default()
-                .hwnd = Some(hwnd);
+            let (bb_width, bb_height) = real_backbuffer_size(&state, hwnd);
+            {
+                let mut render = state.d3d9_render.lock().expect("d3d9 render mutex");
+                let entry = render.entry(device).or_default();
+                entry.hwnd = Some(hwnd);
+                entry.viewport = Some((0, 0, bb_width, bb_height));
+            }
             if output == 0
                 || state
                     .host
@@ -411,7 +414,9 @@ fn d3d9_factory<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
 /// stream stays readable while the renderer is built.
 fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>, hwnd: u64) -> Option<usize> {
     const METHOD_COUNT: usize = 119;
-    static LOGGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(usize, usize)>>,
+    > = std::sync::OnceLock::new();
 
     let mut stored = state.d3d9_devices.lock().ok()?;
     if let Some(&device) = stored.get(&hwnd) {
@@ -446,13 +451,16 @@ fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>, hwnd: u64) 
     for index in 0..METHOD_COUNT {
         let weak = weak.clone();
         let entry = Box::new(ImportEntry::new(10, move |call| {
-            let slot = index / 64;
-            let bit = 1u64 << (index % 64);
-            if LOGGED[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            let first_for_device = LOGGED
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                .lock()
+                .map(|mut seen| seen.insert((object, index)))
+                .unwrap_or(false);
+            if first_for_device {
                 let args = (0..10)
                     .map(|argument| format!("{:#x}", call.u64(argument)))
                     .collect::<Vec<_>>();
-                eprintln!("D3D9-DEVICE method={index} args={args:?}");
+                eprintln!("D3D9-DEVICE device={object:#x} method={index} args={args:?}");
             }
             let Some(state) = weak.upgrade() else {
                 call.set_return_u64(0x8000_4005);
@@ -503,7 +511,12 @@ fn d3d10_create_device<H: Host + Sync>(
         call.set_return_u64(0x8007_000e); // E_OUTOFMEMORY
         return;
     };
-    if output == 0 || state.host.write(output, &(device as u64).to_le_bytes()).is_err() {
+    if output == 0
+        || state
+            .host
+            .write(output, &(device as u64).to_le_bytes())
+            .is_err()
+    {
         call.set_return_u64(0x8007_0057); // E_INVALIDARG
     } else {
         call.set_return_u64(0);
@@ -523,6 +536,7 @@ fn d3d10_create_device<H: Host + Sync>(
 /// slots, exactly as unqualified as D3D9's own sparse coverage started.
 fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<usize> {
     const METHOD_COUNT: usize = 117;
+    static LOGGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
     let mut stored = state.d3d10_device.lock().ok()?;
     if let Some(object) = *stored {
@@ -564,6 +578,39 @@ fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     methods[0] = query;
     methods[1] = count;
     methods[2] = count;
+
+    // The secondary RootsMagic window uses this device to select its
+    // rendering path. Log each otherwise-unimplemented method once so we
+    // can replace only the methods that this program actually calls with
+    // signature-correct behavior. Returning S_OK without filling outputs
+    // is intentionally still the current behavior until those calls are
+    // identified.
+    let weak = Arc::downgrade(state);
+    for (index, method) in methods.iter_mut().enumerate().skip(3) {
+        let weak = weak.clone();
+        let entry = Box::new(ImportEntry::new(10, move |call| {
+            let slot = index / 64;
+            let bit = 1u64 << (index % 64);
+            if LOGGED[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                let args = (0..10)
+                    .map(|argument| format!("{:#x}", call.u64(argument)))
+                    .collect::<Vec<_>>();
+                eprintln!("D3D10-DEVICE method={index} args={args:?}");
+            }
+            if weak.upgrade().is_some() {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8000_4005);
+            }
+        }));
+        *method = base + PAGE_SIZE + code.len();
+        code.extend_from_slice(&entry.stub());
+        state
+            .graphics_entries
+            .lock()
+            .expect("graphics entries mutex")
+            .push(entry);
+    }
 
     let vtable_bytes: Vec<u8> = methods
         .iter()
@@ -627,6 +674,26 @@ pub(crate) struct D3d9VertexElement {
 /// target's pixel space (INFERRED from observed draw calls using small
 /// integer-ish coordinates matching window size, not NDC), so positions are
 /// used directly without applying a transform matrix.
+/// The real, DPI-correct size to treat as this window's D3D9 backbuffer:
+/// its current client rect, or a safe fallback if the window isn't known
+/// yet. FireMonkey creates its device with a `BackBufferWidth`/`Height` of
+/// `2x2` (confirmed live) — a placeholder — then calls `Reset` with the
+/// real size once known; real D3D9 also auto-initializes the viewport to
+/// the backbuffer size on `CreateDevice`/`Reset`, which a caller that never
+/// explicitly calls `SetViewport` itself relies on. Both call sites use
+/// this instead of trusting the guest's placeholder/requested size, since
+/// Tequila always renders into a surface tied to the real window anyway.
+fn real_backbuffer_size<'h, H: Host + Sync>(state: &ProcessState<'h, H>, hwnd: u64) -> (u32, u32) {
+    state
+        .windows
+        .lock()
+        .ok()
+        .and_then(|w| w.client_rect(hwnd))
+        .map(|r| (r.width().max(0) as u32, r.height().max(0) as u32))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((1920, 1080))
+}
+
 #[derive(Default)]
 pub(crate) struct D3d9RenderState {
     pub(crate) hwnd: Option<u64>,
@@ -646,6 +713,13 @@ static DWRITE_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_RENDER_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_DIAG_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_GLYPH_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_ANALYSIS_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_FORMAT_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_DPI_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_SCALE_ANALYSIS_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_SCALE_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_TEXTURE_BOUNDS_LOGS: AtomicU64 = AtomicU64::new(0);
+static DWRITE_TEXTURE_DATA_LOGS: AtomicU64 = AtomicU64::new(0);
 
 fn trace_dwrite_draw(renderer: &str, text: &str) {
     if DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
@@ -735,7 +809,6 @@ fn d3d9_device_method<H: Host + Sync>(
                 | 9
                 | 11
                 | 12
-                | 16
                 | 17
                 | 20
                 | 21
@@ -749,6 +822,29 @@ fn d3d9_device_method<H: Host + Sync>(
                 | 88..=99
                 | 101..=103
                 | 105..=117 => call.set_return_u64(0),
+                // Reset(D3DPRESENT_PARAMETERS*): a real no-op (it used to
+                // be, silently) left `GetViewport`'s cache unset, so a
+                // caller that trusts D3D9's documented "Reset
+                // re-initializes the viewport to the backbuffer size"
+                // behavior instead of calling SetViewport itself got back
+                // GetViewport's hardcoded 1920x1080 fallback regardless of
+                // the real screen/window size. Re-sync it to the real
+                // window here the same way CreateDevice does.
+                16 => {
+                    let hwnd = state
+                        .d3d9_render
+                        .lock()
+                        .ok()
+                        .and_then(|render| render.get(&device).and_then(|r| r.hwnd));
+                    if let Some(hwnd) = hwnd {
+                        let (width, height) = real_backbuffer_size(state, hwnd);
+                        if let Ok(mut render) = state.d3d9_render.lock() {
+                            render.entry(device).or_default().viewport =
+                                Some((0, 0, width, height));
+                        }
+                    }
+                    call.set_return_u64(0);
+                }
                 48 => {
                     let viewport = call.u64(1) as usize;
                     let (x, y, width, height) = state
@@ -1631,75 +1727,80 @@ fn d3d9_resource_method<H: Host + Sync>(
 fn d3d9_caps9_bytes() -> [u8; 300] {
     const ALL_BITS: u32 = 0xffff_ffff;
     let ints: [u32; 64] = [
-        1,             // DeviceType = D3DDEVTYPE_HAL
-        0,             // AdapterOrdinal
-        ALL_BITS,      // Caps
-        ALL_BITS,      // Caps2
-        ALL_BITS,      // Caps3
-        ALL_BITS,      // PresentationIntervals
-        ALL_BITS,      // CursorCaps
-        ALL_BITS,      // DevCaps
-        ALL_BITS,      // PrimitiveMiscCaps
-        ALL_BITS,      // RasterCaps
-        ALL_BITS,      // ZCmpCaps
-        ALL_BITS,      // SrcBlendCaps
-        ALL_BITS,      // DestBlendCaps
-        ALL_BITS,      // AlphaCmpCaps
-        ALL_BITS,      // ShadeCaps
-        ALL_BITS,      // TextureCaps
-        ALL_BITS,      // TextureFilterCaps
-        ALL_BITS,      // CubeTextureFilterCaps
-        ALL_BITS,      // VolumeTextureFilterCaps
-        ALL_BITS,      // TextureAddressCaps
-        ALL_BITS,      // VolumeTextureAddressCaps
-        ALL_BITS,      // LineCaps
-        8192,          // MaxTextureWidth
-        8192,          // MaxTextureHeight
-        2048,          // MaxVolumeExtent
-        8192,          // MaxTextureRepeat
-        8192,          // MaxTextureAspectRatio
-        16,            // MaxAnisotropy
+        1,        // DeviceType = D3DDEVTYPE_HAL
+        0,        // AdapterOrdinal
+        ALL_BITS, // Caps
+        ALL_BITS, // Caps2
+        ALL_BITS, // Caps3
+        ALL_BITS, // PresentationIntervals
+        ALL_BITS, // CursorCaps
+        ALL_BITS, // DevCaps
+        ALL_BITS, // PrimitiveMiscCaps
+        ALL_BITS, // RasterCaps
+        ALL_BITS, // ZCmpCaps
+        ALL_BITS, // SrcBlendCaps
+        ALL_BITS, // DestBlendCaps
+        ALL_BITS, // AlphaCmpCaps
+        ALL_BITS, // ShadeCaps
+        ALL_BITS, // TextureCaps
+        ALL_BITS, // TextureFilterCaps
+        ALL_BITS, // CubeTextureFilterCaps
+        ALL_BITS, // VolumeTextureFilterCaps
+        ALL_BITS, // TextureAddressCaps
+        ALL_BITS, // VolumeTextureAddressCaps
+        ALL_BITS, // LineCaps
+        8192,     // MaxTextureWidth
+        8192,     // MaxTextureHeight
+        2048,     // MaxVolumeExtent
+        8192,     // MaxTextureRepeat
+        8192,     // MaxTextureAspectRatio
+        16,       // MaxAnisotropy
         // MaxVertexW, GuardBand{Left,Top,Right,Bottom}, ExtentsAdjust: floats, filled below
-        0, 0, 0, 0, 0, 0,
-        ALL_BITS,      // StencilCaps
-        ALL_BITS,      // FVFCaps
-        ALL_BITS,      // TextureOpCaps
-        8,             // MaxTextureBlendStages
-        16,            // MaxSimultaneousTextures
-        ALL_BITS,      // VertexProcessingCaps
-        8,             // MaxActiveLights
-        6,             // MaxUserClipPlanes
-        4,             // MaxVertexBlendMatrices
-        8,             // MaxVertexBlendMatrixIndex
-        0,             // MaxPointSize: float, filled below
-        0x000f_ffff,   // MaxPrimitiveCount
-        0x00ff_ffff,   // MaxVertexIndex
-        16,            // MaxStreams
-        508,           // MaxStreamStride
-        0xffff_0300,   // VertexShaderVersion = D3DVS_VERSION(3,0)
-        256,           // MaxVertexShaderConst
-        0xffff_0300,   // PixelShaderVersion = D3DPS_VERSION(3,0)
-        0,             // PixelShader1xMaxValue: float, filled below
-        ALL_BITS,      // DevCaps2
-        0,             // MaxNpatchTessellationLevel: float, filled below
-        0,             // Reserved5
-        0,             // MasterAdapterOrdinal
-        0,             // AdapterOrdinalInGroup
-        1,             // NumberOfAdaptersInGroup
-        ALL_BITS,      // DeclTypes
-        4,             // NumSimultaneousRTs
-        ALL_BITS,      // StretchRectFilterCaps
-        ALL_BITS,      // VS20Caps.Caps
-        24,            // VS20Caps.DynamicFlowControlDepth
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        ALL_BITS,    // StencilCaps
+        ALL_BITS,    // FVFCaps
+        ALL_BITS,    // TextureOpCaps
+        8,           // MaxTextureBlendStages
+        16,          // MaxSimultaneousTextures
+        ALL_BITS,    // VertexProcessingCaps
+        8,           // MaxActiveLights
+        6,           // MaxUserClipPlanes
+        4,           // MaxVertexBlendMatrices
+        8,           // MaxVertexBlendMatrixIndex
+        0,           // MaxPointSize: float, filled below
+        0x000f_ffff, // MaxPrimitiveCount
+        0x00ff_ffff, // MaxVertexIndex
+        16,          // MaxStreams
+        508,         // MaxStreamStride
+        0xffff_0300, // VertexShaderVersion = D3DVS_VERSION(3,0)
+        256,         // MaxVertexShaderConst
+        0xffff_0300, // PixelShaderVersion = D3DPS_VERSION(3,0)
+        0,           // PixelShader1xMaxValue: float, filled below
+        ALL_BITS,    // DevCaps2
+        0,           // MaxNpatchTessellationLevel: float, filled below
+        0,           // Reserved5
+        0,           // MasterAdapterOrdinal
+        0,           // AdapterOrdinalInGroup
+        1,           // NumberOfAdaptersInGroup
+        ALL_BITS,    // DeclTypes
+        4,           // NumSimultaneousRTs
+        ALL_BITS,    // StretchRectFilterCaps
+        ALL_BITS,    // VS20Caps.Caps
+        24,          // VS20Caps.DynamicFlowControlDepth
     ];
     let floats: [(usize, f32); 7] = [
-        (28, 1.0e10),  // MaxVertexW
-        (29, 1.0e4),   // GuardBandLeft
-        (30, 1.0e4),   // GuardBandTop
-        (31, 1.0e4),   // GuardBandRight
-        (32, 1.0e4),   // GuardBandBottom
-        (33, 0.0),     // ExtentsAdjust
-        (44, 256.0),   // MaxPointSize
+        (28, 1.0e10), // MaxVertexW
+        (29, 1.0e4),  // GuardBandLeft
+        (30, 1.0e4),  // GuardBandTop
+        (31, 1.0e4),  // GuardBandRight
+        (32, 1.0e4),  // GuardBandBottom
+        (33, 0.0),    // ExtentsAdjust
+        (44, 256.0),  // MaxPointSize
     ];
     let mut words = ints.to_vec();
     for (index, value) in floats {
@@ -1707,22 +1808,22 @@ fn d3d9_caps9_bytes() -> [u8; 300] {
     }
     words[52] = (65504.0f32).to_bits(); // PixelShader1xMaxValue
     words[54] = (1.0f32).to_bits(); // MaxNpatchTessellationLevel
-    // VS20Caps.{NumTemps, StaticFlowControlDepth}, MaxVShaderInstructionsExecuted,
-    // MaxVertexShader30InstructionSlots, PS20Caps.{Caps, DynamicFlowControlDepth,
-    // NumTemps, StaticFlowControlDepth, NumInstructionSlots},
-    // MaxPShaderInstructionsExecuted, MaxPixelShader30InstructionSlots.
+                                    // VS20Caps.{NumTemps, StaticFlowControlDepth}, MaxVShaderInstructionsExecuted,
+                                    // MaxVertexShader30InstructionSlots, PS20Caps.{Caps, DynamicFlowControlDepth,
+                                    // NumTemps, StaticFlowControlDepth, NumInstructionSlots},
+                                    // MaxPShaderInstructionsExecuted, MaxPixelShader30InstructionSlots.
     words.extend_from_slice(&[
-        32,          // VS20Caps.NumTemps
-        4,           // VS20Caps.StaticFlowControlDepth
-        0xffff,      // MaxVShaderInstructionsExecuted
-        32768,       // MaxVertexShader30InstructionSlots
-        ALL_BITS,    // PS20Caps.Caps
-        24,          // PS20Caps.DynamicFlowControlDepth
-        32,          // PS20Caps.NumTemps
-        4,           // PS20Caps.StaticFlowControlDepth
-        512,         // PS20Caps.NumInstructionSlots
-        0xffff,      // MaxPShaderInstructionsExecuted
-        32768,       // MaxPixelShader30InstructionSlots
+        32,       // VS20Caps.NumTemps
+        4,        // VS20Caps.StaticFlowControlDepth
+        0xffff,   // MaxVShaderInstructionsExecuted
+        32768,    // MaxVertexShader30InstructionSlots
+        ALL_BITS, // PS20Caps.Caps
+        24,       // PS20Caps.DynamicFlowControlDepth
+        32,       // PS20Caps.NumTemps
+        4,        // PS20Caps.StaticFlowControlDepth
+        512,      // PS20Caps.NumInstructionSlots
+        0xffff,   // MaxPShaderInstructionsExecuted
+        32768,    // MaxPixelShader30InstructionSlots
     ]);
     let mut bytes = [0u8; 300];
     for (index, word) in words.iter().enumerate() {
@@ -1800,7 +1901,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     let font_file_loader = base + FONT_FILE_LOADER_OBJECT;
     let font_file_stream = base + FONT_FILE_STREAM_OBJECT;
     let selected_font = tequila_gdi::Font::create(-16, 0, 400, false, false, false, 0, "Segoe UI");
-    let font_bytes: Arc<[u8]> = super::text::font_data(&selected_font).ok_or(())?.into();
+    let font_bytes = super::text::font_data(&selected_font).ok_or(())?;
     if FONT_FILE_DATA_OFFSET + font_bytes.len() > PAGE_SIZE * PAGE_COUNT
         || state
             .host
@@ -1915,6 +2016,15 @@ fn initialize_objects<'h, H: Host + Sync>(
             }
             let object = base + TEXT_FORMATS_OFFSET + index * 32;
             let size = call.f32(6).clamp(1.0, 256.0);
+            if DWRITE_FORMAT_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+                eprintln!(
+                    "DWRITE-SCALE text-format size_dip={size:?} system_dpi={} weight={} style={} family_ptr={:#x}",
+                    state.display.dpi(),
+                    call.u64(3),
+                    call.u64(4),
+                    call.u64(1)
+                );
+            }
             let _ = state
                 .host
                 .write(object, &((base + RESOURCE_VTABLE) as u64).to_le_bytes());
@@ -1975,15 +2085,57 @@ fn initialize_objects<'h, H: Host + Sync>(
     );
     let get_max_bitmap_size =
         add_code_stub(&mut code, base, vec![0xb8, 0x00, 0x40, 0x00, 0x00, 0xc3]);
-    let get_transform = add_code_stub(
-        &mut code,
-        base,
-        vec![
-            0xc7, 0x02, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x42, 0x04, 0x00, 0x00, 0x00, 0x00, 0xc7,
-            0x42, 0x08, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x42, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xc7,
-            0x42, 0x10, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x42, 0x14, 0x00, 0x00, 0x00, 0x00, 0xc3,
-        ],
-    );
+    // SetTransform/GetTransform: FireMonkey/Skia establish the render
+    // target's device scale by calling SetTransform with a scale matrix
+    // (D2D1::Matrix3x2F::Scale), not just SetDpi — some draws reach their
+    // real on-screen size only through this path. A hardcoded-identity
+    // GetTransform (the previous stub) and a no-op SetTransform meant that
+    // scale was silently dropped: text and shapes stayed rendered at 1x
+    // DIP==pixel while the surrounding, already-DPI-correct layout expected
+    // them at the real scale, undersizing them and leaving them blurry
+    // where the app then stretched the result to fit. Only the uniform
+    // scale (m11) is honored, matching the DWRITE_MATRIX handling above:
+    // Tequila has no real rotate/skew transform support.
+    let set_transform = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 2, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let target = call.u64(0) as usize;
+            let matrix = call.u64(1) as usize;
+            if matrix == 0 {
+                return;
+            }
+            let mut raw = [0u8; 24];
+            if state.host.read(matrix, &mut raw).is_err() {
+                return;
+            }
+            let values: [f32; 6] = std::array::from_fn(|i| {
+                f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            state
+                .graphics_target_transform
+                .lock()
+                .expect("graphics target transform mutex")
+                .insert(target, values);
+        })
+    };
+    let get_transform = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 2, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let target = call.u64(0) as usize;
+            let output = call.u64(1) as usize;
+            if output == 0 {
+                return;
+            }
+            let values = target_transform(&state, target);
+            let mut bytes = [0u8; 24];
+            for (i, v) in values.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let _ = state.host.write(output, &bytes);
+        })
+    };
     let get_zero_u32 = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
     let get_tags = add_code_stub(
         &mut code,
@@ -2153,7 +2305,7 @@ fn initialize_objects<'h, H: Host + Sync>(
                 .read(brush.saturating_add(8), &mut color_bytes)
                 .is_ok();
         if let (Some(hwnd), true, true) = (hwnd, rect_ok, color_ok) {
-            let scale = target_dpi(&state, target) / 96.0;
+            let scale = target_scale(&state, target);
             let values: [f32; 4] = std::array::from_fn(|i| {
                 f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) * scale
             });
@@ -2238,6 +2390,13 @@ fn initialize_objects<'h, H: Host + Sync>(
             let Some(state) = weak.upgrade() else { return };
             let target = call.u64(0) as usize;
             let dpi_x = call.f32(1);
+            let dpi_y = call.f32(2);
+            if DWRITE_DPI_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+                eprintln!(
+                    "DWRITE-SCALE SetDpi target={target:#x} dpi=({dpi_x:?},{dpi_y:?}) system_dpi={}",
+                    state.display.dpi()
+                );
+            }
             if dpi_x.is_finite() && dpi_x > 0.0 {
                 state
                     .graphics_target_dpi
@@ -2261,6 +2420,8 @@ fn initialize_objects<'h, H: Host + Sync>(
     target_vtable[27] = draw_text;
     target_vtable[28] = draw_text_layout;
     target_vtable[29] = draw_glyph_run;
+    target_vtable[30] = set_transform;
+    target_vtable[31] = get_transform;
     target_vtable[47] = clear;
     target_vtable[48] = begin_draw;
     target_vtable[49] = end_draw;
@@ -2866,12 +3027,71 @@ fn initialize_objects<'h, H: Host + Sync>(
     // gets glyph data from remains unidentified.
     write_factory_vtable[3] =
         add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
+    // RootsMagic reaches these Factory methods, so don't let the diagnostic
+    // no-op entries report success without producing the required objects.
+    // Custom collection loaders aren't implemented; report that explicitly.
+    let weak = Arc::downgrade(state);
+    write_factory_vtable[4] = graphics_entry(state, base, &mut code, 5, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(4) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8000_4003); // E_POINTER
+            return;
+        }
+        if state.host.write(output, &0u64.to_le_bytes()).is_err() {
+            call.set_return_u64(0x8000_4003);
+        } else if call.u64(1) == 0 {
+            call.set_return_u64(0x8007_0057); // E_INVALIDARG: null loader
+        } else {
+            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+        }
+    });
+    let weak = Arc::downgrade(state);
+    write_factory_vtable[5] = graphics_entry(state, base, &mut code, 2, move |call| {
+        if weak.upgrade().is_none() {
+            return;
+        }
+        call.set_return_u64(if call.u64(1) == 0 {
+            0x8007_0057 // E_INVALIDARG: null loader
+        } else {
+            0x8000_4001 // E_NOTIMPL
+        });
+    });
     write_factory_vtable[15] = create_text_format;
     write_factory_vtable[18] = create_text_layout;
     write_factory_vtable[19] = create_gdi_text_layout;
     let create_fallback_builder =
         add_code_stub(&mut code, base, output_object_stub(1, fallback_builder, 0));
     write_factory_vtable[26] = create_fallback_builder;
+    // This shim only exposes monochrome glyphs. DirectWrite expects
+    // DWRITE_E_NOCOLOR and a null enumerator so the caller draws the original
+    // glyph run normally.
+    let weak = Arc::downgrade(state);
+    write_factory_vtable[28] = graphics_entry(state, base, &mut code, 9, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(8) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8000_4003); // E_POINTER
+        } else if state.host.write(output, &0u64.to_le_bytes()).is_err() {
+            call.set_return_u64(0x8000_4003); // E_POINTER
+        } else {
+            call.set_return_u64(0x8898_500c); // DWRITE_E_NOCOLOR
+        }
+    });
+    // CreateCustomRenderingParams isn't backed by a rendering-params object
+    // yet. Clear the out-parameter and fail honestly so callers can fall back.
+    let weak = Arc::downgrade(state);
+    write_factory_vtable[29] = graphics_entry(state, base, &mut code, 9, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(8) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8000_4003); // E_POINTER
+        } else if state.host.write(output, &0u64.to_le_bytes()).is_err() {
+            call.set_return_u64(0x8000_4003); // E_POINTER
+        } else {
+            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+        }
+    });
     // IDWriteFactory::CreateNumberSubstitution(method, localeName,
     // ignoreUserOverride, numberSubstitution*): FireMonkey calls this once
     // per fallback-table entry while building its font fallback chain
@@ -2887,18 +3107,20 @@ fn initialize_objects<'h, H: Host + Sync>(
     write_factory_vtable[23] = graphics_entry(state, base, &mut code, 9, move |call| {
         let Some(state) = weak.upgrade() else { return };
         let output = call.u64(8) as usize;
-        eprintln!(
-            "DWRITE-CreateGlyphRunAnalysis this={:#x} glyph_run={:#x} ppd={:?} transform={:#x} rendering={} measuring={} baseline=({:?},{:?}) output={output:#x} return={:#x}",
-            call.u64(0),
-            call.u64(1),
-            call.f32(2),
-            call.u64(3),
-            call.u64(4),
-            call.u64(5),
-            call.f32(6),
-            call.f32(7),
-            call.return_address()
-        );
+        if DWRITE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+            eprintln!(
+                "DWRITE-CreateGlyphRunAnalysis this={:#x} glyph_run={:#x} ppd={:?} transform={:#x} rendering={} measuring={} baseline=({:?},{:?}) output={output:#x} return={:#x}",
+                call.u64(0),
+                call.u64(1),
+                call.f32(2),
+                call.u64(3),
+                call.u64(4),
+                call.u64(5),
+                call.f32(6),
+                call.f32(7),
+                call.return_address()
+            );
+        }
         if output == 0 {
             call.set_return_u64(0x8000_4003);
             return;
@@ -2975,11 +3197,19 @@ fn initialize_objects<'h, H: Host + Sync>(
         // (`DWRITE_MATRIX`: m11, m12, m21, m22, dx, dy) instead, the same
         // place a rotation or skew would go. Tequila does not support a
         // real rotate/skew text transform, so only the uniform-scale case
-        // (m11) is read; a null transform is the documented identity
-        // matrix (no DPI info at all, hence the 1.0 fallback it already
-        // had) — confirmed live as why RootsMagic 12's on-screen text
-        // stayed stuck at 96 DPI size even after its surrounding layout
-        // (built from other, already-DPI-correct calls) scaled up fully.
+        // (m11) is read. CONFIRMED live (temporary diagnostic logging) that
+        // RootsMagic 12's FireMonkey/Skia canvas always passes an identity
+        // transform here (`m11` exactly `1.0`) regardless of the host's
+        // real DPI, with `em_size` values (8/12/16/18/24/32/36) that are
+        // plain 96-DPI point sizes — this call site never carries real DPI
+        // info at all. Scaling the rendered glyph bitmap alone (tried and
+        // reverted) makes it worse: FireMonkey's own row/list layout is
+        // computed from these same unscaled numbers, so an inflated glyph
+        // overflows the slot FireMonkey allocated for it, overlapping
+        // neighboring rows instead of just looking small. Fixing this for
+        // real needs FireMonkey to see the larger scale before it lays
+        // out, not a bigger bitmap handed back after the fact — still
+        // unresolved; see next_step.md.
         let transform = call.u64(2) as usize;
         let pixels_per_dip = if transform != 0 {
             let mut m11 = [0u8; 4];
@@ -2991,6 +3221,14 @@ fn initialize_objects<'h, H: Host + Sync>(
         } else {
             1.0
         };
+        let sample = DWRITE_SCALE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed);
+        if sample < 8 || sample % 256 == 0 {
+            eprintln!(
+                "DWRITE-SCALE glyph-analysis sample={sample} em_dip={:?} transform_m11={pixels_per_dip:?} system_dpi={}",
+                glyph_run.em_size,
+                state.display.dpi()
+            );
+        }
         let analysis = GlyphAnalysis {
             glyph_run,
             pixels_per_dip: if pixels_per_dip.is_finite() && pixels_per_dip > 0.0 {
@@ -3061,6 +3299,18 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
             return;
         };
+        let sample = DWRITE_TEXTURE_BOUNDS_LOGS.fetch_add(1, Ordering::Relaxed);
+        if sample < 8 || sample % 256 == 0 {
+            let analysis = analysis.as_ref().expect("bounds require glyph analysis");
+            eprintln!(
+                "DWRITE-SCALE texture-bounds sample={sample} em_dip={:?} pixels_per_dip={:?} dpi={} bounds={bounds:?} size={}x{}",
+                analysis.glyph_run.em_size,
+                analysis.pixels_per_dip,
+                state.display.dpi(),
+                bounds[2] - bounds[0],
+                bounds[3] - bounds[1]
+            );
+        }
         let mut bytes = [0u8; 16];
         for (index, value) in bounds.iter().enumerate() {
             bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
@@ -3102,6 +3352,18 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
             return;
         };
+        let sample = DWRITE_TEXTURE_DATA_LOGS.fetch_add(1, Ordering::Relaxed);
+        if sample < 8 || sample % 256 == 0 {
+            eprintln!(
+                "DWRITE-SCALE texture-data sample={sample} em_dip={:?} pixels_per_dip={:?} dpi={} texture_type={texture_type} size={}x{} bytes={}",
+                analysis.glyph_run.em_size,
+                analysis.pixels_per_dip,
+                state.display.dpi(),
+                bounds[2] - bounds[0],
+                bounds[3] - bounds[1],
+                bytes.len()
+            );
+        }
         let buffer_size = call.u64(4) as u32 as usize;
         if buffer_size < bytes.len() {
             call.set_return_u64(0x8007_0057);
@@ -3317,7 +3579,7 @@ fn text_layout_entry<'h, H: Host + Sync>(
                 .graphics_text_layout_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 as usize;
-            if index >= 32 {
+            if index >= TEXT_LAYOUT_CAPACITY {
                 call.set_return_u64(0x8007_000E);
                 return;
             }
@@ -3374,7 +3636,7 @@ fn host_font() -> Option<&'static ttf_parser::Face<'static>> {
     FONT.get_or_init(|| {
         let font = tequila_gdi::Font::create(-16, 0, 400, false, false, false, 0, "Segoe UI");
         let bytes = super::text::font_data(&font)?;
-        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let leaked: &'static [u8] = Box::leak(bytes.to_vec().into_boxed_slice());
         ttf_parser::Face::parse(leaked, 0).ok()
     })
     .as_ref()
@@ -3643,10 +3905,11 @@ fn render_text<'h, H: Host + Sync>(
     rect: tequila_gdi::Rect,
     brush: usize,
 ) {
+    let timing_started = super::state::render_timing_enabled().then(std::time::Instant::now);
     let Some(hwnd) = target_hwnd(state, target) else {
         return;
     };
-    let scale = target_dpi(state, target) / 96.0;
+    let scale = target_scale(state, target);
     let font = dwrite_font(state, format, scale);
     let font_data = super::text::font_data(&font);
     let color = read_color(state, brush).unwrap_or(0xff00_0000);
@@ -3688,6 +3951,16 @@ fn render_text<'h, H: Host + Sync>(
             surface.last_presented_hash = None;
         }
     }
+    if let Some(started) = timing_started {
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_millis(10) {
+            eprintln!(
+                "RENDER-SLOW text hwnd={hwnd:#x} chars={} elapsed_us={}",
+                text.chars().count(),
+                elapsed.as_micros()
+            );
+        }
+    }
 }
 
 fn draw_dwrite_text<'h, H: Host + Sync>(
@@ -3717,7 +3990,7 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
     if state.host.read(rect_ptr, &mut raw).is_err() {
         return;
     }
-    let scale = target_dpi(state, target) / 96.0;
+    let scale = target_scale(state, target);
     let v: [f32; 4] = std::array::from_fn(|i| {
         f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) * scale
     });
@@ -3751,7 +4024,7 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
         return;
     }
     let format = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
-    let scale = target_dpi(state, target) / 96.0;
+    let scale = target_scale(state, target);
     let width = (f32::from_le_bytes(raw[8..12].try_into().unwrap()) * scale).ceil() as i32;
     let height = (f32::from_le_bytes(raw[12..16].try_into().unwrap()) * scale).ceil() as i32;
     let len = (u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize).min(2000);
@@ -3794,14 +4067,22 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     if state.host.read(glyph_run, &mut raw).is_err() {
         return;
     }
-    let scale = target_dpi(state, target) / 96.0;
-    let em_size = (f32::from_le_bytes(raw[8..12].try_into().unwrap()) * scale).clamp(4.0, 512.0);
+    let scale = target_scale(state, target);
+    let em_dip = f32::from_le_bytes(raw[8..12].try_into().unwrap());
+    let em_size = (em_dip * scale).clamp(4.0, 512.0);
     let count = (u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize).min(2000);
     let indices = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
     let advances = u64::from_le_bytes(raw[24..32].try_into().unwrap()) as usize;
     let offsets = u64::from_le_bytes(raw[32..40].try_into().unwrap()) as usize;
     if indices == 0 {
         return;
+    }
+    let sample = DWRITE_SCALE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
+    if sample < 8 || sample % 128 == 0 {
+        eprintln!(
+            "DWRITE-SCALE DrawGlyphRun sample={sample} target={target:#x} dpi={:?} scale={scale:?} em_dip={em_dip:?} em_pixels={em_size:?} glyphs={count}",
+            target_dpi(state, target)
+        );
     }
     trace_dwrite_draw("DrawGlyphRun", &format!("{count} glyphs"));
 
@@ -3905,6 +4186,33 @@ fn target_dpi<'h, H: Host + Sync>(state: &ProcessState<'h, H>, target: usize) ->
         .get(&target)
         .copied()
         .unwrap_or(state.display.dpi() as f32)
+}
+
+/// A render target's current transform (set by `SetTransform`), or the
+/// identity matrix by default — see the comment at `target_vtable[30]`'s
+/// registration.
+fn target_transform<'h, H: Host + Sync>(state: &ProcessState<'h, H>, target: usize) -> [f32; 6] {
+    state
+        .graphics_target_transform
+        .lock()
+        .expect("graphics target transform mutex")
+        .get(&target)
+        .copied()
+        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+}
+
+/// The combined DIP-to-pixel scale for a render target: its DPI scale
+/// (`SetDpi`) and its transform's uniform scale (`SetTransform`'s `m11`)
+/// multiply, matching real Direct2D semantics. Translation/rotation/skew
+/// are not applied (see `target_vtable[30]`'s registration comment).
+fn target_scale<'h, H: Host + Sync>(state: &ProcessState<'h, H>, target: usize) -> f32 {
+    let m11 = target_transform(state, target)[0];
+    let transform_scale = if m11.is_finite() && m11 > 0.0 {
+        m11
+    } else {
+        1.0
+    };
+    target_dpi(state, target) / 96.0 * transform_scale
 }
 
 fn read_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, address: usize) -> Option<u32> {

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,19 @@ pub(crate) const TLS_SLOTS: usize = 1088;
 /// The most guest threads at once. A guard against a runaway program
 /// exhausting the host, not a Windows limit.
 pub(crate) const MAX_THREADS: usize = 1024;
+
+/// Enables the small, direct-to-stderr window/first-frame timing markers
+/// used to diagnose visible startup delays without recording every guest call.
+pub(crate) fn render_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TEQUILA_RENDER_TIMING").is_some())
+}
+
+/// Milliseconds since the first render timing marker in this host process.
+pub(crate) fn render_timing_ms() -> u128 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis()
+}
 
 // ---- the PEB loader list (TQ80) ------------------------------------------
 //
@@ -103,7 +116,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) handles: HandleTable,
     /// Active `FindFirstFile` searches: opaque handle -> sorted entries and
     /// the next entry index (the first entry is returned by FindFirstFile).
-    pub(crate) file_searches: Mutex<HashMap<u64, (Vec<(String, bool, u64)>, usize)>>,
+    pub(crate) file_searches: Mutex<HashMap<u64, (Vec<(String, bool, u64, bool)>, usize)>>,
     pub(crate) next_file_search: AtomicU64,
     pub(crate) dispatcher: Arc<Dispatcher>,
     /// The process and its main thread as objects. The process holds these
@@ -197,8 +210,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Every critical section a guest has initialized, by the guest address
     /// of its `CRITICAL_SECTION` structure (TQ69): Tequila keeps none of
     /// that structure's own layout, only this table. See `behaviors/critsec.rs`.
-    pub(crate) critical_sections: Mutex<std::collections::HashMap<u64, Arc<KernelMutex>>>,
-    pub(crate) srw_locks: Mutex<std::collections::HashMap<u64, Arc<KernelMutex>>>,
+    pub(crate) critical_sections: RwLock<std::collections::HashMap<u64, Arc<KernelMutex>>>,
+    pub(crate) srw_locks: RwLock<std::collections::HashMap<u64, Arc<KernelMutex>>>,
     pub(crate) fls_callbacks: Mutex<HashMap<u32, u64>>,
     pub(crate) initialized_once: Mutex<std::collections::HashSet<usize>>,
     /// Host wait state for opaque guest CONDITION_VARIABLE structures.
@@ -236,6 +249,13 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// called, and Tequila's "system" is the host's real DPI everywhere
     /// else, so an untouched target stays consistent with it.
     pub(crate) graphics_target_dpi: Mutex<HashMap<usize, f32>>,
+    /// Each Direct2D render target's transform (`SetTransform`), by its
+    /// guest object pointer, as the 6 `D2D1_MATRIX_3X2_F` floats
+    /// (`m11, m12, m21, m22, dx, dy`). A target with no entry uses the
+    /// identity matrix, matching real Direct2D's default. Only `m11` (the
+    /// uniform scale) is honored elsewhere; Tequila has no real
+    /// rotate/skew/translate transform support.
+    pub(crate) graphics_target_transform: Mutex<HashMap<usize, [f32; 6]>>,
     /// Created D3D9 resources' backing memory, by guest object pointer.
     pub(crate) d3d9_resources: Mutex<HashMap<usize, super::graphics::D3d9Resource>>,
     /// Parsed `D3DVERTEXELEMENT9` arrays from `CreateVertexDeclaration`, by
@@ -409,8 +429,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             initialized_modules: Mutex::new(Vec::new()),
             module_lifetimes: Mutex::new(super::library::Lifetimes::default()),
             loader_gate: super::library::LoaderGate::default(),
-            critical_sections: Mutex::new(HashMap::new()),
-            srw_locks: Mutex::new(HashMap::new()),
+            critical_sections: RwLock::new(HashMap::new()),
+            srw_locks: RwLock::new(HashMap::new()),
             fls_callbacks: Mutex::new(HashMap::new()),
             initialized_once: Mutex::new(std::collections::HashSet::new()),
             condition_variables: Mutex::new(HashMap::new()),
@@ -425,6 +445,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_glyph_analysis_count: AtomicU32::new(0),
             graphics_glyph_analyses: Mutex::new(HashMap::new()),
             graphics_target_dpi: Mutex::new(HashMap::new()),
+            graphics_target_transform: Mutex::new(HashMap::new()),
             d3d9_resources: Mutex::new(HashMap::new()),
             d3d9_decls: Mutex::new(HashMap::new()),
             d3d9_render: Mutex::new(HashMap::new()),

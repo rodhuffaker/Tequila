@@ -98,10 +98,19 @@ impl Bitmap {
             let dest_start = y as usize * self.width as usize + left;
             let source = &src.pixels[source_start..source_start + width];
             let target = &mut self.pixels[dest_start..dest_start + width];
-            for (target, source) in target.iter_mut().zip(source) {
-                // Rop::apply makes every raster result opaque and ignores
-                // the source alpha channel.
-                *target = 0xff00_0000 | (source & 0x00ff_ffff);
+            if source
+                .iter()
+                .all(|pixel| pixel & 0xff00_0000 == 0xff00_0000)
+            {
+                // When the source is already opaque, SRCCOPY is an exact
+                // row copy and can use the host's optimized slice path.
+                target.copy_from_slice(source);
+            } else {
+                for (target, source) in target.iter_mut().zip(source) {
+                    // Rop::apply makes every raster result opaque and
+                    // ignores the source alpha channel.
+                    *target = 0xff00_0000 | (source & 0x00ff_ffff);
+                }
             }
         }
     }
@@ -181,7 +190,24 @@ impl Bitmap {
 
     /// The pixels as bytes, B, G, R, A.
     pub fn bytes(&self) -> Vec<u8> {
-        self.pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
+        #[cfg(target_endian = "little")]
+        {
+            let len = std::mem::size_of_val(self.pixels.as_slice());
+            // SAFETY: `u32` has no padding, all vector elements are
+            // initialized, and little-endian memory order matches the
+            // documented BGRA8 byte representation of these pixels.
+            return unsafe {
+                std::slice::from_raw_parts(self.pixels.as_ptr().cast::<u8>(), len).to_vec()
+            };
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut bytes = Vec::with_capacity(self.pixels.len() * 4);
+            for pixel in &self.pixels {
+                bytes.extend_from_slice(&pixel.to_le_bytes());
+            }
+            bytes
+        }
     }
 
     /// A 64-bit FNV-1a hash of the size and every pixel: equal bitmaps,

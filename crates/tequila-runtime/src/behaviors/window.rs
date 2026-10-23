@@ -73,6 +73,7 @@ const WM_SETTEXT: u32 = 0x000C;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_CLOSE: u32 = 0x0010;
+const WM_COMMAND: u32 = 0x0111;
 const EM_REPLACESEL: u32 = 0x00C2;
 const WM_QUIT: u32 = 0x0012;
 const WM_NCCREATE: u32 = 0x0081;
@@ -380,6 +381,30 @@ fn deliver<H: Host>(
     }) else {
         return Ok(0);
     };
+    if message == WM_COMMAND {
+        let control = lparam;
+        let (window_desc, control_desc) = {
+            let ws = state.windows.lock().expect("windows mutex");
+            let describe = |handle| {
+                ws.window(handle).map(|w| {
+                    let class = ws
+                        .class(&ClassKey::Atom(w.class_atom))
+                        .map(|class| class.name.as_str())
+                        .unwrap_or("<unknown>");
+                    format!(
+                        "{handle:#x} class={class:?} text={:?} id={:#x}",
+                        w.text, w.id
+                    )
+                })
+            };
+            (describe(hwnd), describe(control))
+        };
+        eprintln!(
+            "WINDOW-COMMAND target={window_desc:?} control={control_desc:?} code={} id={:#x} lparam={lparam:#x}",
+            (wparam >> 16) & 0xffff,
+            wparam & 0xffff,
+        );
+    }
     if unicode == wide {
         return call_proc(state, proc, hwnd, message, wparam, lparam);
     }
@@ -1162,6 +1187,18 @@ pub(super) fn show<H: Host>(state: &State<'_, H>, hwnd: u64, visible: bool) -> O
             paint::create_surface(state, hwnd);
         }
         paint::set_surface_visible(state, hwnd, visible);
+        if visible && super::state::render_timing_enabled() {
+            let title = state
+                .windows
+                .lock()
+                .ok()
+                .and_then(|windows| windows.window(hwnd).map(|window| window.text.clone()))
+                .unwrap_or_default();
+            eprintln!(
+                "RENDER-TIMING show elapsed_ms={} hwnd={hwnd:#x} title={title:?}",
+                super::state::render_timing_ms()
+            );
+        }
     }
     Some(was_visible)
 }
@@ -1311,6 +1348,7 @@ pub(super) fn wait_message_for<H: Host>(
 /// `WM_TIMER` cannot call arbitrary code). Posted messages are not
 /// converted between ANSI and wide.
 pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64, CreateError> {
+    let timing_started = super::state::render_timing_enabled().then(std::time::Instant::now);
     let Message {
         hwnd,
         message,
@@ -1318,6 +1356,29 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
         lparam,
         ..
     } = *m;
+    if message == WM_COMMAND || message == input::WM_LBUTTONDOWN || message == input::WM_LBUTTONUP {
+        let description = {
+            let ws = state.windows.lock().expect("windows mutex");
+            ws.window(hwnd).map(|window| {
+                let class = ws
+                    .class(&ClassKey::Atom(window.class_atom))
+                    .map(|class| class.name.as_str())
+                    .unwrap_or("<unknown>");
+                format!("class={class:?} text={:?}", window.text)
+            })
+        };
+        if message == WM_COMMAND {
+            eprintln!(
+                "WINDOW-DISPATCH hwnd={hwnd:#x} {description:?} message=WM_COMMAND code={} id={:#x} control={lparam:#x}",
+                (wparam >> 16) & 0xffff,
+                wparam & 0xffff,
+            );
+        } else {
+            eprintln!(
+                "WINDOW-DISPATCH hwnd={hwnd:#x} {description:?} message={message:#x} wparam={wparam:#x} lparam={lparam:#x}"
+            );
+        }
+    }
     if message == tequila_window::TIMER_MESSAGE && lparam != 0 {
         let known = state
             .windows
@@ -1338,7 +1399,28 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
     let Some(proc) = wndproc_of(state, hwnd) else {
         return Err(CreateError::Code(ERROR_INVALID_WINDOW_HANDLE));
     };
+    let paint_profile = if message == paint::WM_PAINT && timing_started.is_some() {
+        Some(crate::imports::PaintProfileGuard::start(hwnd))
+    } else {
+        None
+    };
+    let input_trace = matches!(message, input::WM_LBUTTONDOWN | input::WM_LBUTTONUP)
+        .then(crate::imports::InputMessageImportTrace::start);
     let result = call_proc(state, proc, hwnd, message, wparam, lparam)?;
+    drop(input_trace);
+    drop(paint_profile);
+    if let Some(started) = timing_started {
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_millis(20) {
+            let title = state
+                .windows
+                .lock()
+                .ok()
+                .and_then(|windows| windows.window(hwnd).map(|w| w.text.clone()))
+                .unwrap_or_default();
+            eprintln!("RENDER-SLOW dispatch hwnd={hwnd:#x} title={title:?} message={message:#x} elapsed_us={}", elapsed.as_micros());
+        }
+    }
     Ok(result)
 }
 

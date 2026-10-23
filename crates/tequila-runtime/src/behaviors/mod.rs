@@ -65,6 +65,7 @@ mod thread;
 mod time;
 mod toolbar;
 mod version;
+mod web;
 mod win32;
 mod winbars;
 mod window;

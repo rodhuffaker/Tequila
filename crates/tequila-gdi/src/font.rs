@@ -11,9 +11,42 @@
 use crate::draw::glyph;
 use crate::{Bitmap, Rect, GLYPH_HEIGHT, GLYPH_WIDTH};
 use ab_glyph::{point, Font as _, FontArc, PxScale, ScaleFont};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// `FW_BOLD`: a weight at or above this is drawn bold.
 const BOLD_WEIGHT: i32 = 600;
+
+fn cached_ttf(font_data: &[u8]) -> Option<FontArc> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, Vec<(Arc<[u8]>, FontArc)>>>> = OnceLock::new();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    font_data.hash(&mut hasher);
+    let key = hasher.finish();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(face) = cache
+        .lock()
+        .ok()?
+        .get(&key)
+        .and_then(|bucket| bucket.iter().find(|(bytes, _)| bytes.as_ref() == font_data))
+        .map(|(_, face)| face.clone())
+    {
+        return Some(face);
+    }
+    let face = FontArc::try_from_vec(font_data.to_vec()).ok()?;
+    let bytes: Arc<[u8]> = Arc::from(font_data);
+    let mut cache = cache.lock().ok()?;
+    let bucket = cache.entry(key).or_default();
+    if let Some((_, existing)) = bucket
+        .iter()
+        .find(|(cached, _)| cached.as_ref() == font_data)
+    {
+        Some(existing.clone())
+    } else {
+        bucket.push((bytes, face.clone()));
+        Some(face)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Font {
@@ -167,7 +200,7 @@ impl Bitmap {
         fg: u32,
         bg: Option<u32>,
     ) -> bool {
-        let Ok(face) = FontArc::try_from_vec(font_data.to_vec()) else {
+        let Some(face) = cached_ttf(font_data) else {
             return false;
         };
         let size = if font.requested_height < 0 {

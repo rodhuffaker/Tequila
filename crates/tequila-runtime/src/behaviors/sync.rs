@@ -517,13 +517,7 @@ fn sleep_condition_variable_srw<H: Host>(state: &ProcessState<'_, H>, call: &mut
     if condition == 0 || lock_address == 0 {
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }
-    let lock = state
-        .srw_locks
-        .lock()
-        .expect("SRW locks mutex")
-        .entry(lock_address)
-        .or_insert_with(|| Arc::new(KernelMutex::new(state.dispatcher.clone(), None)))
-        .clone();
+    let lock = super::critsec::get_or_create_srw(state, lock_address);
     let thread = guest_thread::current_id();
     if lock.release(thread).is_err() {
         return fail(state, call, 0, ERROR_NOT_OWNER_CODE);

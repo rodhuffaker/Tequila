@@ -1,6 +1,35 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::{self, Thread, ThreadId};
 use std::time::{Duration, Instant};
+
+/// A small set of threads to wake directly with `unpark()` instead of a
+/// process-wide broadcast. Used by the objects whose waits dominate real
+/// workloads (critical sections, mutexes, semaphores) so a release only
+/// wakes threads actually waiting on *that* object, not every thread the
+/// dispatcher currently has parked.
+#[derive(Default)]
+struct WaiterSet(Mutex<Vec<Thread>>);
+
+impl WaiterSet {
+    fn subscribe(&self, thread: Thread) {
+        self.0.lock().expect("waiter set").push(thread);
+    }
+
+    fn unsubscribe(&self, thread: ThreadId) {
+        self.0
+            .lock()
+            .expect("waiter set")
+            .retain(|t| t.id() != thread);
+    }
+
+    /// Wakes and un-registers every currently subscribed thread.
+    fn wake(&self) {
+        for thread in std::mem::take(&mut *self.0.lock().expect("waiter set")) {
+            thread.unpark();
+        }
+    }
+}
 
 /// Whether a waitable object would satisfy a wait right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +51,15 @@ pub trait Waitable: Send + Sync {
     /// consumes a semaphore count, takes a mutex. Called only after `poll`
     /// returned something other than `NotSignaled`.
     fn acquire(&self, waiter: u32);
+    /// Registers `thread` to be woken (via `unpark`) if this object's own
+    /// state changes in a way that targets just its waiters, rather than
+    /// every thread the dispatcher has parked. Default: not supported — a
+    /// wait on this object instead relies on `Dispatcher::locked`'s
+    /// process-wide wake, which every waiter is also registered for.
+    fn subscribe(&self, _thread: Thread) {}
+    /// Undoes a `subscribe`. Idempotent; safe to call even if never
+    /// subscribed.
+    fn unsubscribe(&self, _thread: ThreadId) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +86,14 @@ pub struct Dispatcher {
     shutdown: AtomicBool,
     /// Every live mutex, so one whose owner exits can be marked abandoned.
     mutexes: Mutex<Vec<Weak<MutexCore>>>,
+    /// Every thread currently parked in `wait`, regardless of what it is
+    /// waiting on. `locked` wakes all of them (in addition to `changed`,
+    /// kept for `sleep`/`wait_for_until`'s own blocking), so any caller that
+    /// changes state through it keeps waking every waiter exactly as
+    /// before. Objects whose own waits dominate real workloads (mutexes,
+    /// semaphores) additionally support a narrower, targeted wake (see
+    /// `WaiterSet`) that only reaches threads actually waiting on them.
+    parked: Mutex<Vec<Thread>>,
 }
 
 impl Dispatcher {
@@ -57,6 +103,7 @@ impl Dispatcher {
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
             mutexes: Mutex::new(Vec::new()),
+            parked: Mutex::new(Vec::new()),
         })
     }
 
@@ -66,7 +113,17 @@ impl Dispatcher {
         let result = change();
         drop(guard);
         self.changed.notify_all();
+        self.wake_parked();
         result
+    }
+
+    /// Unparks every thread `wait` currently has parked, regardless of what
+    /// it is waiting on. The process-wide fallback wake every caller of
+    /// `locked` gets; narrower callers (see `WaiterSet`) skip this.
+    fn wake_parked(&self) {
+        for thread in std::mem::take(&mut *self.parked.lock().expect("parked list")) {
+            thread.unpark();
+        }
     }
 
     /// Waits until `objects` satisfy the wait, `timeout` passes, or the
@@ -81,10 +138,18 @@ impl Dispatcher {
         waiter: u32,
     ) -> WaitOutcome {
         let deadline = timeout.map(|t| Instant::now() + t);
+        let me = thread::current();
         let mut guard = self.lock.lock().expect("dispatcher mutex");
-        loop {
+        // `wake`/`wake_parked` each drain the whole subscriber list they
+        // wake, so a thread that wakes, loses the race to acquire (another
+        // woken waiter got there first), and loops back around must
+        // register again before parking once more — `subscribed` only
+        // tracks whether cleanup is needed at the end, not whether a
+        // registration from an earlier loop iteration is still live.
+        let mut subscribed = false;
+        let outcome = loop {
             if self.shutdown.load(Ordering::SeqCst) {
-                return WaitOutcome::Shutdown;
+                break WaitOutcome::Shutdown;
             }
             if all {
                 if objects.iter().all(|o| o.poll(waiter) != Poll::NotSignaled) {
@@ -95,37 +160,60 @@ impl Dispatcher {
                         }
                         o.acquire(waiter);
                     }
-                    return abandoned.map_or(WaitOutcome::Signaled(0), WaitOutcome::Abandoned);
+                    break abandoned.map_or(WaitOutcome::Signaled(0), WaitOutcome::Abandoned);
                 }
             } else {
+                let mut hit = None;
                 for (i, o) in objects.iter().enumerate() {
                     match o.poll(waiter) {
                         Poll::NotSignaled => {}
                         poll => {
                             o.acquire(waiter);
-                            return if poll == Poll::Abandoned {
+                            hit = Some(if poll == Poll::Abandoned {
                                 WaitOutcome::Abandoned(i)
                             } else {
                                 WaitOutcome::Signaled(i)
-                            };
+                            });
+                            break;
                         }
                     }
                 }
+                if let Some(outcome) = hit {
+                    break outcome;
+                }
             }
-            guard = match deadline {
-                None => self.changed.wait(guard).expect("dispatcher mutex"),
+            let remaining = match deadline {
+                None => None,
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        return WaitOutcome::Timeout;
+                        break WaitOutcome::Timeout;
                     }
-                    self.changed
-                        .wait_timeout(guard, deadline - now)
-                        .expect("dispatcher mutex")
-                        .0
+                    Some(deadline - now)
                 }
             };
+            for o in objects {
+                o.subscribe(me.clone());
+            }
+            self.parked.lock().expect("parked list").push(me.clone());
+            subscribed = true;
+            drop(guard);
+            match remaining {
+                None => thread::park(),
+                Some(remaining) => thread::park_timeout(remaining),
+            }
+            guard = self.lock.lock().expect("dispatcher mutex");
+        };
+        if subscribed {
+            for o in objects {
+                o.unsubscribe(me.id());
+            }
+            self.parked
+                .lock()
+                .expect("parked list")
+                .retain(|t| t.id() != me.id());
         }
+        outcome
     }
 
     /// Blocks for `duration`, or until shutdown. `false` means the process
@@ -194,6 +282,7 @@ impl Dispatcher {
         self.shutdown.store(true, Ordering::SeqCst);
         drop(guard);
         self.changed.notify_all();
+        self.wake_parked();
     }
 
     /// Undoes [`Dispatcher::shutdown`], for a process that is starting
@@ -234,6 +323,7 @@ pub struct MutexCore {
     /// How many times the owner has acquired it.
     count: AtomicU32,
     abandoned: AtomicBool,
+    waiters: WaiterSet,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -251,6 +341,7 @@ impl KernelMutex {
             owner: AtomicU32::new(initial_owner.unwrap_or(0)),
             count: AtomicU32::new(u32::from(initial_owner.is_some())),
             abandoned: AtomicBool::new(false),
+            waiters: WaiterSet::default(),
         });
         dispatcher
             .mutexes
@@ -273,17 +364,30 @@ impl KernelMutex {
     }
 
     /// Releases one level of ownership. Only the owner may.
+    ///
+    /// Wakes only this mutex's own waiters (via its `WaiterSet`), not every
+    /// thread the dispatcher has parked, and only when the release actually
+    /// frees it: a still-owned recursive release (`EnterCriticalSection`
+    /// nested within itself) changes nothing another thread could act on,
+    /// so it does not wake anyone. This is the hot path `EnterCriticalSection`/
+    /// `LeaveCriticalSection`/`ReleaseMutex`/`ReleaseSemaphore` go through;
+    /// see `Dispatcher::locked`'s doc comment for why every other waitable
+    /// keeps the broader, process-wide wake instead.
     pub fn release(&self, thread: u32) -> Result<(), NotOwner> {
-        self.dispatcher.locked(|| {
-            if self.core.owner.load(Ordering::SeqCst) != thread {
-                return Err(NotOwner);
-            }
-            let left = self.core.count.fetch_sub(1, Ordering::SeqCst) - 1;
-            if left == 0 {
-                self.core.owner.store(0, Ordering::SeqCst);
-            }
-            Ok(())
-        })
+        let guard = self.dispatcher.lock.lock().expect("dispatcher mutex");
+        if self.core.owner.load(Ordering::SeqCst) != thread {
+            return Err(NotOwner);
+        }
+        let left = self.core.count.fetch_sub(1, Ordering::SeqCst) - 1;
+        let freed = left == 0;
+        if freed {
+            self.core.owner.store(0, Ordering::SeqCst);
+        }
+        drop(guard);
+        if freed {
+            self.core.waiters.wake();
+        }
+        Ok(())
     }
 }
 
@@ -306,6 +410,14 @@ impl Waitable for KernelMutex {
             self.core.count.fetch_add(1, Ordering::SeqCst);
         }
     }
+
+    fn subscribe(&self, thread: Thread) {
+        self.core.waiters.subscribe(thread);
+    }
+
+    fn unsubscribe(&self, thread: ThreadId) {
+        self.core.waiters.unsubscribe(thread);
+    }
 }
 
 // ---- semaphore -----------------------------------------------------------
@@ -317,6 +429,7 @@ pub struct Semaphore {
     count: AtomicU64,
     maximum: u64,
     dispatcher: Arc<Dispatcher>,
+    waiters: WaiterSet,
 }
 
 impl Semaphore {
@@ -326,6 +439,7 @@ impl Semaphore {
             count: AtomicU64::new(u64::from(initial)),
             maximum: u64::from(maximum),
             dispatcher,
+            waiters: WaiterSet::default(),
         })
     }
 
@@ -335,15 +449,21 @@ impl Semaphore {
 
     /// Adds `n` to the count; returns the count before. Fails, changing
     /// nothing, if that would exceed the maximum.
+    ///
+    /// Wakes only this semaphore's own waiters, same reasoning as
+    /// `KernelMutex::release`.
     pub fn release(&self, n: u32) -> Result<u64, TooManyPosts> {
-        self.dispatcher.locked(|| {
-            let before = self.count.load(Ordering::SeqCst);
-            if before + u64::from(n) > self.maximum {
-                return Err(TooManyPosts);
-            }
-            self.count.store(before + u64::from(n), Ordering::SeqCst);
-            Ok(before)
-        })
+        let guard = self.dispatcher.lock.lock().expect("dispatcher mutex");
+        let before = self.count.load(Ordering::SeqCst);
+        if before + u64::from(n) > self.maximum {
+            return Err(TooManyPosts);
+        }
+        self.count.store(before + u64::from(n), Ordering::SeqCst);
+        drop(guard);
+        if n > 0 {
+            self.waiters.wake();
+        }
+        Ok(before)
     }
 }
 
@@ -358,6 +478,14 @@ impl Waitable for Semaphore {
 
     fn acquire(&self, _waiter: u32) {
         self.count.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn subscribe(&self, thread: Thread) {
+        self.waiters.subscribe(thread);
+    }
+
+    fn unsubscribe(&self, thread: ThreadId) {
+        self.waiters.unsubscribe(thread);
     }
 }
 

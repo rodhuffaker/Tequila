@@ -302,6 +302,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             1,
             move |call| {
                 let ptr = call.u64(0) as usize;
+                eprintln!("FILE-DIALOG call api={name} ptr={ptr:#x}");
                 let mut size = [0; 4];
                 let error = if ptr == 0 || s.host.read(ptr, &mut size).is_err() {
                     2
@@ -311,6 +312,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     0
                 };
                 if error != 0 {
+                    eprintln!("FILE-DIALOG invalid api={name} ptr={ptr:#x} error={error}");
                     guest_thread::set_common_dialog_error(error);
                     call.set_return_u64(0);
                     return;
@@ -318,6 +320,7 @@ pub(super) fn register<'h, H: Host + Sync>(
 
                 let mut bytes = [0u8; 152];
                 if s.host.read(ptr, &mut bytes).is_err() {
+                    eprintln!("FILE-DIALOG invalid api={name} ptr={ptr:#x} error=2 stage=structure_read");
                     guest_thread::set_common_dialog_error(2);
                     call.set_return_u64(0);
                     return;
@@ -330,6 +333,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let initial_path = read_ptr(80); // lpstrInitialDir
                 let initial_name = read_ptr(48); // lpstrFile
                 let title = read_ptr(88); // lpstrTitle
+                let flags = u32::from_le_bytes(bytes[96..100].try_into().unwrap());
                 let decode = |address| {
                     if address == 0 {
                         None
@@ -381,30 +385,48 @@ pub(super) fn register<'h, H: Host + Sync>(
                 } else {
                     index
                 };
+                let decoded_initial_path = decode(initial_path);
+                let cwd = s.cwd.lock().expect("cwd mutex").clone();
+                let resolved_initial_path = decoded_initial_path.as_deref().and_then(|name| {
+                    let tequila_fs::Parsed::Path(path) = tequila_fs::parse(name, &cwd).ok()?
+                    else {
+                        return None;
+                    };
+                    tequila_fs::resolve(&s.namespace, s.host, &path)
+                        .ok()
+                        .map(|p| p.host)
+                });
+                eprintln!(
+                    "FILE-DIALOG enter api={name} ptr={ptr:#x} size={} flags={flags:#010x} filter_index={index} initial_dir={:?} initial_file={:?} title={:?} default_ext={:?} filters={:?} initial_dir_host={:?}",
+                    u32::from_le_bytes(size),
+                    decoded_initial_path,
+                    decode(initial_name),
+                    decode(title),
+                    default_extension,
+                    filters,
+                    resolved_initial_path,
+                );
                 let request = tequila_host::FileDialogRequest {
                     filters,
                     filter_index,
                     save,
-                    initial_path: decode(initial_path).and_then(|name| {
-                        let cwd = s.cwd.lock().expect("cwd mutex").clone();
-                        let tequila_fs::Parsed::Path(path) = tequila_fs::parse(&name, &cwd).ok()?
-                        else {
-                            return None;
-                        };
-                        tequila_fs::resolve(&s.namespace, s.host, &path)
-                            .ok()
-                            .map(|p| p.host)
-                    }),
+                    initial_path: resolved_initial_path,
                     initial_name: decode(initial_name)
                         .map(|name| name.rsplit(['\\', '/']).next().unwrap_or("").to_string()),
                     title: decode(title),
                 };
                 let Some(selection) = s.host.pick_file(&request) else {
+                    eprintln!("FILE-DIALOG picker_return api={name} outcome=cancel_or_backend_failure");
                     guest_thread::set_common_dialog_error(0);
                     call.set_return_u64(0);
                     return;
                 };
                 let selected_host = selection.path;
+                eprintln!(
+                    "FILE-DIALOG picker_return api={name} outcome=selected path={:?} filter_index={}",
+                    selected_host,
+                    selection.filter_index,
+                );
                 if selection.filter_index as usize > request.filters.len()
                     || (!request.filters.is_empty() && selection.filter_index == 0)
                 {
@@ -413,10 +435,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return;
                 }
                 let Some(mut selected) = s.namespace.windows_path(&selected_host) else {
+                    eprintln!(
+                        "FILE-DIALOG invalid api={name} error=0x3002 stage=host_path_to_windows path={selected_host:?}"
+                    );
                     guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
                     call.set_return_u64(0);
                     return;
                 };
+                eprintln!("FILE-DIALOG mapped api={name} guest_path={selected:?}");
                 if save {
                     if let Some(ext) = default_extension.as_deref().filter(|ext| !ext.is_empty()) {
                         let file_name = selected.rsplit(['\\', '/']).next().unwrap_or("");

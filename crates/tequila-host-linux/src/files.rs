@@ -233,14 +233,38 @@ impl HostFiles for LinuxHost {
         &self,
         request: &tequila_host::FileDialogRequest,
     ) -> Option<tequila_host::FileDialogSelection> {
+        eprintln!(
+            "FILE-PICKER request save={} title={:?} initial_path={:?} initial_name={:?} filter_index={} filters={:?} interactive={} display={:?} wayland={:?}",
+            request.save,
+            request.title,
+            request.initial_path,
+            request.initial_name,
+            request.filter_index,
+            request.filters,
+            self.interactive,
+            std::env::var_os("DISPLAY"),
+            std::env::var_os("WAYLAND_DISPLAY"),
+        );
         if !self.interactive
             || (std::env::var_os("DISPLAY").is_none()
                 && std::env::var_os("WAYLAND_DISPLAY").is_none())
         {
+            eprintln!("FILE-PICKER unavailable reason=non_interactive_or_no_display");
             return None;
         }
-        if let Ok(selection) = gtk_pick_file(request) {
-            return selection;
+        match gtk_pick_file(request) {
+            Ok(Some(selection)) => {
+                eprintln!(
+                    "FILE-PICKER backend=gtk outcome=selected path={:?}",
+                    selection.path
+                );
+                return Some(selection);
+            }
+            Ok(None) => {
+                eprintln!("FILE-PICKER backend=gtk outcome=cancelled");
+                return None;
+            }
+            Err(()) => eprintln!("FILE-PICKER backend=gtk outcome=failed; trying=zenity"),
         }
         // Zenity cannot report the file chooser's active filter. Select the
         // type explicitly, then offer only that filter in the file chooser.
@@ -267,15 +291,34 @@ impl HostFiles for LinuxHost {
                     .arg((i + 1).to_string())
                     .arg(&filter.name);
             }
-            let output = types.output().ok()?;
+            let output = match types.output() {
+                Ok(output) => output,
+                Err(error) => {
+                    eprintln!("FILE-PICKER backend=zenity stage=filter_spawn error={error}");
+                    return None;
+                }
+            };
             if !output.status.success() {
+                eprintln!(
+                    "FILE-PICKER backend=zenity stage=filter_exit status={} stderr={:?}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr),
+                );
                 return None;
             }
-            filter_index = std::str::from_utf8(&output.stdout)
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
+            filter_index = match std::str::from_utf8(&output.stdout)
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+            {
+                Some(index) => index,
+                None => {
+                    eprintln!(
+                        "FILE-PICKER backend=zenity stage=filter_parse stdout={:?}",
+                        String::from_utf8_lossy(&output.stdout),
+                    );
+                    return None;
+                }
+            };
         }
         let mut command = std::process::Command::new("zenity");
         command.arg("--file-selection");
@@ -305,8 +348,19 @@ impl HostFiles for LinuxHost {
             }
             command.arg(format!("--filename={}", initial.display()));
         }
-        let output = command.output().ok()?;
+        let output = match command.output() {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("FILE-PICKER backend=zenity stage=chooser_spawn error={error}");
+                return None;
+            }
+        };
         if !output.status.success() {
+            eprintln!(
+                "FILE-PICKER backend=zenity stage=chooser_exit status={} stderr={:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
             return None;
         }
         use std::os::unix::ffi::OsStringExt;
@@ -314,10 +368,18 @@ impl HostFiles for LinuxHost {
         if path.last() == Some(&b'\n') {
             path.pop();
         }
-        (!path.is_empty()).then(|| tequila_host::FileDialogSelection {
+        let Some(selection) = (!path.is_empty()).then(|| tequila_host::FileDialogSelection {
             path: std::ffi::OsString::from_vec(path).into(),
             filter_index,
-        })
+        }) else {
+            eprintln!("FILE-PICKER backend=zenity outcome=empty_selection");
+            return None;
+        };
+        eprintln!(
+            "FILE-PICKER backend=zenity outcome=selected path={:?}",
+            selection.path
+        );
+        Some(selection)
     }
 
     fn confirm_overwrite(&self, path: &Path) -> bool {
@@ -443,9 +505,11 @@ fn gtk_pick_file(
         .arg(include_str!("../../../tools/tequila-file-dialog.py"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| ())?;
+        .map_err(|error| {
+            eprintln!("FILE-PICKER backend=gtk stage=python_spawn error={error}");
+        })?;
     child
         .stdin
         .take()
@@ -454,14 +518,28 @@ fn gtk_pick_file(
         .map_err(|_| ())?;
     let output = child.wait_with_output().map_err(|_| ())?;
     if !output.status.success() {
+        eprintln!(
+            "FILE-PICKER backend=gtk stage=python_exit status={} stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
         return Err(());
     }
     if output.stdout.is_empty() {
         return Ok(None);
     }
-    let selected: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| ())?;
-    let path = selected["path"].as_str().ok_or(())?;
-    let filter_index = selected["filter_index"].as_u64().ok_or(())? as u32;
+    let selected: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+        eprintln!(
+            "FILE-PICKER backend=gtk stage=response_parse error={error} stdout={:?}",
+            String::from_utf8_lossy(&output.stdout),
+        );
+    })?;
+    let path = selected["path"].as_str().ok_or_else(|| {
+        eprintln!("FILE-PICKER backend=gtk stage=response_path_missing response={selected:?}");
+    })?;
+    let filter_index = selected["filter_index"].as_u64().ok_or_else(|| {
+        eprintln!("FILE-PICKER backend=gtk stage=response_filter_missing response={selected:?}");
+    })? as u32;
     Ok(Some(tequila_host::FileDialogSelection {
         path: path.into(),
         filter_index,

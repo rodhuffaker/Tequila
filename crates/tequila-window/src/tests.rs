@@ -435,6 +435,9 @@ fn invalidating_a_parent_reaches_its_children_unless_it_clips_them() {
             1,
         )
         .unwrap();
+    // Being created WS_VISIBLE already invalidated it fully; start clean so
+    // the clipped invalidation below is the only thing under test.
+    ws.validate(kid, None);
     ws.invalidate(top, Some(Rect::new(0, 0, 55, 55)), false, true);
     assert_eq!(ws.window(kid).unwrap().update, Rect::new(0, 0, 5, 5));
     ws.validate(kid, None);

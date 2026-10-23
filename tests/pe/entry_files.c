@@ -13,6 +13,17 @@ typedef uint64_t ULONGLONG;
 typedef const unsigned short *LPCWSTR;
 typedef unsigned short WCHAR;
 
+/* A non-null lpOverlapped on a handle opened without FILE_FLAG_OVERLAPPED
+ * is still meaningful: Offset/OffsetHigh give a byte position for an
+ * ordinary synchronous positioned read or write (hEvent is ignored). */
+typedef struct {
+    uint64_t Internal;
+    uint64_t InternalHigh;
+    DWORD Offset;
+    DWORD OffsetHigh;
+    void *hEvent;
+} OVERLAPPED;
+
 __declspec(dllimport) HANDLE __stdcall CreateFileW(LPCWSTR name, DWORD access, DWORD share, void *sec,
                                                    DWORD disposition, DWORD flags, HANDLE tmpl);
 __declspec(dllimport) BOOL __stdcall ReadFile(HANDLE h, void *buf, DWORD n, DWORD *read, void *ov);
@@ -105,8 +116,11 @@ unsigned entry(void) {
     check(SetFilePointer(h, -1, 0, FILE_BEGIN) == 0xFFFFFFFFu && last_is(131), 10);     /* before the start */
     SetLastError(0);
     check(!ReadFile(h, buf, 4, 0, 0) && last_is(87), 11);                                /* count pointer required */
-    SetLastError(0);
-    check(!ReadFile(h, buf, 4, &n, buf) && last_is(50), 12);                             /* overlapped is refused */
+    /* A synchronous handle still honors lpOverlapped: Offset/OffsetHigh
+     * give a byte position for an ordinary, blocking positioned read
+     * (hEvent is ignored). */
+    OVERLAPPED ov = {0};
+    check(ReadFile(h, buf, 4, &n, &ov) && n == 4 && same(buf, "Hell", 4), 12);
     check(GetFileType(h) == 1, 13);
     CloseHandle(h);
 

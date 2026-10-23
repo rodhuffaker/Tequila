@@ -6,8 +6,9 @@
 //! (`tequila_gdi::Font`); every number a program lays itself out by comes
 //! from the same font that is drawn.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tequila_gdi::{layout, pixel_of, Font, LayoutFlags, Rect};
 use tequila_host::Host;
@@ -147,7 +148,27 @@ fn text_metrics_bytes(font: &Font, wide: bool) -> Vec<u8> {
     b
 }
 
-pub(super) fn font_data(font: &Font) -> Option<Vec<u8>> {
+pub(super) fn font_data(font: &Font) -> Option<Arc<[u8]>> {
+    type FontKey = (String, bool, bool);
+    static CACHE: OnceLock<Mutex<HashMap<FontKey, Option<Arc<[u8]>>>>> = OnceLock::new();
+    let key = (
+        font.face.to_ascii_lowercase(),
+        font.weight >= 600,
+        font.italic,
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().ok()?.get(&key).cloned() {
+        return cached;
+    }
+    let loaded = load_font_data(font).map(Arc::<[u8]>::from);
+    let cached = {
+        let mut cache = cache.lock().ok()?;
+        cache.entry(key).or_insert(loaded).clone()
+    };
+    cached
+}
+
+fn load_font_data(font: &Font) -> Option<Vec<u8>> {
     let face = font.face.to_ascii_lowercase();
     let stems: &[&str] = if face.contains("mono") || face.contains("courier") {
         &["DejaVuSansMono"]
@@ -265,7 +286,10 @@ fn draw_line<H: Host>(
     );
     let (sx, sy) = (left + dc.origin.0, top + dc.origin.1);
     let opaque = opaque_rect.map(|r| r.offset(dc.origin.0, dc.origin.1));
-    let ttf = font_data(font);
+    // The native face is the 8 by 8 bitmap face "as it is" (see
+    // `Font::stock`), never a real installed TrueType font standing in for
+    // it, so a native font never takes the `text_with_ttf` path below.
+    let ttf = (!font.native).then(|| font_data(font)).flatten();
     draw(s, dc, |bitmap| {
         if let Some(r) = opaque {
             bitmap.fill(&r, &clip, pixel_of(dc.bk_color));
@@ -487,7 +511,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             };
             let table = call.u64(1) as u32;
             let font_data = if table == 0 {
-                data.as_slice()
+                data.as_ref()
             } else if let Some((start, size)) = sfnt_table_range(&data, table) {
                 &data[start..start + size]
             } else {

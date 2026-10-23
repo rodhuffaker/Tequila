@@ -340,62 +340,73 @@ pub(super) fn host_event<H: Host>(
             pressed,
             text,
         } => {
-            let mut ws = state.windows.lock().expect("windows mutex");
-            let vk = vk_of(key);
-            let was_down = if vk != 0 {
-                ws.input.set_key(vk, pressed)
-            } else {
-                !pressed
+            let (owner, m) = {
+                let mut ws = state.windows.lock().expect("windows mutex");
+                let vk = vk_of(key);
+                let was_down = if vk != 0 {
+                    ws.input.set_key(vk, pressed)
+                } else {
+                    !pressed
+                };
+                let target = if ws.input.focus != 0 {
+                    ws.input.focus
+                } else {
+                    ws.input.active
+                };
+                let Some(owner) = ws.window(target).map(|w| w.thread) else {
+                    return Ok(()); // nobody has the focus: the key goes nowhere
+                };
+                if !ws.is_enabled(target) {
+                    return Ok(()); // a disabled window gets no input
+                }
+                let alt = ws.input.is_down(VK_MENU);
+                let system = alt || vk == VK_F10;
+                let message = match (pressed, system) {
+                    (true, false) => WM_KEYDOWN,
+                    (true, true) => WM_SYSKEYDOWN,
+                    (false, false) => WM_KEYUP,
+                    (false, true) => WM_SYSKEYUP,
+                };
+                // Repeat count 1; scan code; extended key; context (Alt);
+                // previous state; transition.
+                let lparam = 1
+                    | (u64::from(scancode & 0xFF) << 16)
+                    | (u64::from(scancode & 0x100 != 0) << 24)
+                    | (u64::from(alt) << 29)
+                    | (u64::from(was_down) << 30)
+                    | (u64::from(!pressed) << 31);
+                let m = Message {
+                    hwnd: target,
+                    message,
+                    wparam: u64::from(vk),
+                    lparam,
+                    time,
+                    pt: ws.input.cursor,
+                };
+                if let (true, Some(c)) = (pressed, text) {
+                    ws.remember_key_text(&m, c);
+                }
+                (owner, m)
             };
-            let target = if ws.input.focus != 0 {
-                ws.input.focus
-            } else {
-                ws.input.active
-            };
-            let Some(owner) = ws.window(target).map(|w| w.thread) else {
-                return Ok(()); // nobody has the focus: the key goes nowhere
-            };
-            if !ws.is_enabled(target) {
-                return Ok(()); // a disabled window gets no input
-            }
-            let alt = ws.input.is_down(VK_MENU);
-            let system = alt || vk == VK_F10;
-            let message = match (pressed, system) {
-                (true, false) => WM_KEYDOWN,
-                (true, true) => WM_SYSKEYDOWN,
-                (false, false) => WM_KEYUP,
-                (false, true) => WM_SYSKEYUP,
-            };
-            // Repeat count 1; scan code; extended key; context (Alt);
-            // previous state; transition.
-            let lparam = 1
-                | (u64::from(scancode & 0xFF) << 16)
-                | (u64::from(scancode & 0x100 != 0) << 24)
-                | (u64::from(alt) << 29)
-                | (u64::from(was_down) << 30)
-                | (u64::from(!pressed) << 31);
-            let m = Message {
-                hwnd: target,
-                message,
-                wparam: u64::from(vk),
-                lparam,
-                time,
-                pt: ws.input.cursor,
-            };
-            if let (true, Some(c)) = (pressed, text) {
-                ws.remember_key_text(&m, c);
-            }
-            state.dispatcher.locked(|| ws.post_input(owner, m));
+            // Dispatcher lock first, then a fresh `windows mutex` lock
+            // inside it — the order every other poster uses, so this
+            // can't invert against a caller that still holds `windows
+            // mutex` while waiting for the dispatcher lock.
+            state
+                .dispatcher
+                .locked(|| state.windows.lock().expect("windows mutex").post_input(owner, m));
         }
         DisplayEvent::PointerMoved { x, y } => {
-            let redraw = {
+            let mut pending = Vec::new();
+            let (redraw, to_post) = {
                 let mut ws = state.windows.lock().expect("windows mutex");
                 let Some((ox, oy)) = ws.client_origin(top) else {
                     return Ok(());
                 };
                 ws.input.cursor = (ox + x, oy + y);
-                post_mouse(state, &mut ws, top, WM_MOUSEMOVE, time)
+                post_mouse(state, &mut ws, top, WM_MOUSEMOVE, time, &mut pending)
             };
+            post_resolved(state, to_post, pending, time);
             if redraw {
                 super::paint::present(state, top);
             }
@@ -410,7 +421,8 @@ pub(super) fn host_event<H: Host>(
                     (VK_MBUTTON, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK)
                 }
             };
-            let redraw = {
+            let mut pending = Vec::new();
+            let (redraw, to_post) = {
                 let mut ws = state.windows.lock().expect("windows mutex");
                 ws.input.set_key(vk, pressed);
                 let message = if pressed {
@@ -444,36 +456,42 @@ pub(super) fn host_event<H: Host>(
                 } else {
                     up
                 };
-                post_mouse(state, &mut ws, top, message, time)
+                post_mouse(state, &mut ws, top, message, time, &mut pending)
             };
+            post_resolved(state, to_post, pending, time);
             if redraw {
                 super::paint::present(state, top);
             }
         }
         DisplayEvent::Wheel { delta } => {
             // To the focus window, with the cursor in screen coordinates.
-            let mut ws = state.windows.lock().expect("windows mutex");
-            let target = if ws.input.focus != 0 {
-                ws.input.focus
-            } else {
-                ws.input.active
+            let (owner, m) = {
+                let ws = state.windows.lock().expect("windows mutex");
+                let target = if ws.input.focus != 0 {
+                    ws.input.focus
+                } else {
+                    ws.input.active
+                };
+                let Some(owner) = ws.window(target).map(|w| w.thread) else {
+                    return Ok(());
+                };
+                if !ws.is_enabled(target) {
+                    return Ok(());
+                }
+                let (cx, cy) = ws.input.cursor;
+                let m = Message {
+                    hwnd: target,
+                    message: WM_MOUSEWHEEL,
+                    wparam: (u64::from(delta as i16 as u16) << 16) | mouse_keys(&ws.input),
+                    lparam: point_lparam(cx, cy),
+                    time,
+                    pt: ws.input.cursor,
+                };
+                (owner, m)
             };
-            let Some(owner) = ws.window(target).map(|w| w.thread) else {
-                return Ok(());
-            };
-            if !ws.is_enabled(target) {
-                return Ok(());
-            }
-            let (cx, cy) = ws.input.cursor;
-            let m = Message {
-                hwnd: target,
-                message: WM_MOUSEWHEEL,
-                wparam: (u64::from(delta as i16 as u16) << 16) | mouse_keys(&ws.input),
-                lparam: point_lparam(cx, cy),
-                time,
-                pt: ws.input.cursor,
-            };
-            state.dispatcher.locked(|| ws.post_input(owner, m));
+            state
+                .dispatcher
+                .locked(|| state.windows.lock().expect("windows mutex").post_input(owner, m));
         }
         _ => {}
     }
@@ -483,8 +501,13 @@ pub(super) fn host_event<H: Host>(
 /// A mouse message to the window that captured the mouse, or else the one
 /// under the cursor, in that window's client coordinates. A press on a
 /// window's own scroll bar, and what follows it, is the scroll bar's and
-/// never reaches the program as a mouse message (see `winbars.rs`); the
-/// result says whether that changed how a bar looks, so the frame must be
+/// never reaches the program as a mouse message (see `winbars.rs`); any
+/// `WM_VSCROLL`/`WM_HSCROLL` that triggers is collected into `pending`
+/// instead of posted here, same reason as this function's own return:
+/// `ws` is locked by the caller for this whole call, and posting needs the
+/// dispatcher lock taken *before* `windows mutex`, so the caller posts
+/// everything only after dropping `ws` (see `host_event`'s callers). The
+/// `bool` says whether a bar's look changed, so the frame must be
 /// presented again.
 fn post_mouse<H: Host>(
     state: &State<'_, H>,
@@ -492,11 +515,12 @@ fn post_mouse<H: Host>(
     top: u64,
     message: u32,
     time: u32,
-) -> bool {
+    pending: &mut Vec<(u64, usize, u64, i32)>,
+) -> (bool, Option<(u32, Message)>) {
     if let super::winbars::Route::Taken { redraw } =
-        super::winbars::route(state, ws, top, message, time)
+        super::winbars::route(state, ws, top, message, time, pending)
     {
-        return redraw;
+        return (redraw, None);
     }
     let (cx, cy) = ws.input.cursor;
     let target = if ws.input.capture != 0 {
@@ -504,14 +528,28 @@ fn post_mouse<H: Host>(
     } else {
         ws.window_at(top, cx, cy)
     };
+    if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+        let window = ws.window(target);
+        let class = window
+            .and_then(|w| ws.class(&tequila_window::ClassKey::Atom(w.class_atom)))
+            .map(|class| class.name.as_str())
+            .unwrap_or("<unknown>");
+        eprintln!(
+            "INPUT-CLICK top={top:#x} target={target:#x} class={class:?} text={:?} id={:#x} point=({cx},{cy}) capture={:#x} enabled={}",
+            window.map(|w| w.text.as_str()).unwrap_or(""),
+            window.map(|w| w.id).unwrap_or(0),
+            ws.input.capture,
+            ws.is_enabled(target),
+        );
+    }
     let (Some(owner), Some((ox, oy))) = (
         ws.window(target).map(|w| w.thread),
         ws.client_origin(target),
     ) else {
-        return false;
+        return (false, None);
     };
     if !ws.is_enabled(target) {
-        return false; // a disabled window gets no mouse input
+        return (false, None); // a disabled window gets no mouse input
     }
     let m = Message {
         hwnd: target,
@@ -521,8 +559,33 @@ fn post_mouse<H: Host>(
         time,
         pt: (cx, cy),
     };
-    state.dispatcher.locked(|| ws.post_input(owner, m));
-    false
+    (false, Some((owner, m)))
+}
+
+/// Posts `to_post` and every scroll message in `pending` (`hwnd, which,
+/// code, pos`, from `winbars::route`) under the dispatcher lock, re-locking
+/// `windows mutex` fresh inside it — never while a caller's own `windows
+/// mutex` guard from before this call is still held, which would take the
+/// two locks in the opposite order `window::post`/everything else does and
+/// deadlock.
+fn post_resolved<H: Host>(
+    state: &State<'_, H>,
+    to_post: Option<(u32, Message)>,
+    pending: Vec<(u64, usize, u64, i32)>,
+    time: u32,
+) {
+    if to_post.is_none() && pending.is_empty() {
+        return;
+    }
+    state.dispatcher.locked(|| {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        for (hwnd, which, code, pos) in pending {
+            super::winbars::scroll_message(&mut ws, hwnd, which, code, pos, time);
+        }
+        if let Some((owner, m)) = to_post {
+            ws.post_input(owner, m);
+        }
+    });
 }
 
 /// `TranslateMessage`'s work: for a key-down message whose key typed
@@ -536,22 +599,28 @@ pub(super) fn translate<H: Host>(state: &State<'_, H>, m: &Message) -> bool {
         WM_KEYUP | WM_SYSKEYUP => return true,
         _ => return false,
     };
-    let mut ws = state.windows.lock().expect("windows mutex");
-    let Some(c) = ws.take_key_text(m) else {
-        return true;
+    let (owner, units) = {
+        let mut ws = state.windows.lock().expect("windows mutex");
+        let Some(c) = ws.take_key_text(m) else {
+            return true;
+        };
+        let Some((owner, unicode)) = ws.window(m.hwnd).map(|w| (w.thread, w.unicode)) else {
+            return true;
+        };
+        let units: Vec<u64> = if unicode {
+            c.encode_utf16(&mut [0; 2])
+                .iter()
+                .map(|&u| u64::from(u))
+                .collect()
+        } else {
+            vec![u64::from(u8::try_from(u32::from(c)).unwrap_or(b'?'))]
+        };
+        (owner, units)
     };
-    let Some((owner, unicode)) = ws.window(m.hwnd).map(|w| (w.thread, w.unicode)) else {
-        return true;
-    };
-    let units: Vec<u64> = if unicode {
-        c.encode_utf16(&mut [0; 2])
-            .iter()
-            .map(|&u| u64::from(u))
-            .collect()
-    } else {
-        vec![u64::from(u8::try_from(u32::from(c)).unwrap_or(b'?'))]
-    };
+    // Dispatcher lock first, then a fresh `windows mutex` lock inside it —
+    // see the comment on the `Key` handler in `host_event`.
     state.dispatcher.locked(|| {
+        let mut ws = state.windows.lock().expect("windows mutex");
         for unit in units {
             ws.post(
                 owner,

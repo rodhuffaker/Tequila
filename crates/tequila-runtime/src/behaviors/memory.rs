@@ -328,6 +328,16 @@ fn protect_image_pages<H: Host>(
             (section.rva as usize + section.size as usize).next_multiple_of(PAGE_SIZE);
         offset >= section_start && offset_end <= section_end
     })?;
+    // A section that is currently executable is code that may be running
+    // right now (this very call, for the main image): a real host
+    // `mprotect` stripping its PAGE_EXECUTE would fault on the next
+    // instruction fetch from it. Only a DLL's non-code sections (.data,
+    // .rdata, …), legitimately rewritten during its own DllMain, take the
+    // real host protect below; anything else matches VirtualFree's
+    // documented refusal of memory the caller does not own.
+    if section.protection.execute {
+        return None;
+    }
     let old = page_protection_of(section.protection);
     state.host.protect(start, end - start, protection).ok()?;
     section.protection = protection;

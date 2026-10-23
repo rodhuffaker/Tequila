@@ -26,7 +26,10 @@ const SIGNALS: [libc::c_int; 5] = [
     libc::SIGILL,
     libc::SIGTRAP,
 ];
-const ALT_STACK_BYTES: usize = 64 * 1024;
+// Fault delivery enters the runtime on this stack when the guest stack is
+// exhausted. Exception dispatch and unwind callbacks then run there too, so
+// leave enough room for the host's Rust frames as well as the signal frame.
+const ALT_STACK_BYTES: usize = 1024 * 1024;
 /// Stack left untouched below the guest's `RSP` (Win64 has no red zone, but
 /// an unwinder may look a little below).
 const STACK_GAP: u64 = 256;

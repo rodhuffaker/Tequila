@@ -6,6 +6,7 @@
 //! error each failure is.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tequila_abi::ImportCall;
 use tequila_fs::{parse, resolve, AbsPath, Device, Parsed, PathError, Resolution, ResolveError};
@@ -45,6 +46,12 @@ const MAX_PATH_CHARS: usize = 32_767;
 /// Bytes moved between guest memory and a file at a time.
 const CHUNK: usize = 1 << 20;
 
+thread_local! {
+    /// Reuse the scratch space for frequent small database reads instead of
+    /// allocating a fresh Vec for every guest ReadFile call.
+    static READ_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
@@ -72,6 +79,7 @@ const ERROR_NO_MORE_FILES: u32 = 18;
 
 const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x10;
 const FILE_ATTRIBUTE_ARCHIVE: u64 = 0x20;
+const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
@@ -293,11 +301,7 @@ fn unlock_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, exte
 /// written back. Not exhaustive, but it catches a null, wild or
 /// too-short buffer before any file position moves.
 fn probe_writable<H: Host>(state: &ProcessState<'_, H>, addr: usize, len: usize) -> bool {
-    let probe = |at: usize| {
-        let mut byte = [0u8; 1];
-        state.host.read(at, &mut byte).is_ok() && state.host.write(at, &byte).is_ok()
-    };
-    len == 0 || (probe(addr) && probe(addr + len - 1))
+    state.host.probe_writable(addr, len).is_ok()
 }
 
 fn probe_readable<H: Host>(state: &ProcessState<'_, H>, addr: usize, len: usize) -> bool {
@@ -871,10 +875,6 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
         Ok(n) => n,
         Err(code) => return bad(call, code),
     };
-    eprintln!(
-        "FILE-OPEN caller={:#x} path={name:?} access={access:#x} disposition={disposition} flags={flags:#x}",
-        call.return_address()
-    );
     let inherit = match super::event::inherit_flag(state, attributes_ptr) {
         Ok(v) => v,
         Err(code) => {
@@ -969,10 +969,6 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
             match state.host.open(&resolution.host, mode) {
                 Ok(f) => (f, path.to_windows(), exists),
                 Err(e) => {
-                    eprintln!(
-                        "FILE-OPEN failed path={name:?} host={:?} kind={:?}",
-                        resolution.host, e.kind
-                    );
                     return bad(call, error_of_file(e.kind, ERROR_FILE_NOT_FOUND));
                 }
             }
@@ -1020,6 +1016,13 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     {
         return fail(state, call, 0, ERROR_NOACCESS);
     }
+    // A non-null lpOverlapped on a handle opened without
+    // FILE_FLAG_OVERLAPPED is not asynchronous I/O: real Windows reads its
+    // Offset/OffsetHigh fields and performs an ordinary, synchronous
+    // positioned read at that byte offset (verified against MSDN's
+    // ReadFile docs and Raymond Chen's "the seek-and-read combo"; SQLite's
+    // Windows VFS relies on exactly this to avoid a separate
+    // SetFilePointer call). hEvent is ignored.
     let offset = if overlapped != 0 {
         match overlapped_range(state, overlapped, count as u32, 0) {
             Ok((offset, _)) => Some(offset),
@@ -1030,63 +1033,47 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     };
 
     let outcome = with_file(state, handle, |file, access| {
-        static READ_TRACE_COUNT: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        if READ_TRACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 500 {
-            eprintln!(
-                "FILE-READ name={:?} access={access:#x} offset={offset:?} count={count}",
-                file.name()
-            );
-        }
         // Documented: a handle opened without read access cannot read.
         if access & FILE_READ_DATA == 0 {
             return Err(ERROR_ACCESS_DENIED);
         }
-        if offset.is_some() && !file.seekable() {
-            return Err(ERROR_INVALID_FUNCTION);
+        if let Some(offset) = offset {
+            if !file.seekable() {
+                return Err(ERROR_INVALID_FUNCTION);
+            }
+            file.seek(offset as i64, SeekMethod::Begin)
+                .map_err(|_| ERROR_INVALID_PARAMETER)?;
         }
-        let mut chunk = vec![0u8; count.min(CHUNK)];
-        let mut total = 0;
-        while total < count {
-            let want = (count - total).min(chunk.len());
-            let got = if let Some(offset) = offset {
-                let at = offset
-                    .checked_add(total as u64)
-                    .ok_or(ERROR_INVALID_PARAMETER)?;
-                file.read_at(at, &mut chunk[..want])
-            } else {
-                file.read(&mut chunk[..want])
+        let total = READ_BUFFER.with(|scratch| {
+            let mut chunk = scratch.borrow_mut();
+            chunk.resize(count.min(CHUNK), 0);
+            let mut total = 0;
+            while total < count {
+                let want = (count - total).min(chunk.len());
+                let got = file
+                    .read(&mut chunk[..want])
+                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+                if got == 0 {
+                    break; // end of file: success with fewer bytes (or none)
+                }
+                if state.host.write(buffer + total, &chunk[..got]).is_err() {
+                    return Err(ERROR_NOACCESS);
+                }
+                total += got;
+                // A stream returns what it has; a file is read until full or
+                // exhausted.
+                if !file.seekable() || got < want {
+                    break;
+                }
             }
-            .map_err(|e| {
-                eprintln!(
-                    "FILE-READ host failure name={:?} kind={:?}",
-                    file.name(),
-                    e.kind
-                );
-                error_of_file(e.kind, ERROR_GEN_FAILURE)
-            })?;
-            if got == 0 {
-                break; // end of file: success with fewer bytes (or none)
-            }
-            if state.host.write(buffer + total, &chunk[..got]).is_err() {
-                return Err(ERROR_NOACCESS);
-            }
-            total += got;
-            // A stream returns what it has; a file is read until full or
-            // exhausted.
-            if !file.seekable() || got < want {
-                break;
-            }
-        }
+            Ok::<usize, u32>(total)
+        })?;
         Ok(total)
     });
     match outcome {
         Ok(Ok(total)) => {
             if read_out != 0 {
                 let _ = state.host.write(read_out, &(total as u32).to_le_bytes());
-            }
-            if overlapped != 0 && !complete_overlapped(state, overlapped, total) {
-                return fail(state, call, 0, ERROR_NOACCESS);
             }
             call.set_return_u64(1);
         }
@@ -1109,6 +1096,8 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
     {
         return fail(state, call, 0, ERROR_NOACCESS);
     }
+    // See the matching comment in `read_file`: a non-null lpOverlapped on a
+    // synchronous handle is a positioned write, not asynchronous I/O.
     let offset = if overlapped != 0 {
         match overlapped_range(state, overlapped, count as u32, 0) {
             Ok((offset, _)) => Some(offset),
@@ -1122,8 +1111,12 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
         if access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
             return Err(ERROR_ACCESS_DENIED);
         }
-        if offset.is_some() && !file.seekable() {
-            return Err(ERROR_INVALID_FUNCTION);
+        if let Some(offset) = offset {
+            if !file.seekable() {
+                return Err(ERROR_INVALID_FUNCTION);
+            }
+            file.seek(offset as i64, SeekMethod::Begin)
+                .map_err(|_| ERROR_INVALID_PARAMETER)?;
         }
         let mut chunk = vec![0u8; count.min(CHUNK)];
         let mut total = 0;
@@ -1136,16 +1129,9 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
             // written, as a blocking Windows write does.
             let mut done = 0;
             while done < n {
-                let wrote = if let Some(offset) = offset {
-                    let at = offset
-                        .checked_add(total as u64)
-                        .and_then(|at| at.checked_add(done as u64))
-                        .ok_or(ERROR_INVALID_PARAMETER)?;
-                    file.write_at(at, &chunk[done..n])
-                } else {
-                    file.write(&chunk[done..n])
-                }
-                .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+                let wrote = file
+                    .write(&chunk[done..n])
+                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
                 if wrote == 0 {
                     return Err(ERROR_GEN_FAILURE);
                 }
@@ -1160,28 +1146,10 @@ fn write_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
             if written_out != 0 {
                 let _ = state.host.write(written_out, &(total as u32).to_le_bytes());
             }
-            if overlapped != 0 && !complete_overlapped(state, overlapped, total) {
-                return fail(state, call, 0, ERROR_NOACCESS);
-            }
             call.set_return_u64(1);
         }
         Ok(Err(code)) | Err(code) => fail(state, call, 0, code),
     }
-}
-
-fn complete_overlapped<H: Host>(
-    state: &ProcessState<'_, H>,
-    overlapped: usize,
-    transferred: usize,
-) -> bool {
-    let Some(internal_high) = overlapped.checked_add(8) else {
-        return false;
-    };
-    state.host.write(overlapped, &0u64.to_le_bytes()).is_ok()
-        && state
-            .host
-            .write(internal_high, &(transferred as u64).to_le_bytes())
-            .is_ok()
 }
 
 // ---- positions and sizes ----------------------------------------------------
@@ -1390,16 +1358,20 @@ fn write_find_data<H: Host>(
     state: &ProcessState<'_, H>,
     out: usize,
     text: Text,
-    entry: &(String, bool, u64),
+    entry: &(String, bool, u64, bool),
 ) -> bool {
-    let (name, directory, size) = entry;
+    let (name, directory, size, reparse_point) = entry;
     let wide = matches!(text, Text::Wide);
     let mut data = vec![0u8; if wide { 592 } else { 320 }];
     data[0..4].copy_from_slice(
-        &(if *directory {
+        &((if *directory {
             FILE_ATTRIBUTE_DIRECTORY as u32
         } else {
             FILE_ATTRIBUTE_ARCHIVE as u32
+        }) | if *reparse_point {
+            FILE_ATTRIBUTE_REPARSE_POINT as u32
+        } else {
+            0
         })
         .to_le_bytes(),
     );
@@ -1459,6 +1431,16 @@ fn find_first<H: Host>(
         Ok(_) => return fail(state, call, INVALID_HANDLE_VALUE, ERROR_PATH_NOT_FOUND),
         Err(code) => return fail(state, call, INVALID_HANDLE_VALUE, code),
     };
+    let trace_scan = directory
+        .to_ascii_lowercase()
+        .contains("\\react_plus\\reactos\\output-mingw-amd64\\sdk\\lib\\vkd3d");
+    let scan_started = Instant::now();
+    if trace_scan {
+        eprintln!(
+            "FILE-FIND enter pattern={pattern:?} directory={directory:?} host={:?}",
+            dir_resolution.host
+        );
+    }
     let names = match state.host.list_dir(&dir_resolution.host) {
         Ok(names) => names,
         Err(error) => {
@@ -1470,22 +1452,55 @@ fn find_first<H: Host>(
             )
         }
     };
+    if trace_scan {
+        eprintln!(
+            "FILE-FIND listed directory={directory:?} names={} elapsed={:?}",
+            names.len(),
+            scan_started.elapsed()
+        );
+    }
     let mut entries = Vec::new();
     for name in names.into_iter().filter(|name| wildcard_match(mask, name)) {
         let mut child = dir_path.clone();
         child.components.push(name.clone());
-        if let Ok(resolution) = resolve(&state.namespace, state.host, &child) {
+        let host_child = dir_resolution.host.join(&name);
+        // The directory has already been resolved inside the namespace, and
+        // `name` came directly from that directory. For ordinary children we
+        // can stat the joined host path directly. Resolving the full guest
+        // path again repeated a case-insensitive lookup and several metadata
+        // calls for every entry; RootsMagic recursively enumerates Documents,
+        // so that multiplied into a long UI-blocking scan. Symlinks still go
+        // through the full namespace resolver, which enforces the mapped-root
+        // boundary before following them.
+        let is_symlink = state.host.is_symlink(&host_child).ok() == Some(true);
+        if !is_symlink {
+            if let Ok(metadata) = state.host.stat(&host_child) {
+                entries.push((
+                    name,
+                    metadata.kind == EntryKind::Directory,
+                    metadata.size,
+                    false,
+                ));
+            }
+        } else if let Ok(resolution) = resolve(&state.namespace, state.host, &child) {
             if let Some(kind) = resolution.existing {
                 let size = state
                     .host
                     .stat(&resolution.host)
                     .map(|m| m.size)
                     .unwrap_or(0);
-                entries.push((name, kind == EntryKind::Directory, size));
+                entries.push((name, kind == EntryKind::Directory, size, true));
             }
         }
     }
     entries.sort_by_key(|entry| entry.0.to_lowercase());
+    if trace_scan {
+        eprintln!(
+            "FILE-FIND complete directory={directory:?} entries={} elapsed={:?}",
+            entries.len(),
+            scan_started.elapsed()
+        );
+    }
     let Some(first) = entries.first() else {
         return fail(state, call, INVALID_HANDLE_VALUE, ERROR_FILE_NOT_FOUND);
     };

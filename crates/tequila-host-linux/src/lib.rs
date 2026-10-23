@@ -195,6 +195,64 @@ impl HostMemory for LinuxHost {
         finish_access(n, addr, data.len(), true)
     }
 
+    fn probe_writable(&self, addr: usize, len: usize) -> Result<(), HostError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let last = addr
+            .checked_add(len - 1)
+            .ok_or_else(|| HostError::AccessFailed {
+                addr,
+                len,
+                write: true,
+                source: io::Error::from_raw_os_error(libc::EFAULT),
+            })?;
+        let mut bytes = [0u8; 2];
+        let mut local = [
+            libc::iovec {
+                iov_base: bytes.as_mut_ptr() as *mut libc::c_void,
+                iov_len: 1,
+            },
+            libc::iovec {
+                iov_base: unsafe { bytes.as_mut_ptr().add(1) } as *mut libc::c_void,
+                iov_len: 1,
+            },
+        ];
+        let mut remote = [
+            libc::iovec {
+                iov_base: addr as *mut libc::c_void,
+                iov_len: 1,
+            },
+            libc::iovec {
+                iov_base: last as *mut libc::c_void,
+                iov_len: 1,
+            },
+        ];
+        let count = if last == addr { 1 } else { 2 };
+        let transferred = unsafe {
+            libc::process_vm_readv(
+                libc::getpid(),
+                local.as_mut_ptr(),
+                count as libc::c_ulong,
+                remote.as_mut_ptr(),
+                count as libc::c_ulong,
+                0,
+            )
+        };
+        finish_access(transferred, addr, count, false)?;
+        let transferred = unsafe {
+            libc::process_vm_writev(
+                libc::getpid(),
+                local.as_mut_ptr(),
+                count as libc::c_ulong,
+                remote.as_mut_ptr(),
+                count as libc::c_ulong,
+                0,
+            )
+        };
+        finish_access(transferred, addr, count, true)
+    }
+
     unsafe fn release(&self, base: usize, len: usize) -> Result<(), HostError> {
         let rc = unsafe { libc::munmap(base as *mut libc::c_void, len) };
         if rc != 0 {

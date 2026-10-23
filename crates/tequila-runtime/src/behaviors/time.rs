@@ -196,6 +196,45 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // BOOL FileTimeToDosDateTime(const FILETIME *, LPWORD date, LPWORD time).
+    // DOS timestamps use local civil time and have a two-second resolution.
+    let s = state.clone();
+    registry.register(
+        "TIME.FILETIME.TO.DOS",
+        Evidence::Documented,
+        DLLS,
+        "FileTimeToDosDateTime",
+        3,
+        move |call| {
+            let (input, date_out, time_out) = (
+                call.u64(0) as usize,
+                call.u64(1) as usize,
+                call.u64(2) as usize,
+            );
+            let mut raw = [0u8; 8];
+            if input == 0 || date_out == 0 || time_out == 0 || s.host.read(input, &mut raw).is_err()
+            {
+                return call.set_return_u64(0);
+            }
+            const UNIX_EPOCH_FILETIME_SECONDS: i64 = 11_644_473_600;
+            let ticks = u64::from_le_bytes(raw);
+            let utc_seconds = (ticks / 10_000_000) as i64 - UNIX_EPOCH_FILETIME_SECONDS;
+            let local_seconds = utc_seconds + i64::from(s.host.utc_offset_seconds(utc_seconds));
+            let local = civil(local_seconds, 0);
+            if !(1980..=2107).contains(&local.year) {
+                return call.set_return_u64(0);
+            }
+            let dos_date = ((local.year - 1980) << 9) | (local.month << 5) | local.day;
+            let dos_time = (local.hour << 11) | (local.minute << 5) | (local.second / 2);
+            if s.host.write(date_out, &dos_date.to_le_bytes()).is_err()
+                || s.host.write(time_out, &dos_time.to_le_bytes()).is_err()
+            {
+                return call.set_return_u64(0);
+            }
+            call.set_return_u64(1);
+        },
+    );
+
     // BOOL FileTimeToLocalFileTime(const FILETIME *, LPFILETIME); the
     // inverse of the SystemTime pair above, but on the raw 100ns-tick
     // FILETIME rather than a broken-down SYSTEMTIME.

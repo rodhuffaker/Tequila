@@ -11,8 +11,9 @@
 //! Each present is traced with the frame's hash (`DISPLAY.PRESENT`), which
 //! is how a trace records what was on screen.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use tequila_abi::ImportCall;
 use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect, Region, Rop};
@@ -458,6 +459,9 @@ pub(super) fn move_surface<H: Host>(state: &State<'_, H>, hwnd: u64, x: i32, y: 
 
 /// Shows `top`'s bitmap on its surface, and records the frame's hash.
 pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
+    let timing = super::state::render_timing_enabled();
+    let total_started = timing.then(Instant::now);
+    let stage_started = timing.then(Instant::now);
     let (id, bitmap) = {
         let surfaces = state.surfaces.lock().expect("surfaces mutex");
         let Some(s) = surfaces.get(&top) else {
@@ -465,9 +469,16 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
         };
         (s.id, s.bitmap.clone())
     };
+    let clone_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
+    let stage_started = timing.then(Instant::now);
     let bitmap = super::winbars::compose(state, top, bitmap);
+    let winbars_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
+    let stage_started = timing.then(Instant::now);
     let bitmap = super::menu_ui::compose(state, top, bitmap);
+    let menu_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
+    let stage_started = timing.then(Instant::now);
     let hash = bitmap.hash();
+    let hash_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     // Pointer motion and other input events can request a present without
     // changing any pixels. Avoid resubmitting an identical frame: some
     // display backends visibly flash while replacing a surface even when
@@ -481,7 +492,11 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             return;
         }
     }
-    let (width, height, pixels, hash) = (bitmap.width(), bitmap.height(), bitmap.bytes(), hash);
+    let (width, height) = (bitmap.width(), bitmap.height());
+    let stage_started = timing.then(Instant::now);
+    let pixels = bitmap.bytes();
+    let bytes_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
+    let stage_started = timing.then(Instant::now);
     let presented = state
         .display
         .present(
@@ -493,9 +508,58 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             },
         )
         .is_ok();
+    let host_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
+    if timing {
+        static REPORTED: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+        let total_us = total_started.map_or(0, |started| started.elapsed().as_micros());
+        let report = REPORTED
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .is_some_and(|mut windows| {
+                let count = windows.entry(top).or_default();
+                let report = *count == 0 || (total_us >= 20_000 && *count < 20);
+                if report {
+                    *count += 1;
+                }
+                report
+            });
+        if report {
+            let title = state
+                .windows
+                .lock()
+                .ok()
+                .and_then(|windows| windows.window(top).map(|window| window.text.clone()))
+                .unwrap_or_default();
+            eprintln!(
+                "RENDER-PRESENT hwnd={top:#x} title={title:?} total_us={total_us} clone_us={clone_us} winbars_us={winbars_us} menu_us={menu_us} hash_us={hash_us} bytes_us={bytes_us} host_us={host_us}"
+            );
+        }
+    }
     if presented {
         if let Some(surface) = state.surfaces.lock().expect("surfaces mutex").get_mut(&top) {
             surface.last_presented_hash = Some(hash);
+        }
+        if super::state::render_timing_enabled() {
+            static FIRST_PRESENTED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+            let first = FIRST_PRESENTED
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .is_ok_and(|mut windows| windows.insert(top));
+            if first {
+                let title = state
+                    .windows
+                    .lock()
+                    .ok()
+                    .and_then(|windows| windows.window(top).map(|window| window.text.clone()))
+                    .unwrap_or_default();
+                eprintln!(
+                    "RENDER-TIMING first-present elapsed_ms={} hwnd={top:#x} title={title:?} size={}x{}",
+                    super::state::render_timing_ms(),
+                    width,
+                    height
+                );
+            }
         }
     }
     state.emit(
@@ -898,6 +962,29 @@ fn begin_paint<H: Host>(
     Ok(Some(hdc))
 }
 
+fn log_first_paint_stage<H: Host>(state: &State<'_, H>, stage: &'static str, hwnd: u64) {
+    if !super::state::render_timing_enabled() {
+        return;
+    }
+    static LOGGED: OnceLock<Mutex<HashSet<(u64, &'static str)>>> = OnceLock::new();
+    let first = LOGGED
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .is_ok_and(|mut logged| logged.insert((hwnd, stage)));
+    if first {
+        let title = state
+            .windows
+            .lock()
+            .ok()
+            .and_then(|windows| windows.window(hwnd).map(|window| window.text.clone()))
+            .unwrap_or_default();
+        eprintln!(
+            "RENDER-TIMING {stage} elapsed_ms={} hwnd={hwnd:#x} title={title:?}",
+            super::state::render_timing_ms()
+        );
+    }
+}
+
 /// What a native window procedure (a standard control's) draws with: the
 /// window's client area, in its own client coordinates, clipped to what
 /// needed painting. Colors are `COLORREF`s.
@@ -1074,9 +1161,8 @@ fn window_rects<H: Host>(state: &State<'_, H>, hwnd: u64, client: bool) -> Optio
 /// `GetSystemMetrics`: the handful of metrics window geometry is built
 /// from, and the screen's size. Anything else is 0, as for an index
 /// Windows does not know.
-fn system_metric<H: Host>(state: &State<'_, H>, index: u32) -> i32 {
+fn system_metric_for_dpi<H: Host>(state: &State<'_, H>, index: u32, dpi: u32) -> i32 {
     let (w, h) = state.display.screen_size();
-    let dpi = state.display.dpi();
     let at = |v| metrics::at(v, dpi);
     match index {
         0 | 16 => w as i32, // SM_CXSCREEN, SM_CXFULLSCREEN (approximately)
@@ -1091,6 +1177,10 @@ fn system_metric<H: Host>(state: &State<'_, H>, index: u32) -> i32 {
         92 => at(PADDED_BORDER), // SM_CXPADDEDBORDER
         _ => 0,
     }
+}
+
+fn system_metric<H: Host>(state: &State<'_, H>, index: u32) -> i32 {
+    system_metric_for_dpi(state, index, state.display.dpi())
 }
 
 /// `SM_CYMENU`: a menu bar's height, which `AdjustWindowRect` adds for
@@ -1115,6 +1205,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let (hwnd, ps) = (call.u64(0), call.u64(1));
+            log_first_paint_stage(&s, "first-begin-paint", hwnd);
             let send_erase =
                 |h: u64, hdc: u64| super::window::send_here(&s, h, WM_ERASEBKGND, hdc, 0);
             match begin_paint(&s, hwnd, ps, &send_erase) {
@@ -1136,6 +1227,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let mut hdc = [0u8; 8];
+            log_first_paint_stage(&s, "first-end-paint", call.u64(0));
             let ps = call.u64(1) as usize;
             if ps == 0 || s.host.read(ps, &mut hdc).is_err() {
                 return fail(&s, call, 0, ERROR_NOACCESS);
@@ -1368,10 +1460,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             let Some(source) = snapshot(&s, &src_dc) else {
                 return call.set_return_u64(1);
             };
-            let from = (
-                src_dc.origin.0 + src_point.0,
-                src_dc.origin.1 + src_point.1,
-            );
+            let from = (src_dc.origin.0 + src_point.0, src_dc.origin.1 + src_point.1);
             let Some(dest) = open_dc(&s, hwnd, None, false) else {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             };
@@ -1671,6 +1760,21 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
+    // int GetSystemMetricsForDpi(int index, UINT dpi).
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "GetSystemMetricsForDpi",
+        2,
+        move |call| {
+            let (index, dpi) = (call.u64(0) as u32, call.u64(1) as u32);
+            let value = system_metric_for_dpi(&s, index, dpi);
+            call.set_return_u64(value as i64 as u64);
+        },
+    );
+
     // BOOL IntersectRect(RECT *out, const RECT *a, const RECT *b): TRUE and
     // the overlap, or FALSE and an empty rectangle.
     let s = state.clone();
@@ -1879,6 +1983,71 @@ pub(super) fn register<'h, H: Host + Sync>(
                 }
             }
             call.set_return_u64(0); // S_OK
+        },
+    );
+
+    // UINT GetDpiForWindow(HWND). Tequila exposes one monitor, so every
+    // valid window uses the display DPI. Windows returns 0 for an invalid HWND.
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "GetDpiForWindow",
+        1,
+        move |call| {
+            let hwnd = call.u64(0);
+            let valid = hwnd == DESKTOP_WINDOW || window_rects(&s, hwnd, false).is_some();
+            let dpi = if valid { s.display.dpi() } else { 0 };
+            call.set_return_u64(u64::from(dpi));
+        },
+    );
+
+    // RootsMagic 12's delay import table requests PMv2 window-awareness
+    // information. Its embedded manifest declares PerMonitorV2.
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: u64 = (-4i64) as u64;
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "GetWindowDpiAwarenessContext",
+        1,
+        move |call| {
+            let hwnd = call.u64(0);
+            let valid = hwnd == DESKTOP_WINDOW || window_rects(&s, hwnd, false).is_some();
+            let context = if valid {
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            } else {
+                0
+            };
+            call.set_return_u64(context);
+        },
+    );
+
+    // BOOL AreDpiAwarenessContextsEqual(DPI_AWARENESS_CONTEXT, ...).
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "AreDpiAwarenessContextsEqual",
+        2,
+        move |call| {
+            call.set_return_u64(u64::from(call.u64(0) == call.u64(1)));
+        },
+    );
+
+    // UINT GetDpiForSystem(void): the no-args system-wide counterpart.
+    let s = state.clone();
+    registry.register(
+        SYSTEM_METRICS_GET,
+        Evidence::Documented,
+        USER32,
+        "GetDpiForSystem",
+        0,
+        move |call| {
+            let dpi = s.display.dpi();
+            call.set_return_u64(u64::from(dpi));
         },
     );
 

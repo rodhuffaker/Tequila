@@ -46,17 +46,38 @@ const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 /// initialized it (as Windows does; using one that was never initialized is
 /// undefined there too).
 fn get_or_create<H: Host>(s: &ProcessState<'_, H>, address: u64) -> Arc<KernelMutex> {
+    if let Some(section) = s
+        .critical_sections
+        .read()
+        .expect("critical sections mutex")
+        .get(&address)
+        .cloned()
+    {
+        return section;
+    }
     s.critical_sections
-        .lock()
+        .write()
         .expect("critical sections mutex")
         .entry(address)
         .or_insert_with(|| Arc::new(KernelMutex::new(s.dispatcher.clone(), None)))
         .clone()
 }
 
-fn get_or_create_srw<H: Host>(s: &ProcessState<'_, H>, address: u64) -> Arc<KernelMutex> {
+pub(super) fn get_or_create_srw<H: Host>(
+    s: &ProcessState<'_, H>,
+    address: u64,
+) -> Arc<KernelMutex> {
+    if let Some(lock) = s
+        .srw_locks
+        .read()
+        .expect("SRW locks mutex")
+        .get(&address)
+        .cloned()
+    {
+        return lock;
+    }
     s.srw_locks
-        .lock()
+        .write()
         .expect("SRW locks mutex")
         .entry(address)
         .or_insert_with(|| Arc::new(KernelMutex::new(s.dispatcher.clone(), None)))
@@ -70,7 +91,7 @@ pub(super) fn release_for_condition<H: Host>(
 ) -> bool {
     let section = state
         .critical_sections
-        .lock()
+        .read()
         .expect("critical sections mutex")
         .get(&address)
         .cloned();
@@ -183,7 +204,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let section = s
                 .critical_sections
-                .lock()
+                .read()
                 .expect("critical sections mutex")
                 .get(&call.u64(0))
                 .cloned();
@@ -203,7 +224,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         1,
         move |call| {
             s.critical_sections
-                .lock()
+                .write()
                 .expect("critical sections mutex")
                 .remove(&call.u64(0));
         },

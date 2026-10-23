@@ -348,7 +348,9 @@ pub fn run(args: &[String]) -> i32 {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut namespace = Namespace::new();
-    namespace.map_drive('C', default_c_drive(Path::new(path), dir));
+    if options.drives.is_empty() {
+        namespace.map_drive('C', default_c_drive(Path::new(path), dir));
+    }
     for (letter, host_dir) in &options.drives {
         namespace.map_drive(*letter, host_dir);
     }

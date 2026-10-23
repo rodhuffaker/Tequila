@@ -65,6 +65,33 @@ pub trait HostMemory {
     /// not writable. A failed write may have written a prefix.
     fn write(&self, addr: usize, data: &[u8]) -> Result<(), HostError>;
 
+    /// Checks that the first and last byte of a range are writable while
+    /// preserving their contents. Backends can batch the endpoint checks.
+    fn probe_writable(&self, addr: usize, len: usize) -> Result<(), HostError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let last = addr
+            .checked_add(len - 1)
+            .ok_or_else(|| HostError::AccessFailed {
+                addr,
+                len,
+                write: true,
+                source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            })?;
+        let mut first_byte = [0u8; 1];
+        self.read(addr, &mut first_byte)?;
+        let mut last_byte = first_byte;
+        if last != addr {
+            self.read(last, &mut last_byte)?;
+        }
+        self.write(addr, &first_byte)?;
+        if last != addr {
+            self.write(last, &last_byte)?;
+        }
+        Ok(())
+    }
+
     /// Releases a previously reserved range.
     ///
     /// # Safety

@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -22,6 +23,80 @@ const STATUS_ENTRYPOINT_NOT_FOUND: u64 = 0xC000_0139;
 
 /// A forwarder chain longer than this is a loop or an attack.
 const MAX_FORWARDER_DEPTH: usize = 32;
+
+#[derive(Default)]
+struct PaintProfile {
+    hwnd: u64,
+    calls: HashMap<(String, String), (u64, u128, u128)>,
+}
+
+thread_local! {
+    static PAINT_PROFILE: RefCell<Option<PaintProfile>> = const { RefCell::new(None) };
+    static INPUT_MESSAGE_IMPORTS: Cell<Option<u16>> = const { Cell::new(None) };
+}
+
+/// Marks one guest mouse message so imports made by its handler are visible
+/// in a narrowly scoped diagnostic run.
+pub(crate) struct InputMessageImportTrace;
+
+impl InputMessageImportTrace {
+    pub(crate) fn start() -> Self {
+        INPUT_MESSAGE_IMPORTS.with(|count| count.set(Some(0)));
+        Self
+    }
+}
+
+impl Drop for InputMessageImportTrace {
+    fn drop(&mut self) {
+        INPUT_MESSAGE_IMPORTS.with(|count| count.set(None));
+    }
+}
+
+fn trace_input_import(symbol: &str, behavior: &str, call: &ImportCall, arity: usize) {
+    let index = INPUT_MESSAGE_IMPORTS.with(|count| {
+        let index = count.get()?;
+        count.set(Some(index.saturating_add(1)));
+        Some(index)
+    });
+    let Some(index) = index.filter(|index| *index < 128) else {
+        return;
+    };
+    let arguments: Vec<String> = (0..arity).map(|i| format!("{:#x}", call.u64(i))).collect();
+    eprintln!("INPUT-IMPORT index={index} behavior={behavior} symbol={symbol} args={arguments:?}");
+}
+
+/// Collects import costs only while one guest `WM_PAINT` handler runs.
+/// Keeping this thread-local avoids counting unrelated background work.
+pub(crate) struct PaintProfileGuard;
+
+impl PaintProfileGuard {
+    pub(crate) fn start(hwnd: u64) -> Self {
+        PAINT_PROFILE.with(|profile| {
+            *profile.borrow_mut() = Some(PaintProfile {
+                hwnd,
+                calls: HashMap::new(),
+            });
+        });
+        Self
+    }
+}
+
+impl Drop for PaintProfileGuard {
+    fn drop(&mut self) {
+        let profile = PAINT_PROFILE.with(|profile| profile.borrow_mut().take());
+        let Some(profile) = profile else { return };
+        let mut calls: Vec<_> = profile.calls.into_iter().collect();
+        calls.sort_by_key(|(_, (_, total, _))| std::cmp::Reverse(*total));
+        eprintln!(
+            "RENDER-PROFILE hwnd={:#x} imports={}",
+            profile.hwnd,
+            calls.iter().map(|(_, (count, _, _))| count).sum::<u64>()
+        );
+        for ((behavior, symbol), (count, total_us, max_us)) in calls.into_iter().take(12) {
+            eprintln!("RENDER-PROFILE behavior={behavior} symbol={symbol} calls={count} total_us={total_us} max_us={max_us}");
+        }
+    }
+}
 
 /// The first call the guest made to an import nothing implements.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +524,7 @@ fn resolved_entry<'a>(
             return;
         }
         let started = Instant::now();
+        trace_input_import(&symbol, behavior, call, arity);
         // The call's event id is taken before it runs so what happens
         // underneath (handles created, objects destroyed) can name it as
         // its parent; the call event itself is recorded once it is done.
@@ -457,6 +533,29 @@ fn resolved_entry<'a>(
         guest_thread::set_call_event(call_id);
         adapter(call);
         guest_thread::set_call_event(outer_call);
+        let elapsed = started.elapsed();
+        if std::env::var_os("TEQUILA_RENDER_TIMING").is_some() {
+            if elapsed >= std::time::Duration::from_millis(25) {
+                eprintln!(
+                    "RENDER-SLOW import behavior={} symbol={} elapsed_us={}",
+                    behavior,
+                    symbol,
+                    elapsed.as_micros()
+                );
+            }
+        }
+        PAINT_PROFILE.with(|profile| {
+            if let Some(profile) = profile.borrow_mut().as_mut() {
+                let entry = profile
+                    .calls
+                    .entry((behavior.to_owned(), symbol.clone()))
+                    .or_default();
+                entry.0 += 1;
+                let elapsed_us = elapsed.as_micros();
+                entry.1 += elapsed_us;
+                entry.2 = entry.2.max(elapsed_us);
+            }
+        });
         // Drained even when nothing is recorded, so the source's buffer
         // cannot grow without bound.
         let underneath = telemetry.as_ref().map(|t| t()).unwrap_or_default();

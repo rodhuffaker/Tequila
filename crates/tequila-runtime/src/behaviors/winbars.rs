@@ -292,7 +292,14 @@ fn bar_at(style: u32, client: (i32, i32), x: i32, y: i32) -> Option<(usize, Rect
 }
 
 /// Tells `hwnd` what the user did to its scroll bar `which`.
-fn scroll_message(ws: &mut WindowSystem, hwnd: u64, which: usize, code: u64, pos: i32, time: u32) {
+pub(super) fn scroll_message(
+    ws: &mut WindowSystem,
+    hwnd: u64,
+    which: usize,
+    code: u64,
+    pos: i32,
+    time: u32,
+) {
     let Some(owner) = ws.window(hwnd).map(|w| w.thread) else {
         return;
     };
@@ -318,12 +325,19 @@ fn scroll_message(ws: &mut WindowSystem, hwnd: u64, which: usize, code: u64, pos
 /// is `WM_LBUTTONDOWN`, `WM_LBUTTONUP` or `WM_MOUSEMOVE`, and the cursor is
 /// already where the event puts it. Called with the window system locked,
 /// as mouse events are routed.
+///
+/// Any `WM_VSCROLL`/`WM_HSCROLL` this triggers is collected into `pending`
+/// (`hwnd, which, code, pos`) rather than posted here: posting needs the
+/// dispatcher lock taken *before* `windows mutex`, the reverse of the
+/// order `ws` is already held under by the caller that is routing this
+/// event, so the caller posts `pending` itself only after dropping `ws`.
 pub(super) fn route<H: Host>(
     state: &State<'_, H>,
     ws: &mut WindowSystem,
     top: u64,
     message: u32,
-    time: u32,
+    _time: u32,
+    pending: &mut Vec<(u64, usize, u64, i32)>,
 ) -> Route {
     let (cx, cy) = ws.input.cursor;
     let tracking = *state.nc_scroll.lock().expect("nc scroll mutex");
@@ -365,9 +379,7 @@ pub(super) fn route<H: Host>(
                 }
                 control.nc_drag = Some((which, Drag { pos, ..drag }));
                 drop(controls);
-                state.dispatcher.locked(|| {
-                    scroll_message(ws, hwnd, which, SB_THUMBTRACK, pos, time);
-                });
+                pending.push((hwnd, which, SB_THUMBTRACK, pos));
                 Route::Taken { redraw: true }
             }
             WM_LBUTTONUP => {
@@ -375,12 +387,10 @@ pub(super) fn route<H: Host>(
                 control.nc_held = None;
                 drop(controls);
                 *state.nc_scroll.lock().expect("nc scroll mutex") = None;
-                state.dispatcher.locked(|| {
-                    if let Some((_, d)) = drag {
-                        scroll_message(ws, hwnd, which, SB_THUMBPOSITION, d.pos, time);
-                    }
-                    scroll_message(ws, hwnd, which, SB_ENDSCROLL, 0, time);
-                });
+                if let Some((_, d)) = drag {
+                    pending.push((hwnd, which, SB_THUMBPOSITION, d.pos));
+                }
+                pending.push((hwnd, which, SB_ENDSCROLL, 0));
                 Route::Taken { redraw: true }
             }
             _ => Route::Taken { redraw: false },
@@ -434,9 +444,7 @@ pub(super) fn route<H: Host>(
             _ => None,
         };
         if let Some(code) = code {
-            state
-                .dispatcher
-                .locked(|| scroll_message(ws, target, which, code, 0, time));
+            pending.push((target, which, code, 0));
         }
         Route::Taken { redraw: true }
     } else {
