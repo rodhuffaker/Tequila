@@ -1132,6 +1132,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             .lock()
             .expect("dynamic modules mutex")
             .clear();
+        self.log.set_enabled(recorder.is_some());
         *self.recorder.lock().expect("recorder mutex") = recorder;
         *self.exit.lock().expect("exit mutex") = ExitState::default();
         *self.accelerators.lock().expect("accelerators mutex") =

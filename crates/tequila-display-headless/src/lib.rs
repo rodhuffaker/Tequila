@@ -246,6 +246,8 @@ mod tests {
             height: 1,
             title: "t".into(),
             visible: false,
+            decorations: true,
+            transparent: false,
         }
     }
 

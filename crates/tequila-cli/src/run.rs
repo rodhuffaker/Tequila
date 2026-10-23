@@ -411,7 +411,10 @@ pub fn run(args: &[String]) -> i32 {
         _ => headless.clone().map(|h| h as Arc<dyn DisplayHost>), // a fresh headless display
     };
     let host = LinuxHost::new().with_file_dialogs(options.display == "linux");
-    let recorder = if let Some(trace_path) = options.trace_file {
+    // Recording every imported API call is useful when debugging, but it
+    // allocates and formats a JSON event per call. Keep normal application
+    // runs off that hot path unless the user explicitly asks for a trace.
+    let recorder: Option<FlightRecorder> = if let Some(trace_path) = options.trace_file {
         let file = match std::fs::File::create(trace_path) {
             Ok(file) => file,
             Err(error) => {
@@ -419,9 +422,11 @@ pub fn run(args: &[String]) -> i32 {
                 return EXIT_CANNOT_EXECUTE;
             }
         };
-        FlightRecorder::with_trace_file(32_768, file)
+        Some(FlightRecorder::with_trace_file(32_768, file))
+    } else if options.trace {
+        Some(FlightRecorder::new(32_768))
     } else {
-        FlightRecorder::new(32_768)
+        None
     };
     let command_line = build_command_line(path, &options.guest_args);
     let image_path = image_path_in_namespace(Path::new(path), &namespace).unwrap_or_default();
@@ -451,7 +456,7 @@ pub fn run(args: &[String]) -> i32 {
             // nothing imports finds it too.
             provider: Some(provider.clone()),
         },
-        &recorder,
+        recorder.as_ref(),
         options.trace,
         options.timeout_ms,
         options
@@ -472,7 +477,7 @@ fn execute(
     host: &LinuxHost,
     modules: &DirectoryModules,
     process: ProcessOptions,
-    recorder: &FlightRecorder,
+    recorder: Option<&FlightRecorder>,
     trace: bool,
     timeout_ms: Option<u64>,
     dump_frame: Option<(Arc<HeadlessDisplay>, String)>,
@@ -480,17 +485,21 @@ fn execute(
     // A host watchdog can stop even a guest spinning without imported calls.
     // End the entire host process: never unmap memory beneath executing guest code.
     if let Some(ms) = timeout_ms {
-        let recorder = recorder.clone();
+        let recorder = recorder.cloned();
         let dump_frame = dump_frame.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             eprintln!("tequila: execution timed out after {ms} ms");
-            if let Err(e) = recorder.flush_trace_file() {
-                eprintln!("tequila: cannot flush trace file: {e}");
+            if let Some(recorder) = &recorder {
+                if let Err(e) = recorder.flush_trace_file() {
+                    eprintln!("tequila: cannot flush trace file: {e}");
+                }
             }
             if trace {
-                if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
-                    eprintln!("tequila: cannot write trace: {e}");
+                if let Some(recorder) = &recorder {
+                    if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
+                        eprintln!("tequila: cannot write trace: {e}");
+                    }
                 }
             }
             if let Some((headless, dir)) = &dump_frame {
@@ -501,12 +510,16 @@ fn execute(
     }
 
     let finish = |code: i32| -> ! {
-        if let Err(e) = recorder.flush_trace_file() {
-            eprintln!("tequila: cannot flush trace file: {e}");
+        if let Some(recorder) = recorder {
+            if let Err(e) = recorder.flush_trace_file() {
+                eprintln!("tequila: cannot flush trace file: {e}");
+            }
         }
         if trace {
-            if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
-                eprintln!("tequila: cannot write trace: {e}");
+            if let Some(recorder) = recorder {
+                if let Err(e) = recorder.freeze_to_writer(&mut std::io::stderr().lock()) {
+                    eprintln!("tequila: cannot write trace: {e}");
+                }
             }
         }
         if let Some((headless, dir)) = &dump_frame {
@@ -515,7 +528,7 @@ fn execute(
         std::process::exit(code)
     };
 
-    let mut image = match map_image(data, host, Some(recorder)) {
+    let mut image = match map_image(data, host, recorder) {
         Ok(image) => image,
         Err(e) => {
             eprintln!("tequila: '{path}' failed to map: {e}");
@@ -527,7 +540,7 @@ fn execute(
     }
     // An image runs until it calls an import Tequila does not implement.
     let registry = builtin_registry_with_options(host, process);
-    match run_image(&image, host, modules, &registry, Some(recorder)) {
+    match run_image(&image, host, modules, &registry, recorder) {
         Ok(outcome) => finish((outcome.exit_code & 0xff) as i32),
         Err(e) => {
             eprintln!("tequila: cannot run '{path}': {e}");

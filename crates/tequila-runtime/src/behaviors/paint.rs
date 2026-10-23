@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use tequila_abi::ImportCall;
 use tequila_gdi::{pixel_of, sys_color, Bitmap, Rect, Region, Rop};
-use tequila_host::{Frame, Host, SurfaceId, SurfaceSpec};
+use tequila_host::{Host, SurfaceId, SurfaceSpec};
 use tequila_window::metrics;
 use tequila_window::{ClassKey, DESKTOP_WINDOW};
 
@@ -66,8 +66,8 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 /// `sizeof(PAINTSTRUCT)` on x64.
 const PAINTSTRUCT_SIZE: usize = 72;
 
-/// What an unpainted surface shows: opaque black (Tequila-specific; see
-/// docs/BEHAVIOR_LEDGER.md).
+/// Fallback for unpainted guest bitmaps. Visible host surfaces start with
+/// their class background instead, so they never expose this placeholder.
 const UNPAINTED: u32 = 0xFF00_0000;
 const MAX_BITMAP_PIXELS: u64 = 32 * 1024 * 1024;
 
@@ -292,7 +292,7 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
     {
         return;
     }
-    let (spec, size) = {
+    let (mut spec, size, visible) = {
         let ws = state.windows.lock().expect("windows mutex");
         let (Some(w), Some(client), Some((x, y))) = (
             ws.window(hwnd),
@@ -318,9 +318,16 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             height: size.1 + w.menu_height() as u32 + bars_h as u32,
             title: w.text.clone(),
             visible: w.style & metrics::WS_VISIBLE != 0,
+            decorations: w.ex_style & 0x0008_0000 == 0, // WS_EX_LAYERED
+            transparent: w.ex_style & 0x0008_0000 != 0,
         };
-        (spec, size)
+        let visible = spec.visible;
+        (spec, size, visible)
     };
+    // Seed the host's cached frame before exposing a new window. That gives
+    // dialogs and restored surfaces their real class background immediately,
+    // while the guest's first full paint is still underway.
+    spec.visible = false;
     let Ok(id) = state.display.create_surface(&spec) else {
         return; // no surface: the window works, nothing shows
     };
@@ -330,14 +337,35 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
         serde_json::json!({ "hwnd": format!("{hwnd:#x}"), "width": size.0, "height": size.1 }),
         serde_json::json!({ "surface": id.0 }),
     );
+    let background = surface_background(state, hwnd);
     state.surfaces.lock().expect("surfaces mutex").insert(
         hwnd,
         TopSurface {
             id,
-            bitmap: Bitmap::new(size.0, size.1, UNPAINTED),
+            bitmap: Bitmap::new(size.0, size.1, background),
             last_presented_hash: None,
         },
     );
+    present(state, hwnd);
+    if visible {
+        set_surface_visible(state, hwnd, true);
+    }
+}
+
+/// Returns the class background brush as an opaque pixel, falling back to
+/// the standard button-face color when the class has no solid background.
+fn surface_background<H: Host>(state: &State<'_, H>, hwnd: u64) -> u32 {
+    let background = {
+        let ws = state.windows.lock().expect("windows mutex");
+        ws.window(hwnd)
+            .and_then(|window| ws.class(&ClassKey::Atom(window.class_atom)))
+            .map(|class| class.background)
+            .unwrap_or(0)
+    };
+    brush_color(state, background)
+        .flatten()
+        .map(pixel_of)
+        .unwrap_or_else(|| pixel_of(sys_color(15).unwrap_or(0x00f0_f0f0)))
 }
 
 /// A window is gone: so is its surface, if it had one.
@@ -411,11 +439,13 @@ pub(super) fn resize_surface<H: Host>(
         create_surface(state, hwnd);
     }
     let id = {
+        let background = surface_background(state, hwnd);
         let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
         let Some(s) = surfaces.get_mut(&hwnd) else {
             return;
         };
-        s.bitmap.resize(width, height, UNPAINTED);
+        s.bitmap.resize(width, height, background);
+        s.last_presented_hash = None;
         s.id
     };
     if !from_host {
@@ -477,7 +507,7 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
     let bitmap = super::menu_ui::compose(state, top, bitmap);
     let menu_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     let stage_started = timing.then(Instant::now);
-    let hash = bitmap.hash();
+    let hash = bitmap.presentation_hash();
     let hash_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     // Pointer motion and other input events can request a present without
     // changing any pixels. Avoid resubmitting an identical frame: some
@@ -492,21 +522,11 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             return;
         }
     }
-    let (width, height) = (bitmap.width(), bitmap.height());
-    let stage_started = timing.then(Instant::now);
-    let pixels = bitmap.bytes();
-    let bytes_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
+    let (width, height, pixels) = bitmap.into_pixels();
     let stage_started = timing.then(Instant::now);
     let presented = state
         .display
-        .present(
-            id,
-            Frame {
-                width,
-                height,
-                pixels: &pixels,
-            },
-        )
+        .present_pixels(id, width, height, pixels)
         .is_ok();
     let host_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     if timing {
@@ -532,7 +552,7 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
                 .and_then(|windows| windows.window(top).map(|window| window.text.clone()))
                 .unwrap_or_default();
             eprintln!(
-                "RENDER-PRESENT hwnd={top:#x} title={title:?} total_us={total_us} clone_us={clone_us} winbars_us={winbars_us} menu_us={menu_us} hash_us={hash_us} bytes_us={bytes_us} host_us={host_us}"
+                "RENDER-PRESENT hwnd={top:#x} title={title:?} total_us={total_us} clone_us={clone_us} winbars_us={winbars_us} menu_us={menu_us} hash_us={hash_us} host_us={host_us}"
             );
         }
     }
@@ -811,9 +831,11 @@ pub(super) fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut B
 pub(super) fn snapshot<H: Host>(state: &State<'_, H>, dc: &Dc) -> Option<Bitmap> {
     if dc.memory {
         let gdi = state.gdi.lock().expect("gdi mutex");
-        let mut copy = gdi.bitmaps.get(&dc.bitmap).cloned()?;
-        super::figures::sync_in(state, gdi.dibs.get(&dc.bitmap), &mut copy);
-        return Some(copy);
+        if let Some(dib) = gdi.dibs.get(&dc.bitmap).cloned() {
+            drop(gdi);
+            return super::figures::read_dib_bitmap(state, Some(&dib));
+        }
+        return gdi.bitmaps.get(&dc.bitmap).cloned();
     }
     state
         .surfaces
@@ -1405,15 +1427,11 @@ pub(super) fn register<'h, H: Host + Sync>(
     // shows content, instead of `WM_PAINT` — confirmed live as RootsMagic
     // 12's own path for a field-level popup, which crashed the whole guest
     // (an unresolved import is fatal) until this was added. `hdcSrc`'s
-    // pixels are copied straight onto `hWnd`'s own surface and presented,
-    // reusing the same `blit`/`present` machinery as `BitBlt`/`ReleaseDC`.
-    // `hdcDst` and `crKey` are ignored (no separate "screen DC" concept, no
-    // color-key transparency path), and `pblend`'s per-pixel/constant
-    // alpha is not applied — a source DC with real alpha coverage (the
-    // common case for a drop shadow or anti-aliased edge) still composites
-    // correctly through the window's own presented bitmap, but a window
-    // relying on `pblend`'s separate constant-alpha multiplier for a fade
-    // effect shows full opacity instead. `pptDst` (repositioning the
+    // pixels are copied straight onto `hWnd`'s own surface and presented.
+    // Color-key transparency and the documented per-pixel/constant alpha
+    // modes are applied here so the Linux host can shape the popup correctly.
+    // `hdcDst` is ignored (there is no separate screen DC concept).
+    // `pptDst` (repositioning the
     // window) is not implemented, unqualified since no probe has needed
     // it yet.
     let s = state.clone();
@@ -1444,6 +1462,12 @@ pub(super) fn register<'h, H: Host + Sync>(
                 ))
             };
             let src_point = read_point(call.u64(5)).unwrap_or((0, 0));
+            let color_key = call.u64(6) as u32;
+            let flags = call.u64(8) as u32;
+            let mut blend = [0u8; 4];
+            if call.u64(7) != 0 {
+                let _ = s.host.read(call.u64(7) as usize, &mut blend);
+            }
             let size = read_point(call.u64(3)).or_else(|| {
                 s.windows
                     .lock()
@@ -1460,6 +1484,58 @@ pub(super) fn register<'h, H: Host + Sync>(
             let Some(source) = snapshot(&s, &src_dc) else {
                 return call.set_return_u64(1);
             };
+            let layered = s
+                .windows
+                .lock()
+                .ok()
+                .and_then(|windows| {
+                    windows
+                        .window(hwnd)
+                        .map(|window| window.ex_style & 0x0008_0000 != 0)
+                })
+                .unwrap_or(false);
+            let source = if layered && flags & 0x1 != 0 {
+                // COLORREF is 0x00bbggrr; bitmap words are 0xaarrggbb.
+                let rgb_key = ((color_key & 0xff) << 16)
+                    | (color_key & 0x00ff_00)
+                    | ((color_key >> 16) & 0xff);
+                let (width, height, pixels) = source.into_pixels();
+                tequila_gdi::Bitmap::from_pixels(
+                    width,
+                    height,
+                    pixels
+                        .into_iter()
+                        .map(|pixel| {
+                            if pixel & 0x00ff_ffff == rgb_key {
+                                pixel & 0x00ff_ffff
+                            } else {
+                                pixel | 0xff00_0000
+                            }
+                        })
+                        .collect(),
+                )
+            } else if layered && flags & 0x2 != 0 {
+                let source_alpha = blend[3] == 1;
+                let constant_alpha = blend[2] as u32;
+                let (width, height, pixels) = source.into_pixels();
+                tequila_gdi::Bitmap::from_pixels(
+                    width,
+                    height,
+                    pixels
+                        .into_iter()
+                        .map(|pixel| {
+                            let alpha = if source_alpha {
+                                (pixel >> 24) * constant_alpha / 255
+                            } else {
+                                constant_alpha
+                            };
+                            (pixel & 0x00ff_ffff) | (alpha << 24)
+                        })
+                        .collect(),
+                )
+            } else {
+                source
+            };
             let from = (src_dc.origin.0 + src_point.0, src_dc.origin.1 + src_point.1);
             let Some(dest) = open_dc(&s, hwnd, None, false) else {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
@@ -1467,7 +1543,11 @@ pub(super) fn register<'h, H: Host + Sync>(
             if let Some(dc) = dc_of(&s, dest) {
                 let target = Rect::new(0, 0, width, height).offset(dc.origin.0, dc.origin.1);
                 draw(&s, &dc, |bm| {
-                    bm.blit(&target, &dc.clip, &source, from, Rop::SrcCopy, 0)
+                    if layered {
+                        bm.blit_alpha_copy(&target, &dc.clip, &source, from);
+                    } else {
+                        bm.blit(&target, &dc.clip, &source, from, Rop::SrcCopy, 0);
+                    }
                 });
             }
             close_dc(&s, dest);
@@ -2700,6 +2780,8 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return call.set_return_u64(1); // nothing to copy
                 }
                 // What is copied from, read first (it may be what is written to).
+                let timing = super::state::render_timing_enabled();
+                let blit_started = timing.then(Instant::now);
                 let source = if bitblt && rop.uses_source() {
                     let Some(src_dc) = dc_of(&s, call.u64(5)) else {
                         return fail(&s, call, 0, ERROR_INVALID_HANDLE);
@@ -2712,6 +2794,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 } else {
                     Some((Bitmap::new(1, 1, 0), (0, 0)))
                 };
+                let snapshot_us = blit_started.map_or(0, |started| started.elapsed().as_micros());
                 let Some((source, from)) = source else {
                     return call.set_return_u64(1); // drawing from nothing: nothing is drawn
                 };
@@ -2757,6 +2840,17 @@ pub(super) fn register<'h, H: Host + Sync>(
                 draw(&s, &dest, |bm| {
                     bm.blit(&target, &dest.clip, &source, from, rop, pattern)
                 });
+                if let Some(started) = blit_started {
+                    let total_us = started.elapsed().as_micros();
+                    if total_us >= 25_000 {
+                        eprintln!(
+                            "RENDER-BITBLT size={}x{} snapshot_us={snapshot_us} draw_us={}",
+                            w,
+                            h,
+                            total_us.saturating_sub(snapshot_us)
+                        );
+                    }
+                }
                 call.set_return_u64(1);
             },
         );

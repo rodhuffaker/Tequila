@@ -6,6 +6,7 @@
 //! `SetDIBits`, `CreateDIBitmap`, `CreateBitmap` and `CreateDIBSection`.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tequila_gdi::{pixel_of, sys_color, ArcKind, Bitmap, DibInfo, Rect, Rop};
 use tequila_host::Host;
@@ -17,7 +18,7 @@ use super::paint::{
 };
 use super::state::ProcessState;
 use super::win32::*;
-use super::window::read_bytes;
+use super::window::{read_bytes, read_bytes_into};
 use crate::evidence::Evidence;
 use crate::registry::Registry;
 
@@ -60,13 +61,60 @@ pub(crate) struct DibSection {
 /// Loads `bitmap` (which is the DIB section `handle`, if it is one) from its
 /// memory.
 pub(super) fn sync_in<H: Host>(s: &State<'_, H>, dib: Option<&DibSection>, bitmap: &mut Bitmap) {
-    let Some(d) = dib else { return };
-    let size = d.info.stride() * d.info.height as usize;
-    if let Some(bytes) = read_bytes(s, d.pointer, size) {
-        if let Some(fresh) = Bitmap::decode_dib(&d.info, &d.palette, &bytes) {
-            *bitmap = fresh;
-        }
+    if let Some(fresh) = read_dib_bitmap(s, dib) {
+        *bitmap = fresh;
     }
+}
+
+pub(super) fn read_dib_bitmap<H: Host>(
+    s: &State<'_, H>,
+    dib: Option<&DibSection>,
+) -> Option<Bitmap> {
+    let d = dib?;
+    let size = d.info.stride() * d.info.height as usize;
+    let timing = super::state::render_timing_enabled();
+    let started = timing.then(Instant::now);
+    let (fresh, read_us) = if d.info.bits == 32 {
+        let count = d.info.width as usize * d.info.height as usize;
+        let mut pixels = vec![0u32; count];
+        let read_started = timing.then(Instant::now);
+        // SAFETY: `pixels` is initialized, uniquely borrowed for the read,
+        // and its u32 storage can be viewed as exactly four bytes per word.
+        let raw =
+            unsafe { std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), count * 4) };
+        let read_ok = read_bytes_into(s, d.pointer, raw);
+        let read_us = read_started.map_or(0, |started| started.elapsed().as_micros());
+        (
+            read_ok
+                .then(|| Bitmap::from_32bpp_dib_words(&d.info, pixels))
+                .flatten(),
+            read_us,
+        )
+    } else {
+        let read_started = timing.then(Instant::now);
+        let bytes = read_bytes(s, d.pointer, size);
+        let read_us = read_started.map_or(0, |started| started.elapsed().as_micros());
+        (
+            bytes.and_then(|bytes| Bitmap::decode_dib(&d.info, &d.palette, &bytes)),
+            read_us,
+        )
+    };
+    if let Some(fresh) = fresh {
+        if let Some(started) = started {
+            let total_us = started.elapsed().as_micros();
+            if total_us >= 25_000 {
+                eprintln!(
+                    "RENDER-DIB-SYNC size={}x{} bits={} read_us={read_us} decode_us={}",
+                    d.info.width,
+                    d.info.height,
+                    d.info.bits,
+                    total_us.saturating_sub(read_us)
+                );
+            }
+        }
+        return Some(fresh);
+    }
+    None
 }
 
 /// Stores `bitmap` in the DIB section's memory.

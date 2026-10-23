@@ -43,7 +43,12 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::x11::EventLoopBuilderExtX11;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
+use x11rb::connection::Connection as X11Connection;
+use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
+use x11rb::protocol::xproto::{ClipOrdering, Rectangle, Window as X11Window};
+use x11rb::rust_connection::RustConnection;
 
 /// The whole-number DPI multiplier for a desktop scale factor: rounded, and
 /// never less than 1 (a factor of 1.5 gives 2, 1.25 gives 1). `TEQUILA_SCALE`
@@ -67,16 +72,33 @@ fn scale_for(factor: f64) -> u32 {
 /// Copies a BGRA8 frame of `fw` by `fh` pixels into `out`, a `width` by
 /// `height` buffer of `0x00RRGGBB` pixels, pixel for pixel. What the frame
 /// does not cover, or what does not fit, is left as it is.
-fn copy_into(out: &mut [u32], width: usize, height: usize, frame: &[u8], fw: usize, fh: usize) {
+fn copy_into(out: &mut [u32], width: usize, height: usize, frame: &[u32], fw: usize, fh: usize) {
     let (cols, rows) = (fw.min(width), fh.min(height));
     for y in 0..rows {
         let source = y * fw;
         let row = &mut out[y * width..y * width + cols];
         for (x, pixel) in row.iter_mut().enumerate() {
-            let at = (source + x) * 4;
-            // BGRA8 as 0xAARRGGBB; softbuffer wants 0x00RRGGBB.
-            let p = u32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]]);
-            *pixel = p & 0x00FF_FFFF;
+            // ARGB words are 0xAARRGGBB; softbuffer wants 0x00RRGGBB.
+            *pixel = frame[source + x] & 0x00FF_FFFF;
+        }
+    }
+}
+
+/// Scales the last complete frame to cover a newly resized window while the
+/// guest is still painting at its new size. This keeps resize/maximize from
+/// exposing the freshly allocated (black) area between host resize and the
+/// guest's next present.
+fn scale_into(out: &mut [u32], width: usize, height: usize, frame: &[u32], fw: usize, fh: usize) {
+    if width == 0 || height == 0 || fw == 0 || fh == 0 || frame.len() < fw.saturating_mul(fh) {
+        return;
+    }
+    for y in 0..height {
+        let source_y = y * fh / height;
+        let source_row = source_y * fw;
+        let destination_row = y * width;
+        for x in 0..width {
+            let source_x = x * fw / width;
+            out[destination_row + x] = frame[source_row + source_x] & 0x00FF_FFFF;
         }
     }
 }
@@ -90,8 +112,8 @@ enum Command {
     Title(u64, String),
     Visible(u64, bool),
     Focus(u64),
-    /// A frame to show: its size and BGRA8 pixels.
-    Present(u64, u32, u32, Vec<u8>),
+    /// A frame to show: its size and ARGB pixels.
+    Present(u64, u32, u32, Vec<u32>),
     Shutdown,
 }
 
@@ -194,12 +216,25 @@ impl DisplayHost for LinuxDisplay {
         if frame.pixels.len() != frame.width as usize * frame.height as usize * 4 {
             return Err(DisplayError::BadFrame);
         }
-        self.send(Command::Present(
-            id.0,
-            frame.width,
-            frame.height,
-            frame.pixels.to_vec(),
-        ))
+        let pixels = frame
+            .pixels
+            .chunks_exact(4)
+            .map(|pixel| u32::from_le_bytes(pixel.try_into().expect("four-byte pixel")))
+            .collect();
+        self.send(Command::Present(id.0, frame.width, frame.height, pixels))
+    }
+
+    fn present_pixels(
+        &self,
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    ) -> Result<(), DisplayError> {
+        if pixels.len() != width as usize * height as usize {
+            return Err(DisplayError::BadFrame);
+        }
+        self.send(Command::Present(id.0, width, height, pixels))
     }
 }
 
@@ -233,7 +268,8 @@ fn run_loop(ready: Ready, handler: Arc<Mutex<Option<EventHandler>>>) {
 struct Surface {
     window: Arc<Window>,
     buffer: softbuffer::Surface<Arc<Window>, Arc<Window>>,
-    frame: Option<(u32, u32, Vec<u8>)>,
+    frame: Option<(u32, u32, Vec<u32>)>,
+    shape: Option<(RustConnection, X11Window)>,
     /// When this surface's focus last changed, to filter out the phantom
     /// key event some host window managers/compositors deliver right along
     /// with a focus change (observed on this project's own dev X11 session:
@@ -272,11 +308,29 @@ impl App {
             .with_title(spec.title)
             .with_inner_size(PhysicalSize::new(spec.width.max(1), spec.height.max(1)))
             .with_position(PhysicalPosition::new(spec.x, spec.y))
+            .with_decorations(spec.decorations)
+            .with_transparent(spec.transparent)
             .with_visible(spec.visible);
         let Ok(window) = event_loop.create_window(attributes) else {
             return; // no window: this surface's commands will find nothing
         };
         let window = Arc::new(window);
+        let shape = if spec.transparent {
+            let xid = window
+                .window_handle()
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Xlib(handle) => Some(handle.window as X11Window),
+                    _ => None,
+                });
+            xid.and_then(|xid| {
+                RustConnection::connect(None)
+                    .ok()
+                    .map(|(connection, _)| (connection, xid))
+            })
+        } else {
+            None
+        };
         let Ok(context) = softbuffer::Context::new(window.clone()) else {
             return;
         };
@@ -290,13 +344,14 @@ impl App {
                 window,
                 buffer,
                 frame: None,
+                shape,
                 last_focus_change: None,
             },
         );
     }
 
-    /// Shows the surface's last frame pixel for pixel, clipped or padded
-    /// with black to the window's current size.
+    /// Shows the last complete frame. During a resize, scale it to cover the
+    /// new size until the guest presents its freshly rendered frame.
     fn redraw(&mut self, id: u64) {
         let Some(s) = self.windows.get_mut(&id) else {
             return;
@@ -313,16 +368,52 @@ impl App {
         };
         buffer.fill(0);
         if let Some((fw, fh, pixels)) = &s.frame {
-            copy_into(
-                &mut buffer,
+            let (width, height, fw, fh) = (
                 size.width as usize,
                 size.height as usize,
-                pixels,
                 *fw as usize,
                 *fh as usize,
             );
+            if width == fw && height == fh {
+                copy_into(&mut buffer, width, height, pixels, fw, fh);
+            } else {
+                scale_into(&mut buffer, width, height, pixels, fw, fh);
+            }
         }
         let _ = buffer.present();
+        if let (Some((connection, xid)), Some((fw, fh, pixels))) = (&s.shape, &s.frame) {
+            // softbuffer presents RGB pixels, so apply the guest's alpha
+            // coverage with the X11 Shape extension. A single horizontal
+            // span per row preserves popup silhouettes without one request
+            // rectangle per pixel.
+            let width = (*fw).min(size.width).min(i16::MAX as u32) as usize;
+            let height = (*fh).min(size.height).min(i16::MAX as u32) as usize;
+            let mut rectangles = Vec::with_capacity(height);
+            for y in 0..height {
+                let row = &pixels[y * *fw as usize..(y + 1) * *fw as usize];
+                if let (Some(left), Some(right)) = (
+                    row[..width].iter().position(|pixel| pixel >> 24 != 0),
+                    row[..width].iter().rposition(|pixel| pixel >> 24 != 0),
+                ) {
+                    rectangles.push(Rectangle {
+                        x: left as i16,
+                        y: y as i16,
+                        width: (right - left + 1).min(u16::MAX as usize) as u16,
+                        height: 1,
+                    });
+                }
+            }
+            let _ = connection.shape_rectangles(
+                SO::SET,
+                SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                *xid,
+                0,
+                0,
+                &rectangles,
+            );
+            let _ = connection.flush();
+        }
     }
 }
 

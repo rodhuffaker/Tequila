@@ -652,6 +652,9 @@ pub(crate) struct D3d9Resource {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: u32,
+    /// Bytes between texture rows as reported by LockRect. Tequila keeps
+    /// textures tightly packed, with the format determining the row size.
+    pub(crate) pitch: u32,
     /// COM reference count, starting at 1 for the reference `Create*`
     /// returned. `AddRef`/`Release` keep this real so a long session frees
     /// resources instead of leaking every one ever created.
@@ -720,6 +723,7 @@ static DWRITE_SCALE_ANALYSIS_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_SCALE_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_TEXTURE_BOUNDS_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_TEXTURE_DATA_LOGS: AtomicU64 = AtomicU64::new(0);
+static D3D9_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
 
 fn trace_dwrite_draw(renderer: &str, text: &str) {
     if DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
@@ -798,6 +802,24 @@ fn d3d9_device_method<H: Host + Sync>(
         87 => return d3d9_set_vertex_declaration(state, device, call),
         100 => return d3d9_set_stream_source(state, device, call),
         104 => return d3d9_set_indices(state, device, call),
+        17 => {
+            // IDirect3DDevice9::Present is the boundary at which the guest
+            // expects its completed D3D frame to become visible. Drawing
+            // updated Tequila's software bitmap, but treating Present as a
+            // generic successful no-op left those pixels waiting for an
+            // unrelated GDI/Direct2D paint to trigger a host presentation.
+            let hwnd = state
+                .d3d9_render
+                .lock()
+                .ok()
+                .and_then(|render| render.get(&device).and_then(|r| r.hwnd))
+                .and_then(|hwnd| d3d9_target_hwnd(state, hwnd));
+            if let Some(hwnd) = hwnd {
+                super::paint::present(state, hwnd);
+            }
+            call.set_return_u64(0);
+            return;
+        }
         _ => {
             match index {
                 1 => call.set_return_u64(1), // AddRef
@@ -1139,7 +1161,10 @@ fn d3d9_store_vertex_declaration<H: Host + Sync>(
             break;
         }
         let stream = u16::from_le_bytes([raw[0], raw[1]]);
-        if stream == 0xffff {
+        // D3DDECL_END uses Stream=0x00ff, Type=D3DDECLTYPE_UNUSED.
+        // Stop here before the following memory (which is not part of the
+        // declaration) can be misread as random color/texture attributes.
+        if stream == 0x00ff {
             break;
         }
         elements.push(D3d9VertexElement {
@@ -1253,6 +1278,30 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
         state.host.read(info.backing, &mut bytes).ok()?;
         Some((info, bytes))
     });
+    if super::state::render_timing_enabled() {
+        let draw_sample = D3D9_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
+        if draw_sample < 48 {
+            let texture_info = texture.map(|info| {
+                let nonzero = texture_bytes
+                    .as_ref()
+                    .map(|(_, bytes)| bytes.iter().filter(|&&byte| byte != 0).count())
+                    .unwrap_or(0);
+                format!(
+                    "ptr={:#x} size={}x{} format={} bytes={} nonzero={}",
+                    texture_slot.unwrap_or(0),
+                    info.width,
+                    info.height,
+                    info.format,
+                    info.backing_size,
+                    nonzero
+                )
+            });
+            eprintln!(
+            "D3D9-DRAW sample={draw_sample} hwnd={hwnd:#x} primitive_count={primitive_count} base_vertex={base_vertex} start_index={start_index} stride={:?} decl={decl:?} texture={texture_info:?}",
+            stream0.map(|(_, _, stride)| stride)
+        );
+        }
+    }
 
     let pos_offset = decl
         .iter()
@@ -1412,11 +1461,11 @@ fn rasterize_triangle(
                         .clamp(0.0, (info.height.max(1) - 1) as f32)
                         as u32;
                     color = if info.format == D3DFMT_A8 {
-                        let offset = (ty * info.width + tx) as usize;
+                        let offset = (ty * info.pitch + tx) as usize;
                         let alpha = bytes.get(offset).copied().unwrap_or(0) as u32;
                         ((alpha * (color >> 24) / 255) << 24) | (color & 0x00ff_ffff)
                     } else {
-                        let offset = (ty * info.width + tx) as usize * 4;
+                        let offset = (ty * info.pitch + tx * 4) as usize;
                         match bytes.get(offset..offset + 4) {
                             Some(texel) => {
                                 modulate_color(color, u32::from_le_bytes(texel.try_into().unwrap()))
@@ -1506,6 +1555,7 @@ fn d3d9_create_resource<H: Host + Sync>(
                 backing_size,
                 width,
                 height,
+                format,
                 call,
             );
         }));
@@ -1542,6 +1592,13 @@ fn d3d9_create_resource<H: Host + Sync>(
                 width,
                 height,
                 format,
+                pitch: width.saturating_mul(
+                    if matches!(kind, D3d9ResourceKind::Texture) && format == D3DFMT_A8 {
+                        1
+                    } else {
+                        4
+                    },
+                ),
                 refcount: 1,
             },
         );
@@ -1559,6 +1616,7 @@ fn d3d9_resource_method<H: Host + Sync>(
     backing_size: usize,
     width: u32,
     height: u32,
+    format: u32,
     call: &mut ImportCall,
 ) {
     static LOGGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -1657,7 +1715,7 @@ fn d3d9_resource_method<H: Host + Sync>(
         16 if matches!(kind, D3d9ResourceKind::Texture) => call.set_return_u64(1),
         20 if matches!(kind, D3d9ResourceKind::Texture) => {
             let mut desc = [0u8; 32];
-            desc[0..4].copy_from_slice(&21u32.to_le_bytes()); // D3DFMT_A8R8G8B8
+            desc[0..4].copy_from_slice(&format.to_le_bytes());
             desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3DRTYPE_SURFACE
             desc[24..28].copy_from_slice(&width.to_le_bytes());
             desc[28..32].copy_from_slice(&height.to_le_bytes());
@@ -1685,7 +1743,8 @@ fn d3d9_resource_method<H: Host + Sync>(
         // makes RootsMagic fault while copying the locked pixels.
         19 | 22 if matches!(kind, D3d9ResourceKind::Texture) => {
             let mut locked = [0u8; 16];
-            locked[0..4].copy_from_slice(&(width.saturating_mul(4) as i32).to_le_bytes());
+            let pitch = width.saturating_mul(if format == D3DFMT_A8 { 1 } else { 4 });
+            locked[0..4].copy_from_slice(&(pitch as i32).to_le_bytes());
             locked[8..16].copy_from_slice(&(backing as u64).to_le_bytes());
             if output_pointer(2, &locked) {
                 call.set_return_u64(0);
@@ -3860,17 +3919,13 @@ fn render_glyph_run_alpha(
     let clip = bitmap.bounds();
     let mut x = analysis.baseline_x;
     let baseline_y = analysis.baseline_y;
+    let mut positioned = Vec::with_capacity(run.glyphs.len());
     for (index, glyph) in run.glyphs.iter().enumerate() {
         let (x_offset, y_offset) = run.offsets[index];
         let char = glyph_char(*glyph);
         let left = (x + x_offset * scale).floor() as i32 - bounds[0];
         let top = (baseline_y - y_offset * scale - font.ascent() as f32).floor() as i32 - bounds[1];
-        let character = char.to_string();
-        if !font_data.as_deref().is_some_and(|data| {
-            bitmap.text_with_ttf(&font, data, left, top, &character, &clip, 0xffff_ffff, None)
-        }) {
-            bitmap.text_in(&font, left, top, &character, &clip, 0xffff_ffff, None);
-        }
+        positioned.push((char, left, top));
         let advance = run.advances[index];
         x += if advance == 0.0 {
             host_font()
@@ -3881,6 +3936,15 @@ fn render_glyph_run_alpha(
         } else {
             advance
         } * scale;
+    }
+    let drawn = font_data.as_ref().is_some_and(|data| {
+        bitmap.text_with_ttf_positioned(&font, data, &positioned, &clip, 0xffff_ffff)
+    });
+    if !drawn {
+        for &(ch, left, top) in &positioned {
+            let character = ch.to_string();
+            bitmap.text_in(&font, left, top, &character, &clip, 0xffff_ffff, None);
+        }
     }
     let channels = if texture_type == 1 { 3 } else { 1 };
     let mut alpha = Vec::with_capacity(len.saturating_mul(channels));
@@ -3912,7 +3976,7 @@ fn render_text<'h, H: Host + Sync>(
     let scale = target_scale(state, target);
     let font = dwrite_font(state, format, scale);
     let font_data = super::text::font_data(&font);
-    let color = read_color(state, brush).unwrap_or(0xff00_0000);
+    let color = read_brush_color(state, brush).unwrap_or(0xff00_0000);
     let lines = tequila_gdi::layout(
         &font,
         text,
@@ -3937,7 +4001,7 @@ fn render_text<'h, H: Host + Sync>(
                 if y >= rect.bottom {
                     break;
                 }
-                if !font_data.as_deref().is_some_and(|data| {
+                if !font_data.as_ref().is_some_and(|data| {
                     surface
                         .bitmap
                         .text_with_ttf(&font, data, rect.left, y, &line.text, &clip, color, None)
@@ -4110,7 +4174,7 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
         "Segoe UI",
     );
     let font_data = super::text::font_data(&font);
-    let color = read_color(state, brush).unwrap_or(0xff00_0000);
+    let color = read_brush_color(state, brush).unwrap_or(0xff00_0000);
     let origin_x = f32::from_bits(baseline as u32) * scale;
     let origin_y = f32::from_bits((baseline >> 32) as u32) * scale;
     let mut x = origin_x;
@@ -4123,6 +4187,7 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
             return;
         };
         let clip = surface.bitmap.bounds();
+        let mut positioned = Vec::with_capacity(count);
         for i in 0..count {
             let start = i * 2;
             let glyph = u16::from_le_bytes([glyph_bytes[start], glyph_bytes[start + 1]]);
@@ -4146,19 +4211,23 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
             } else {
                 (font.advance as f32, 0.0, 0.0)
             };
-            let character = ch.to_string();
             let glyph_x = (x + x_offset).round() as i32;
             let glyph_y = (y - y_offset).round() as i32;
-            if !font_data.as_deref().is_some_and(|data| {
-                surface.bitmap.text_with_ttf(
-                    &font, data, glyph_x, glyph_y, &character, &clip, color, None,
-                )
-            }) {
+            positioned.push((ch, glyph_x, glyph_y));
+            x += advance;
+        }
+        let drawn = font_data.as_ref().is_some_and(|data| {
+            surface
+                .bitmap
+                .text_with_ttf_positioned(&font, data, &positioned, &clip, color)
+        });
+        if !drawn {
+            for &(ch, glyph_x, glyph_y) in &positioned {
+                let character = ch.to_string();
                 surface
                     .bitmap
                     .text_in(&font, glyph_x, glyph_y, &character, &clip, color, None);
             }
-            x += advance;
         }
         surface.last_presented_hash = None;
     }
@@ -4229,6 +4298,18 @@ fn read_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, address: usize) -
     ];
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     Some((b(c[3]) << 24) | (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2]))
+}
+
+/// Reads the packed color from the ID2D1SolidColorBrush stand-in created by
+/// `CreateSolidColorBrush`. The brush stores its ARGB value after its vtable
+/// pointer; `read_color` is for the D2D1_COLOR_F argument used to create it.
+fn read_brush_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, brush: usize) -> Option<u32> {
+    if brush == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 4];
+    state.host.read(brush.checked_add(8)?, &mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 fn output_object_stub(arg_index: usize, object: usize, result: u32) -> Vec<u8> {

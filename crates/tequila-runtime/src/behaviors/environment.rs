@@ -132,6 +132,23 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    let s = state.clone();
+    registry.register(
+        "ENVIRONMENT.LOGICAL_DRIVES.GET",
+        Evidence::Documented,
+        DLLS,
+        "GetLogicalDrives",
+        0,
+        move |call| {
+            // The result is a bitmask indexed from A: = bit 0. Advertise
+            // only drives explicitly exposed in this process namespace.
+            let mask = s.namespace.drives().fold(0u32, |mask, (letter, _)| {
+                mask | (1 << (letter as u8 - b'A'))
+            });
+            call.set_return_u64(u64::from(mask));
+        },
+    );
+
     registry.register(
         "ENVIRONMENT.DRIVE_TYPE",
         Evidence::Documented,

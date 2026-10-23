@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use tequila_abi::{ImportCall, ImportEntry, STUB_SIZE};
@@ -32,8 +32,11 @@ struct PaintProfile {
 
 thread_local! {
     static PAINT_PROFILE: RefCell<Option<PaintProfile>> = const { RefCell::new(None) };
+    static PAINT_PROFILE_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static INPUT_MESSAGE_IMPORTS: Cell<Option<u16>> = const { Cell::new(None) };
 }
+
+static RENDER_TIMING_ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Marks one guest mouse message so imports made by its handler are visible
 /// in a narrowly scoped diagnostic run.
@@ -71,6 +74,7 @@ pub(crate) struct PaintProfileGuard;
 
 impl PaintProfileGuard {
     pub(crate) fn start(hwnd: u64) -> Self {
+        PAINT_PROFILE_ACTIVE.with(|active| active.set(true));
         PAINT_PROFILE.with(|profile| {
             *profile.borrow_mut() = Some(PaintProfile {
                 hwnd,
@@ -84,6 +88,7 @@ impl PaintProfileGuard {
 impl Drop for PaintProfileGuard {
     fn drop(&mut self) {
         let profile = PAINT_PROFILE.with(|profile| profile.borrow_mut().take());
+        PAINT_PROFILE_ACTIVE.with(|active| active.set(false));
         let Some(profile) = profile else { return };
         let mut calls: Vec<_> = profile.calls.into_iter().collect();
         calls.sort_by_key(|(_, (_, total, _))| std::cmp::Reverse(*total));
@@ -523,7 +528,11 @@ fn resolved_entry<'a>(
             call.request_exit(u64::from(code));
             return;
         }
-        let started = Instant::now();
+        let render_timing = *RENDER_TIMING_ENABLED
+            .get_or_init(|| std::env::var_os("TEQUILA_RENDER_TIMING").is_some());
+        let paint_profile_active = PAINT_PROFILE_ACTIVE.with(Cell::get);
+        let started =
+            (recorder.is_some() || render_timing || paint_profile_active).then(Instant::now);
         trace_input_import(&symbol, behavior, call, arity);
         // The call's event id is taken before it runs so what happens
         // underneath (handles created, objects destroyed) can name it as
@@ -533,29 +542,34 @@ fn resolved_entry<'a>(
         guest_thread::set_call_event(call_id);
         adapter(call);
         guest_thread::set_call_event(outer_call);
-        let elapsed = started.elapsed();
-        if std::env::var_os("TEQUILA_RENDER_TIMING").is_some() {
-            if elapsed >= std::time::Duration::from_millis(25) {
+        let elapsed = started.map(|started| started.elapsed());
+        if render_timing {
+            if elapsed.is_some_and(|elapsed| elapsed >= std::time::Duration::from_millis(25)) {
+                let arguments = (0..arity)
+                    .map(|index| format!("{:#x}", call.u64(index)))
+                    .collect::<Vec<_>>();
                 eprintln!(
-                    "RENDER-SLOW import behavior={} symbol={} elapsed_us={}",
+                    "RENDER-SLOW import behavior={} symbol={} elapsed_us={} args={arguments:?}",
                     behavior,
                     symbol,
-                    elapsed.as_micros()
+                    elapsed.unwrap().as_micros()
                 );
             }
         }
-        PAINT_PROFILE.with(|profile| {
-            if let Some(profile) = profile.borrow_mut().as_mut() {
-                let entry = profile
-                    .calls
-                    .entry((behavior.to_owned(), symbol.clone()))
-                    .or_default();
-                entry.0 += 1;
-                let elapsed_us = elapsed.as_micros();
-                entry.1 += elapsed_us;
-                entry.2 = entry.2.max(elapsed_us);
-            }
-        });
+        if paint_profile_active {
+            PAINT_PROFILE.with(|profile| {
+                if let Some(profile) = profile.borrow_mut().as_mut() {
+                    let entry = profile
+                        .calls
+                        .entry((behavior.to_owned(), symbol.clone()))
+                        .or_default();
+                    entry.0 += 1;
+                    let elapsed_us = elapsed.unwrap_or_default().as_micros();
+                    entry.1 += elapsed_us;
+                    entry.2 = entry.2.max(elapsed_us);
+                }
+            });
+        }
         // Drained even when nothing is recorded, so the source's buffer
         // cannot grow without bound.
         let underneath = telemetry.as_ref().map(|t| t()).unwrap_or_default();
@@ -599,7 +613,7 @@ fn resolved_entry<'a>(
             "returned": format!("{:#x}", call.returned_u64()),
             "exit_requested": call.exit_requested(),
         }))
-        .duration(started.elapsed());
+        .duration(elapsed.unwrap_or_default());
         if let Some(parent) = guest_thread::parent() {
             event = event.parent(parent);
         }

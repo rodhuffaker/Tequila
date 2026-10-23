@@ -1409,6 +1409,7 @@ dependencies = [
  "softbuffer",
  "tequila-host",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

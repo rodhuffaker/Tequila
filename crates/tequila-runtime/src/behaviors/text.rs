@@ -295,7 +295,7 @@ fn draw_line<H: Host>(
             bitmap.fill(&r, &clip, pixel_of(dc.bk_color));
         }
         if !ttf
-            .as_deref()
+            .as_ref()
             .is_some_and(|data| bitmap.text_with_ttf(font, data, sx, sy, text, &clip, fg, bg))
         {
             bitmap.text_in(font, sx, sy, text, &clip, fg, bg);

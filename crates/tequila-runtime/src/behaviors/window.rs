@@ -170,16 +170,21 @@ pub(super) fn read_bytes<H: Host>(state: &State<'_, H>, ptr: u64, len: usize) ->
         return None;
     }
     let mut bytes = vec![0u8; len];
+    read_bytes_into(state, ptr, &mut bytes).then_some(bytes)
+}
+
+pub(super) fn read_bytes_into<H: Host>(state: &State<'_, H>, ptr: u64, bytes: &mut [u8]) -> bool {
+    if bytes.len() > MAX_GUEST_READ_BYTES {
+        return false;
+    }
     if ptr == 0 {
-        return None;
+        return false;
     }
     // `state.space` knows about every heap/VirtualAlloc'd range without a
     // syscall; a hit skips straight to `Some`. A miss (an invalid guest
     // pointer, or memory `state.space` doesn't own, like the main PE
     // image) falls back to the always-safe syscall-based host read.
-    (state.space.try_read(ptr as usize, &mut bytes)
-        || state.host.read(ptr as usize, &mut bytes).is_ok())
-    .then_some(bytes)
+    state.space.try_read(ptr as usize, bytes) || state.host.read(ptr as usize, bytes).is_ok()
 }
 
 /// Writes `data` to the guest at `ptr`. The write counterpart to

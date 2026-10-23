@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use tequila_host::{HostError, HostMemory, Protection};
@@ -72,13 +72,15 @@ struct Block {
     requested: usize,
     free: bool,
     chunk: usize,
+    /// Address of the immediately preceding block in this chunk.
+    prev: Option<usize>,
 }
 
 struct Heap {
     /// Base and size of each chunk of address space this heap owns.
     chunks: Vec<(usize, usize)>,
     /// Every block of every chunk, by address, allocated or free.
-    blocks: BTreeMap<usize, Block>,
+    blocks: HashMap<usize, Block>,
     /// Free blocks ordered by capacity so allocation does not scan every
     /// live block from the start of the address map.
     free_blocks: BTreeSet<(usize, usize)>,
@@ -130,7 +132,7 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
         let base = self.new_chunk(first)?;
         let mut heap = Heap {
             chunks: vec![(base, first)],
-            blocks: BTreeMap::new(),
+            blocks: HashMap::new(),
             free_blocks: BTreeSet::from([(first, base)]),
             growable: maximum == 0,
             process_heap: false,
@@ -142,6 +144,7 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
                 requested: 0,
                 free: true,
                 chunk: 0,
+                prev: None,
             },
         );
         self.state
@@ -292,6 +295,7 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
                         requested: 0,
                         free: true,
                         chunk: h.chunks.len() - 1,
+                        prev: None,
                     },
                 );
                 h.free_blocks.insert((chunk_size, base));
@@ -300,9 +304,13 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
             }
         };
 
+        let (capacity, chunk) = {
+            let block = h.blocks.get(&address).expect("found or inserted");
+            (block.capacity, block.chunk)
+        };
+        let remainder = capacity - need;
+        let old_end = address + capacity;
         let block = h.blocks.get_mut(&address).expect("found or inserted");
-        let remainder = block.capacity - need;
-        let chunk = block.chunk;
         block.capacity = need;
         block.requested = size;
         block.free = false;
@@ -314,9 +322,13 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
                     requested: 0,
                     free: true,
                     chunk,
+                    prev: Some(address),
                 },
             );
             h.free_blocks.insert((remainder, address + need));
+            if let Some(next) = h.blocks.get_mut(&old_end) {
+                next.prev = Some(address + need);
+            }
         } else {
             h.blocks.get_mut(&address).expect("present").capacity += remainder;
         }
@@ -348,17 +360,27 @@ impl<'h, H: HostMemory> Heaps<'h, H> {
 /// Merges the free block at `at` with free neighbors in the same chunk.
 fn coalesce(h: &mut Heap, at: usize) {
     let mut start = at;
-    let mut capacity = h.blocks[&at].capacity;
-    let chunk = h.blocks[&at].chunk;
+    let block = &h.blocks[&at];
+    let mut capacity = block.capacity;
+    let chunk = block.chunk;
+    let previous = block.prev;
+    let current_end = at + capacity;
     h.free_blocks.remove(&(capacity, at));
-    if let Some((&prev, b)) = h.blocks.range(..at).next_back() {
-        if b.free && b.chunk == chunk && prev + b.capacity == at {
-            let previous_capacity = b.capacity;
+    if let Some(prev) = previous {
+        let previous_block = &h.blocks[&prev];
+        if previous_block.free
+            && previous_block.chunk == chunk
+            && prev + previous_block.capacity == at
+        {
+            let previous_capacity = previous_block.capacity;
             h.free_blocks.remove(&(previous_capacity, prev));
             h.blocks.remove(&at).expect("present");
             capacity += previous_capacity;
             start = prev;
             h.blocks.get_mut(&start).expect("present").capacity = capacity;
+            if let Some(next) = h.blocks.get_mut(&current_end) {
+                next.prev = Some(start);
+            }
         }
     }
     h.free_blocks.insert((capacity, start));
@@ -371,6 +393,9 @@ fn coalesce(h: &mut Heap, at: usize) {
             h.blocks.remove(&next).expect("present");
             capacity += next_capacity;
             h.blocks.get_mut(&start).expect("present").capacity = capacity;
+            if let Some(after_next) = h.blocks.get_mut(&(next + next_capacity)) {
+                after_next.prev = Some(start);
+            }
             h.free_blocks.insert((capacity, start));
         }
     }

@@ -29,6 +29,7 @@ pub const FILE_FLUSH: &str = "FILE.FLUSH";
 pub const FILE_TYPE: &str = "FILE.TYPE";
 pub const FILE_DELETE: &str = "FILE.DELETE";
 pub const FILE_ATTRIBUTES_GET: &str = "FILE.ATTRIBUTES.GET";
+pub const FILE_ATTRIBUTES_SET: &str = "FILE.ATTRIBUTES.SET";
 pub const DIRECTORY_CREATE: &str = "DIRECTORY.CREATE";
 pub const DIRECTORY_REMOVE: &str = "DIRECTORY.REMOVE";
 pub const DIRECTORY_CURRENT_GET: &str = "DIRECTORY.CURRENT.GET";
@@ -555,6 +556,20 @@ pub(super) fn register<'h, H: Host + Sync>(
             function,
             1,
             move |call| get_file_attributes(&s, call, text),
+        );
+    }
+    for (function, text) in [
+        ("SetFileAttributesA", Text::Ansi),
+        ("SetFileAttributesW", Text::Wide),
+    ] {
+        let s = state.clone();
+        registry.register(
+            FILE_ATTRIBUTES_SET,
+            Evidence::Documented,
+            DLLS,
+            function,
+            2,
+            move |call| set_file_attributes(&s, call, text),
         );
     }
     for (function, text) in [
@@ -1324,6 +1339,22 @@ fn get_file_attributes<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCa
             fail(state, call, INVALID_FILE_ATTRIBUTES, ERROR_INVALID_NAME)
         }
         Some(EntryKind::File) => call.set_return_u64(FILE_ATTRIBUTE_ARCHIVE),
+    }
+}
+
+/// RootsMagic sets file flags during ordinary file handling. Tequila's
+/// namespace currently derives attributes from the mapped host entry, so
+/// accept a set request for an existing path without altering host metadata.
+fn set_file_attributes<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text: Text) {
+    let Some((path, resolution)) = path_target(state, call, text, 0) else {
+        return;
+    };
+    match resolution.existing {
+        None => fail(state, call, 0, ERROR_FILE_NOT_FOUND),
+        Some(EntryKind::File) if path.trailing_separator => {
+            fail(state, call, 0, ERROR_INVALID_NAME)
+        }
+        Some(EntryKind::File | EntryKind::Directory) => call.set_return_u64(1),
     }
 }
 

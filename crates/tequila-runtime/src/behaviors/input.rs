@@ -392,9 +392,13 @@ pub(super) fn host_event<H: Host>(
             // inside it — the order every other poster uses, so this
             // can't invert against a caller that still holds `windows
             // mutex` while waiting for the dispatcher lock.
-            state
-                .dispatcher
-                .locked(|| state.windows.lock().expect("windows mutex").post_input(owner, m));
+            state.dispatcher.locked(|| {
+                state
+                    .windows
+                    .lock()
+                    .expect("windows mutex")
+                    .post_input(owner, m)
+            });
         }
         DisplayEvent::PointerMoved { x, y } => {
             let mut pending = Vec::new();
@@ -489,9 +493,13 @@ pub(super) fn host_event<H: Host>(
                 };
                 (owner, m)
             };
-            state
-                .dispatcher
-                .locked(|| state.windows.lock().expect("windows mutex").post_input(owner, m));
+            state.dispatcher.locked(|| {
+                state
+                    .windows
+                    .lock()
+                    .expect("windows mutex")
+                    .post_input(owner, m)
+            });
         }
         _ => {}
     }

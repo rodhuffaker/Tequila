@@ -108,6 +108,25 @@ impl DibInfo {
 }
 
 impl Bitmap {
+    /// Builds a 32-bit DIB bitmap from its raw words without a second pixel
+    /// allocation. The words are the DIB's stored rows; this method applies
+    /// the top-down/bottom-up orientation and the BI_RGB reserved alpha byte.
+    pub fn from_32bpp_dib_words(info: &DibInfo, mut pixels: Vec<u32>) -> Option<Bitmap> {
+        if info.bits != 32 || pixels.len() != info.width as usize * info.height as usize {
+            return None;
+        }
+        normalize_32bpp_pixels(&mut pixels);
+        if !info.top_down {
+            let width = info.width as usize;
+            for y in 0..(info.height as usize / 2) {
+                let other = info.height as usize - 1 - y;
+                let (upper, lower) = pixels.split_at_mut(other * width);
+                upper[y * width..(y + 1) * width].swap_with_slice(&mut lower[..width]);
+            }
+        }
+        Some(Bitmap::from_opaque_pixels(info.width, info.height, pixels))
+    }
+
     /// Decodes a packed DIB: a `BITMAPINFOHEADER`, a color table for 8 bits
     /// or fewer, then the rows. `None` if the header is not one
     /// [`DibInfo::parse`] takes or the data is short. Every pixel comes out
@@ -154,6 +173,10 @@ impl Bitmap {
                 lines as usize - 1 - i
             };
             let line = bits.get(scan * stride..(scan + 1) * stride)?;
+            if info.bits == 32 {
+                decode_32bpp_line(&mut pixels[row * width..(row + 1) * width], line);
+                continue;
+            }
             for x in 0..width {
                 pixels[row * width + x] = match info.bits {
                     1 => *palette.get(usize::from(line[x / 8] >> (7 - x % 8) & 1))?,
@@ -183,7 +206,7 @@ impl Bitmap {
                 };
             }
         }
-        Some(Bitmap::from_pixels(w, lines, pixels))
+        Some(Bitmap::from_opaque_pixels(w, lines, pixels))
     }
 
     /// The rows of this bitmap as a DIB of `info`'s shape (24 or 32 bits per
@@ -212,5 +235,138 @@ impl Bitmap {
             }
         }
         Some(out)
+    }
+}
+
+/// Decodes the common 32-bit DIB row, forcing its reserved/alpha byte to
+/// opaque. The guest byte order and the bitmap's native `u32` layout are
+/// both little-endian on our supported x86_64 host.
+#[inline(always)]
+fn decode_32bpp_line(pixels: &mut [u32], bytes: &[u8]) {
+    debug_assert!(bytes.len() >= pixels.len() * 4);
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+        if *HAS_AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            // SAFETY: the call is guarded by runtime AVX2 detection.
+            unsafe { decode_32bpp_line_avx2(pixels, bytes) };
+            return;
+        }
+        use std::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128,
+        };
+        let vector_len = pixels.len() & !3;
+        // SAFETY: SSE2 is baseline on x86_64; each unaligned vector load
+        // reads four complete pixels from the row and each store writes four
+        // elements inside `pixels`.
+        unsafe {
+            let opaque = _mm_set1_epi32(0xff00_0000u32 as i32);
+            let mut index = 0;
+            while index < vector_len {
+                let source = _mm_loadu_si128(bytes.as_ptr().add(index * 4).cast::<__m128i>());
+                _mm_storeu_si128(
+                    pixels.as_mut_ptr().add(index).cast::<__m128i>(),
+                    _mm_or_si128(source, opaque),
+                );
+                index += 4;
+            }
+        }
+        for (pixel, bytes) in pixels[vector_len..]
+            .iter_mut()
+            .zip(bytes[vector_len * 4..].chunks_exact(4))
+        {
+            *pixel = 0xff00_0000 | u32::from_le_bytes(bytes.try_into().expect("four-byte pixel"));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (pixel, bytes) in pixels.iter_mut().zip(bytes.chunks_exact(4)) {
+        *pixel = 0xff00_0000 | u32::from_le_bytes(bytes.try_into().expect("four-byte pixel"));
+    }
+}
+
+#[inline(always)]
+fn normalize_32bpp_pixels(pixels: &mut [u32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static HAS_AVX2: OnceLock<bool> = OnceLock::new();
+        if *HAS_AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            // SAFETY: the call is guarded by runtime AVX2 detection.
+            unsafe { normalize_32bpp_pixels_avx2(pixels) };
+            return;
+        }
+        use std::arch::x86_64::{
+            __m128i, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_storeu_si128,
+        };
+        let vector_len = pixels.len() & !3;
+        // SAFETY: SSE2 is baseline on x86_64; unaligned accesses stay in the
+        // initialized pixel slice.
+        unsafe {
+            let alpha = _mm_set1_epi32(0xff00_0000u32 as i32);
+            let mut index = 0;
+            while index < vector_len {
+                let value = _mm_loadu_si128(pixels.as_ptr().add(index).cast::<__m128i>());
+                _mm_storeu_si128(
+                    pixels.as_mut_ptr().add(index).cast::<__m128i>(),
+                    _mm_or_si128(value, alpha),
+                );
+                index += 4;
+            }
+        }
+        for pixel in &mut pixels[vector_len..] {
+            *pixel |= 0xff00_0000;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for pixel in pixels {
+        *pixel |= 0xff00_0000;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn normalize_32bpp_pixels_avx2(pixels: &mut [u32]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_storeu_si256,
+    };
+    let alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let vector_len = pixels.len() & !7;
+    let mut index = 0;
+    while index < vector_len {
+        let value = _mm256_loadu_si256(pixels.as_ptr().add(index).cast::<__m256i>());
+        _mm256_storeu_si256(
+            pixels.as_mut_ptr().add(index).cast::<__m256i>(),
+            _mm256_or_si256(value, alpha),
+        );
+        index += 8;
+    }
+    for pixel in &mut pixels[vector_len..] {
+        *pixel |= 0xff00_0000;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_32bpp_line_avx2(pixels: &mut [u32], bytes: &[u8]) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32, _mm256_storeu_si256,
+    };
+    let opaque = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let vector_len = pixels.len() & !7;
+    let mut index = 0;
+    while index < vector_len {
+        let source = _mm256_loadu_si256(bytes.as_ptr().add(index * 4).cast::<__m256i>());
+        _mm256_storeu_si256(
+            pixels.as_mut_ptr().add(index).cast::<__m256i>(),
+            _mm256_or_si256(source, opaque),
+        );
+        index += 8;
+    }
+    for (pixel, bytes) in pixels[vector_len..]
+        .iter_mut()
+        .zip(bytes[vector_len * 4..].chunks_exact(4))
+    {
+        *pixel = 0xff00_0000 | u32::from_le_bytes(bytes.try_into().expect("four-byte pixel"));
     }
 }

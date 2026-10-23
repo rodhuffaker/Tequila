@@ -35,6 +35,11 @@ pub struct SurfaceSpec {
     pub height: u32,
     pub title: String,
     pub visible: bool,
+    /// Whether the host should draw its normal window frame around this
+    /// surface. Layered Win32 popups supply their own shape and frame.
+    pub decorations: bool,
+    /// Whether transparent pixels in presented frames reveal the desktop.
+    pub transparent: bool,
 }
 
 /// A frame to present: `height` rows of `width` pixels, each 4 bytes in
@@ -209,4 +214,31 @@ pub trait DisplayHost: Send + Sync {
     /// size from Tequila's side; a host whose surface is momentarily
     /// another size scales or crops as it sees fit.
     fn present(&self, id: SurfaceId, frame: Frame<'_>) -> Result<(), DisplayError>;
+
+    /// Shows an owned ARGB pixel buffer. Backends can override this to move
+    /// the buffer to their display thread without converting it to bytes or
+    /// copying it again. The default adapts it to [`Frame`].
+    fn present_pixels(
+        &self,
+        id: SurfaceId,
+        width: u32,
+        height: u32,
+        pixels: Vec<u32>,
+    ) -> Result<(), DisplayError> {
+        if pixels.len() != width as usize * height as usize {
+            return Err(DisplayError::BadFrame);
+        }
+        let mut bytes = Vec::with_capacity(pixels.len() * 4);
+        for pixel in pixels {
+            bytes.extend_from_slice(&pixel.to_le_bytes());
+        }
+        self.present(
+            id,
+            Frame {
+                width,
+                height,
+                pixels: &bytes,
+            },
+        )
+    }
 }

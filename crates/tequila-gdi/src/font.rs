@@ -12,34 +12,40 @@ use crate::draw::glyph;
 use crate::{Bitmap, Rect, GLYPH_HEIGHT, GLYPH_WIDTH};
 use ab_glyph::{point, Font as _, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// `FW_BOLD`: a weight at or above this is drawn bold.
 const BOLD_WEIGHT: i32 = 600;
 
-fn cached_ttf(font_data: &[u8]) -> Option<FontArc> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Vec<(Arc<[u8]>, FontArc)>>>> = OnceLock::new();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    font_data.hash(&mut hasher);
-    let key = hasher.finish();
+fn cached_ttf(font_data: &Arc<[u8]>) -> Option<FontArc> {
+    // `text::font_data` keeps the Arc allocation alive in its process-wide
+    // cache. Keying by that allocation avoids hashing a full font file for
+    // every DirectWrite glyph run (and verifies equality if an address is
+    // ever reused).
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Vec<(Arc<[u8]>, FontArc)>>>> =
+        OnceLock::new();
+    let key = (font_data.as_ptr() as usize, font_data.len());
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(face) = cache
         .lock()
         .ok()?
         .get(&key)
-        .and_then(|bucket| bucket.iter().find(|(bytes, _)| bytes.as_ref() == font_data))
+        .and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|(bytes, _)| Arc::ptr_eq(bytes, font_data))
+        })
         .map(|(_, face)| face.clone())
     {
         return Some(face);
     }
     let face = FontArc::try_from_vec(font_data.to_vec()).ok()?;
-    let bytes: Arc<[u8]> = Arc::from(font_data);
+    let bytes = font_data.clone();
     let mut cache = cache.lock().ok()?;
     let bucket = cache.entry(key).or_default();
     if let Some((_, existing)) = bucket
         .iter()
-        .find(|(cached, _)| cached.as_ref() == font_data)
+        .find(|(cached, _)| Arc::ptr_eq(cached, font_data))
     {
         Some(existing.clone())
     } else {
@@ -186,13 +192,58 @@ impl Font {
 }
 
 impl Bitmap {
+    /// Draws individually positioned glyphs from one TrueType/OpenType face.
+    /// Looking up and scaling the cached face once per run avoids hashing the
+    /// font bytes and taking the cache mutex for every character.
+    pub fn text_with_ttf_positioned(
+        &mut self,
+        font: &Font,
+        font_data: &Arc<[u8]>,
+        glyphs: &[(char, i32, i32)],
+        clip: &Rect,
+        fg: u32,
+    ) -> bool {
+        let Some(face) = cached_ttf(font_data) else {
+            return false;
+        };
+        let size = if font.requested_height < 0 {
+            font.requested_height.unsigned_abs() as f32
+        } else {
+            font.height as f32
+        }
+        .clamp(4.0, 512.0);
+        let scaled = face.as_scaled(PxScale::from(size));
+        let ascent = scaled.ascent();
+        for &(ch, x, y) in glyphs {
+            let mut glyph = scaled.scaled_glyph(ch);
+            glyph.position = point(x as f32, y as f32 + ascent);
+            if let Some(outlined) = face.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let left = bounds.min.x.floor() as i32;
+                let top = bounds.min.y.floor() as i32;
+                outlined.draw(|gx, gy, coverage| {
+                    let alpha = (((fg >> 24) as f32) * coverage).round().clamp(0.0, 255.0) as u32;
+                    if alpha != 0 {
+                        self.blend_pixel(
+                            left.saturating_add(gx as i32),
+                            top.saturating_add(gy as i32),
+                            clip,
+                            (alpha << 24) | (fg & 0x00ff_ffff),
+                        );
+                    }
+                });
+            }
+        }
+        true
+    }
+
     /// Draws a TrueType/OpenType face into this bitmap. `y` is the top of the
     /// font cell, matching `text_in`; glyph contours are rasterized by
     /// `ab_glyph` and alpha-composited over the destination.
     pub fn text_with_ttf(
         &mut self,
         font: &Font,
-        font_data: &[u8],
+        font_data: &Arc<[u8]>,
         x: i32,
         y: i32,
         text: &str,
