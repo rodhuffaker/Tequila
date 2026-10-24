@@ -2,7 +2,7 @@
 //! and DirectWrite factory setup path and draws supported text on software
 //! surfaces.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tequila_abi::{ImportCall, ImportEntry};
@@ -189,7 +189,6 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
     for (name, argc, outputs) in [
-        ("D3D11CreateDevice", 10, (1 << 7) | (1 << 8) | (1 << 9)),
         ("D3D10CreateDeviceAndSwapChain", 8, (1 << 6) | (1 << 7)),
         ("D3D10CreateDeviceAndSwapChain1", 9, (1 << 7) | (1 << 8)),
     ] {
@@ -207,14 +206,19 @@ pub(super) fn register<'h, H: Host + Sync>(
             DXGI_ERROR_UNSUPPORTED,
         );
     }
-    // Unlike the D3D11/`...AndSwapChain` entry points above (never observed
-    // called by RootsMagic 12, so left as graceful failures), plain
-    // `D3D10CreateDevice`/`D3D10CreateDevice1` are what RootsMagic's second
-    // top-level window (Edit Person) actually probes to "determine D3D
-    // support level" before building its own render context — confirmed
-    // live. A real (if minimal) `ID3D10Device` is handed back so that
-    // probe succeeds instead of leaving the window's whole context
-    // creation to fail outright.
+    let s = state.clone();
+    registry.register(
+        "GRAPHICS.D3D11.CREATE",
+        Evidence::Inferred,
+        &["d3d11.dll"],
+        "D3D11CreateDevice",
+        10,
+        move |call| d3d11_create_device(&s, call),
+    );
+    // D3D11CreateDevice is observed from d3d11.dll and returns the software
+    // ID3D11Device/immediate-context pair implemented below. D3D10CreateDevice
+    // and Device1 remain minimal capability-probe shims; their successful
+    // return must not be mistaken for a usable D3D10 rendering device.
     let s = state.clone();
     registry.register(
         "GRAPHICS.D3D10.CREATE",
@@ -536,6 +540,2640 @@ fn d3d10_create_device<H: Host + Sync>(
     }
 }
 
+const IID_ID3D11_DEVICE: [u8; 16] = [
+    0xdb, 0x6f, 0x6d, 0xdb, 0x77, 0xac, 0x88, 0x4e, 0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40,
+];
+const IID_ID3D11_DEVICE1: [u8; 16] = [
+    0x29, 0xfb, 0x4b, 0xa0, 0xef, 0x08, 0xd6, 0x43, 0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86,
+];
+const IID_ID3D11_DEVICE_CONTEXT: [u8; 16] = [
+    0x6c, 0xa9, 0xbf, 0xc0, 0x89, 0xe0, 0xfb, 0x44, 0x8e, 0xaf, 0x26, 0xf8, 0x79, 0x61, 0x90, 0xda,
+];
+const IID_ID3D_USER_DEFINED_ANNOTATION: [u8; 16] = [
+    0x8b, 0xad, 0xda, 0xb2, 0xd4, 0x03, 0xbf, 0x4d, 0x95, 0xeb, 0x32, 0xab, 0x4b, 0x63, 0xd0, 0xab,
+];
+const IID_ID3D11_BUFFER: [u8; 16] = [
+    0x85, 0x0b, 0x57, 0x48, 0xee, 0xd1, 0xcd, 0x4f, 0xa2, 0x50, 0xeb, 0x35, 0x07, 0x22, 0xb0, 0x37,
+];
+const IID_ID3D11_TEXTURE2D: [u8; 16] = [
+    0xf2, 0xaa, 0x15, 0x6f, 0x08, 0xd2, 0x89, 0x4e, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c,
+];
+const IID_ID3D11_DEVICE_CHILD: [u8; 16] = [
+    0xc8, 0xe5, 0x41, 0x18, 0xb0, 0x16, 0x9b, 0x48, 0xbc, 0xc8, 0x44, 0xcf, 0xb0, 0xd5, 0xde, 0xae,
+];
+const IID_ID3D11_RESOURCE: [u8; 16] = [
+    0xf3, 0x63, 0x8e, 0xdc, 0x2b, 0xd1, 0x52, 0x49, 0xb4, 0x7b, 0x5e, 0x45, 0x02, 0x6a, 0x86, 0x2d,
+];
+const IID_IDXGI_RESOURCE: [u8; 16] = [
+    0xb4, 0x3a, 0x5f, 0x03, 0x2e, 0x48, 0x50, 0x4e, 0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b,
+];
+const IID_ID3D11_VIEW: [u8; 16] = [
+    0x16, 0x12, 0x9d, 0x83, 0x2e, 0xbb, 0x2b, 0x41, 0xb7, 0xf4, 0xa9, 0xdb, 0xeb, 0xe0, 0x8e, 0xd1,
+];
+const IID_ID3D11_SHADER_RESOURCE_VIEW: [u8; 16] = [
+    0xe0, 0x6f, 0xe0, 0xb0, 0x92, 0x81, 0x1a, 0x4e, 0xb1, 0xca, 0x36, 0xd7, 0x41, 0x47, 0x10, 0xb2,
+];
+const IID_ID3D11_RENDER_TARGET_VIEW: [u8; 16] = [
+    0x67, 0xa0, 0xdb, 0xdf, 0x8d, 0x0b, 0x65, 0x48, 0x87, 0x5b, 0xd7, 0xb4, 0x51, 0x6c, 0xc1, 0x64,
+];
+const IID_ID3D11_VERTEX_SHADER: [u8; 16] = [
+    0x64, 0x1d, 0x30, 0x3b, 0x78, 0xd6, 0x89, 0x42, 0x88, 0x97, 0x22, 0xf8, 0x92, 0x8b, 0x72, 0xf3,
+];
+const IID_ID3D11_PIXEL_SHADER: [u8; 16] = [
+    0x0d, 0xe4, 0x82, 0xea, 0xdc, 0x51, 0x33, 0x4f, 0x93, 0xd4, 0xdb, 0x7c, 0x91, 0x25, 0xae, 0x8c,
+];
+const IID_ID3D11_INPUT_LAYOUT: [u8; 16] = [
+    0xdc, 0x9d, 0x81, 0xe4, 0xf0, 0x4c, 0x25, 0x40, 0xbd, 0x26, 0x5d, 0xe8, 0x2a, 0x3e, 0x07, 0xb7,
+];
+const IID_ID3D11_BLEND_STATE: [u8; 16] = [
+    0xaa, 0x8f, 0xb6, 0x75, 0x7d, 0x34, 0x59, 0x41, 0x8f, 0x45, 0xa0, 0x64, 0x0f, 0x01, 0xcd, 0x9a,
+];
+const IID_ID3D11_BLEND_STATE1: [u8; 16] = [
+    0xbe, 0xfa, 0x86, 0xcc, 0x55, 0xda, 0x1d, 0x40, 0x85, 0xe7, 0xe3, 0xc9, 0xde, 0x28, 0x77, 0xe9,
+];
+const IID_ID3D11_QUERY: [u8; 16] = [
+    0x47, 0x07, 0xc0, 0xd6, 0xb7, 0x87, 0x5e, 0x42, 0xb8, 0x4d, 0x44, 0xd1, 0x08, 0x56, 0x0a, 0xfd,
+];
+const IID_ID3D11_DEPTH_STENCIL_STATE: [u8; 16] = [
+    0xfb, 0x3e, 0x82, 0x03, 0x8f, 0x8d, 0x1c, 0x4e, 0x9a, 0xa2, 0xf6, 0x4b, 0xb2, 0xcb, 0xfd, 0xf1,
+];
+const IID_ID3D11_RASTERIZER_STATE: [u8; 16] = [
+    0x81, 0xab, 0xb4, 0x9b, 0x1a, 0xab, 0x8f, 0x4d, 0xb5, 0x06, 0xfc, 0x04, 0x20, 0x0b, 0x6e, 0xe7,
+];
+const IID_ID3D11_SAMPLER_STATE: [u8; 16] = [
+    0x51, 0xea, 0x6f, 0xda, 0x4c, 0x56, 0x87, 0x44, 0x98, 0x10, 0xf0, 0xd0, 0xf9, 0xb4, 0xe3, 0xa5,
+];
+
+fn d3d11_trace_enabled<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
+    std::env::var_os("TEQUILA_GRAPHICS_TRACE").is_some()
+        || state
+            .env_get("TEQUILA_GRAPHICS_TRACE")
+            .is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off"
+                )
+            })
+}
+
+/// Create the guest-facing D3D11 device and immediate context. The COM
+/// surface is deliberately small at first; the method traces reveal the
+/// exact resource/state operations to implement for RootsMagic's renderer.
+fn d3d11_create_device<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, call: &mut ImportCall) {
+    let output_device = call.u64(7) as usize;
+    let output_feature_level = call.u64(8) as usize;
+    let output_context = call.u64(9) as usize;
+    for output in [output_device, output_context] {
+        if output != 0 {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+        }
+    }
+    if let Some(output) = (output_feature_level != 0).then_some(output_feature_level) {
+        let _ = state.host.write(output, &0u32.to_le_bytes());
+    }
+    if output_device == 0 || output_context == 0 {
+        call.set_return_u64(0x8007_0057); // E_INVALIDARG
+        return;
+    }
+    let Some((device, context)) = d3d11_objects(state) else {
+        call.set_return_u64(0x8007_000e); // E_OUTOFMEMORY
+        return;
+    };
+    let writes_ok = state
+        .host
+        .write(output_device, &(device as u64).to_le_bytes())
+        .is_ok()
+        && state
+            .host
+            .write(output_context, &(context as u64).to_le_bytes())
+            .is_ok()
+        && (output_feature_level == 0
+            || state
+                .host
+                .write(output_feature_level, &0xb000u32.to_le_bytes())
+                .is_ok());
+    if !writes_ok {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_objects<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>) -> Option<(usize, usize)> {
+    let mut stored = state.d3d11_objects.lock().ok()?;
+    if let Some(objects) = *stored {
+        return Some(objects);
+    }
+    // ID3D11Device1 extends ID3D11Device with seven methods (indices 43–49).
+    const DEVICE_METHODS: usize = 50;
+    // ID3D11DeviceContext has 115 methods including IUnknown and DeviceChild.
+    const CONTEXT_METHODS: usize = 115;
+    let reservation = state.space.reserve(None, PAGE_SIZE * 8).ok()?;
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, reservation.size, Protection::READ_WRITE_EXECUTE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    let device = base + 0x100;
+    let context = base + 0x200;
+    let device_vtable = base + 0x300;
+    let context_vtable = base + 0x500;
+    let resource_vtable = base + 0xa00;
+    let annotation = base + 0x900;
+    let annotation_vtable = base + 0xb00;
+    let code_base = base + PAGE_SIZE * 2;
+    let mut code = Vec::new();
+    let mut device_methods = Vec::with_capacity(DEVICE_METHODS);
+    let mut context_methods = Vec::with_capacity(CONTEXT_METHODS);
+    let mut resource_methods = Vec::with_capacity(11);
+    let mut annotation_methods = Vec::with_capacity(7);
+    let device_refs = Arc::new(AtomicU32::new(1));
+    let context_refs = Arc::new(AtomicU32::new(1));
+    for index in 0..DEVICE_METHODS {
+        let weak = Arc::downgrade(state);
+        let refs = device_refs.clone();
+        let entry = Box::new(ImportEntry::new(10, move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d11_device_method(&state, device, context, index, &refs, call);
+            } else {
+                call.set_return_u64(0x8000_4005);
+            }
+        }));
+        device_methods.push(code_base + code.len());
+        code.extend_from_slice(&entry.stub());
+        state.graphics_entries.lock().ok()?.push(entry);
+    }
+    for index in 0..CONTEXT_METHODS {
+        let weak = Arc::downgrade(state);
+        let refs = context_refs.clone();
+        let entry = Box::new(ImportEntry::new(10, move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d11_context_method(&state, context, index, &refs, call);
+            } else {
+                call.set_return_u64(0x8000_4005);
+            }
+        }));
+        context_methods.push(code_base + code.len());
+        code.extend_from_slice(&entry.stub());
+        state.graphics_entries.lock().ok()?.push(entry);
+    }
+    for index in 0..11 {
+        let weak = Arc::downgrade(state);
+        let entry = Box::new(ImportEntry::new(10, move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d11_resource_method(&state, index, call);
+            } else {
+                call.set_return_u64(0x8000_4005);
+            }
+        }));
+        resource_methods.push(code_base + code.len());
+        code.extend_from_slice(&entry.stub());
+        state.graphics_entries.lock().ok()?.push(entry);
+    }
+    for index in 0..7 {
+        let weak = Arc::downgrade(state);
+        let refs = context_refs.clone();
+        let entry = Box::new(ImportEntry::new(10, move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d11_annotation_method(&state, context, annotation, index, &refs, call);
+            } else {
+                call.set_return_u64(0x8000_4005);
+            }
+        }));
+        annotation_methods.push(code_base + code.len());
+        code.extend_from_slice(&entry.stub());
+        state.graphics_entries.lock().ok()?.push(entry);
+    }
+    let vtable_bytes = |methods: &[usize]| {
+        methods
+            .iter()
+            .flat_map(|address| (*address as u64).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    if state
+        .host
+        .write(device, &(device_vtable as u64).to_le_bytes())
+        .is_err()
+        || state
+            .host
+            .write(context, &(context_vtable as u64).to_le_bytes())
+            .is_err()
+        || state
+            .host
+            .write(device_vtable, &vtable_bytes(&device_methods))
+            .is_err()
+        || state
+            .host
+            .write(context_vtable, &vtable_bytes(&context_methods))
+            .is_err()
+        || state
+            .host
+            .write(resource_vtable, &vtable_bytes(&resource_methods))
+            .is_err()
+        || state
+            .host
+            .write(annotation, &(annotation_vtable as u64).to_le_bytes())
+            .is_err()
+        || state
+            .host
+            .write(annotation_vtable, &vtable_bytes(&annotation_methods))
+            .is_err()
+        || state.host.write(code_base, &code).is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    *stored = Some((device, context));
+    Some((device, context))
+}
+
+fn d3d11_annotation_method<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    annotation: usize,
+    index: usize,
+    refs: &AtomicU32,
+    call: &mut ImportCall,
+) {
+    match index {
+        0 => {
+            let iid_ptr = call.u64(1) as usize;
+            let output = call.u64(2) as usize;
+            if iid_ptr == 0 || output == 0 {
+                call.set_return_u64(0x8000_4003);
+                return;
+            }
+            let mut iid = [0; 16];
+            if state.host.read(iid_ptr, &mut iid).is_err() {
+                call.set_return_u64(0x8000_4002);
+            } else if iid == IID_ID3D_USER_DEFINED_ANNOTATION || iid == IID_IUNKNOWN {
+                let result = if iid == IID_IUNKNOWN {
+                    context
+                } else {
+                    annotation
+                };
+                if state
+                    .host
+                    .write(output, &(result as u64).to_le_bytes())
+                    .is_ok()
+                {
+                    refs.fetch_add(1, Ordering::Relaxed);
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8000_4003);
+                }
+            } else {
+                let _ = state.host.write(output, &0u64.to_le_bytes());
+                call.set_return_u64(0x8000_4002);
+            }
+        }
+        1 => call.set_return_u64(u64::from(refs.fetch_add(1, Ordering::Relaxed) + 1)),
+        2 => call.set_return_u64(u64::from(
+            refs.fetch_sub(1, Ordering::Relaxed).saturating_sub(1),
+        )),
+        // The runtime has no active annotation sink. Wine's GetStatus is
+        // false, so BeginEvent/EndEvent report an inactive annotation too.
+        3 | 4 => call.set_return_u64(0),
+        5 => call.set_return_u64(0),
+        6 => call.set_return_u64(0),
+        _ => call.set_return_u64(0x8000_4001),
+    }
+}
+
+fn d3d11_context_query_interface<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    context: usize,
+    refs: &AtomicU32,
+) {
+    let iid_ptr = call.u64(1) as usize;
+    let output = call.u64(2) as usize;
+    if iid_ptr == 0 || output == 0 {
+        call.set_return_u64(0x8000_4003);
+        return;
+    }
+    let mut iid = [0; 16];
+    if state.host.read(iid_ptr, &mut iid).is_err() {
+        call.set_return_u64(0x8000_4002);
+    } else if iid == IID_ID3D_USER_DEFINED_ANNOTATION {
+        let annotation = context + 0x700;
+        if state
+            .host
+            .write(output, &(annotation as u64).to_le_bytes())
+            .is_ok()
+        {
+            refs.fetch_add(1, Ordering::Relaxed);
+            call.set_return_u64(0);
+        } else {
+            call.set_return_u64(0x8000_4003);
+        }
+    } else {
+        d3d11_query_interface(state, call, context, &IID_ID3D11_DEVICE_CONTEXT);
+    }
+}
+
+fn d3d11_query_interface<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    object: usize,
+    iid_supported: &[u8; 16],
+) {
+    let iid_ptr = call.u64(1) as usize;
+    let output = call.u64(2) as usize;
+    if iid_ptr == 0 || output == 0 {
+        call.set_return_u64(0x8000_4003);
+        return;
+    }
+    let mut iid = [0; 16];
+    if state.host.read(iid_ptr, &mut iid).is_err() {
+        call.set_return_u64(0x8000_4002);
+    } else if d3d11_trace_enabled(state) {
+        eprintln!("D3D11-QI object={object:#x} iid={iid:02x?}");
+        if iid == IID_IUNKNOWN || iid == *iid_supported {
+            if state
+                .host
+                .write(output, &(object as u64).to_le_bytes())
+                .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8000_4003);
+            }
+        } else {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+            call.set_return_u64(0x8000_4002);
+        }
+    } else if iid == IID_IUNKNOWN || iid == *iid_supported {
+        if state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_ok()
+        {
+            call.set_return_u64(0);
+        } else {
+            call.set_return_u64(0x8000_4003);
+        }
+    } else {
+        let _ = state.host.write(output, &0u64.to_le_bytes());
+        call.set_return_u64(0x8000_4002);
+    }
+}
+
+fn d3d11_device_method<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    context: usize,
+    index: usize,
+    refs: &AtomicU32,
+    call: &mut ImportCall,
+) {
+    static LOGGED: [AtomicU64; 1] = [AtomicU64::new(0)];
+    let bit = 1u64 << (index % 64);
+    if d3d11_trace_enabled(state) && LOGGED[0].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        eprintln!("D3D11-DEVICE method={index}");
+    }
+    match index {
+        0 => {
+            let iid_ptr = call.u64(1) as usize;
+            let output = call.u64(2) as usize;
+            let mut iid = [0; 16];
+            if iid_ptr == 0 || output == 0 {
+                call.set_return_u64(0x8000_4003);
+            } else if state.host.read(iid_ptr, &mut iid).is_err() {
+                call.set_return_u64(0x8000_4002);
+            } else if iid == IID_IUNKNOWN || iid == IID_ID3D11_DEVICE || iid == IID_ID3D11_DEVICE1 {
+                if state
+                    .host
+                    .write(output, &(device as u64).to_le_bytes())
+                    .is_ok()
+                {
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8000_4003);
+                }
+            } else if iid == IID_IDXGIOBJECT || iid == IID_IDXGIDEVICE {
+                let Some(d3d10) = d3d10_device(state) else {
+                    call.set_return_u64(0x8000_4005);
+                    return;
+                };
+                let dxgi_device = d3d10 + 0x200;
+                if state
+                    .host
+                    .write(output, &(dxgi_device as u64).to_le_bytes())
+                    .is_ok()
+                {
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8000_4003);
+                }
+            } else {
+                let _ = state.host.write(output, &0u64.to_le_bytes());
+                call.set_return_u64(0x8000_4002);
+            }
+        }
+        1 => call.set_return_u64(u64::from(refs.fetch_add(1, Ordering::Relaxed) + 1)),
+        2 => call.set_return_u64(u64::from(
+            refs.fetch_sub(1, Ordering::Relaxed).saturating_sub(1),
+        )),
+        // Return the feature level and device flags as the scalar result.
+        37 => call.set_return_u64(0xb000), // D3D_FEATURE_LEVEL_11_0
+        38 => call.set_return_u64(0),
+        39 => call.set_return_u64(0),
+        40 => {
+            let output = call.u64(1) as usize;
+            if output != 0
+                && state
+                    .host
+                    .write(output, &(context as u64).to_le_bytes())
+                    .is_ok()
+            {
+                call.set_return_u64(u64::from(refs.load(Ordering::Relaxed)));
+            } else {
+                call.set_return_u64(0);
+            }
+        }
+        3 => d3d11_create_buffer(state, device, call),
+        5 => d3d11_create_texture2d(state, device, call),
+        7 | 9 => d3d11_create_view(state, device, index, call),
+        // CreateBlendState1 uses the D3D11.1 descriptor layout. Its first
+        // render-target descriptor has the same fields consumed by our
+        // blend-state implementation.
+        45 => d3d11_create_child(state, device, 27, call),
+        11..=26 => d3d11_create_child(state, device, index, call),
+        // Creation methods return HRESULT and must clear their output pointer
+        // on failure until their resource types are implemented.
+        4 | 6..=28 => {
+            let output_index = match index {
+                3 => 3,
+                4..=10 => 3,
+                11 => 5,
+                12..=13 | 15..=18 => 4,
+                14 => 9,
+                19 | 27 => 1,
+                20..=26 => 2,
+                28 => 3,
+                _ => 0,
+            };
+            let output = (output_index != 0)
+                .then(|| call.u64(output_index) as usize)
+                .unwrap_or(0);
+            if output != 0 {
+                let _ = state.host.write(output, &0u64.to_le_bytes());
+            }
+            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+        }
+        29 => {
+            // CheckFormatSupport(this, format, support*)
+            let output = call.u64(2) as usize;
+            if output != 0 {
+                let _ = state.host.write(output, &0u32.to_le_bytes());
+            }
+            call.set_return_u64(0);
+        }
+        30 => {
+            // CheckMultisampleQualityLevels(this, format, sample_count, levels*)
+            let output = call.u64(3) as usize;
+            if output != 0 {
+                let _ = state.host.write(output, &0u32.to_le_bytes());
+            }
+            call.set_return_u64(0);
+        }
+        31 => call.set_return_u64(0), // CheckCounterInfo has no output pointer.
+        33 => d3d11_check_feature_support(state, call),
+        32 | 34..=36 => call.set_return_u64(0x8000_4001), // E_NOTIMPL
+        _ => call.set_return_u64(0),
+    }
+}
+
+fn d3d11_context_method<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    index: usize,
+    refs: &AtomicU32,
+    call: &mut ImportCall,
+) {
+    static LOGGED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let slot = index / 64;
+    let bit = 1u64 << (index % 64);
+    if d3d11_trace_enabled(state) && LOGGED[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        eprintln!("D3D11-CONTEXT method={index}");
+    }
+    if d3d11_trace_enabled(state)
+        && matches!(
+            index,
+            14 | 15 | 18 | 19 | 24 | 33..=36 | 43..=50 | 89 | 95
+        )
+    {
+        eprintln!(
+            "D3D11-CONTEXT-ARGS method={index} args={:x?}",
+            (0..8)
+                .map(|argument| call.u64(argument))
+                .collect::<Vec<_>>()
+        );
+    }
+    match index {
+        0 => d3d11_context_query_interface(state, call, context, refs),
+        1 => call.set_return_u64(u64::from(refs.fetch_add(1, Ordering::Relaxed) + 1)),
+        2 => call.set_return_u64(u64::from(
+            refs.fetch_sub(1, Ordering::Relaxed).saturating_sub(1),
+        )),
+        3 => {
+            let output = call.u64(1) as usize;
+            let device = state
+                .d3d11_objects
+                .lock()
+                .ok()
+                .and_then(|o| *o)
+                .map(|o| o.0)
+                .unwrap_or(0);
+            if output != 0
+                && state
+                    .host
+                    .write(output, &(device as u64).to_le_bytes())
+                    .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8000_4003);
+            }
+        }
+        4..=6 => call.set_return_u64(0), // DeviceChild private-data methods.
+        8 => d3d11_set_shader_resources(state, context, call),
+        7 | 10 | 16 => d3d11_set_context_bindings(state, context, index, call),
+        9 | 11 => {
+            if let Ok(mut render) = state.d3d11_render.lock() {
+                let bindings = render.entry(context).or_default();
+                if index == 9 {
+                    bindings.pixel_shader = call.u64(1) as usize;
+                } else {
+                    bindings.vertex_shader = call.u64(1) as usize;
+                }
+            }
+            call.set_return_u64(0);
+        }
+        12 => d3d11_draw_indexed(state, context, call),
+        14 => d3d11_map(state, call),
+        15 => call.set_return_u64(0), // Unmap: writes are already in guest backing.
+        17 => {
+            if let Ok(mut render) = state.d3d11_render.lock() {
+                render.entry(context).or_default().input_layout = call.u64(1) as usize;
+            }
+            call.set_return_u64(0);
+        }
+        18 => d3d11_set_vertex_buffers(state, context, call),
+        19 => {
+            if let Ok(mut render) = state.d3d11_render.lock() {
+                let state = render.entry(context).or_default();
+                let buffer = call.u64(1) as usize;
+                state.index_buffer =
+                    (buffer != 0).then_some((buffer, call.u64(2) as u32, call.u64(3) as u32));
+            }
+            call.set_return_u64(0);
+        }
+        24 => {
+            if let Ok(mut render) = state.d3d11_render.lock() {
+                render.entry(context).or_default().topology = call.u64(1) as u32;
+            }
+            call.set_return_u64(0);
+        }
+        28 => call.set_return_u64(0), // End: software rendering completes synchronously.
+        29 => d3d11_get_query_data(state, call),
+        33 => {
+            let count = (call.u64(1) as usize).min(8);
+            let views = call.u64(2) as usize;
+            let mut first = [0; 8];
+            let target = if count > 0 && views != 0 && state.host.read(views, &mut first).is_ok() {
+                u64::from_le_bytes(first) as usize
+            } else {
+                0
+            };
+            if let Ok(mut render) = state.d3d11_render.lock() {
+                render.entry(context).or_default().render_target = target;
+            }
+            call.set_return_u64(0);
+        }
+        35 | 36 | 43 => {
+            if let Ok(mut render) = state.d3d11_render.lock() {
+                let bindings = render.entry(context).or_default();
+                match index {
+                    35 => {
+                        bindings.blend_state = call.u64(1) as usize;
+                        bindings.blend_factor = [1.0; 4];
+                        let factor_ptr = call.u64(2) as usize;
+                        if factor_ptr != 0 {
+                            let mut raw = [0; 16];
+                            if state.host.read(factor_ptr, &mut raw).is_ok() {
+                                bindings.blend_factor = std::array::from_fn(|i| {
+                                    f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
+                                });
+                            }
+                        }
+                    }
+                    36 => bindings.depth_stencil_state = call.u64(1) as usize,
+                    _ => bindings.rasterizer_state = call.u64(1) as usize,
+                }
+            }
+            call.set_return_u64(0);
+        }
+        44 => d3d11_set_viewports(state, context, call),
+        45 => call.set_return_u64(0), // RSSetScissorRects is not used by this path.
+        46 | 47 => d3d11_copy_resource(state, call, index == 46),
+        48 => d3d11_update_resource(state, call),
+        50 => d3d11_clear_render_target(state, call),
+        89 => d3d11_get_render_targets(state, context, call),
+        95 => d3d11_get_viewports(state, context, call),
+        _ => call.set_return_u64(0), // Most context operations are void.
+    }
+}
+
+fn d3d11_set_context_bindings<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    method: usize,
+    call: &mut ImportCall,
+) {
+    let start = call.u64(1) as u32;
+    let count = (call.u64(2) as usize).min(16);
+    let objects = call.u64(3) as usize;
+    for slot in 0..count {
+        let mut raw = [0; 8];
+        if objects == 0 || state.host.read(objects + slot * 8, &mut raw).is_err() {
+            break;
+        }
+        let object = u64::from_le_bytes(raw) as usize;
+        if let Ok(mut contexts) = state.d3d11_render.lock() {
+            let bindings = contexts.entry(context).or_default();
+            match method {
+                7 => &mut bindings.vertex_constant_buffers,
+                16 => &mut bindings.pixel_constant_buffers,
+                10 => &mut bindings.pixel_samplers,
+                _ => unreachable!(),
+            }
+            .insert(start + slot as u32, object);
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_get_render_targets<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    call: &mut ImportCall,
+) {
+    let count = (call.u64(1) as usize).min(8);
+    let output_views = call.u64(2) as usize;
+    let output_depth = call.u64(3) as usize;
+    let render_target = state
+        .d3d11_render
+        .lock()
+        .ok()
+        .and_then(|contexts| {
+            contexts
+                .get(&context)
+                .map(|bindings| bindings.render_target)
+        })
+        .unwrap_or(0);
+    if output_views != 0 {
+        for index in 0..count {
+            let view = if index == 0 { render_target } else { 0 };
+            let _ = state
+                .host
+                .write(output_views + index * 8, &(view as u64).to_le_bytes());
+        }
+    }
+    if output_depth != 0 {
+        let _ = state.host.write(output_depth, &0u64.to_le_bytes());
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_get_viewports<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    call: &mut ImportCall,
+) {
+    let count_ptr = call.u64(1) as usize;
+    let viewports_ptr = call.u64(2) as usize;
+    if count_ptr == 0 {
+        call.set_return_u64(0);
+        return;
+    }
+    let mut raw_count = [0; 4];
+    if state.host.read(count_ptr, &mut raw_count).is_err() {
+        call.set_return_u64(0);
+        return;
+    }
+    let requested = u32::from_le_bytes(raw_count) as usize;
+    let viewports = state
+        .d3d11_render
+        .lock()
+        .ok()
+        .and_then(|contexts| {
+            contexts
+                .get(&context)
+                .map(|bindings| bindings.viewports.clone())
+        })
+        .unwrap_or_default();
+    let returned = viewports.len().min(requested).min(16);
+    if viewports_ptr != 0 {
+        for (index, viewport) in viewports.iter().take(returned).enumerate() {
+            let mut raw = [0; 24];
+            for (component, value) in viewport.iter().enumerate() {
+                raw[component * 4..component * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            if state
+                .host
+                .write(viewports_ptr + index * raw.len(), &raw)
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+    let _ = state
+        .host
+        .write(count_ptr, &(viewports.len() as u32).to_le_bytes());
+    call.set_return_u64(0);
+}
+
+fn d3d11_set_vertex_buffers<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    call: &mut ImportCall,
+) {
+    let start = call.u64(1) as u32;
+    let count = (call.u64(2) as usize).min(16);
+    let buffers = call.u64(3) as usize;
+    let strides = call.u64(4) as usize;
+    let offsets = call.u64(5) as usize;
+    for index in 0..count {
+        let mut ptr = [0; 8];
+        let mut stride = [0; 4];
+        let mut offset = [0; 4];
+        if buffers == 0
+            || strides == 0
+            || offsets == 0
+            || state.host.read(buffers + index * 8, &mut ptr).is_err()
+            || state.host.read(strides + index * 4, &mut stride).is_err()
+            || state.host.read(offsets + index * 4, &mut offset).is_err()
+        {
+            break;
+        }
+        let binding = (
+            u64::from_le_bytes(ptr) as usize,
+            u32::from_le_bytes(stride),
+            u32::from_le_bytes(offset),
+        );
+        if let Ok(mut render) = state.d3d11_render.lock() {
+            render
+                .entry(context)
+                .or_default()
+                .vertex_buffers
+                .insert(start + index as u32, binding);
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_set_shader_resources<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    call: &mut ImportCall,
+) {
+    let start = call.u64(1) as u32;
+    let count = (call.u64(2) as usize).min(16);
+    let views = call.u64(3) as usize;
+    for index in 0..count {
+        let mut view = [0; 8];
+        if views == 0 || state.host.read(views + index * 8, &mut view).is_err() {
+            break;
+        }
+        if let Ok(mut render) = state.d3d11_render.lock() {
+            render
+                .entry(context)
+                .or_default()
+                .shader_resources
+                .insert(start + index as u32, u64::from_le_bytes(view) as usize);
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_set_viewports<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    call: &mut ImportCall,
+) {
+    let count = (call.u64(1) as usize).min(16);
+    let viewports = call.u64(2) as usize;
+    let mut result = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut raw = [0; 24];
+        if viewports == 0
+            || state
+                .host
+                .read(viewports + index * raw.len(), &mut raw)
+                .is_err()
+        {
+            break;
+        }
+        result.push(std::array::from_fn(|n| {
+            f32::from_le_bytes(raw[n * 4..n * 4 + 4].try_into().unwrap())
+        }));
+    }
+    if let Ok(mut render) = state.d3d11_render.lock() {
+        render.entry(context).or_default().viewports = result;
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_draw_indexed<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    context: usize,
+    call: &mut ImportCall,
+) {
+    let count = call.u64(1) as u32;
+    let start = call.u64(2) as u32;
+    let base_vertex = call.u64(3) as i32;
+    let render = state
+        .d3d11_render
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&context).cloned());
+    if let Some(render) = render.as_ref() {
+        if d3d11_trace_enabled(state) {
+            eprintln!(
+                "D3D11-DRAWINDEXED count={count} start={start} base={base_vertex} topology={} vb_count={} ib={:?} target={:#x} vs={:#x} ps={:#x} srv={:?}",
+                render.topology,
+                render.vertex_buffers.len(),
+                render.index_buffer,
+                render.render_target,
+                render.vertex_shader,
+                render.pixel_shader,
+                render.shader_resources
+            );
+        }
+        d3d11_rasterize_fmx_text(state, render, count, start, base_vertex);
+    }
+    call.set_return_u64(0);
+}
+
+#[derive(Clone, Copy)]
+struct D3d11TextVertex {
+    position: [f32; 4],
+    uv: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum D3d11PixelShaderKind {
+    FireMonkeyAlphaGate,
+    TextureModulate,
+    BlurHorizontal,
+    BlurVertical,
+}
+
+fn d3d11_pixel_shader_kind(bytecode: &[u8]) -> Option<D3d11PixelShaderKind> {
+    if bytecode.len() == 956 {
+        return Some(D3d11PixelShaderKind::FireMonkeyAlphaGate);
+    }
+    let hash = bytecode.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    });
+    match hash {
+        0xd2dd66bbb0756693 => Some(D3d11PixelShaderKind::TextureModulate),
+        0x023e8ba679ce9747 => Some(D3d11PixelShaderKind::BlurHorizontal),
+        0x7d69423365de4053 => Some(D3d11PixelShaderKind::BlurVertical),
+        _ => None,
+    }
+}
+
+fn d3d11_rasterize_fmx_text<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    bindings: &D3d11RenderState,
+    index_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+) {
+    const DXGI_FORMAT_R32G32_FLOAT: u32 = 16;
+    const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6;
+    const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
+    const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
+    if bindings.topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+        || bindings.vertex_shader == 0
+        || bindings.pixel_shader == 0
+        || index_count < 3
+    {
+        return;
+    }
+    let (vertex_shader, pixel_shader, input_layout) = {
+        let Ok(children) = state.d3d11_children.lock() else {
+            return;
+        };
+        let (Some(vertex_shader), Some(pixel_shader), Some(input_layout)) = (
+            children.get(&bindings.vertex_shader),
+            children.get(&bindings.pixel_shader),
+            children.get(&bindings.input_layout),
+        ) else {
+            return;
+        };
+        (
+            vertex_shader.clone(),
+            pixel_shader.clone(),
+            input_layout.clone(),
+        )
+    };
+    // FireMonkey uses one shared 1028-byte affine VS with several PS variants.
+    // Recognize the exact DXBC blobs captured in Wine, including its
+    // separable 15-tap alpha blur and texture-modulation passes.
+    let pixel_shader_kind = d3d11_pixel_shader_kind(&pixel_shader.bytecode);
+    if vertex_shader.kind != 12
+        || pixel_shader.kind != 15
+        || vertex_shader.bytecode.len() != 1028
+        || pixel_shader_kind.is_none()
+    {
+        if d3d11_trace_enabled(state) {
+            static UNSUPPORTED_DRAWS: AtomicU64 = AtomicU64::new(0);
+            let sample = UNSUPPORTED_DRAWS.fetch_add(1, Ordering::Relaxed);
+            if sample < 32 {
+                let target_resource = state
+                    .d3d11_views
+                    .lock()
+                    .ok()
+                    .and_then(|views| views.get(&bindings.render_target).map(|v| v.resource));
+                let target = target_resource.and_then(|resource| {
+                    state
+                        .d3d11_resources
+                        .lock()
+                        .ok()
+                        .and_then(|resources| resources.get(&resource).copied())
+                });
+                let sampled = bindings
+                    .shader_resources
+                    .get(&0)
+                    .and_then(|view| {
+                        state
+                            .d3d11_views
+                            .lock()
+                            .ok()
+                            .and_then(|views| views.get(view).map(|v| v.resource))
+                    })
+                    .and_then(|resource| {
+                        state
+                            .d3d11_resources
+                            .lock()
+                            .ok()
+                            .and_then(|resources| resources.get(&resource).copied())
+                    });
+                eprintln!(
+                    "D3D11-UNSUPPORTED-DRAW sample={sample} topology={} indices={index_count} vs={:#x}/kind{}/{}bytes ps={:#x}/kind{}/{}bytes layout={:#x}/{}bytes target={:?} texture={:?}",
+                    bindings.topology,
+                    bindings.vertex_shader,
+                    vertex_shader.kind,
+                    vertex_shader.bytecode.len(),
+                    bindings.pixel_shader,
+                    pixel_shader.kind,
+                    pixel_shader.bytecode.len(),
+                    bindings.input_layout,
+                    input_layout.desc.len(),
+                    target.map(|r| (r.width, r.height, r.format, r.pitch)),
+                    sampled.map(|r| (r.width, r.height, r.format, r.pitch)),
+                );
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-d3d11-unsupported-{sample}-vs.bin"),
+                    &vertex_shader.bytecode,
+                );
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-d3d11-unsupported-{sample}-ps.bin"),
+                    &pixel_shader.bytecode,
+                );
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-d3d11-unsupported-{sample}-layout.bin"),
+                    &input_layout.desc,
+                );
+            }
+        }
+        return;
+    }
+    let pixel_shader_kind = pixel_shader_kind.unwrap();
+    let mut position = None;
+    let mut texcoord = None;
+    let mut append_offsets = std::collections::HashMap::<u32, u32>::new();
+    for element in input_layout.desc.chunks_exact(32) {
+        let semantic_ptr = u64::from_le_bytes(element[0..8].try_into().unwrap()) as usize;
+        let format = u32::from_le_bytes(element[12..16].try_into().unwrap());
+        let slot = u32::from_le_bytes(element[16..20].try_into().unwrap());
+        let requested_offset = u32::from_le_bytes(element[20..24].try_into().unwrap());
+        let element_size = match format {
+            DXGI_FORMAT_R32G32_FLOAT => 8,
+            DXGI_FORMAT_R32G32B32_FLOAT => 12,
+            DXGI_FORMAT_R32G32B32A32_FLOAT => 16,
+            _ => 0,
+        };
+        let offset = if requested_offset == u32::MAX {
+            append_offsets.get(&slot).copied().unwrap_or(0)
+        } else {
+            requested_offset
+        };
+        append_offsets.insert(slot, offset.saturating_add(element_size));
+        let Some(semantic) = d3d11_read_string(state, semantic_ptr) else {
+            continue;
+        };
+        match semantic.as_str() {
+            "POSITION"
+                if matches!(
+                    format,
+                    DXGI_FORMAT_R32G32_FLOAT
+                        | DXGI_FORMAT_R32G32B32_FLOAT
+                        | DXGI_FORMAT_R32G32B32A32_FLOAT
+                ) =>
+            {
+                position = Some((slot, offset, format));
+            }
+            "TEXCOORD" if format == DXGI_FORMAT_R32G32_FLOAT => {
+                texcoord = Some((slot, offset));
+            }
+            _ => {}
+        }
+    }
+    let (Some((position_slot, position_offset, position_format)), Some((uv_slot, uv_offset))) =
+        (position, texcoord)
+    else {
+        return;
+    };
+    let Some(&(position_buffer, position_stride, position_start)) =
+        bindings.vertex_buffers.get(&position_slot)
+    else {
+        return;
+    };
+    let Some(&(uv_buffer, uv_stride, uv_start)) = bindings.vertex_buffers.get(&uv_slot) else {
+        return;
+    };
+    if position_stride == 0 || uv_stride == 0 {
+        return;
+    }
+    let Some(vertex_resource) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&position_buffer).copied())
+    else {
+        return;
+    };
+    let Some(uv_resource) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&uv_buffer).copied())
+    else {
+        return;
+    };
+    let Some((index_buffer, index_format, index_offset)) = bindings.index_buffer else {
+        return;
+    };
+    let Some(index_resource) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&index_buffer).copied())
+    else {
+        return;
+    };
+    let index_size = match index_format {
+        57 => 2usize, // DXGI_FORMAT_R16_UINT
+        42 => 4usize, // DXGI_FORMAT_R32_UINT
+        _ => return,
+    };
+    let Some(vs_cb) = bindings
+        .vertex_constant_buffers
+        .get(&0)
+        .and_then(|ptr| state.d3d11_resources.lock().ok()?.get(ptr).copied())
+    else {
+        return;
+    };
+    let Some(ps_cb) = bindings
+        .pixel_constant_buffers
+        .get(&0)
+        .and_then(|ptr| state.d3d11_resources.lock().ok()?.get(ptr).copied())
+    else {
+        return;
+    };
+    let ps_cb1 = bindings
+        .pixel_constant_buffers
+        .get(&1)
+        .and_then(|ptr| state.d3d11_resources.lock().ok()?.get(ptr).copied());
+    let Some(srv) = bindings.shader_resources.get(&0).copied() else {
+        return;
+    };
+    let Some(texture_ptr) = state
+        .d3d11_views
+        .lock()
+        .ok()
+        .and_then(|views| views.get(&srv).map(|view| view.resource))
+    else {
+        return;
+    };
+    let Some(texture) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&texture_ptr).copied())
+    else {
+        return;
+    };
+    let Some(target_ptr) = state
+        .d3d11_views
+        .lock()
+        .ok()
+        .and_then(|views| views.get(&bindings.render_target).map(|view| view.resource))
+    else {
+        return;
+    };
+    let Some(target) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&target_ptr).copied())
+    else {
+        return;
+    };
+    let Some(viewport) = bindings.viewports.first().copied() else {
+        return;
+    };
+    if target.width == 0 || target.height == 0 || texture.width == 0 || texture.height == 0 {
+        return;
+    }
+    let mut matrix_bytes = [0; 64];
+    let mut color_bytes = [0; 16];
+    let mut color1_bytes = [0; 16];
+    if state.host.read(vs_cb.backing, &mut matrix_bytes).is_err()
+        || state.host.read(ps_cb.backing, &mut color_bytes).is_err()
+        || (matches!(pixel_shader_kind, D3d11PixelShaderKind::BlurVertical)
+            && ps_cb1.is_none_or(|cb| state.host.read(cb.backing, &mut color1_bytes).is_err()))
+    {
+        return;
+    }
+    let matrix: [[f32; 4]; 4] = std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            f32::from_le_bytes(
+                matrix_bytes[row * 16 + column * 4..row * 16 + column * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+    });
+    let ps_color: [f32; 4] = std::array::from_fn(|i| {
+        f32::from_le_bytes(color_bytes[i * 4..i * 4 + 4].try_into().unwrap())
+    });
+    let ps_color1: [f32; 4] = std::array::from_fn(|i| {
+        f32::from_le_bytes(color1_bytes[i * 4..i * 4 + 4].try_into().unwrap())
+    });
+    if !matrix.iter().flatten().all(|v| v.is_finite()) || !ps_color.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let mut vertex_bytes = vec![0; vertex_resource.backing_size];
+    let mut uv_bytes = if uv_buffer == position_buffer {
+        Vec::new()
+    } else {
+        vec![0; uv_resource.backing_size]
+    };
+    let mut index_bytes = vec![0; index_resource.backing_size];
+    let mut texture_bytes = vec![0; texture.backing_size];
+    let mut target_bytes = vec![0; target.backing_size];
+    if state
+        .host
+        .read(vertex_resource.backing, &mut vertex_bytes)
+        .is_err()
+        || (uv_buffer != position_buffer
+            && state.host.read(uv_resource.backing, &mut uv_bytes).is_err())
+        || state
+            .host
+            .read(index_resource.backing, &mut index_bytes)
+            .is_err()
+        || state
+            .host
+            .read(texture.backing, &mut texture_bytes)
+            .is_err()
+        || state.host.read(target.backing, &mut target_bytes).is_err()
+    {
+        return;
+    }
+    static D3D11_FMX_CAPTURE_INDEX: AtomicU64 = AtomicU64::new(0);
+    let capture_index = d3d11_trace_enabled(state)
+        .then(|| D3D11_FMX_CAPTURE_INDEX.fetch_add(1, Ordering::Relaxed))
+        .filter(|index| *index < 64);
+    let get_vertex = |index: i32| -> Option<D3d11TextVertex> {
+        let index = usize::try_from(index).ok()?;
+        let base = position_start as usize + index.checked_mul(position_stride as usize)?;
+        let uv_base = uv_start as usize + index.checked_mul(uv_stride as usize)?;
+        let position_components = match position_format {
+            DXGI_FORMAT_R32G32_FLOAT => 2,
+            DXGI_FORMAT_R32G32B32_FLOAT => 3,
+            _ => 4,
+        };
+        let mut input_position = [0.0f32; 4];
+        input_position[3] = 1.0;
+        for component in 0..position_components {
+            let offset = base.checked_add(position_offset as usize + component * 4)?;
+            let bytes = vertex_bytes.get(offset..offset + 4)?;
+            input_position[component] = f32::from_le_bytes(bytes.try_into().ok()?);
+        }
+        let mut uv = [0.0; 2];
+        for component in 0..2 {
+            let offset = uv_base.checked_add(uv_offset as usize + component * 4)?;
+            let bytes = if uv_buffer == position_buffer {
+                &vertex_bytes
+            } else {
+                &uv_bytes
+            };
+            uv[component] = f32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+        }
+        let clip: [f32; 4] = std::array::from_fn(|component| {
+            input_position[0] * matrix[0][component]
+                + input_position[1] * matrix[1][component]
+                + input_position[2] * matrix[2][component]
+                + input_position[3] * matrix[3][component]
+        });
+        if clip[3].abs() < 1e-7 || !clip.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let inverse_w = 1.0 / clip[3];
+        Some(D3d11TextVertex {
+            position: [
+                viewport[0] + (clip[0] * inverse_w + 1.0) * viewport[2] * 0.5,
+                viewport[1] + (1.0 - clip[1] * inverse_w) * viewport[3] * 0.5,
+                clip[2] * inverse_w,
+                inverse_w,
+            ],
+            uv,
+        })
+    };
+    let indices = |element: usize| -> Option<i32> {
+        let offset = index_offset as usize + element.checked_mul(index_size)?;
+        let value = if index_size == 2 {
+            u16::from_le_bytes(index_bytes.get(offset..offset + 2)?.try_into().ok()?) as i64
+        } else {
+            u32::from_le_bytes(index_bytes.get(offset..offset + 4)?.try_into().ok()?) as i64
+        };
+        i32::try_from(value + base_vertex as i64).ok()
+    };
+    let blend_desc = state
+        .d3d11_children
+        .lock()
+        .ok()
+        .and_then(|children| children.get(&bindings.blend_state).cloned());
+    let blend_enable = blend_desc.as_ref().is_some_and(|desc| {
+        matches!(desc.kind, 20 | 27)
+            && desc.desc.len() >= 40
+            && u32::from_le_bytes(desc.desc[8..12].try_into().unwrap()) != 0
+    });
+    let src_blend = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| u32::from_le_bytes(desc.desc[12..16].try_into().unwrap()))
+        .unwrap_or(2);
+    let dst_blend = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| u32::from_le_bytes(desc.desc[16..20].try_into().unwrap()))
+        .unwrap_or(1);
+    let blend_op = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| u32::from_le_bytes(desc.desc[20..24].try_into().unwrap()))
+        .unwrap_or(1);
+    let src_blend_alpha = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| u32::from_le_bytes(desc.desc[24..28].try_into().unwrap()))
+        .unwrap_or(2);
+    let dst_blend_alpha = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| u32::from_le_bytes(desc.desc[28..32].try_into().unwrap()))
+        .unwrap_or(1);
+    let blend_op_alpha = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| u32::from_le_bytes(desc.desc[32..36].try_into().unwrap()))
+        .unwrap_or(1);
+    let write_mask = blend_desc
+        .as_ref()
+        .filter(|desc| desc.desc.len() >= 40)
+        .map(|desc| desc.desc[36])
+        .unwrap_or(0x0f);
+    let linear = bindings
+        .pixel_samplers
+        .get(&0)
+        .and_then(|sampler| state.d3d11_children.lock().ok()?.get(sampler).cloned())
+        .is_some_and(|sampler| {
+            sampler.kind == 23
+                && sampler.desc.len() >= 4
+                && u32::from_le_bytes(sampler.desc[..4].try_into().unwrap()) & 0x14 != 0
+        });
+    if d3d11_trace_enabled(state) {
+        eprintln!(
+            "D3D11-FMX-PIPELINE layout={:#x} pos=({position_slot},{position_offset},{position_format}) uv=({uv_slot},{uv_offset}) stride={position_stride} index_format={index_format} target={}x{} fmt={} texture={}x{} fmt={} viewport={viewport:?} vs_cb={matrix:?} ps_cb={ps_color:?} blend={blend_enable}:{src_blend}/{dst_blend}:{src_blend_alpha}/{dst_blend_alpha} linear={linear}",
+            bindings.input_layout,
+            target.width,
+            target.height,
+            target.format,
+            texture.width,
+            texture.height,
+            texture.format,
+        );
+    }
+    let clip_left = viewport[0].floor().max(0.0) as usize;
+    let clip_top = viewport[1].floor().max(0.0) as usize;
+    let clip_right = (viewport[0] + viewport[2])
+        .ceil()
+        .max(0.0)
+        .min(target.width as f32) as usize;
+    let clip_bottom = (viewport[1] + viewport[3])
+        .ceil()
+        .max(0.0)
+        .min(target.height as f32) as usize;
+    let pixel_bytes = match target.format {
+        28 | 87 | 88 | 91 => 4usize,
+        _ => return,
+    };
+    let texture_rgba = |u: f32, v: f32| -> [f32; 4] {
+        let address = |value: f32| value.clamp(0.0, 1.0);
+        let u = address(u);
+        let v = address(v);
+        let color_at = |x: usize, y: usize| -> [f32; 4] {
+            match texture.format {
+                61 => {
+                    let offset = y * texture.pitch as usize + x;
+                    let value = texture_bytes.get(offset).copied().unwrap_or(0) as f32 / 255.0;
+                    [value, value, value, 1.0]
+                }
+                88 => {
+                    let offset = y * texture.pitch as usize + x * 4;
+                    let b = texture_bytes.get(offset..offset + 4).unwrap_or(&[0; 4]);
+                    [
+                        b[2] as f32 / 255.0,
+                        b[1] as f32 / 255.0,
+                        b[0] as f32 / 255.0,
+                        1.0,
+                    ]
+                }
+                65 => {
+                    let offset = y * texture.pitch as usize + x;
+                    [
+                        1.0,
+                        1.0,
+                        1.0,
+                        texture_bytes.get(offset).copied().unwrap_or(0) as f32 / 255.0,
+                    ]
+                }
+                28 | 87 | 91 => {
+                    let offset = y * texture.pitch as usize + x * 4;
+                    let b = texture_bytes.get(offset..offset + 4).unwrap_or(&[0; 4]);
+                    if texture.format == 28 {
+                        [
+                            b[0] as f32 / 255.0,
+                            b[1] as f32 / 255.0,
+                            b[2] as f32 / 255.0,
+                            b[3] as f32 / 255.0,
+                        ]
+                    } else {
+                        [
+                            b[2] as f32 / 255.0,
+                            b[1] as f32 / 255.0,
+                            b[0] as f32 / 255.0,
+                            b[3] as f32 / 255.0,
+                        ]
+                    }
+                }
+                _ => [0.0; 4],
+            }
+        };
+        if linear {
+            let fx = u * texture.width as f32 - 0.5;
+            let fy = v * texture.height as f32 - 0.5;
+            let x0 = fx.floor() as isize;
+            let y0 = fy.floor() as isize;
+            let tx = fx - fx.floor();
+            let ty = fy - fy.floor();
+            let clamp_x = |x: isize| x.clamp(0, texture.width.saturating_sub(1) as isize) as usize;
+            let clamp_y = |y: isize| y.clamp(0, texture.height.saturating_sub(1) as isize) as usize;
+            let a = color_at(clamp_x(x0), clamp_y(y0));
+            let b = color_at(clamp_x(x0 + 1), clamp_y(y0));
+            let c = color_at(clamp_x(x0), clamp_y(y0 + 1));
+            let d = color_at(clamp_x(x0 + 1), clamp_y(y0 + 1));
+            std::array::from_fn(|i| {
+                (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty
+            })
+        } else {
+            let x = (u * texture.width as f32)
+                .floor()
+                .min((texture.width - 1) as f32) as usize;
+            let y = (v * texture.height as f32)
+                .floor()
+                .min((texture.height - 1) as f32) as usize;
+            color_at(x, y)
+        }
+    };
+    let factor = |mode: u32, source: [f32; 4], destination: [f32; 4], component: usize| -> f32 {
+        match mode {
+            1 => 0.0, // ZERO
+            2 => 1.0, // ONE
+            3 => source[component],
+            4 => 1.0 - source[component],
+            5 => source[3],
+            6 => 1.0 - source[3],
+            7 => destination[3],
+            8 => 1.0 - destination[3],
+            9 => destination[component],
+            10 => 1.0 - destination[component],
+            11 if component == 3 => 1.0,
+            11 => source[3].min(1.0 - destination[component]),
+            14 => bindings.blend_factor[component],
+            15 => 1.0 - bindings.blend_factor[component],
+            _ => 1.0,
+        }
+    };
+    let triangle_count = (index_count / 3).min(1_000_000) as usize;
+    let mut shaded_samples = 0usize;
+    for triangle_id in 0..triangle_count {
+        let mut vertices = [D3d11TextVertex {
+            position: [0.0; 4],
+            uv: [0.0; 2],
+        }; 3];
+        let mut valid = true;
+        for vertex in 0..3 {
+            let Some(index) =
+                indices(start_index as usize + triangle_id * 3 + vertex).and_then(get_vertex)
+            else {
+                valid = false;
+                break;
+            };
+            vertices[vertex] = index;
+        }
+        if !valid {
+            continue;
+        }
+        let p0 = vertices[0].position;
+        let p1 = vertices[1].position;
+        let p2 = vertices[2].position;
+        let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        if area.abs() < 1e-6 {
+            continue;
+        }
+        let min_x = p0[0].min(p1[0]).min(p2[0]).floor().max(clip_left as f32) as usize;
+        let max_x = p0[0].max(p1[0]).max(p2[0]).ceil().min(clip_right as f32) as usize;
+        let min_y = p0[1].min(p1[1]).min(p2[1]).floor().max(clip_top as f32) as usize;
+        let max_y = p0[1].max(p1[1]).max(p2[1]).ceil().min(clip_bottom as f32) as usize;
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let fx = x as f32 + 0.5;
+                let fy = y as f32 + 0.5;
+                let w0 = ((p1[0] - fx) * (p2[1] - fy) - (p2[0] - fx) * (p1[1] - fy)) / area;
+                let w1 = ((p2[0] - fx) * (p0[1] - fy) - (p0[0] - fx) * (p2[1] - fy)) / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                    continue;
+                }
+                let reciprocal_w = w0 * p0[3] + w1 * p1[3] + w2 * p2[3];
+                if reciprocal_w.abs() < 1e-7 {
+                    continue;
+                }
+                let u = (w0 * vertices[0].uv[0] * p0[3]
+                    + w1 * vertices[1].uv[0] * p1[3]
+                    + w2 * vertices[2].uv[0] * p2[3])
+                    / reciprocal_w;
+                let v = (w0 * vertices[0].uv[1] * p0[3]
+                    + w1 * vertices[1].uv[1] * p1[3]
+                    + w2 * vertices[2].uv[1] * p2[3])
+                    / reciprocal_w;
+                let sampled = texture_rgba(u, v);
+                let alpha = sampled[3];
+                if matches!(pixel_shader_kind, D3d11PixelShaderKind::FireMonkeyAlphaGate)
+                    && alpha <= 0.0
+                {
+                    continue;
+                }
+                shaded_samples += 1;
+                let source_rgba = match pixel_shader_kind {
+                    D3d11PixelShaderKind::FireMonkeyAlphaGate => ps_color.map(|c| c * alpha),
+                    D3d11PixelShaderKind::TextureModulate => sampled.map(|c| c * ps_color[0]),
+                    D3d11PixelShaderKind::BlurHorizontal | D3d11PixelShaderKind::BlurVertical => {
+                        const WEIGHT_BITS: [u32; 15] = [
+                            0x3d0d7793, 0x3d45163b, 0x3d7595d8, 0x3d93026f, 0x3da919e7, 0x3dbae2be,
+                            0x3dc6712c, 0x3dca736d, 0x3dc6712c, 0x3dbae2be, 0x3da919e7, 0x3d93026f,
+                            0x3d7595d8, 0x3d45163b, 0x3d0d7793,
+                        ];
+                        let weights = WEIGHT_BITS.map(f32::from_bits);
+                        let step = ps_color[0];
+                        if !step.is_finite() || step.abs() < 1e-8 {
+                            continue;
+                        }
+                        let sum = weights
+                            .iter()
+                            .enumerate()
+                            .map(|(i, weight)| {
+                                let delta = (i as f32 - 7.0) / step;
+                                let (sample_u, sample_v) = if matches!(
+                                    pixel_shader_kind,
+                                    D3d11PixelShaderKind::BlurHorizontal
+                                ) {
+                                    (u + delta, v)
+                                } else {
+                                    (u, v + delta)
+                                };
+                                *weight * texture_rgba(sample_u, sample_v)[3]
+                            })
+                            .sum::<f32>();
+                        if matches!(pixel_shader_kind, D3d11PixelShaderKind::BlurHorizontal) {
+                            [0.0, 0.0, 0.0, sum]
+                        } else {
+                            ps_color1.map(|c| c * sum)
+                        }
+                    }
+                };
+                let offset = y * target.pitch as usize + x * pixel_bytes;
+                if offset + 4 > target_bytes.len() {
+                    continue;
+                }
+                let destination =
+                    if target.format == 87 || target.format == 88 || target.format == 91 {
+                        [
+                            target_bytes[offset + 2],
+                            target_bytes[offset + 1],
+                            target_bytes[offset],
+                            target_bytes[offset + 3],
+                        ]
+                    } else {
+                        [
+                            target_bytes[offset],
+                            target_bytes[offset + 1],
+                            target_bytes[offset + 2],
+                            target_bytes[offset + 3],
+                        ]
+                    }
+                    .map(|value| value as f32 / 255.0);
+                let mut out: [f32; 4] = std::array::from_fn(|component| {
+                    if !blend_enable {
+                        return source_rgba[component];
+                    }
+                    let (src_factor, dst_factor, operation) = if component == 3 {
+                        (
+                            factor(src_blend_alpha, source_rgba, destination, component),
+                            factor(dst_blend_alpha, source_rgba, destination, component),
+                            blend_op_alpha,
+                        )
+                    } else {
+                        (
+                            factor(src_blend, source_rgba, destination, component),
+                            factor(dst_blend, source_rgba, destination, component),
+                            blend_op,
+                        )
+                    };
+                    let source_term = source_rgba[component] * src_factor;
+                    let destination_term = destination[component] * dst_factor;
+                    match operation {
+                        2 => (source_term - destination_term).max(0.0),
+                        3 => (destination_term - source_term).max(0.0),
+                        4 => source_term.min(destination_term),
+                        5 => source_term.max(destination_term),
+                        _ => source_term + destination_term,
+                    }
+                    .clamp(0.0, 1.0)
+                });
+                for component in 0..4 {
+                    if write_mask & (1 << component) == 0 {
+                        out[component] = destination[component];
+                    }
+                }
+                let storage = if target.format == 87 || target.format == 88 || target.format == 91 {
+                    [out[2], out[1], out[0], out[3]]
+                } else {
+                    out
+                };
+                for component in 0..4 {
+                    target_bytes[offset + component] =
+                        (storage[component].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+    }
+    let _ = state.host.write(target.backing, &target_bytes);
+    if let Some(index) = capture_index {
+        let mut alpha_pgm = format!("P5\n{} {}\n255\n", texture.width, texture.height).into_bytes();
+        for y in 0..texture.height as usize {
+            for x in 0..texture.width as usize {
+                let byte = match texture.format {
+                    65 => texture_bytes.get(y * texture.pitch as usize + x),
+                    61 => None,
+                    28 | 87 | 91 => texture_bytes.get(y * texture.pitch as usize + x * 4 + 3),
+                    _ => None,
+                }
+                .copied()
+                .unwrap_or(255);
+                alpha_pgm.push(byte);
+            }
+        }
+        let _ = std::fs::write(
+            format!(
+                "/tmp/rm12-d3d11-source-alpha-{index}-{}x{}-fmt{}.pgm",
+                texture.width, texture.height, texture.format
+            ),
+            alpha_pgm,
+        );
+        let mut target_ppm = format!("P6\n{} {}\n255\n", target.width, target.height).into_bytes();
+        for y in 0..target.height as usize {
+            for x in 0..target.width as usize {
+                let offset = y * target.pitch as usize + x * pixel_bytes;
+                if offset + 4 > target_bytes.len() {
+                    target_ppm.extend_from_slice(&[0, 0, 0]);
+                } else if matches!(target.format, 87 | 88 | 91) {
+                    target_ppm.extend_from_slice(&[
+                        target_bytes[offset + 2],
+                        target_bytes[offset + 1],
+                        target_bytes[offset],
+                    ]);
+                } else {
+                    target_ppm.extend_from_slice(&target_bytes[offset..offset + 3]);
+                }
+            }
+        }
+        let _ = std::fs::write(
+            format!(
+                "/tmp/rm12-d3d11-draw-target-{index}-{}x{}-fmt{}.ppm",
+                target.width, target.height, target.format
+            ),
+            target_ppm,
+        );
+    }
+    if d3d11_trace_enabled(state) {
+        eprintln!(
+            "D3D11-FMX-DRAW triangles={triangle_count} shaded_samples={shaded_samples} index_count={index_count} target={target_ptr:#x}"
+        );
+    }
+}
+
+fn d3d11_read_string<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    address: usize,
+) -> Option<String> {
+    if address == 0 {
+        return None;
+    }
+    let mut bytes = [0; 64];
+    state.host.read(address, &mut bytes).ok()?;
+    let end = bytes.iter().position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+fn d3d11_clear_render_target<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let view = call.u64(1) as usize;
+    let color_ptr = call.u64(2) as usize;
+    let resource = state
+        .d3d11_views
+        .lock()
+        .ok()
+        .and_then(|v| v.get(&view).map(|v| v.resource));
+    let Some(resource) = resource.and_then(|p| {
+        state
+            .d3d11_resources
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&p).copied())
+    }) else {
+        call.set_return_u64(0);
+        return;
+    };
+    let mut color = [0; 16];
+    if color_ptr == 0 || state.host.read(color_ptr, &mut color).is_err() {
+        call.set_return_u64(0);
+        return;
+    }
+    let rgba = std::array::from_fn::<_, 4, _>(|i| {
+        (f32::from_le_bytes(color[i * 4..i * 4 + 4].try_into().unwrap()).clamp(0.0, 1.0) * 255.0
+            + 0.5) as u8
+    });
+    let pixel = match resource.format {
+        87 | 88 => [
+            rgba[2],
+            rgba[1],
+            rgba[0],
+            if resource.format == 88 { 255 } else { rgba[3] },
+        ],
+        _ => rgba,
+    };
+    let bpp = match resource.format {
+        61 | 65 => 1,
+        _ => 4,
+    };
+    if bpp == 4 {
+        let row = vec![pixel; resource.width as usize]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        for y in 0..resource.height as usize {
+            let _ = state
+                .host
+                .write(resource.backing + y * resource.pitch as usize, &row);
+        }
+    } else {
+        let row = vec![pixel[3]; resource.width as usize];
+        for y in 0..resource.height as usize {
+            let _ = state
+                .host
+                .write(resource.backing + y * resource.pitch as usize, &row);
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_copy_resource<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    region: bool,
+) {
+    let dst_ptr = call.u64(1) as usize;
+    let dst_x = if region { call.u64(3) as usize } else { 0 };
+    let dst_y = if region { call.u64(4) as usize } else { 0 };
+    let src_ptr = call.u64(if region { 6 } else { 2 }) as usize;
+    let dst = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&dst_ptr).copied());
+    let src = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&src_ptr).copied());
+    if let (Some(dst), Some(src)) = (dst, src) {
+        if matches!(dst.kind, D3d11ResourceKind::Buffer)
+            && matches!(src.kind, D3d11ResourceKind::Buffer)
+        {
+            let byte_count = dst.backing_size.min(src.backing_size);
+            let mut bytes = vec![0; byte_count];
+            if state.host.read(src.backing, &mut bytes).is_ok() {
+                let _ = state.host.write(dst.backing, &bytes);
+            }
+        } else if matches!(dst.kind, D3d11ResourceKind::Texture2D)
+            && matches!(src.kind, D3d11ResourceKind::Texture2D)
+            && dst.format == src.format
+        {
+            let bytes_per_pixel = match src.format {
+                61 | 65 => 1usize,
+                28 | 87 | 88 | 91 => 4,
+                _ => 0,
+            };
+            if bytes_per_pixel != 0 {
+                let mut left = 0usize;
+                let mut top = 0usize;
+                let mut right = src.width as usize;
+                let mut bottom = src.height as usize;
+                if region {
+                    let box_ptr = call.u64(8) as usize;
+                    if box_ptr != 0 {
+                        let mut bounds = [0; 24];
+                        if state.host.read(box_ptr, &mut bounds).is_err() {
+                            call.set_return_u64(0);
+                            return;
+                        }
+                        left = u32::from_le_bytes(bounds[0..4].try_into().unwrap()) as usize;
+                        top = u32::from_le_bytes(bounds[4..8].try_into().unwrap()) as usize;
+                        right = u32::from_le_bytes(bounds[12..16].try_into().unwrap()) as usize;
+                        bottom = u32::from_le_bytes(bounds[16..20].try_into().unwrap()) as usize;
+                    }
+                }
+                left = left.min(src.width as usize);
+                top = top.min(src.height as usize);
+                right = right.min(src.width as usize).max(left);
+                bottom = bottom.min(src.height as usize).max(top);
+                let copy_width = (right - left).min((dst.width as usize).saturating_sub(dst_x));
+                let copy_height = (bottom - top).min((dst.height as usize).saturating_sub(dst_y));
+                let row_bytes = copy_width.saturating_mul(bytes_per_pixel);
+                let src_x_bytes = left.saturating_mul(bytes_per_pixel);
+                let dst_x_bytes = dst_x.saturating_mul(bytes_per_pixel);
+                let mut row = vec![0; row_bytes];
+                for y in 0..copy_height {
+                    let src_offset = (top + y)
+                        .saturating_mul(src.pitch as usize)
+                        .saturating_add(src_x_bytes);
+                    let dst_offset = (dst_y + y)
+                        .saturating_mul(dst.pitch as usize)
+                        .saturating_add(dst_x_bytes);
+                    if src_offset.saturating_add(row_bytes) > src.backing_size
+                        || dst_offset.saturating_add(row_bytes) > dst.backing_size
+                        || state.host.read(src.backing + src_offset, &mut row).is_err()
+                        || state.host.write(dst.backing + dst_offset, &row).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_update_resource<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let resource_ptr = call.u64(1) as usize;
+    let dst_box_ptr = call.u64(3) as usize;
+    let source = call.u64(4) as usize;
+    let pitch = call.u64(5) as u32 as usize;
+    let Some(resource) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&resource_ptr).copied())
+    else {
+        call.set_return_u64(0);
+        return;
+    };
+    if source == 0 {
+        call.set_return_u64(0);
+        return;
+    }
+    // UpdateSubresource's source pointer always addresses the first byte of
+    // the update region. When DstBox is non-null, that region is copied into
+    // the corresponding destination offset; it is not a full-resource upload.
+    // FireMonkey uploads individual glyph masks into a shared atlas this way.
+    let mut update_box = [0u8; 24];
+    let region = if dst_box_ptr != 0 {
+        if state.host.read(dst_box_ptr, &mut update_box).is_err() {
+            call.set_return_u64(0);
+            return;
+        }
+        Some(std::array::from_fn::<u32, 6, _>(|i| {
+            u32::from_le_bytes(update_box[i * 4..i * 4 + 4].try_into().unwrap())
+        }))
+    } else {
+        None
+    };
+    if d3d11_trace_enabled(state) {
+        static UPDATE_LOGS: AtomicU64 = AtomicU64::new(0);
+        if UPDATE_LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
+            eprintln!(
+                "D3D11-UPDATE resource={resource_ptr:#x} kind={:?} size={}x{} fmt={} pitch={pitch} box={region:?}",
+                resource.kind, resource.width, resource.height, resource.format
+            );
+        }
+    }
+    if matches!(resource.kind, D3d11ResourceKind::Buffer) {
+        let (left, right) = region
+            .map(|bounds| (bounds[0] as usize, bounds[3] as usize))
+            .unwrap_or((0, resource.backing_size));
+        let Some(length) = right.checked_sub(left) else {
+            call.set_return_u64(0);
+            return;
+        };
+        if right > resource.backing_size {
+            call.set_return_u64(0);
+            return;
+        }
+        let mut bytes = vec![0; length];
+        if state.host.read(source, &mut bytes).is_ok() {
+            let _ = state.host.write(resource.backing + left, &bytes);
+        }
+    } else {
+        let (left, top, right, bottom) = region
+            .map(|bounds| (bounds[0], bounds[1], bounds[3], bounds[4]))
+            .unwrap_or((0, 0, resource.width, resource.height));
+        let Some(width) = right.checked_sub(left).map(|value| value as usize) else {
+            call.set_return_u64(0);
+            return;
+        };
+        let Some(height) = bottom.checked_sub(top).map(|value| value as usize) else {
+            call.set_return_u64(0);
+            return;
+        };
+        if right > resource.width || bottom > resource.height {
+            call.set_return_u64(0);
+            return;
+        }
+        let bytes_per_pixel = if resource.format == 65 || resource.format == 61 {
+            1
+        } else {
+            4
+        };
+        let row_bytes = width.saturating_mul(bytes_per_pixel);
+        let source_pitch = if pitch == 0 { row_bytes } else { pitch };
+        if source_pitch < row_bytes {
+            call.set_return_u64(0);
+            return;
+        }
+        let mut row = vec![0; row_bytes];
+        let dst_x_bytes = (left as usize).saturating_mul(bytes_per_pixel);
+        for y in 0..height {
+            if state
+                .host
+                .read(source + y * source_pitch, &mut row)
+                .is_err()
+            {
+                break;
+            }
+            let dst_offset = (top as usize + y)
+                .saturating_mul(resource.pitch as usize)
+                .saturating_add(dst_x_bytes);
+            if dst_offset.saturating_add(row_bytes) > resource.backing_size {
+                break;
+            }
+            let _ = state.host.write(resource.backing + dst_offset, &row);
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_allocate_resource<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    device: usize,
+    kind: D3d11ResourceKind,
+    width: u32,
+    height: u32,
+    format: u32,
+    pitch: u32,
+    desc: [u8; 44],
+    backing_size: usize,
+) -> Option<usize> {
+    let backing_size = backing_size.max(1);
+    let pages = backing_size.div_ceil(PAGE_SIZE);
+    let allocation_size = PAGE_SIZE.checked_mul(pages.checked_add(1)?)?;
+    let reservation = state.space.reserve(None, allocation_size).ok()?;
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, allocation_size, Protection::READ_WRITE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    let object = base + 0x100;
+    let backing = base + PAGE_SIZE;
+    let resource_vtable = device + 0x900;
+    if state
+        .host
+        .write(object, &(resource_vtable as u64).to_le_bytes())
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        return None;
+    }
+    let resource = D3d11Resource {
+        kind,
+        backing,
+        backing_size,
+        width,
+        height,
+        format,
+        pitch,
+        device,
+        desc,
+    };
+    state.d3d11_resources.lock().ok()?.insert(object, resource);
+    Some(object)
+}
+
+fn d3d11_create_buffer<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    device: usize,
+    call: &mut ImportCall,
+) {
+    let desc_ptr = call.u64(1) as usize;
+    let initial_data_ptr = call.u64(2) as usize;
+    let output = call.u64(3) as usize;
+    if desc_ptr == 0 || output == 0 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let mut desc = [0; 24];
+    if state.host.read(desc_ptr, &mut desc).is_err() {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let size = u32::from_le_bytes(desc[0..4].try_into().unwrap()) as usize;
+    if size == 0 || size > 64 * 1024 * 1024 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let mut full_desc = [0; 44];
+    full_desc[..24].copy_from_slice(&desc);
+    let Some(object) = d3d11_allocate_resource(
+        state,
+        device,
+        D3d11ResourceKind::Buffer,
+        0,
+        0,
+        0,
+        0,
+        full_desc,
+        size,
+    ) else {
+        call.set_return_u64(0x8007_000e);
+        return;
+    };
+    if initial_data_ptr != 0 {
+        let mut initial = [0; 16];
+        if state.host.read(initial_data_ptr, &mut initial).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let source = u64::from_le_bytes(initial[..8].try_into().unwrap()) as usize;
+        if source != 0 {
+            let mut bytes = vec![0; size];
+            if state.host.read(source, &mut bytes).is_err()
+                || state
+                    .host
+                    .write(
+                        state.d3d11_resources.lock().unwrap()[&object].backing,
+                        &bytes,
+                    )
+                    .is_err()
+            {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+        }
+    }
+    let _ = state.host.write(output, &(object as u64).to_le_bytes());
+    call.set_return_u64(0);
+}
+
+fn d3d11_create_texture2d<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    device: usize,
+    call: &mut ImportCall,
+) {
+    let desc_ptr = call.u64(1) as usize;
+    let initial_data_ptr = call.u64(2) as usize;
+    let output = call.u64(3) as usize;
+    if desc_ptr == 0 || output == 0 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let mut desc = [0; 44];
+    if state.host.read(desc_ptr, &mut desc).is_err() {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let width = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+    let height = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+    let format = u32::from_le_bytes(desc[16..20].try_into().unwrap());
+    let bpp = match format {
+        61 | 65 => 1, // R8_UNORM / A8_UNORM
+        28 | 87 | 88 | 91 => 4,
+        _ => 0,
+    };
+    let pitch = width.saturating_mul(bpp);
+    let size = (pitch as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || bpp == 0 || size == 0 || size > 64 * 1024 * 1024 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let Some(object) = d3d11_allocate_resource(
+        state,
+        device,
+        D3d11ResourceKind::Texture2D,
+        width,
+        height,
+        format,
+        pitch,
+        desc,
+        size,
+    ) else {
+        call.set_return_u64(0x8007_000e);
+        return;
+    };
+    if initial_data_ptr != 0 {
+        let mut subresource = [0; 16];
+        if state.host.read(initial_data_ptr, &mut subresource).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let source = u64::from_le_bytes(subresource[..8].try_into().unwrap()) as usize;
+        let source_pitch = u32::from_le_bytes(subresource[8..12].try_into().unwrap()) as usize;
+        if source != 0 && source_pitch >= pitch as usize {
+            let mut row = vec![0; pitch as usize];
+            let backing = state.d3d11_resources.lock().unwrap()[&object].backing;
+            for y in 0..height as usize {
+                if state
+                    .host
+                    .read(source + y * source_pitch, &mut row)
+                    .is_err()
+                    || state
+                        .host
+                        .write(backing + y * pitch as usize, &row)
+                        .is_err()
+                {
+                    call.set_return_u64(0x8007_0057);
+                    return;
+                }
+            }
+        }
+    }
+    let _ = state.host.write(output, &(object as u64).to_le_bytes());
+    call.set_return_u64(0);
+}
+
+fn d3d11_create_view<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    device: usize,
+    method: usize,
+    call: &mut ImportCall,
+) {
+    let resource = call.u64(1) as usize;
+    let output = call.u64(3) as usize;
+    if output == 0
+        || !state
+            .d3d11_resources
+            .lock()
+            .is_ok_and(|r| r.contains_key(&resource))
+    {
+        if output != 0 {
+            let _ = state.host.write(output, &0u64.to_le_bytes());
+        }
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let reservation = match state.space.reserve(None, PAGE_SIZE) {
+        Ok(reservation) => reservation,
+        Err(_) => {
+            call.set_return_u64(0x8007_000e);
+            return;
+        }
+    };
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, PAGE_SIZE, Protection::READ_WRITE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        call.set_return_u64(0x8007_000e);
+        return;
+    }
+    let object = base + 0x100;
+    if state
+        .host
+        .write(object, &((device + 0x900) as u64).to_le_bytes())
+        .is_err()
+        || state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+    {
+        let _ = state.space.release(base);
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let kind = if method == 7 { 1 } else { 2 };
+    if let Ok(mut views) = state.d3d11_views.lock() {
+        views.insert(object, D3d11View { resource, kind });
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_resource_method<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    index: usize,
+    call: &mut ImportCall,
+) {
+    let object = call.u64(0) as usize;
+    let resource = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&object).copied());
+    if resource.is_none() {
+        let view = state
+            .d3d11_views
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&object).copied());
+        let child = state
+            .d3d11_children
+            .lock()
+            .ok()
+            .and_then(|r| r.get(&object).cloned());
+        if let Some(child) = child {
+            match index {
+                0 => {
+                    let iid_ptr = call.u64(1) as usize;
+                    let output = call.u64(2) as usize;
+                    let mut iid = [0; 16];
+                    if iid_ptr == 0 || output == 0 {
+                        call.set_return_u64(0x8000_4003);
+                    } else if state.host.read(iid_ptr, &mut iid).is_err() {
+                        call.set_return_u64(0x8000_4002);
+                    } else if iid == IID_IUNKNOWN
+                        || iid == IID_ID3D11_DEVICE_CHILD
+                        || match child.kind {
+                            11 => iid == IID_ID3D11_INPUT_LAYOUT,
+                            12 => iid == IID_ID3D11_VERTEX_SHADER,
+                            15 => iid == IID_ID3D11_PIXEL_SHADER,
+                            20 => iid == IID_ID3D11_BLEND_STATE,
+                            27 => iid == IID_ID3D11_BLEND_STATE || iid == IID_ID3D11_BLEND_STATE1,
+                            21 => iid == IID_ID3D11_DEPTH_STENCIL_STATE,
+                            22 => iid == IID_ID3D11_RASTERIZER_STATE,
+                            23 => iid == IID_ID3D11_SAMPLER_STATE,
+                            24 => iid == IID_ID3D11_QUERY,
+                            _ => false,
+                        }
+                    {
+                        let _ = state.host.write(output, &(object as u64).to_le_bytes());
+                        call.set_return_u64(0);
+                    } else {
+                        let _ = state.host.write(output, &0u64.to_le_bytes());
+                        call.set_return_u64(0x8000_4002);
+                    }
+                }
+                1 | 2 => call.set_return_u64(1),
+                3 => {
+                    let output = call.u64(1) as usize;
+                    let device = state
+                        .d3d11_objects
+                        .lock()
+                        .ok()
+                        .and_then(|o| *o)
+                        .map(|o| o.0)
+                        .unwrap_or(0);
+                    if output != 0
+                        && state
+                            .host
+                            .write(output, &(device as u64).to_le_bytes())
+                            .is_ok()
+                    {
+                        call.set_return_u64(0);
+                    } else {
+                        call.set_return_u64(0x8000_4003);
+                    }
+                }
+                7 => call.set_return_u64(child.kind as u64),
+                _ => call.set_return_u64(0),
+            }
+            return;
+        }
+        let Some(view) = view else {
+            call.set_return_u64(0x8000_4005);
+            return;
+        };
+        match index {
+            0 => {
+                let iid_ptr = call.u64(1) as usize;
+                let output = call.u64(2) as usize;
+                let mut iid = [0; 16];
+                if iid_ptr == 0 || output == 0 {
+                    call.set_return_u64(0x8000_4003);
+                } else if state.host.read(iid_ptr, &mut iid).is_err() {
+                    call.set_return_u64(0x8000_4002);
+                } else {
+                    let specific = if view.kind == 1 {
+                        IID_ID3D11_SHADER_RESOURCE_VIEW
+                    } else {
+                        IID_ID3D11_RENDER_TARGET_VIEW
+                    };
+                    if iid == IID_IUNKNOWN
+                        || iid == IID_ID3D11_DEVICE_CHILD
+                        || iid == IID_ID3D11_VIEW
+                        || iid == specific
+                    {
+                        let _ = state.host.write(output, &(object as u64).to_le_bytes());
+                        call.set_return_u64(0);
+                    } else {
+                        let _ = state.host.write(output, &0u64.to_le_bytes());
+                        call.set_return_u64(0x8000_4002);
+                    }
+                }
+            }
+            1 | 2 => call.set_return_u64(1),
+            3 => {
+                let output = call.u64(1) as usize;
+                if output != 0
+                    && state
+                        .host
+                        .write(
+                            output,
+                            &(state
+                                .d3d11_objects
+                                .lock()
+                                .ok()
+                                .and_then(|o| *o)
+                                .map(|o| o.0)
+                                .unwrap_or(0) as u64)
+                                .to_le_bytes(),
+                        )
+                        .is_ok()
+                {
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8000_4003);
+                }
+            }
+            7 => {
+                let output = call.u64(1) as usize;
+                if output != 0
+                    && state
+                        .host
+                        .write(output, &(view.resource as u64).to_le_bytes())
+                        .is_ok()
+                {
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8000_4003);
+                }
+            }
+            8 => {
+                let output = call.u64(1) as usize;
+                if output != 0 {
+                    let _ = state.host.write(output, &[0; 32]);
+                }
+                call.set_return_u64(0);
+            }
+            _ => call.set_return_u64(0),
+        }
+        return;
+    }
+    let resource = resource.unwrap();
+    match index {
+        0 => {
+            let iid_ptr = call.u64(1) as usize;
+            let output = call.u64(2) as usize;
+            let mut iid = [0; 16];
+            if iid_ptr == 0 || output == 0 {
+                call.set_return_u64(0x8000_4003);
+            } else if state.host.read(iid_ptr, &mut iid).is_err() {
+                call.set_return_u64(0x8000_4002);
+            } else {
+                let specific = match resource.kind {
+                    D3d11ResourceKind::Buffer => IID_ID3D11_BUFFER,
+                    D3d11ResourceKind::Texture2D => IID_ID3D11_TEXTURE2D,
+                };
+                if d3d11_trace_enabled(state) {
+                    eprintln!("D3D11-RESOURCE-QI object={object:#x} iid={iid:02x?}");
+                }
+                if iid == IID_IUNKNOWN
+                    || iid == IID_ID3D11_DEVICE_CHILD
+                    || iid == IID_ID3D11_RESOURCE
+                    || iid == IID_IDXGI_RESOURCE
+                    || iid == specific
+                {
+                    if state
+                        .host
+                        .write(output, &(object as u64).to_le_bytes())
+                        .is_ok()
+                    {
+                        call.set_return_u64(0);
+                    } else {
+                        call.set_return_u64(0x8000_4003);
+                    }
+                } else {
+                    let _ = state.host.write(output, &0u64.to_le_bytes());
+                    call.set_return_u64(0x8000_4002);
+                }
+            }
+        }
+        1 | 2 => call.set_return_u64(1),
+        3 => {
+            let output = call.u64(1) as usize;
+            if output != 0
+                && state
+                    .host
+                    .write(output, &(resource.device as u64).to_le_bytes())
+                    .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8000_4003);
+            }
+        }
+        4..=6 => call.set_return_u64(0x8000_4001),
+        7 => call.set_return_u64(match resource.kind {
+            D3d11ResourceKind::Buffer => 1,
+            D3d11ResourceKind::Texture2D => 3,
+        }),
+        8 => call.set_return_u64(0),
+        9 => call.set_return_u64(0),
+        10 => {
+            let output = call.u64(1) as usize;
+            let size = if matches!(resource.kind, D3d11ResourceKind::Buffer) {
+                24
+            } else {
+                44
+            };
+            if output != 0 && state.host.write(output, &resource.desc[..size]).is_ok() {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8000_4003);
+            }
+        }
+        _ => call.set_return_u64(0),
+    }
+}
+
+fn d3d11_create_child<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    device: usize,
+    method: usize,
+    call: &mut ImportCall,
+) {
+    let (output_index, desc_arg, desc_size, code_arg, code_len_arg) = match method {
+        11 => (5, 1, (call.u64(2) as usize).min(64) * 32, 3, 4), // InputLayout
+        12..=13 | 15..=18 => (4, 0, 0, 1, 2),
+        14 => (9, 0, 0, 1, 2),
+        19 => (1, 0, 0, 0, 0),
+        20..=27 => {
+            let size = match method {
+                20 => 264,
+                21 => 52,
+                22 => 40,
+                23 => 52,
+                24 => 8, // D3D11_QUERY_DESC
+                27 => 328,
+                _ => 32,
+            };
+            (2, 1, size, 0, 0)
+        }
+        _ => {
+            call.set_return_u64(0x8000_4001);
+            return;
+        }
+    };
+    let output = call.u64(output_index) as usize;
+    if output == 0 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let reservation = match state.space.reserve(None, PAGE_SIZE) {
+        Ok(reservation) => reservation,
+        Err(_) => {
+            call.set_return_u64(0x8007_000e);
+            return;
+        }
+    };
+    let base = reservation.base;
+    if state
+        .space
+        .commit(base, PAGE_SIZE, Protection::READ_WRITE, 0)
+        .is_err()
+    {
+        let _ = state.space.release(base);
+        call.set_return_u64(0x8007_000e);
+        return;
+    }
+    let object = base + 0x100;
+    if state
+        .host
+        .write(object, &((device + 0x900) as u64).to_le_bytes())
+        .is_err()
+        || state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+    {
+        let _ = state.space.release(base);
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let mut desc = vec![0; desc_size];
+    if desc_size != 0
+        && (call.u64(desc_arg) == 0
+            || state
+                .host
+                .read(call.u64(desc_arg) as usize, &mut desc)
+                .is_err())
+    {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    if method == 27 {
+        // D3D11_BLEND_DESC1 inserts LogicOpEnable into each render-target
+        // descriptor. Normalize RT0 into D3D11_BLEND_DESC layout for blending.
+        let d3d11_1 = desc;
+        desc = vec![0; 40];
+        desc[..8].copy_from_slice(&d3d11_1[..8]);
+        desc[8..12].copy_from_slice(&d3d11_1[8..12]);
+        desc[12..16].copy_from_slice(&d3d11_1[16..20]);
+        desc[16..20].copy_from_slice(&d3d11_1[20..24]);
+        desc[20..24].copy_from_slice(&d3d11_1[24..28]);
+        desc[24..28].copy_from_slice(&d3d11_1[28..32]);
+        desc[28..32].copy_from_slice(&d3d11_1[32..36]);
+        desc[32..36].copy_from_slice(&d3d11_1[36..40]);
+        desc[36] = d3d11_1[44];
+    }
+    let code_len = if code_len_arg == 0 {
+        0
+    } else {
+        (call.u64(code_len_arg) as usize).min(128 * 1024)
+    };
+    let mut bytecode = vec![0; code_len];
+    if code_len != 0
+        && (call.u64(code_arg) == 0
+            || state
+                .host
+                .read(call.u64(code_arg) as usize, &mut bytecode)
+                .is_err())
+    {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    if let Ok(mut children) = state.d3d11_children.lock() {
+        children.insert(
+            object,
+            D3d11Child {
+                kind: method as u32,
+                desc,
+                bytecode,
+            },
+        );
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d11_map<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let resource = call.u64(1) as usize;
+    let output = call.u64(5) as usize;
+    let Some(resource) = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&resource).copied())
+    else {
+        call.set_return_u64(0x8007_0057);
+        return;
+    };
+    let mut mapped = [0; 16];
+    mapped[..8].copy_from_slice(&(resource.backing as u64).to_le_bytes());
+    mapped[8..12].copy_from_slice(&resource.pitch.to_le_bytes());
+    mapped[12..16].copy_from_slice(&(resource.pitch.saturating_mul(resource.height)).to_le_bytes());
+    if output != 0 && state.host.write(output, &mapped).is_ok() {
+        call.set_return_u64(0);
+    } else {
+        call.set_return_u64(0x8007_0057);
+    }
+}
+
+fn d3d11_check_feature_support<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let feature = call.u64(1) as u32;
+    let output = call.u64(2) as usize;
+    let size = call.u64(3) as usize;
+    let expected_size = match feature {
+        5 => 56,  // D3D11_FEATURE_DATA_D3D11_OPTIONS
+        14 => 32, // D3D11_FEATURE_DATA_D3D11_OPTIONS2
+        15 => 4,  // D3D11_FEATURE_DATA_D3D11_OPTIONS3
+        _ => {
+            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+            return;
+        }
+    };
+    if output == 0 || size != expected_size {
+        call.set_return_u64(0x8007_0057); // E_INVALIDARG
+        return;
+    }
+    let mut data = vec![0; expected_size];
+    if feature == 5 {
+        // Match Wine's reported support: partial/offset constant-buffer
+        // updates and no-overwrite mapping for dynamic constant/SRV buffers.
+        for field in 6..10 {
+            data[field * 4..field * 4 + 4].copy_from_slice(&1i32.to_le_bytes());
+        }
+    }
+    if state.host.write(output, &data).is_ok() {
+        call.set_return_u64(0);
+    } else {
+        call.set_return_u64(0x8000_4003); // E_POINTER
+    }
+}
+
+fn d3d11_get_query_data<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let query = call.u64(1) as usize;
+    let output = call.u64(2) as usize;
+    let size = call.u64(3) as usize;
+    let query_desc = state
+        .d3d11_children
+        .lock()
+        .ok()
+        .and_then(|children| children.get(&query).cloned())
+        .filter(|child| child.kind == 24)
+        .and_then(|child| child.desc.get(..4).map(|bytes| bytes.to_vec()));
+    let Some(query_type) = query_desc.map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+    else {
+        call.set_return_u64(0x8007_0057); // E_INVALIDARG
+        return;
+    };
+    if query_type != 8 || (output == 0 && size != 0) || (output != 0 && size < 4) {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    // The software renderer executes its work synchronously, so an EVENT
+    // query is signalled by the time End returns.
+    if output != 0 && state.host.write(output, &1u32.to_le_bytes()).is_err() {
+        call.set_return_u64(0x8007_0057);
+    } else {
+        call.set_return_u64(0); // S_OK: the event has completed.
+    }
+}
+
 const IID_IUNKNOWN: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
 ];
@@ -731,6 +3369,23 @@ fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
             }
         }
     });
+    dxgi_methods[7] = d3d9_entry(state, base, &mut code, 2, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let output = call.u64(1) as usize;
+            if output != 0
+                && state
+                    .host
+                    .write(output, &(adapter as u64).to_le_bytes())
+                    .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8000_4003);
+            }
+        }
+    });
 
     let mut adapter_methods = vec![base + PAGE_SIZE; 10]; // IDXGIAdapter vtable
     adapter_methods[0] = d3d9_entry(state, base, &mut code, 3, {
@@ -857,6 +3512,60 @@ pub(crate) struct D3d9Resource {
     pub(crate) parent_texture: Option<usize>,
     /// This pixel shader samples glyph-atlas alpha and modulates it by c0.
     pub(crate) alpha_mask_shader: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum D3d11ResourceKind {
+    Buffer,
+    Texture2D,
+}
+
+/// Guest-visible D3D11 buffer/texture storage. `backing` is stable guest
+/// memory so Map/Unmap can expose it directly to the application.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct D3d11Resource {
+    pub(crate) kind: D3d11ResourceKind,
+    pub(crate) backing: usize,
+    pub(crate) backing_size: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: u32,
+    pub(crate) pitch: u32,
+    pub(crate) device: usize,
+    pub(crate) desc: [u8; 44],
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct D3d11RenderState {
+    pub(crate) vertex_buffers: std::collections::HashMap<u32, (usize, u32, u32)>,
+    pub(crate) index_buffer: Option<(usize, u32, u32)>,
+    pub(crate) input_layout: usize,
+    pub(crate) topology: u32,
+    pub(crate) vertex_shader: usize,
+    pub(crate) pixel_shader: usize,
+    pub(crate) vertex_constant_buffers: std::collections::HashMap<u32, usize>,
+    pub(crate) pixel_constant_buffers: std::collections::HashMap<u32, usize>,
+    pub(crate) pixel_samplers: std::collections::HashMap<u32, usize>,
+    pub(crate) shader_resources: std::collections::HashMap<u32, usize>,
+    pub(crate) render_target: usize,
+    pub(crate) blend_state: usize,
+    pub(crate) blend_factor: [f32; 4],
+    pub(crate) depth_stencil_state: usize,
+    pub(crate) rasterizer_state: usize,
+    pub(crate) viewports: Vec<[f32; 6]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct D3d11View {
+    pub(crate) resource: usize,
+    pub(crate) kind: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct D3d11Child {
+    pub(crate) kind: u32,
+    pub(crate) desc: Vec<u8>,
+    pub(crate) bytecode: Vec<u8>,
 }
 
 /// One `D3DVERTEXELEMENT9`: where a vertex attribute lives in a stream.
@@ -1002,6 +3711,24 @@ fn d3d9_device_method<H: Host + Sync>(
     index: usize,
     call: &mut ImportCall,
 ) {
+    // TEMPORARY: IDirect3DDevice9::UpdateSurface (30) and UpdateTexture (31)
+    // are unimplemented (fall through to the generic no-op at the bottom of
+    // this function). If Skia uploads its CPU-side glyph-coverage cache
+    // (CreateAlphaTexture's destination resolves to `resource=None`, i.e. a
+    // plain heap buffer, not a tracked D3D9 resource — see
+    // DWRITE-ALPHA-DEST) into the GPU-sampled atlas via either of these,
+    // a silent no-op would leave the atlas with stale/uninitialized data at
+    // those UVs: a real candidate for the Edit Person Facts grid's dashed
+    // text (docs/ROOTSMAGIC12_EDIT_PERSON_RENDERING.md). Confirm first.
+    if std::env::var_os("TEQUILA_UPDATE_TRACE").is_some() && matches!(index, 30 | 31) {
+        static UPDATE_LOGS: AtomicU64 = AtomicU64::new(0);
+        if UPDATE_LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
+            eprintln!(
+                "D3D9-UPDATE index={index} args={:x?}",
+                (0..6).map(|i| call.u64(i)).collect::<Vec<_>>()
+            );
+        }
+    }
     // Capture the shader programs supplied by FireMonkey before creating the
     // guest COM stand-in. This bounded dump lets us recognize the glyph
     // alpha shader rather than guessing at its texture/alpha behavior.
@@ -2004,6 +4731,27 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
     if render_target.is_some() && target_resource.is_none() {
         return;
     }
+    // TEMPORARY: a full, uncapped inventory of every distinct render-target
+    // size this session draws into, each logged once. The Edit Person Facts
+    // grid's broken Details text has never been traced to any specific draw
+    // call; this is a backward search from app startup for a render target
+    // shaped like a grid row/cell that the bounded, size-matched traces
+    // elsewhere in this file (tuned to earlier, different investigations)
+    // never happened to cover.
+    if std::env::var_os("TEQUILA_RT_INVENTORY").is_some() {
+        static SEEN_SIZES: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
+        > = std::sync::OnceLock::new();
+        if let Some((w, h)) = target_resource.map(|info| (info.width, info.height)) {
+            let seen = SEEN_SIZES.get_or_init(Default::default);
+            if seen.lock().unwrap().insert((w, h)) {
+                eprintln!(
+                    "RT-INVENTORY size={w}x{h} target={:#x} primitives={primitive_count}",
+                    render_target.unwrap_or(0)
+                );
+            }
+        }
+    }
     let backbuffer_draw_sample = if super::state::render_timing_enabled()
         && target_resource.is_none_or(|info| info.width > 128 || info.height > 128)
     {
@@ -2034,6 +4782,38 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
     };
     let index_size = ib_resource.map_or(2, |ib| if ib.format == 102 { 4 } else { 2 });
     let texture = texture_slot.and_then(|ptr| d3d9_resource(state, ptr));
+    if std::env::var_os("TEQUILA_RT_INVENTORY").is_some() {
+        static SEEN_TEXTURE_SIZES: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashSet<(u32, u32)>>,
+        > = std::sync::OnceLock::new();
+        if let Some((w, h)) = texture.map(|info| (info.width, info.height)) {
+            let seen = SEEN_TEXTURE_SIZES.get_or_init(Default::default);
+            if seen.lock().unwrap().insert((w, h)) {
+                eprintln!(
+                    "TEXTURE-INVENTORY size={w}x{h} texture={:#x} primitives={primitive_count}",
+                    texture_slot.unwrap_or(0)
+                );
+            }
+        }
+        // Untextured backbuffer draws with more than a couple of triangles
+        // are the shape a flattened glyph-outline fill would take (a quad
+        // icon/line is 2 triangles; a flattened letter is many more). The
+        // existing D3D9-DRAW/BACKBUFFER-DRAW traces elsewhere in this file
+        // are capped at 48/96 total for the whole session and were tuned
+        // for earlier investigations, so by the time Edit Person opens
+        // they may already be exhausted. This one is uncapped (bounded
+        // only to avoid runaway log size) specifically to catch that.
+        if target_resource.is_none() && texture.is_none() && primitive_count > 4 {
+            static UNTEXTURED_LOGS: AtomicU64 = AtomicU64::new(0);
+            let sample = UNTEXTURED_LOGS.fetch_add(1, Ordering::Relaxed);
+            if sample < 2000 {
+                eprintln!(
+                    "UNTEXTURED-GEOMETRY sample={sample} hwnd={hwnd:#x} primitives={primitive_count} viewport={viewport:?} vs_constants={:?}",
+                    &vertex_shader_constants[..vertex_shader_constants.len().min(4)]
+                );
+            }
+        }
+    }
     if let Some(sample) = backbuffer_draw_sample {
         eprintln!(
             "D3D9-BACKBUFFER-DRAW sample={sample} indexed={indexed} hwnd={hwnd:#x} rt={:?} viewport={viewport:?} primitives={primitive_count} start_index={start_index} stride={:?} shader={pixel_shader:?} alpha_mask={pixel_shader_alpha_mask} c0={pixel_shader_color:?} texture={:?}",
@@ -2326,6 +5106,32 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
                     info.width,
                     info.height,
                     render_target.unwrap_or(0)
+                );
+            }
+        }
+        // TEMPORARY, uncapped: an exhaustive sweep (RT/TEXTURE-INVENTORY)
+        // found the Facts-grid render target at 1256x88, alongside two small
+        // icon targets. Capture the grid surface after each draw so we can
+        // see whether its text is already fragmented before compositing.
+        if std::env::var_os("TEQUILA_RT_DUMP_ALL").is_some()
+            && matches!(
+                (info.width, info.height),
+                (12, 54) | (216, 194) | (1256, 88)
+            )
+        {
+            static RT_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let dump = RT_DUMPS.fetch_add(1, Ordering::Relaxed);
+            if dump < 64 {
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-rt-{}x{}-{dump}.bgra", info.width, info.height),
+                    target_bitmap.bytes(),
+                );
+                eprintln!(
+                    "D3D9-RT-DUMP sample={dump} size={}x{} target={:#x} primitives={primitive_count} textured={}",
+                    info.width,
+                    info.height,
+                    render_target.unwrap_or(0),
+                    texture.is_some(),
                 );
             }
         }
@@ -3153,9 +5959,70 @@ fn d3d9_resource_method<H: Host + Sync>(
                     }
                 }
             }
+            // TEMPORARY, uncapped: every one of the 4 texture sizes this
+            // app draws with (including the 1256x88 Facts-grid surface)
+            // gets dumped on every unlock, not just
+            // the global first-32. The existing cap above is shared across
+            // the whole session and is exhausted long before Edit Person
+            // opens, which is how 216x194 went unseen before.
+            if std::env::var_os("TEQUILA_UNLOCK_ALL").is_some()
+                && matches!(
+                    (width, height),
+                    (12, 54) | (64, 64) | (48, 48) | (216, 194) | (1256, 88)
+                )
+            {
+                static ALL_UNLOCK_DUMPS: AtomicU64 = AtomicU64::new(0);
+                let sample = ALL_UNLOCK_DUMPS.fetch_add(1, Ordering::Relaxed);
+                if sample < 64 {
+                    let mut bytes = vec![0u8; backing_size];
+                    if state.host.read(backing, &mut bytes).is_ok() {
+                        let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+                        let _ = std::fs::write(
+                            format!("/tmp/rm12-unlock-all-{width}x{height}-{sample}.raw"),
+                            &bytes,
+                        );
+                        eprintln!(
+                            "D3D9-UNLOCK-ALL sample={sample} size={width}x{height} format={format} pitch={} bytes={} nonzero={nonzero}",
+                            resource.pitch,
+                            bytes.len()
+                        );
+                    }
+                }
+            }
             call.set_return_u64(0);
         }
-        14 if matches!(kind, D3d9ResourceKind::Surface) => call.set_return_u64(0),
+        14 if matches!(kind, D3d9ResourceKind::Surface) => {
+            // Surfaces obtained via GetSurfaceLevel share the parent
+            // texture's `kind`-tagging gap in the Texture-only unlock dump
+            // above: a texture locked through its surface view (common for
+            // render-target-backed textures) never hit that trace. Same
+            // uncapped, size-filtered dump here.
+            if std::env::var_os("TEQUILA_UNLOCK_ALL").is_some()
+                && matches!(
+                    (width, height),
+                    (12, 54) | (64, 64) | (48, 48) | (216, 194) | (1256, 88)
+                )
+            {
+                static ALL_SURFACE_UNLOCK_DUMPS: AtomicU64 = AtomicU64::new(0);
+                let sample = ALL_SURFACE_UNLOCK_DUMPS.fetch_add(1, Ordering::Relaxed);
+                if sample < 64 {
+                    let mut bytes = vec![0u8; backing_size];
+                    if state.host.read(backing, &mut bytes).is_ok() {
+                        let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+                        let _ = std::fs::write(
+                            format!("/tmp/rm12-unlock-surface-{width}x{height}-{sample}.raw"),
+                            &bytes,
+                        );
+                        eprintln!(
+                            "D3D9-UNLOCK-SURFACE-ALL sample={sample} size={width}x{height} format={format} pitch={} bytes={} nonzero={nonzero}",
+                            resource.pitch,
+                            bytes.len()
+                        );
+                    }
+                }
+            }
+            call.set_return_u64(0)
+        }
         _ => call.set_return_u64(0),
     }
 }
@@ -4924,23 +7791,32 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
             return;
         };
-        if std::env::var_os("TEQUILA_DWRITE_ALPHA_TRACE").is_some() {
+        let dwrite_alpha_trace_enabled = std::env::var_os("TEQUILA_DWRITE_ALPHA_TRACE").is_some()
+            || state
+                .env_get("TEQUILA_DWRITE_ALPHA_TRACE")
+                .is_some_and(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off"
+                    )
+                });
+        if dwrite_alpha_trace_enabled {
             static ALPHA_BITMAP_DUMPS: AtomicU64 = AtomicU64::new(0);
             let sample = ALPHA_BITMAP_DUMPS.fetch_add(1, Ordering::Relaxed);
-            // RM12's broken fact grid uses 12-DIP runs, while the first
-            // DirectWrite calls are the large person-name banner. Keep
-            // sampling small runs too so traces reach the text that fails.
+            // The 12-DIP grid font is a 24-pixel em at 192 DPI. Keep runs up
+            // to 28 pixels so those masks are included without logging the
+            // large banner glyphs.
             static SMALL_ALPHA_BITMAP_DUMPS: AtomicU64 = AtomicU64::new(0);
-            let small_sample = (analysis.glyph_run.em_size <= 16.0)
+            let small_sample = (analysis.glyph_run.em_size <= 28.0)
                 .then(|| SMALL_ALPHA_BITMAP_DUMPS.fetch_add(1, Ordering::Relaxed));
-            if sample < 32 || small_sample.is_some_and(|sample| sample < 128) {
+            if sample < 32 || small_sample.is_some_and(|sample| sample < 512) {
                 let width = bounds[2].saturating_sub(bounds[0]).max(0) as usize;
                 let height = bounds[3].saturating_sub(bounds[1]).max(0) as usize;
                 let channels = if texture_type == 1 { 3 } else { 1 };
                 let header = format!("P5\n{width} {height}\n255\n");
                 let mut pgm = header.into_bytes();
                 pgm.extend(bytes.chunks_exact(channels).map(|pixel| pixel[0]));
-                let label = if small_sample.is_some_and(|sample| sample < 128) {
+                let label = if small_sample.is_some_and(|sample| sample < 512) {
                     format!("small-{}", small_sample.unwrap())
                 } else {
                     sample.to_string()
@@ -4970,8 +7846,23 @@ fn initialize_objects<'h, H: Host + Sync>(
                     ))
                 })
             });
+            let destination_d3d11 = state.d3d11_resources.lock().ok().and_then(|resources| {
+                resources.iter().find_map(|(object, resource)| {
+                    let start = resource.backing;
+                    let end = start.saturating_add(resource.backing_size);
+                    (texture_ptr >= start && texture_ptr < end).then_some((
+                        *object,
+                        resource.kind,
+                        resource.width,
+                        resource.height,
+                        resource.format,
+                        texture_ptr - start,
+                        resource.pitch,
+                    ))
+                })
+            });
             eprintln!(
-                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} resource={destination:?}",
+                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} d3d9={destination:?} d3d11={destination_d3d11:?}",
                 bytes.len()
             );
         }
@@ -6290,6 +9181,14 @@ fn register_failure<'h, H: Host + Sync>(
         name,
         argc,
         move |call| {
+            if std::env::var_os("TEQUILA_GRAPHICS_TRACE").is_some()
+                && matches!(name, "D3D11CreateDevice" | "D3D10CreateDevice" | "D3D10CreateDevice1")
+            {
+                eprintln!(
+                    "GRAPHICS-DEVICE-UNAVAILABLE dll={dll} name={name} args={:x?} result={result:#x}",
+                    (0..argc.min(10)).map(|argument| call.u64(argument)).collect::<Vec<_>>()
+                );
+            }
             for index in 0..16 {
                 if output_mask & (1 << index) != 0 {
                     let out = call.u64(index) as usize;

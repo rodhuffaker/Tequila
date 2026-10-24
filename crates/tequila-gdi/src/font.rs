@@ -1,57 +1,162 @@
 //! Fonts and text layout.
 //!
-//! Tequila has one typeface, an 8 by 8 bitmap face. A [`Font`] is that face
-//! made to the size a program asked for: each glyph is stretched (nearest
-//! neighbor, so the same on every host) to a cell of the font's advance by
-//! its height, made heavier for bold, slanted for italic and lined for
-//! underline and strike-out. The shapes are not Windows', but the numbers a
-//! program lays itself out by (`TEXTMETRIC`, text extents) are consistent
-//! with what is drawn, which is what layout needs.
+//! [`Font`] stores the requested Windows font attributes and metrics. Runtime
+//! text paths use a matched TrueType/OpenType face when available, and retain
+//! the built-in 8 by 8 face as a fallback.
 
 use crate::draw::glyph;
 use crate::{Bitmap, Rect, GLYPH_HEIGHT, GLYPH_WIDTH};
-use ab_glyph::{point, Font as _, FontArc, GlyphId, PxScale, ScaleFont};
+use freetype::bitmap::PixelMode as FtPixelMode;
+use freetype::face::{Face as FtFace, KerningMode, LoadFlag as FtLoadFlag};
+use freetype::{Library as FtLibrary, RenderMode as FtRenderMode};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 /// `FW_BOLD`: a weight at or above this is drawn bold.
 const BOLD_WEIGHT: i32 = 600;
 
-fn cached_ttf(font_data: &Arc<[u8]>) -> Option<FontArc> {
-    // `text::font_data` keeps the Arc allocation alive in its process-wide
-    // cache. Keying by that allocation avoids hashing a full font file for
-    // every DirectWrite glyph run (and verifies equality if an address is
-    // ever reused).
-    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), Vec<(Arc<[u8]>, FontArc)>>>> =
-        OnceLock::new();
-    let key = (font_data.as_ptr() as usize, font_data.len());
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(face) = cache
-        .lock()
-        .ok()?
-        .get(&key)
-        .and_then(|bucket| {
-            bucket
-                .iter()
-                .find(|(bytes, _)| Arc::ptr_eq(bytes, font_data))
-        })
-        .map(|(_, face)| face.clone())
+struct CachedFtFace {
+    // Drop the face before its library; FreeType faces refer to their library.
+    face: FtFace<Arc<[u8]>>,
+    _library: FtLibrary,
+}
+
+thread_local! {
+    static FT_FACES: RefCell<HashMap<(usize, usize), Vec<(Arc<[u8]>, CachedFtFace)>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn with_ft_face<R>(
+    font_data: &Arc<[u8]>,
+    pixel_size: u32,
+    render: impl FnOnce(&FtFace<Arc<[u8]>>) -> Option<R>,
+) -> Option<R> {
+    FT_FACES.with(|cache| {
+        let mut cache = cache.try_borrow_mut().ok()?;
+        let key = (font_data.as_ptr() as usize, font_data.len());
+        let bucket = cache.entry(key).or_default();
+        let index = if let Some(index) = bucket
+            .iter()
+            .position(|(bytes, _)| Arc::ptr_eq(bytes, font_data))
+        {
+            index
+        } else {
+            let library = FtLibrary::init().ok()?;
+            let face = library.new_memory_face2(font_data.clone(), 0).ok()?;
+            bucket.push((
+                font_data.clone(),
+                CachedFtFace {
+                    face,
+                    _library: library,
+                },
+            ));
+            bucket.len() - 1
+        };
+        let face = &bucket[index].1.face;
+        face.set_pixel_sizes(0, pixel_size).ok()?;
+        render(face)
+    })
+}
+
+fn glyph_index(face: &FtFace<Arc<[u8]>>, ch: char) -> u32 {
+    face.get_char_index(ch as usize).unwrap_or(0)
+}
+
+fn hinted_advance(face: &FtFace<Arc<[u8]>>, glyph: u32) -> Option<i64> {
+    face.load_glyph(glyph, FtLoadFlag::DEFAULT).ok()?;
+    Some(i64::from(face.glyph().advance().x))
+}
+
+fn hinted_kerning(face: &FtFace<Arc<[u8]>>, left: u32, right: u32) -> i64 {
+    face.get_kerning(left, right, KerningMode::KerningDefault)
+        .map_or(0, |vector| i64::from(vector.x))
+}
+
+fn draw_ft_glyph(
+    bitmap: &mut Bitmap,
+    face: &FtFace<Arc<[u8]>>,
+    glyph: u32,
+    pen_x: i32,
+    baseline_y: i32,
+    clip: &Rect,
+    fg: u32,
+) -> bool {
+    if face.load_glyph(glyph, FtLoadFlag::DEFAULT).is_err()
+        || face.glyph().render_glyph(FtRenderMode::Normal).is_err()
     {
-        return Some(face);
+        return false;
     }
-    let face = FontArc::try_from_vec(font_data.to_vec()).ok()?;
-    let bytes = font_data.clone();
-    let mut cache = cache.lock().ok()?;
-    let bucket = cache.entry(key).or_default();
-    if let Some((_, existing)) = bucket
-        .iter()
-        .find(|(cached, _)| Arc::ptr_eq(cached, font_data))
-    {
-        Some(existing.clone())
+    let slot = face.glyph();
+    let image = slot.bitmap();
+    let (width, rows, pitch) = (image.width(), image.rows(), image.pitch());
+    if width <= 0 || rows <= 0 || pitch == 0 {
+        return true;
+    }
+    let Ok(mode) = image.pixel_mode() else {
+        return false;
+    };
+    if !matches!(mode, FtPixelMode::Gray | FtPixelMode::Mono) {
+        return false;
+    }
+    let bytes = image.buffer();
+    let stride = pitch.unsigned_abs() as usize;
+    let left = pen_x.saturating_add(slot.bitmap_left());
+    let top = baseline_y.saturating_sub(slot.bitmap_top());
+    let num_grays = image.raw().num_grays.max(2) as u32;
+    for row in 0..rows as usize {
+        let source_row = if pitch >= 0 {
+            row
+        } else {
+            rows as usize - 1 - row
+        };
+        for col in 0..width as usize {
+            let coverage = match mode {
+                FtPixelMode::Gray => {
+                    let Some(&sample) = bytes.get(source_row * stride + col) else {
+                        continue;
+                    };
+                    u32::from(sample) * 255 / (num_grays - 1)
+                }
+                FtPixelMode::Mono => {
+                    let Some(&sample) = bytes.get(source_row * stride + col / 8) else {
+                        continue;
+                    };
+                    if sample & (0x80 >> (col % 8)) != 0 {
+                        255
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            let alpha = ((fg >> 24) * coverage + 127) / 255;
+            if alpha != 0 {
+                bitmap.blend_pixel(
+                    left.saturating_add(col as i32),
+                    top.saturating_add(row as i32),
+                    clip,
+                    (alpha << 24) | (fg & 0x00ff_ffff),
+                );
+            }
+        }
+    }
+    true
+}
+
+fn pixel_size(font: &Font) -> u32 {
+    if font.requested_height < 0 {
+        font.requested_height.unsigned_abs()
     } else {
-        bucket.push((bytes, face.clone()));
-        Some(face)
+        font.height as u32
     }
+    .clamp(4, 512)
+}
+
+fn face_ascent(face: &FtFace<Arc<[u8]>>, fallback: i32) -> i32 {
+    face.size_metrics().map_or(fallback, |metrics| {
+        ((i64::from(metrics.ascender) + 32) >> 6).clamp(0, i64::from(i32::MAX)) as i32
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +173,7 @@ pub struct Font {
     pub underline: bool,
     pub strike_out: bool,
     pub charset: u8,
-    /// The face name asked for (nothing here has other faces, but a program
-    /// may ask what it got).
+    /// The requested face name.
     pub face: String,
     /// The 8 by 8 face as it is, with no stretching: what the stock fonts are.
     pub native: bool,
@@ -92,19 +196,19 @@ pub struct Metrics {
 }
 
 impl Font {
-    /// The stock fonts: the face as it is, 8 by 8.
+    /// The stock system font: a 16-pixel outline in a 16-pixel cell.
     pub fn stock() -> Self {
         Self {
-            height: GLYPH_HEIGHT,
+            height: 16,
             advance: GLYPH_WIDTH,
-            requested_height: GLYPH_HEIGHT,
+            requested_height: 16,
             weight: 400,
             italic: false,
             underline: false,
             strike_out: false,
             charset: 0,
             face: "System".to_string(),
-            native: true,
+            native: false,
         }
     }
 
@@ -189,6 +293,24 @@ impl Font {
         self.advance
             .saturating_mul(text.chars().count().min(i32::MAX as usize) as i32)
     }
+
+    /// Measure text with the selected outline face instead of the fallback
+    /// cell width, using FreeType's hinted advances and kerning.
+    pub fn text_width_with_ttf(&self, font_data: &Arc<[u8]>, text: &str) -> Option<i32> {
+        with_ft_face(font_data, pixel_size(self), |face| {
+            let mut width = 0i64;
+            let mut previous = 0;
+            for ch in text.chars() {
+                let glyph = glyph_index(face, ch);
+                if previous != 0 {
+                    width += hinted_kerning(face, previous, glyph);
+                }
+                width += hinted_advance(face, glyph)?;
+                previous = glyph;
+            }
+            Some(((width + 32) >> 6).clamp(0, i64::from(i32::MAX)) as i32)
+        })
+    }
 }
 
 impl Bitmap {
@@ -203,37 +325,24 @@ impl Bitmap {
         clip: &Rect,
         fg: u32,
     ) -> bool {
-        let Some(face) = cached_ttf(font_data) else {
-            return false;
-        };
-        let size = if font.requested_height < 0 {
-            font.requested_height.unsigned_abs() as f32
-        } else {
-            font.height as f32
-        }
-        .clamp(4.0, 512.0);
-        let ascent = face.as_scaled(PxScale::from(size)).ascent();
-        for &(glyph_id, x, y) in glyphs {
-            let glyph = GlyphId(glyph_id)
-                .with_scale_and_position(PxScale::from(size), point(x as f32, y as f32 + ascent));
-            if let Some(outlined) = face.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let left = bounds.min.x.floor() as i32;
-                let top = bounds.min.y.floor() as i32;
-                outlined.draw(|gx, gy, coverage| {
-                    let alpha = (((fg >> 24) as f32) * coverage).round().clamp(0.0, 255.0) as u32;
-                    if alpha != 0 {
-                        self.blend_pixel(
-                            left.saturating_add(gx as i32),
-                            top.saturating_add(gy as i32),
-                            clip,
-                            (alpha << 24) | (fg & 0x00ff_ffff),
-                        );
-                    }
-                });
+        with_ft_face(font_data, pixel_size(font), |face| {
+            let ascent = face_ascent(face, font.ascent());
+            for &(glyph_id, x, y) in glyphs {
+                if !draw_ft_glyph(
+                    self,
+                    face,
+                    u32::from(glyph_id),
+                    x,
+                    y.saturating_add(ascent),
+                    clip,
+                    fg,
+                ) {
+                    return None;
+                }
             }
-        }
-        true
+            Some(())
+        })
+        .is_some()
     }
 
     /// Draws individually positioned glyphs from one TrueType/OpenType face.
@@ -247,43 +356,22 @@ impl Bitmap {
         clip: &Rect,
         fg: u32,
     ) -> bool {
-        let Some(face) = cached_ttf(font_data) else {
-            return false;
-        };
-        let size = if font.requested_height < 0 {
-            font.requested_height.unsigned_abs() as f32
-        } else {
-            font.height as f32
-        }
-        .clamp(4.0, 512.0);
-        let scaled = face.as_scaled(PxScale::from(size));
-        let ascent = scaled.ascent();
-        for &(ch, x, y) in glyphs {
-            let mut glyph = scaled.scaled_glyph(ch);
-            glyph.position = point(x as f32, y as f32 + ascent);
-            if let Some(outlined) = face.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let left = bounds.min.x.floor() as i32;
-                let top = bounds.min.y.floor() as i32;
-                outlined.draw(|gx, gy, coverage| {
-                    let alpha = (((fg >> 24) as f32) * coverage).round().clamp(0.0, 255.0) as u32;
-                    if alpha != 0 {
-                        self.blend_pixel(
-                            left.saturating_add(gx as i32),
-                            top.saturating_add(gy as i32),
-                            clip,
-                            (alpha << 24) | (fg & 0x00ff_ffff),
-                        );
-                    }
-                });
+        with_ft_face(font_data, pixel_size(font), |face| {
+            let ascent = face_ascent(face, font.ascent());
+            for &(ch, x, y) in glyphs {
+                let glyph = glyph_index(face, ch);
+                if !draw_ft_glyph(self, face, glyph, x, y.saturating_add(ascent), clip, fg) {
+                    return None;
+                }
             }
-        }
-        true
+            Some(())
+        })
+        .is_some()
     }
 
     /// Draws a TrueType/OpenType face into this bitmap. `y` is the top of the
     /// font cell, matching `text_in`; glyph contours are rasterized by
-    /// `ab_glyph` and alpha-composited over the destination.
+    /// FreeType and alpha-composited over the destination.
     pub fn text_with_ttf(
         &mut self,
         font: &Font,
@@ -295,55 +383,50 @@ impl Bitmap {
         fg: u32,
         bg: Option<u32>,
     ) -> bool {
-        let Some(face) = cached_ttf(font_data) else {
+        let Some(width) = with_ft_face(font_data, pixel_size(font), |face| {
+            let ascent = face_ascent(face, font.ascent());
+            let mut width = 0i64;
+            let mut previous = 0;
+            for ch in text.chars() {
+                let glyph = glyph_index(face, ch);
+                if previous != 0 {
+                    width += hinted_kerning(face, previous, glyph);
+                }
+                width += hinted_advance(face, glyph)?;
+                previous = glyph;
+            }
+            let width_px = ((width + 32) >> 6).clamp(0, i64::from(i32::MAX)) as i32;
+            if let Some(background) = bg {
+                self.fill(
+                    &Rect::new(
+                        x,
+                        y,
+                        x.saturating_add(width_px),
+                        y.saturating_add(font.height),
+                    ),
+                    clip,
+                    background,
+                );
+            }
+            let mut pen = 0i64;
+            previous = 0;
+            for ch in text.chars() {
+                let glyph = glyph_index(face, ch);
+                if previous != 0 {
+                    pen += hinted_kerning(face, previous, glyph);
+                }
+                let gx = x.saturating_add(((pen + 32) >> 6) as i32);
+                if !draw_ft_glyph(self, face, glyph, gx, y.saturating_add(ascent), clip, fg) {
+                    return None;
+                }
+                pen += hinted_advance(face, glyph)?;
+                previous = glyph;
+            }
+            Some(width_px)
+        }) else {
             return false;
         };
-        let size = if font.requested_height < 0 {
-            font.requested_height.unsigned_abs() as f32
-        } else {
-            font.height as f32
-        }
-        .clamp(4.0, 512.0);
-        let scaled = face.as_scaled(PxScale::from(size));
-        let ascent = scaled.ascent();
-        let mut pen_x = x as f32;
-        if let Some(background) = bg {
-            let width = text
-                .chars()
-                .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
-                .sum::<f32>()
-                .ceil() as i32;
-            self.fill(
-                &Rect::new(x, y, x.saturating_add(width), y.saturating_add(font.height)),
-                clip,
-                background,
-            );
-        }
-        for ch in text.chars() {
-            let id = scaled.glyph_id(ch);
-            let advance = scaled.h_advance(id);
-            let mut glyph = scaled.scaled_glyph(ch);
-            glyph.position = point(pen_x, y as f32 + ascent);
-            if let Some(outlined) = face.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let left = bounds.min.x.floor() as i32;
-                let top = bounds.min.y.floor() as i32;
-                outlined.draw(|gx, gy, coverage| {
-                    let alpha = (((fg >> 24) as f32) * coverage).round().clamp(0.0, 255.0) as u32;
-                    if alpha != 0 {
-                        self.blend_pixel(
-                            left.saturating_add(gx as i32),
-                            top.saturating_add(gy as i32),
-                            clip,
-                            (alpha << 24) | (fg & 0x00ff_ffff),
-                        );
-                    }
-                });
-            }
-            pen_x += advance;
-        }
         if font.underline || font.strike_out {
-            let width = (pen_x - x as f32).ceil() as i32;
             let thickness = (font.height / 16).max(1);
             if font.underline {
                 let line_y = y.saturating_add(font.ascent()).saturating_add(1);

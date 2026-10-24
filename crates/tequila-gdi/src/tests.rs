@@ -494,9 +494,9 @@ mod fonts {
             "the default"
         );
         assert_eq!(f.text_width("hello"), 40);
-        // The stock font is the face as it is.
+        // The stock system font uses a readable 16-pixel cell.
         let s = Font::stock();
-        assert_eq!((s.height, s.advance, s.metrics().ascent), (8, 8, 7));
+        assert_eq!((s.height, s.advance, s.metrics().ascent), (16, 8, 13));
     }
 
     #[test]

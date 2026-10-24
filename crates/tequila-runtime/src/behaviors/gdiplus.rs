@@ -403,7 +403,17 @@ pub(super) fn register<'h, H: Host + Sync>(
                             0,
                             "Segoe UI",
                         );
-                        bitmap.text_in(&font, x + origin.0, y + origin.1, text, clip, color, None);
+                        let data = super::text::font_data(&font);
+                        draw_font_text(
+                            bitmap,
+                            &font,
+                            data.as_ref(),
+                            x + origin.0,
+                            y + origin.1,
+                            text,
+                            clip,
+                            color,
+                        );
                     }
                 });
                 call.set_return_u64(OK);
@@ -564,8 +574,24 @@ pub(super) fn register<'h, H: Host + Sync>(
             let x = f32::from_le_bytes(rect[0..4].try_into().expect("RectF x")).floor() as i32;
             let y = f32::from_le_bytes(rect[4..8].try_into().expect("RectF y")).floor() as i32;
             let font = font_from_object(&s, call.u64(3) as usize);
+            let font_data = super::text::font_data(&font);
+            if std::env::var_os("TEQUILA_GDIPLUS_TRACE").is_some() {
+                eprintln!(
+                    "GDIPLUS-DRAW-STRING text={text:?} font_height={} font_advance={} font_native={} rect=({x},{y})",
+                    font.height, font.advance, font.native
+                );
+            }
             let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
-                bitmap.text_in(&font, x + origin.0, y + origin.1, &text, clip, color, None);
+                draw_font_text(
+                    bitmap,
+                    &font,
+                    font_data.as_ref(),
+                    x + origin.0,
+                    y + origin.1,
+                    &text,
+                    clip,
+                    color,
+                );
             });
             call.set_return_u64(OK);
         },
@@ -587,6 +613,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             let text_ptr = call.u64(1) as usize;
             let length = (call.u64(2) as i32).clamp(0, 8192) as usize;
             let font = font_from_object(&s, call.u64(3) as usize);
+            let font_data = super::text::font_data(&font);
             let Some(color) = object_color(&s, call.u64(4) as usize, SOLID_BRUSH) else {
                 return call.set_return_u64(INVALID_PARAMETER);
             };
@@ -615,6 +642,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return call.set_return_u64(INVALID_PARAMETER);
             }
             let _flags = call.u64(6) as u32;
+            if std::env::var_os("TEQUILA_GDIPLUS_TRACE").is_some() {
+                let text: String = chars.iter().collect();
+                eprintln!(
+                    "GDIPLUS-DRAW-DRIVER-STRING text={text:?} font_height={} font_advance={} font_native={} positioned={}",
+                    font.height, font.advance, font.native, positions_ptr != 0
+                );
+            }
             let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
                 let mut pen_x = 0i32;
                 for (index, ch) in chars.iter().enumerate() {
@@ -630,16 +664,22 @@ pub(super) fn register<'h, H: Host + Sync>(
                     } else {
                         (pen_x, 0)
                     };
-                    bitmap.text_in(
+                    let text = ch.to_string();
+                    draw_font_text(
+                        bitmap,
                         &font,
+                        font_data.as_ref(),
                         x + origin.0,
                         y + origin.1,
-                        &ch.to_string(),
+                        &text,
                         clip,
                         color,
-                        None,
                     );
-                    pen_x = x.saturating_add(font.text_width(&ch.to_string()));
+                    let advance = font_data
+                        .as_ref()
+                        .and_then(|data| font.text_width_with_ttf(data, &text))
+                        .unwrap_or_else(|| font.text_width(&text));
+                    pen_x = x.saturating_add(advance);
                 }
             });
             call.set_return_u64(OK);
@@ -832,6 +872,23 @@ fn read_text<H: Host + Sync>(
         .map(|part| u16::from_le_bytes([part[0], part[1]]))
         .collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+fn draw_font_text(
+    bitmap: &mut Bitmap,
+    font: &Font,
+    font_data: Option<&std::sync::Arc<[u8]>>,
+    x: i32,
+    y: i32,
+    text: &str,
+    clip: &Rect,
+    color: u32,
+) {
+    if !font_data
+        .is_some_and(|data| bitmap.text_with_ttf(font, data, x, y, text, clip, color, None))
+    {
+        bitmap.text_in(font, x, y, text, clip, color, None);
+    }
 }
 
 fn draw_on_window<H: Host + Sync>(

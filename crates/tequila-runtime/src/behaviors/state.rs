@@ -232,6 +232,15 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// instance is enough since, unlike D3D9, nothing here renders through
     /// it yet (see `d3d10_device` in `graphics.rs`).
     pub(crate) d3d10_device: Mutex<Option<usize>>,
+    /// Guest ID3D11Device and immediate-context objects, created together by
+    /// D3D11CreateDevice. They back RootsMagic's Edit Person renderer.
+    pub(crate) d3d11_objects: Mutex<Option<(usize, usize)>>,
+    /// Guest D3D11 resources and their directly mapped software backing.
+    pub(crate) d3d11_resources: Mutex<HashMap<usize, super::graphics::D3d11Resource>>,
+    /// Current immediate-context bindings for the D3D11 software renderer.
+    pub(crate) d3d11_render: Mutex<HashMap<usize, super::graphics::D3d11RenderState>>,
+    pub(crate) d3d11_views: Mutex<HashMap<usize, super::graphics::D3d11View>>,
+    pub(crate) d3d11_children: Mutex<HashMap<usize, super::graphics::D3d11Child>>,
     /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
@@ -440,6 +449,11 @@ impl<'h, H: Host> ProcessState<'h, H> {
             d3d9_object: Mutex::new(None),
             d3d9_devices: Mutex::new(HashMap::new()),
             d3d10_device: Mutex::new(None),
+            d3d11_objects: Mutex::new(None),
+            d3d11_resources: Mutex::new(HashMap::new()),
+            d3d11_render: Mutex::new(HashMap::new()),
+            d3d11_views: Mutex::new(HashMap::new()),
+            d3d11_children: Mutex::new(HashMap::new()),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
             graphics_text_format_count: AtomicU32::new(0),

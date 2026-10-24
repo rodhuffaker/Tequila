@@ -18,6 +18,7 @@ tequila-registry = { path = "../tequila-registry" }
 tequila-window = { path = "../tequila-window" }
 tequila-gdi = { path = "../tequila-gdi" }
 tequila-display-headless = { path = "../tequila-display-headless" }
+ab_glyph = "0.2.32"
 serde_json = "1"
 ttf-parser = "0.25"
 

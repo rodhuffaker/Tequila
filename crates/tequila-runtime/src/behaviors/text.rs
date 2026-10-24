@@ -2,9 +2,8 @@
 //! `ExtTextOut`, `DrawText`, text alignment, extents, `GetObject`,
 //! `GetDeviceCaps` and `MulDiv`.
 //!
-//! The typeface is Tequila's own, stretched to the size a font asks for
-//! (`tequila_gdi::Font`); every number a program lays itself out by comes
-//! from the same font that is drawn.
+//! Font selection prefers installed outline faces and falls back to the
+//! built-in bitmap face only when no usable outline font is available.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,7 +168,94 @@ pub(super) fn font_data(font: &Font) -> Option<Arc<[u8]>> {
 }
 
 fn load_font_data(font: &Font) -> Option<Vec<u8>> {
+    // Preserve the Windows face bundled in the active Wine prefix when the
+    // application explicitly asks for a common Windows UI font.
     let face = font.face.to_ascii_lowercase();
+    let is_bold = font.weight >= 600;
+    let windows_name = if face.contains("arial") {
+        Some(match (is_bold, font.italic) {
+            (true, true) => "arialbi.ttf",
+            (true, false) => "arialbd.ttf",
+            (false, true) => "ariali.ttf",
+            (false, false) => "arial.ttf",
+        })
+    } else if face.contains("times") {
+        Some(match (is_bold, font.italic) {
+            (true, true) => "timesbi.ttf",
+            (true, false) => "timesbd.ttf",
+            (false, true) => "timesi.ttf",
+            (false, false) => "times.ttf",
+        })
+    } else if face.contains("tahoma") {
+        Some(if is_bold {
+            "tahomabd.ttf"
+        } else {
+            "tahoma.ttf"
+        })
+    } else if face.contains("trebuchet") || face.contains("segoe") {
+        Some(match (is_bold, font.italic) {
+            (true, true) => "trebucbi.ttf",
+            (true, false) => "trebucbd.ttf",
+            (false, true) => "trebucit.ttf",
+            (false, false) => "trebuc.ttf",
+        })
+    } else if face.contains("courier") {
+        Some(match (is_bold, font.italic) {
+            (true, true) => "courbi.ttf",
+            (true, false) => "courbd.ttf",
+            (false, true) => "couri.ttf",
+            (false, false) => "cour.ttf",
+        })
+    } else {
+        None
+    };
+    if let Some(filename) = windows_name {
+        let mut prefix_dirs = Vec::new();
+        if let Some(prefix) = std::env::var_os("WINEPREFIX") {
+            prefix_dirs.push(std::path::PathBuf::from(prefix));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            prefix_dirs.push(std::path::PathBuf::from(home).join(".wine"));
+        }
+        for prefix in prefix_dirs {
+            let path = prefix.join("drive_c/windows/Fonts").join(filename);
+            if let Ok(bytes) = std::fs::read(path) {
+                if ab_glyph::FontArc::try_from_vec(bytes.clone()).is_ok() {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+
+    // Ask Fontconfig for the closest installed family/style. `-s` returns
+    // alternatives too, so a CFF/OpenType face that ab_glyph cannot parse
+    // does not force the renderer back to its bitmap font.
+    let family = match font.face.trim().to_ascii_lowercase().as_str() {
+        "" | "system" | "ms shell dlg" | "ms shell dlg 2" => "sans-serif",
+        _ => font.face.trim(),
+    };
+    let style = match (font.weight >= 600, font.italic) {
+        (true, true) => "Bold Italic",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (false, false) => "Regular",
+    };
+    let pattern = format!("{family}:style={style}:fontformat=TrueType");
+    if let Ok(output) = std::process::Command::new("fc-match")
+        .args(["-s", "--format=%{file}\\n", "--", &pattern])
+        .output()
+    {
+        if output.status.success() {
+            for path in String::from_utf8_lossy(&output.stdout).lines().take(32) {
+                if let Ok(bytes) = std::fs::read(path) {
+                    if ab_glyph::FontArc::try_from_vec(bytes.clone()).is_ok() {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+
     let stems: &[&str] = if face.contains("mono") || face.contains("courier") {
         &["DejaVuSansMono"]
     } else if face.contains("serif") || face.contains("times") {
@@ -233,6 +319,12 @@ fn load_font_data(font: &Font) -> Option<Vec<u8>> {
     None
 }
 
+fn measured_text_width(font: &Font, text: &str) -> i32 {
+    font_data(font)
+        .and_then(|data| font.text_width_with_ttf(&data, text))
+        .unwrap_or_else(|| font.text_width(text))
+}
+
 fn sfnt_table_range(data: &[u8], table: u32) -> Option<(usize, usize)> {
     if data.len() < 12 {
         return None;
@@ -268,7 +360,7 @@ fn draw_line<H: Host>(
     clip: Rect,
     opaque_rect: Option<Rect>,
 ) -> i32 {
-    let width = font.text_width(text);
+    let width = measured_text_width(font, text);
     let align = dc.text_align;
     let left = match align & TA_CENTER {
         TA_CENTER => x - width / 2,
@@ -286,10 +378,9 @@ fn draw_line<H: Host>(
     );
     let (sx, sy) = (left + dc.origin.0, top + dc.origin.1);
     let opaque = opaque_rect.map(|r| r.offset(dc.origin.0, dc.origin.1));
-    // The native face is the 8 by 8 bitmap face "as it is" (see
-    // `Font::stock`), never a real installed TrueType font standing in for
-    // it, so a native font never takes the `text_with_ttf` path below.
-    let ttf = (!font.native).then(|| font_data(font)).flatten();
+    // Even stock Windows faces should resolve to a real installed font when
+    // possible. `native` only controls the fallback bitmap behavior.
+    let ttf = font_data(font);
     draw(s, dc, |bitmap| {
         if let Some(r) = opaque {
             bitmap.fill(&r, &clip, pixel_of(dc.bk_color));
@@ -720,7 +811,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 };
                 let font = font_of(&s, &dc);
                 let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&font.text_width(&text).to_le_bytes());
+                b[..4].copy_from_slice(&measured_text_width(&font, &text).to_le_bytes());
                 b[4..].copy_from_slice(&font.height.to_le_bytes());
                 if out == 0 || s.host.write(out as usize, &b).is_err() {
                     return fail(&s, call, 0, ERROR_NOACCESS);
@@ -785,7 +876,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 }
                 if size_ptr != 0 {
                     let mut b = [0u8; 8];
-                    b[..4].copy_from_slice(&font.text_width(&text).to_le_bytes());
+                    b[..4].copy_from_slice(&measured_text_width(&font, &text).to_le_bytes());
                     b[4..].copy_from_slice(&font.height.to_le_bytes());
                     if s.host.write(size_ptr as usize, &b).is_err() {
                         return fail(&s, call, 0, ERROR_NOACCESS);
