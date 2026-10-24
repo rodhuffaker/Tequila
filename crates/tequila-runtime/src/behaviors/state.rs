@@ -243,6 +243,8 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) graphics_glyph_analysis_count: AtomicU32,
     /// Arguments retained by IDWriteGlyphRunAnalysis stand-ins.
     pub(crate) graphics_glyph_analyses: Mutex<HashMap<usize, super::graphics::GlyphAnalysis>>,
+    pub(crate) graphics_bitmaps: Mutex<HashMap<usize, super::graphics::D2dBitmap>>,
+    pub(crate) graphics_bitmap_count: AtomicU32,
     /// Each Direct2D render target's DPI (`SetDpi`), by its guest object
     /// pointer. A target with no entry uses the host's real DPI: real
     /// `CreateHwndRenderTarget` defaults to the system DPI until `SetDpi` is
@@ -444,6 +446,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_text_layout_count: AtomicU32::new(0),
             graphics_glyph_analysis_count: AtomicU32::new(0),
             graphics_glyph_analyses: Mutex::new(HashMap::new()),
+            graphics_bitmaps: Mutex::new(HashMap::new()),
+            graphics_bitmap_count: AtomicU32::new(0),
             graphics_target_dpi: Mutex::new(HashMap::new()),
             graphics_target_transform: Mutex::new(HashMap::new()),
             d3d9_resources: Mutex::new(HashMap::new()),

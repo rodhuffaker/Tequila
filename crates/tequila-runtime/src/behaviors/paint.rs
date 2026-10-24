@@ -12,6 +12,7 @@
 //! is how a trace records what was on screen.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -41,6 +42,31 @@ pub const GDI_OBJECT_DELETE: &str = "GDI.OBJECT.DELETE";
 pub const GDI_OBJECT_SELECT: &str = "GDI.OBJECT.SELECT";
 pub const GDI_PEN_CREATE: &str = "GDI.PEN.CREATE";
 pub const GDI_DC_STATE: &str = "GDI.DC.STATE";
+
+fn dump_rm12_bitmap(tag: &str, bitmap: &Bitmap) {
+    static DUMPS: AtomicUsize = AtomicUsize::new(0);
+    if DUMPS.fetch_add(1, Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(bitmap.width() as usize * bitmap.height() as usize * 4);
+    for y in 0..bitmap.height() as i32 {
+        for x in 0..bitmap.width() as i32 {
+            bytes.extend_from_slice(&bitmap.pixel(x, y).unwrap_or(0).to_le_bytes());
+        }
+    }
+    let path = format!(
+        "/tmp/rm12-{tag}-{}x{}.bgra",
+        bitmap.width(),
+        bitmap.height()
+    );
+    if std::fs::write(&path, bytes).is_ok() {
+        eprintln!(
+            "RM12-BITMAP-DUMP {tag} {}x{} {path}",
+            bitmap.width(),
+            bitmap.height()
+        );
+    }
+}
 pub const GDI_LINE: &str = "GDI.LINE";
 pub const GDI_SHAPE: &str = "GDI.SHAPE";
 pub const GDI_BITMAP: &str = "GDI.BITMAP";
@@ -2798,6 +2824,12 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some((source, from)) = source else {
                     return call.set_return_u64(1); // drawing from nothing: nothing is drawn
                 };
+                let trace_rm12 = std::env::var_os("TEQUILA_RM12_BITMAP_TRACE").is_some()
+                    && source.width() >= 1000
+                    && source.height() >= 1000;
+                if trace_rm12 {
+                    dump_rm12_bitmap("bitblt-source", &source);
+                }
                 let target = Rect::new(x, y, x + w, y + h).offset(dest.origin.0, dest.origin.1);
                 // A brush with a pattern combines its own pixel at each place.
                 if let Some(super::brushes::Fill::Pattern { image, background }) =
@@ -2840,6 +2872,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                 draw(&s, &dest, |bm| {
                     bm.blit(&target, &dest.clip, &source, from, rop, pattern)
                 });
+                if trace_rm12 {
+                    if let Some(bitmap) = snapshot(&s, &dest) {
+                        dump_rm12_bitmap("bitblt-dest", &bitmap);
+                    }
+                }
                 if let Some(started) = blit_started {
                     let total_us = started.elapsed().as_micros();
                     if total_us >= 25_000 {

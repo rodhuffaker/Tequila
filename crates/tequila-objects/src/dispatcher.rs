@@ -117,6 +117,20 @@ impl Dispatcher {
         result
     }
 
+    /// Attempts to acquire one waitable while preserving the same lock order
+    /// as `wait`, without waking unrelated parked threads on failure or
+    /// success. This is used by non-blocking lock APIs whose state change is
+    /// invisible to other waiters.
+    pub fn try_wait(&self, object: &dyn Waitable, waiter: u32) -> bool {
+        let _guard = self.lock.lock().expect("dispatcher mutex");
+        if object.poll(waiter) == Poll::NotSignaled {
+            false
+        } else {
+            object.acquire(waiter);
+            true
+        }
+    }
+
     /// Unparks every thread `wait` currently has parked, regardless of what
     /// it is waiting on. The process-wide fallback wake every caller of
     /// `locked` gets; narrower callers (see `WaiterSet`) skip this.

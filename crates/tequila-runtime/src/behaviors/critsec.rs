@@ -180,14 +180,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let section = get_or_create(&s, call.u64(0));
             let tid = guest_thread::current_id();
-            let acquired = s.dispatcher.locked(|| {
-                if section.poll(tid) == Poll::NotSignaled {
-                    false
-                } else {
-                    section.acquire(tid);
-                    true
-                }
-            });
+            let waitable: &dyn Waitable = &*section;
+            let acquired = s.dispatcher.try_wait(waitable, tid);
             call.set_return_u64(u64::from(acquired));
         },
     );

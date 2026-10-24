@@ -37,6 +37,8 @@ const FALLBACK_BUILDER_VTABLE: usize = 0x700;
 const FONT_COLLECTION_VTABLE: usize = 0x800;
 const FONT_FAMILY_VTABLE: usize = 0x900;
 const BRUSHES_OFFSET: usize = 0xB00;
+const D2D_BITMAP_VTABLE: usize = 0x1400;
+const D2D_BITMAP_OBJECTS_OFFSET: usize = 0x2000;
 const FONT_VTABLE: usize = 0xA80;
 const FONT_FACE_VTABLE: usize = 0xC00;
 const GLYPH_ANALYSIS_VTABLE: usize = 0xE00;
@@ -60,6 +62,17 @@ pub(crate) struct GlyphAnalysis {
     pixels_per_dip: f32,
     baseline_x: f32,
     baseline_y: f32,
+}
+
+#[derive(Clone)]
+pub(crate) struct D2dBitmap {
+    width: u32,
+    height: u32,
+    dpi_x: f32,
+    dpi_y: f32,
+    pixel_format: u32,
+    alpha_mode: u32,
+    pixels: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -523,6 +536,83 @@ fn d3d10_create_device<H: Host + Sync>(
     }
 }
 
+const IID_IUNKNOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_IDXGIOBJECT: [u8; 16] = [
+    0xb8, 0x2f, 0xc2, 0xae, 0xf3, 0x76, 0x39, 0x46, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e,
+];
+const IID_IDXGIDEVICE: [u8; 16] = [
+    0xfa, 0x77, 0xec, 0x54, 0x77, 0x13, 0xe6, 0x44, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c,
+];
+const IID_IDXGIADAPTER: [u8; 16] = [
+    0xe1, 0xe7, 0x11, 0x24, 0xac, 0x12, 0xcf, 0x4c, 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0,
+];
+const IID_IDXGIFACTORY: [u8; 16] = [
+    0xec, 0x66, 0x71, 0x7b, 0xc7, 0x21, 0xae, 0x44, 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69,
+];
+const IID_ID3D10DEVICE: [u8; 16] = [
+    0x0f, 0x4c, 0x7e, 0x9b, 0x2c, 0x34, 0x06, 0x41, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0,
+];
+
+fn d3d10_get_parent<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    requested_iid: &[u8; 16],
+    parent: usize,
+) {
+    let iid_ptr = call.u64(1) as usize;
+    let output = call.u64(2) as usize;
+    let mut iid = [0u8; 16];
+    if iid_ptr == 0 || output == 0 {
+        call.set_return_u64(0x8000_4003); // E_POINTER
+    } else if state.host.read(iid_ptr, &mut iid).is_err() || &iid != requested_iid {
+        let _ = state.host.write(output, &0u64.to_le_bytes());
+        call.set_return_u64(0x8000_4002); // E_NOINTERFACE
+    } else if state
+        .host
+        .write(output, &(parent as u64).to_le_bytes())
+        .is_err()
+    {
+        call.set_return_u64(0x8000_4003); // E_POINTER
+    } else {
+        call.set_return_u64(0);
+    }
+}
+
+fn d3d10_query_interface<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    call: &mut ImportCall,
+    interfaces: &[(&[u8; 16], usize)],
+) {
+    let iid_ptr = call.u64(1) as usize;
+    let output = call.u64(2) as usize;
+    let mut iid = [0u8; 16];
+    if iid_ptr == 0 || output == 0 {
+        call.set_return_u64(0x8000_4003); // E_POINTER
+        return;
+    }
+    if state.host.read(iid_ptr, &mut iid).is_err() {
+        let _ = state.host.write(output, &0u64.to_le_bytes());
+        call.set_return_u64(0x8000_4002); // E_NOINTERFACE
+        return;
+    }
+    let Some((_, object)) = interfaces.iter().find(|(supported, _)| **supported == iid) else {
+        let _ = state.host.write(output, &0u64.to_le_bytes());
+        call.set_return_u64(0x8000_4002); // E_NOINTERFACE
+        return;
+    };
+    if state
+        .host
+        .write(output, &(*object as u64).to_le_bytes())
+        .is_err()
+    {
+        call.set_return_u64(0x8000_4003); // E_POINTER
+    } else {
+        call.set_return_u64(0);
+    }
+}
+
 /// Build the single shared guest `ID3D10Device`/`ID3D10Device1` object used
 /// to answer `D3D10CreateDevice`/`D3D10CreateDevice1`. RootsMagic 12 only
 /// calls these to "determine D3D support level" when opening a second
@@ -555,23 +645,28 @@ fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
 
     let object = base + 0x100;
     let vtable = base + 0x200;
+    let dxgi_device = base + 0x300;
+    let dxgi_device_vtable = base + 0x400;
+    let adapter = base + 0x500;
+    let adapter_vtable = base + 0x600;
+    let factory = base + 0x700;
+    let factory_vtable = base + 0x800;
     let mut code = vec![0x31, 0xc0, 0xc3]; // xor eax,eax; ret (S_OK)
     let mut methods = vec![base + PAGE_SIZE; METHOD_COUNT];
     let query = d3d9_entry(state, base, &mut code, 3, {
         let weak = Arc::downgrade(state);
         move |call| {
             let Some(state) = weak.upgrade() else { return };
-            let output = call.u64(2) as usize;
-            if output == 0
-                || state
-                    .host
-                    .write(output, &(object as u64).to_le_bytes())
-                    .is_err()
-            {
-                call.set_return_u64(0x8000_4002); // E_NOINTERFACE
-            } else {
-                call.set_return_u64(0);
-            }
+            d3d10_query_interface(
+                &state,
+                call,
+                &[
+                    (&IID_IUNKNOWN, object),
+                    (&IID_ID3D10DEVICE, object),
+                    (&IID_IDXGIOBJECT, dxgi_device),
+                    (&IID_IDXGIDEVICE, dxgi_device),
+                ],
+            );
         }
     });
     let count = d3d9_entry(state, base, &mut code, 1, |call| call.set_return_u64(1));
@@ -579,12 +674,9 @@ fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     methods[1] = count;
     methods[2] = count;
 
-    // The secondary RootsMagic window uses this device to select its
-    // rendering path. Log each otherwise-unimplemented method once so we
-    // can replace only the methods that this program actually calls with
-    // signature-correct behavior. Returning S_OK without filling outputs
-    // is intentionally still the current behavior until those calls are
-    // identified.
+    // RootsMagic queries this device for IDXGIDevice and then calls
+    // IDXGIObject::GetParent. That interface needs its own vtable; treating
+    // its slot 6 as this D3D10 device's PSSetSamplers caused the invalid call.
     let weak = Arc::downgrade(state);
     for (index, method) in methods.iter_mut().enumerate().skip(3) {
         let weak = weak.clone();
@@ -612,15 +704,117 @@ fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
             .push(entry);
     }
 
-    let vtable_bytes: Vec<u8> = methods
-        .iter()
-        .flat_map(|address| (*address as u64).to_le_bytes())
-        .collect();
+    let mut dxgi_methods = vec![base + PAGE_SIZE; 15]; // IDXGIDevice vtable
+    dxgi_methods[0] = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d10_query_interface(
+                    &state,
+                    call,
+                    &[
+                        (&IID_IUNKNOWN, dxgi_device),
+                        (&IID_IDXGIOBJECT, dxgi_device),
+                        (&IID_IDXGIDEVICE, dxgi_device),
+                    ],
+                );
+            }
+        }
+    });
+    dxgi_methods[1] = count;
+    dxgi_methods[2] = count;
+    dxgi_methods[6] = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d10_get_parent(&state, call, &IID_IDXGIADAPTER, adapter);
+            }
+        }
+    });
+
+    let mut adapter_methods = vec![base + PAGE_SIZE; 10]; // IDXGIAdapter vtable
+    adapter_methods[0] = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d10_query_interface(
+                    &state,
+                    call,
+                    &[
+                        (&IID_IUNKNOWN, adapter),
+                        (&IID_IDXGIOBJECT, adapter),
+                        (&IID_IDXGIADAPTER, adapter),
+                    ],
+                );
+            }
+        }
+    });
+    adapter_methods[1] = count;
+    adapter_methods[2] = count;
+    adapter_methods[6] = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d10_get_parent(&state, call, &IID_IDXGIFACTORY, factory);
+            }
+        }
+    });
+
+    let mut factory_methods = vec![base + PAGE_SIZE; 8]; // IDXGIFactory vtable prefix
+    factory_methods[0] = d3d9_entry(state, base, &mut code, 3, {
+        let weak = Arc::downgrade(state);
+        move |call| {
+            if let Some(state) = weak.upgrade() {
+                d3d10_query_interface(
+                    &state,
+                    call,
+                    &[
+                        (&IID_IUNKNOWN, factory),
+                        (&IID_IDXGIOBJECT, factory),
+                        (&IID_IDXGIFACTORY, factory),
+                    ],
+                );
+            }
+        }
+    });
+    factory_methods[1] = count;
+    factory_methods[2] = count;
+
+    let vtable_bytes = |addresses: &[usize]| {
+        addresses
+            .iter()
+            .flat_map(|address| (*address as u64).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
     if state
         .host
         .write(object, &(vtable as u64).to_le_bytes())
         .is_err()
-        || state.host.write(vtable, &vtable_bytes).is_err()
+        || state.host.write(vtable, &vtable_bytes(&methods)).is_err()
+        || state
+            .host
+            .write(dxgi_device, &(dxgi_device_vtable as u64).to_le_bytes())
+            .is_err()
+        || state
+            .host
+            .write(dxgi_device_vtable, &vtable_bytes(&dxgi_methods))
+            .is_err()
+        || state
+            .host
+            .write(adapter, &(adapter_vtable as u64).to_le_bytes())
+            .is_err()
+        || state
+            .host
+            .write(adapter_vtable, &vtable_bytes(&adapter_methods))
+            .is_err()
+        || state
+            .host
+            .write(factory, &(factory_vtable as u64).to_le_bytes())
+            .is_err()
+        || state
+            .host
+            .write(factory_vtable, &vtable_bytes(&factory_methods))
+            .is_err()
         || state.host.write(base + PAGE_SIZE, &code).is_err()
     {
         let _ = state.space.release(base);
@@ -659,6 +853,10 @@ pub(crate) struct D3d9Resource {
     /// returned. `AddRef`/`Release` keep this real so a long session frees
     /// resources instead of leaking every one ever created.
     pub(crate) refcount: u32,
+    /// Texture storage backing a surface returned from GetSurfaceLevel.
+    pub(crate) parent_texture: Option<usize>,
+    /// This pixel shader samples glyph-atlas alpha and modulates it by c0.
+    pub(crate) alpha_mask_shader: bool,
 }
 
 /// One `D3DVERTEXELEMENT9`: where a vertex attribute lives in a stream.
@@ -672,7 +870,8 @@ pub(crate) struct D3d9VertexElement {
 
 /// The device's drawing-relevant state: what `DrawIndexedPrimitive` reads to
 /// turn bound buffers and a texture into pixels on the target window's
-/// surface. Tequila does not interpret vertex/pixel shader bytecode;
+/// surface. Tequila does not interpret arbitrary vertex/pixel shader bytecode;
+/// it models the observed FireMonkey glyph alpha shader explicitly.
 /// FireMonkey's D3D9 2D canvas context feeds vertex positions already in the
 /// target's pixel space (INFERRED from observed draw calls using small
 /// integer-ish coordinates matching window size, not NDC), so positions are
@@ -697,20 +896,86 @@ fn real_backbuffer_size<'h, H: Host + Sync>(state: &ProcessState<'h, H>, hwnd: u
         .unwrap_or((1920, 1080))
 }
 
-#[derive(Default)]
 pub(crate) struct D3d9RenderState {
     pub(crate) hwnd: Option<u64>,
+    pub(crate) backbuffer: Option<usize>,
+    pub(crate) render_target: Option<usize>,
     pub(crate) stream0: Option<(usize, u32, u32)>,
     pub(crate) indices: Option<usize>,
     pub(crate) decl: Vec<D3d9VertexElement>,
+    pub(crate) vertex_shader: Option<usize>,
+    pub(crate) vertex_shader_constants: Vec<[f32; 4]>,
+    pub(crate) transforms: [[f32; 16]; 3],
+    pub(crate) transform_set: [bool; 3],
     pub(crate) textures: [Option<usize>; 4],
+    /// Pixel shader currently bound with SetPixelShader and its float
+    /// constants. FireMonkey's captured pixel shader uses c0 as the text
+    /// brush color and the A8 glyph atlas as a coverage mask.
+    pub(crate) pixel_shader: Option<usize>,
+    pub(crate) pixel_shader_alpha_mask: bool,
+    /// FireMonkey creates and identifies its glyph-mask shader, then binds
+    /// NULL while drawing glyph atlases through the fixed-function path.
+    /// Keep that observed pipeline capability after the unbind so those
+    /// atlas draws still use coverage and the premultiplied blend state.
+    pub(crate) glyph_alpha_mask_seen: bool,
+    pub(crate) pixel_shader_constants: Vec<[f32; 4]>,
     /// (X, Y, Width, Height) from the last `SetViewport`.
     pub(crate) viewport: Option<(i32, i32, u32, u32)>,
+    /// D3D9 fixed-function output-merger state used by FireMonkey's 2D
+    /// canvas. D3D defaults are blending disabled, ONE/ZERO factors.
+    pub(crate) alpha_blend_enabled: bool,
+    pub(crate) src_blend: u32,
+    pub(crate) dest_blend: u32,
+}
+
+impl Default for D3d9RenderState {
+    fn default() -> Self {
+        Self {
+            hwnd: None,
+            backbuffer: None,
+            render_target: None,
+            stream0: None,
+            indices: None,
+            decl: Vec::new(),
+            vertex_shader: None,
+            vertex_shader_constants: vec![[0.0; 4]; 256],
+            transforms: [
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ],
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ],
+                [
+                    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ],
+            ],
+            transform_set: [false; 3],
+            textures: [None; 4],
+            pixel_shader: None,
+            pixel_shader_alpha_mask: false,
+            glyph_alpha_mask_seen: false,
+            pixel_shader_constants: vec![[0.0; 4]; 256],
+            viewport: None,
+            alpha_blend_enabled: false,
+            src_blend: 2,  // D3DBLEND_ONE
+            dest_blend: 1, // D3DBLEND_ZERO
+        }
+    }
 }
 
 /// `D3DFMT_A8`: an alpha-only texture format FireMonkey uses for glyph and
 /// mask atlases.
 const D3DFMT_A8: u32 = 28;
+const D3DFMT_X8R8G8B8: u32 = 22;
+
+fn d3d9_format_bytes_per_pixel(format: u32) -> usize {
+    if format == D3DFMT_A8 {
+        1
+    } else {
+        4
+    }
+}
 
 static DWRITE_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_RENDER_LOGS: AtomicU64 = AtomicU64::new(0);
@@ -737,11 +1002,197 @@ fn d3d9_device_method<H: Host + Sync>(
     index: usize,
     call: &mut ImportCall,
 ) {
+    // Capture the shader programs supplied by FireMonkey before creating the
+    // guest COM stand-in. This bounded dump lets us recognize the glyph
+    // alpha shader rather than guessing at its texture/alpha behavior.
+    if matches!(index, 91 | 106) {
+        let bytecode = call.u64(1) as usize;
+        let mut tokens = Vec::new();
+        if bytecode != 0 {
+            for word in 0..512usize {
+                let mut raw = [0u8; 4];
+                if state.host.read(bytecode + word * 4, &mut raw).is_err() {
+                    break;
+                }
+                let token = u32::from_le_bytes(raw);
+                tokens.push(token);
+                if token == 0x0000_ffff {
+                    break;
+                }
+            }
+        }
+        static SHADER_LOGS: AtomicU64 = AtomicU64::new(0);
+        let sample = SHADER_LOGS.fetch_add(1, Ordering::Relaxed);
+        if sample < 32 {
+            eprintln!(
+                "D3D9-SHADER sample={sample} kind={} ptr={bytecode:#x} words={} tokens={tokens:08x?}",
+                if index == 91 { "vertex" } else { "pixel" },
+                tokens.len()
+            );
+        }
+    }
+    // IDirect3DDevice9::SetPixelShader is slot 107 (slot 108 is GetPixelShader).
+    // Keep the actual selected program so
+    // the software rasterizer can distinguish FireMonkey's alpha-mask text
+    // draws from the fixed-function draws it already handled.
+    if index == 107 {
+        let shader = (call.u64(1) != 0).then_some(call.u64(1) as usize);
+        let is_alpha_mask = shader
+            .and_then(|shader| d3d9_resource(state, shader))
+            .is_some_and(|resource| resource.alpha_mask_shader);
+        if let Ok(mut devices) = state.d3d9_render.lock() {
+            let render = devices.entry(device).or_default();
+            render.pixel_shader = shader;
+            render.pixel_shader_alpha_mask = is_alpha_mask;
+            render.glyph_alpha_mask_seen |= is_alpha_mask;
+        }
+        call.set_return_u64(0);
+        return;
+    }
+    if index == 92 {
+        let shader = (call.u64(1) != 0).then_some(call.u64(1) as usize);
+        if let Ok(mut devices) = state.d3d9_render.lock() {
+            devices.entry(device).or_default().vertex_shader = shader;
+        }
+        call.set_return_u64(0);
+        return;
+    }
+    if index == 44 {
+        let transform_type = call.u64(1) as usize;
+        let matrix_pointer = call.u64(2) as usize;
+        let slot = match transform_type {
+            2 => Some(0),   // D3DTS_VIEW
+            3 => Some(1),   // D3DTS_PROJECTION
+            256 => Some(2), // D3DTS_WORLD
+            _ => None,
+        };
+        if let (Some(slot), Some(values)) = (slot, read_floats(state, matrix_pointer, 16)) {
+            if let Ok(mut devices) = state.d3d9_render.lock() {
+                let render = devices.entry(device).or_default();
+                render.transforms[slot].copy_from_slice(&values);
+                render.transform_set[slot] = true;
+            }
+            eprintln!("D3D9-TRANSFORM type={transform_type} matrix={values:?}");
+        }
+        call.set_return_u64(0);
+        return;
+    }
+    if index == 94 {
+        let start = call.u64(1) as usize;
+        let data = call.u64(2) as usize;
+        let count = (call.u64(3) as usize).min(256usize.saturating_sub(start));
+        if let Some(values) = read_floats(state, data, count.saturating_mul(4)) {
+            if let Ok(mut devices) = state.d3d9_render.lock() {
+                let constants = &mut devices.entry(device).or_default().vertex_shader_constants;
+                for (index, value) in values.chunks_exact(4).enumerate() {
+                    constants[start + index] = [value[0], value[1], value[2], value[3]];
+                }
+            }
+            static VS_CONSTANT_LOGS: AtomicU64 = AtomicU64::new(0);
+            if VS_CONSTANT_LOGS.fetch_add(1, Ordering::Relaxed) < 48 {
+                eprintln!("D3D9-VS-CONSTANTS start={start} count={count} values={values:?}");
+            }
+        }
+        call.set_return_u64(0);
+        return;
+    }
+    if index == 108 {
+        let output = call.u64(1) as usize;
+        let shader = state
+            .d3d9_render
+            .lock()
+            .ok()
+            .and_then(|devices| devices.get(&device).and_then(|render| render.pixel_shader))
+            .unwrap_or(0);
+        call.set_return_u64(
+            if output != 0
+                && state
+                    .host
+                    .write(output, &(shader as u64).to_le_bytes())
+                    .is_ok()
+            {
+                0
+            } else {
+                0x8007_0057
+            },
+        );
+        return;
+    }
+    // SetPixelShaderConstantF(device, startRegister, data, vector4fCount).
+    // RootsMagic's observed shader uses c0 for brush color; retaining all
+    // constants keeps the behavior correct for subsequent shader programs.
+    if index == 109 {
+        let start = call.u64(1) as usize;
+        let data = call.u64(2) as usize;
+        let count = (call.u64(3) as usize).min(256);
+        if data == 0 || start.checked_add(count).is_none_or(|end| end > 256) {
+            call.set_return_u64(0x8007_0057); // D3DERR_INVALIDCALL
+            return;
+        }
+        let mut bytes = vec![0u8; count * 16];
+        if state.host.read(data, &mut bytes).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        if let Ok(mut devices) = state.d3d9_render.lock() {
+            let constants = &mut devices.entry(device).or_default().pixel_shader_constants;
+            for (slot, raw) in constants[start..start + count]
+                .iter_mut()
+                .zip(bytes.chunks_exact(16))
+            {
+                *slot = std::array::from_fn(|channel| {
+                    f32::from_le_bytes(raw[channel * 4..channel * 4 + 4].try_into().unwrap())
+                });
+            }
+        }
+        call.set_return_u64(0);
+        return;
+    }
+    if matches!(index, 57 | 67 | 69) {
+        static FIXED_STATE_CALLS: AtomicU64 = AtomicU64::new(0);
+        let sample = FIXED_STATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        if sample < 160 {
+            eprintln!(
+                "D3D9-FIXED-STATE sample={sample} method={index} state={} value={:#x}",
+                call.u64(1),
+                call.u64(2)
+            );
+        }
+    }
+    if matches!(index, 81 | 82) {
+        static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+        let sample = DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+        if sample < 128 {
+            eprintln!(
+                "D3D9-DIP sample={sample} args={:x?}",
+                (0..8)
+                    .map(|argument| call.u64(argument))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    if index == 32 || index == 37 {
+        static TARGET_CALLS: AtomicU64 = AtomicU64::new(0);
+        let sample = TARGET_CALLS.fetch_add(1, Ordering::Relaxed);
+        if sample < 160 {
+            let resource = state
+                .d3d9_resources
+                .lock()
+                .ok()
+                .and_then(|resources| resources.get(&(call.u64(2) as usize)).copied());
+            eprintln!(
+                "D3D9-TARGET-CALL sample={sample} method={index} slot={} object={:#x} size={:?}",
+                call.u64(1),
+                call.u64(2),
+                resource.map(|r| (r.kind as u8, r.width, r.height, r.format))
+            );
+        }
+    }
     let output = match index {
         13 => call.u64(1) as usize,
         59 | 61 | 86 | 118 => call.u64(2) as usize,
         91 | 106 => call.u64(2) as usize,
-        14 | 38 => call.u64(2) as usize,
+        14 => call.u64(2) as usize,
         18 | 28 | 29 | 36 => call.u64(if index == 18 {
             4
         } else if index == 36 {
@@ -783,25 +1234,55 @@ fn d3d9_device_method<H: Host + Sync>(
             0,
             call.u64(3) as u32,
         ),
-        28 | 29 | 36 => (
-            D3d9ResourceKind::Surface,
-            (call.u64(1) as u32 as usize)
-                .saturating_mul(call.u64(2) as u32 as usize)
-                .saturating_mul(4),
-            call.u64(1) as u32,
-            call.u64(2) as u32,
-            0,
-        ),
-        38 | 40 => (D3d9ResourceKind::Surface, 4, 1, 1, 0),
+        28 | 29 | 36 => {
+            let width = call.u64(1) as u32;
+            let height = call.u64(2) as u32;
+            let mut format = call.u64(3) as u32;
+            if format == 0 {
+                // RootsMagic creates the Edit Person readback surface with
+                // D3DFMT_UNKNOWN, then copies its active render target into
+                // it. Match the source format so GetRenderTargetData can
+                // transfer the pixels instead of rejecting the pair.
+                let inferred = state
+                    .d3d9_render
+                    .lock()
+                    .ok()
+                    .and_then(|devices| {
+                        let render = devices.get(&device)?;
+                        let target = render.render_target.or(render.backbuffer)?;
+                        d3d9_resource(state, target).map(|resource| resource.format)
+                    })
+                    .filter(|format| *format != 0);
+                format = inferred.unwrap_or(21); // D3DFMT_A8R8G8B8
+            }
+            (
+                D3d9ResourceKind::Surface,
+                (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(d3d9_format_bytes_per_pixel(format)),
+                width,
+                height,
+                format,
+            )
+        }
         86 => (D3d9ResourceKind::VertexDeclaration, 0, 0, 0, 0),
         91 | 106 => (D3d9ResourceKind::Shader, 0, 0, 0, 0),
         43 => return d3d9_clear(state, device, call),
+        57 => return d3d9_set_render_state(state, device, call),
         47 => return d3d9_set_viewport(state, device, call),
         65 => return d3d9_set_texture(state, device, call),
-        82 => return d3d9_draw_indexed_primitive(state, device, call),
+        81 => return d3d9_draw_primitives(state, device, call, false),
+        82 => return d3d9_draw_primitives(state, device, call, true),
         87 => return d3d9_set_vertex_declaration(state, device, call),
         100 => return d3d9_set_stream_source(state, device, call),
         104 => return d3d9_set_indices(state, device, call),
+        32 => return d3d9_get_render_target_data(state, call),
+        37 => return d3d9_set_render_target(state, device, call),
+        38 => return d3d9_get_render_target(state, device, call),
+        40 => {
+            call.set_return_u64(0x8876_086a); // D3DERR_NOTFOUND: no depth surface
+            return;
+        }
         17 => {
             // IDirect3DDevice9::Present is the boundary at which the guest
             // expects its completed D3D frame to become visible. Drawing
@@ -815,6 +1296,8 @@ fn d3d9_device_method<H: Host + Sync>(
                 .and_then(|render| render.get(&device).and_then(|r| r.hwnd))
                 .and_then(|hwnd| d3d9_target_hwnd(state, hwnd));
             if let Some(hwnd) = hwnd {
+                d3d9_sync_backbuffer_size(state, device);
+                d3d9_present_backbuffer(state, device, hwnd);
                 super::paint::present(state, hwnd);
             }
             call.set_return_u64(0);
@@ -908,6 +1391,24 @@ fn d3d9_device_method<H: Host + Sync>(
         {
             if index == 86 {
                 d3d9_store_vertex_declaration(state, resource, call.u64(1) as usize);
+            } else if index == 106 {
+                let alpha_mask = d3d9_is_glyph_alpha_pixel_shader(state, call.u64(1) as usize);
+                static SHADER_CLASS_LOGS: AtomicU64 = AtomicU64::new(0);
+                if SHADER_CLASS_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+                    eprintln!(
+                        "D3D9-SHADER-CLASS object={resource:#x} alpha_mask_glyph={alpha_mask}"
+                    );
+                }
+                if let Ok(mut resources) = state.d3d9_resources.lock() {
+                    if let Some(resource) = resources.get_mut(&resource) {
+                        resource.alpha_mask_shader = alpha_mask;
+                    }
+                }
+                if alpha_mask {
+                    if let Ok(mut devices) = state.d3d9_render.lock() {
+                        devices.entry(device).or_default().glyph_alpha_mask_seen = true;
+                    }
+                }
             }
             call.set_return_u64(0);
         }
@@ -916,6 +1417,89 @@ fn d3d9_device_method<H: Host + Sync>(
             call.set_return_u64(0x8007_000e);
         }
     }
+}
+
+/// Recognizes the FireMonkey pixel shader observed in RootsMagic 12. It
+/// declares c1 as zero, samples t0, multiplies the sampled alpha by c0, and
+/// writes the result. D3DSI comments (including CTAB) are skipped by length.
+fn d3d9_is_glyph_alpha_pixel_shader<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    bytecode: usize,
+) -> bool {
+    if bytecode == 0 {
+        return false;
+    }
+    let mut words = Vec::new();
+    for index in 0..512usize {
+        let mut raw = [0u8; 4];
+        if state.host.read(bytecode + index * 4, &mut raw).is_err() {
+            return false;
+        }
+        let word = u32::from_le_bytes(raw);
+        words.push(word);
+        if word == 0x0000_ffff {
+            break;
+        }
+    }
+    if words.first().is_none_or(|version| version >> 16 != 0xffff) {
+        return false;
+    }
+    let mut cursor = 1usize;
+    let mut opcodes = Vec::new();
+    let mut defines_zero_c1 = false;
+    while cursor < words.len() {
+        let token = words[cursor];
+        if token == 0x0000_ffff {
+            break;
+        }
+        let opcode = token & 0xffff;
+        if opcode == 0xfffe {
+            let comment_words = ((token >> 16) & 0x7fff) as usize;
+            cursor = cursor.saturating_add(1 + comment_words);
+            continue;
+        }
+        if opcode == 0x51 && cursor + 5 < words.len() {
+            // D3DSIO_DEF: destination c1 followed by four float values.
+            if words[cursor + 1] == 0xa00f_0001
+                && words[cursor + 2..cursor + 6].iter().all(|&v| v == 0)
+            {
+                defines_zero_c1 = true;
+            }
+        }
+        opcodes.push(opcode);
+        let operand_words = ((token >> 24) & 0x0f) as usize;
+        cursor = cursor.saturating_add(1 + operand_words);
+    }
+    defines_zero_c1
+        && opcodes
+            .windows(4)
+            .any(|ops| ops == [0x42, 0x05, 0x58, 0x01])
+}
+
+/// Records the fixed-function blend state used by Direct3D's output merger.
+/// RootsMagic's FireMonkey canvas changes this per draw (including disabling
+/// blending for opaque fills), so always source-over compositing every draw
+/// produces incorrect pixels.
+fn d3d9_set_render_state<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
+    const D3DRS_SRCBLEND: u32 = 19;
+    const D3DRS_DESTBLEND: u32 = 20;
+    const D3DRS_ALPHABLENDENABLE: u32 = 27;
+    let render_state = call.u64(1) as u32;
+    let value = call.u64(2) as u32;
+    if let Ok(mut devices) = state.d3d9_render.lock() {
+        let render = devices.entry(device).or_default();
+        match render_state {
+            D3DRS_SRCBLEND => render.src_blend = value,
+            D3DRS_DESTBLEND => render.dest_blend = value,
+            D3DRS_ALPHABLENDENABLE => render.alpha_blend_enabled = value != 0,
+            _ => {}
+        }
+    }
+    call.set_return_u64(0);
 }
 
 const D3DDECLUSAGE_POSITION: u8 = 0;
@@ -933,24 +1517,40 @@ fn d3d9_resource(state: &ProcessState<'_, impl Host>, object: usize) -> Option<D
 /// often a zero-size helper FireMonkey creates just to obtain a device
 /// before the real window exists, which Tequila gives no host surface
 /// (`paint::create_surface`); if that window has none, fall back to the
-/// first top-level window that does (INFERRED: there is normally exactly
-/// one visible top-level window this early in startup).
+/// newest top-level window that has a surface when a secondary FireMonkey
+/// form reuses the helper device created before its own window existed.
 fn d3d9_target_hwnd<H: Host + Sync>(state: &ProcessState<'_, H>, hwnd: u64) -> Option<u64> {
     if state.surfaces.lock().ok()?.contains_key(&hwnd) {
         return Some(hwnd);
     }
-    state
+    let target = state
         .windows
         .lock()
         .ok()?
-        .top_levels()
+        .top_levels_z()
         .into_iter()
         .find(|candidate| {
             state
                 .surfaces
                 .lock()
                 .is_ok_and(|surfaces| surfaces.contains_key(candidate))
-        })
+        });
+    static TARGET_LOGS: AtomicU64 = AtomicU64::new(0);
+    if let Some(target) = target {
+        let geom = state.windows.lock().ok().and_then(|windows| {
+            Some((
+                windows.top_level(hwnd)?,
+                windows.offset_in_top_level(hwnd)?,
+                windows.window_rect(hwnd)?,
+            ))
+        });
+        if TARGET_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+            eprintln!("D3D9-TARGET hwnd={hwnd:#x} target={target:#x} geometry={geom:?}");
+        }
+        Some(target)
+    } else {
+        None
+    }
 }
 
 fn d3d9_clear<H: Host + Sync>(
@@ -965,6 +1565,20 @@ fn d3d9_clear<H: Host + Sync>(
         return;
     }
     let color = call.u64(4) as u32;
+    let render_target = state
+        .d3d9_render
+        .lock()
+        .ok()
+        .and_then(|render| render.get(&device).and_then(|render| render.render_target));
+    if let Some(target) = render_target.and_then(|target| d3d9_resource(state, target)) {
+        let count = (target.width as usize).saturating_mul(target.height as usize);
+        if count == 0 || count.saturating_mul(4) > target.backing_size {
+            return;
+        }
+        let bytes = color.to_le_bytes().repeat(count);
+        let _ = state.host.write(target.backing, &bytes);
+        return;
+    }
     let Some(hwnd) = state
         .d3d9_render
         .lock()
@@ -1137,12 +1751,15 @@ fn reclaim_unreferenced_d3d9_resources<H: Host + Sync>(state: &Arc<ProcessState<
         .map(|(&object, _)| object)
         .collect();
     for object in unreferenced {
-        state
+        let resource = state
             .d3d9_resources
             .lock()
             .expect("d3d9 resources mutex")
             .remove(&object);
         let _ = state.space.release(object - D3D9_RESOURCE_OBJECT);
+        if let Some(parent) = resource.and_then(|resource| resource.parent_texture) {
+            d3d9_resource_release(state, parent);
+        }
     }
 }
 
@@ -1223,16 +1840,16 @@ fn modulate_color(a: u32, b: u32) -> u32 {
     (mix(24) << 24) | (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-/// Draws `ID3DDevice9::DrawIndexedPrimitive`. Tequila does not run vertex or
-/// pixel shader bytecode: FireMonkey's D3D9 2D canvas context feeds vertex
+/// Draws `ID3DDevice9::DrawIndexedPrimitive`. Tequila does not run arbitrary
+/// shader bytecode. FireMonkey's D3D9 2D canvas context feeds vertex
 /// positions already in the render target's pixel space, so positions are
-/// taken directly, and the pixel shader's effect is approximated as the
-/// standard "sample texture, modulate by vertex color" used for solid fills,
-/// images and glyph atlases alike (INFERRED).
-fn d3d9_draw_indexed_primitive<H: Host + Sync>(
+/// taken directly. Its observed glyph alpha shader is modeled explicitly;
+/// other draws use the standard texture/vertex-color approximation.
+fn d3d9_draw_primitives<H: Host + Sync>(
     state: &Arc<ProcessState<'_, H>>,
     device: usize,
     call: &mut ImportCall,
+    indexed: bool,
 ) {
     call.set_return_u64(0);
     const D3DPT_TRIANGLELIST: u64 = 4;
@@ -1240,10 +1857,29 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
         return;
     }
     let base_vertex = call.u64(2) as i32;
-    let start_index = call.u64(5) as u32;
-    let primitive_count = call.u64(6) as u32;
+    let start_index = if indexed { call.u64(5) as u32 } else { 0 };
+    let primitive_count = call.u64(if indexed { 6 } else { 3 }) as u32;
 
-    let (hwnd, stream0, indices, decl, texture_slot, viewport) = {
+    let (
+        hwnd,
+        stream0,
+        indices,
+        decl,
+        vertex_shader,
+        vertex_shader_constants,
+        transforms,
+        transform_set,
+        texture_slot,
+        pixel_shader,
+        pixel_shader_alpha_mask,
+        glyph_alpha_mask_seen,
+        pixel_shader_color,
+        viewport,
+        alpha_blend_enabled,
+        src_blend,
+        dest_blend,
+        render_target,
+    ) = {
         let Ok(render) = state.d3d9_render.lock() else {
             return;
         };
@@ -1255,24 +1891,66 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
             render.stream0,
             render.indices,
             render.decl.clone(),
+            render.vertex_shader,
+            render.vertex_shader_constants.clone(),
+            render.transforms,
+            render.transform_set,
             render.textures[0],
+            render.pixel_shader,
+            render.pixel_shader_alpha_mask,
+            render.glyph_alpha_mask_seen,
+            render.pixel_shader_constants[0],
             render.viewport,
+            render.alpha_blend_enabled,
+            render.src_blend,
+            render.dest_blend,
+            render.render_target,
         )
     };
-    let (Some(hwnd), Some((vb, vb_offset, stride)), Some(ib)) = (hwnd, stream0, indices) else {
+    let (Some(hwnd), Some((vb, vb_offset, stride))) = (hwnd, stream0) else {
         return;
+    };
+    let ib_resource = if indexed {
+        let Some(ib) = indices.and_then(|ib| d3d9_resource(state, ib)) else {
+            return;
+        };
+        Some(ib)
+    } else {
+        None
     };
     let Some(hwnd) = d3d9_target_hwnd(state, hwnd) else {
         return;
     };
+    let target_resource = render_target.and_then(|target| d3d9_resource(state, target));
+    if render_target.is_some() && target_resource.is_none() {
+        return;
+    }
+    let backbuffer_draw_sample = if super::state::render_timing_enabled()
+        && target_resource.is_none_or(|info| info.width > 128 || info.height > 128)
+    {
+        static BACKBUFFER_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
+        let sample = BACKBUFFER_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
+        (sample < 96).then_some(sample)
+    } else {
+        None
+    };
     let Some(vb_resource) = d3d9_resource(state, vb) else {
         return;
     };
-    let Some(ib_resource) = d3d9_resource(state, ib) else {
-        return;
-    };
-    let index_size = if ib_resource.format == 102 { 4 } else { 2 };
+    let index_size = ib_resource.map_or(2, |ib| if ib.format == 102 { 4 } else { 2 });
     let texture = texture_slot.and_then(|ptr| d3d9_resource(state, ptr));
+    if let Some(sample) = backbuffer_draw_sample {
+        eprintln!(
+            "D3D9-BACKBUFFER-DRAW sample={sample} indexed={indexed} hwnd={hwnd:#x} rt={:?} viewport={viewport:?} primitives={primitive_count} start_index={start_index} stride={:?} shader={pixel_shader:?} alpha_mask={pixel_shader_alpha_mask} c0={pixel_shader_color:?} texture={:?}",
+            target_resource.map(|info| (info.width, info.height, info.format)),
+            stream0.map(|(_, _, stride)| stride),
+            texture.map(|info| (info.width, info.height, info.format)),
+        );
+    }
+    // The live editor trace uses a 12x54 texture for the glyph atlas. Keep
+    // this fallback narrow: the same render pass also draws 64x64 icons.
+    let fixed_function_glyph_atlas =
+        glyph_alpha_mask_seen && texture.is_some_and(|info| info.width <= 16 && info.height <= 64);
     let texture_bytes = texture.and_then(|info| {
         let mut bytes = vec![0u8; info.backing_size];
         state.host.read(info.backing, &mut bytes).ok()?;
@@ -1286,20 +1964,26 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
                     .as_ref()
                     .map(|(_, bytes)| bytes.iter().filter(|&&byte| byte != 0).count())
                     .unwrap_or(0);
+                let alpha_nonzero = texture_bytes
+                    .as_ref()
+                    .map(|(_, bytes)| bytes.chunks_exact(4).filter(|pixel| pixel[3] != 0).count())
+                    .unwrap_or(0);
                 format!(
-                    "ptr={:#x} size={}x{} format={} bytes={} nonzero={}",
+                    "ptr={:#x} size={}x{} format={} bytes={} nonzero={} alpha_nonzero={}",
                     texture_slot.unwrap_or(0),
                     info.width,
                     info.height,
                     info.format,
                     info.backing_size,
-                    nonzero
+                    nonzero,
+                    alpha_nonzero
                 )
             });
             eprintln!(
-            "D3D9-DRAW sample={draw_sample} hwnd={hwnd:#x} primitive_count={primitive_count} base_vertex={base_vertex} start_index={start_index} stride={:?} decl={decl:?} texture={texture_info:?}",
-            stream0.map(|(_, _, stride)| stride)
-        );
+                "D3D9-DRAW sample={draw_sample} hwnd={hwnd:#x} primitive_count={primitive_count} base_vertex={base_vertex} start_index={start_index} stride={:?} decl={decl:?} vertex_shader={vertex_shader:?} vs_constants={:?} pixel_shader={pixel_shader:?} alpha_mask={pixel_shader_alpha_mask} c0={pixel_shader_color:?} texture={texture_info:?}",
+                stream0.map(|(_, _, stride)| stride)
+                , &vertex_shader_constants[..vertex_shader_constants.len().min(4)]
+            );
         }
     }
 
@@ -1319,13 +2003,35 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
         .find(|e| e.usage == D3DDECLUSAGE_TEXCOORD && e.usage_index == 0)
         .map(|e| e.offset as usize);
 
-    let Ok(mut surfaces) = state.surfaces.lock() else {
-        return;
+    let mut target_bitmap = if let Some(info) = target_resource {
+        let pixel_count = (info.width as usize).saturating_mul(info.height as usize);
+        let byte_count = pixel_count.saturating_mul(4);
+        if byte_count == 0 || byte_count > info.backing_size {
+            return;
+        }
+        let mut bytes = vec![0u8; byte_count];
+        if state.host.read(info.backing, &mut bytes).is_err() {
+            return;
+        }
+        let pixels = bytes
+            .chunks_exact(4)
+            .map(|pixel| u32::from_le_bytes(pixel.try_into().unwrap()))
+            .collect();
+        tequila_gdi::Bitmap::from_pixels(info.width, info.height, pixels)
+    } else {
+        let Ok(surfaces) = state.surfaces.lock() else {
+            return;
+        };
+        let Some(surface) = surfaces.get(&hwnd) else {
+            return;
+        };
+        surface.bitmap.clone()
     };
-    let Some(surface) = surfaces.get_mut(&hwnd) else {
-        return;
-    };
-    let bounds = surface.bitmap.bounds();
+    let bounds = target_bitmap.bounds();
+    // Window surfaces are opaque; A8R8G8B8 offscreen surfaces carry coverage
+    // between passes (RootsMagic uses these for its glyph masks). Preserve
+    // their blended alpha until the final window presentation.
+    let opaque_alpha = target_resource.is_none_or(|info| info.format == D3DFMT_X8R8G8B8);
     let clip = match viewport {
         Some((x, y, width, height)) => tequila_gdi::Rect::new(
             x,
@@ -1361,7 +2067,60 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
             .and_then(|offset| read_floats(state, vertex_address + offset, 2))
             .map(|v| [v[0], v[1]])
             .unwrap_or([0.0, 0.0]);
-        Some(([position[0], position[1]], color, uv))
+        let mut position = [position[0], position[1]];
+        // RootsMagic's FireMonkey fixed-function canvas uploads its 2D
+        // projection through c0..c3, even while SetVertexShader is NULL.
+        // The coefficients map a 64x64 glyph tile into clip space; applying
+        // the viewport transform is what places the glyphs across the D3D
+        // target instead of leaving them packed into its upper-left corner.
+        let constants = &vertex_shader_constants;
+        let fmx_projection = target_resource.is_some_and(|info| info.width > 128)
+            && (0.01..=0.07).contains(&constants[0][0])
+            && constants[1][1] < 0.0
+            && (constants[0][0] + constants[1][1]).abs() < 0.0001
+            && (constants[3][0] + 2.0).abs() < 0.01
+            && (constants[3][1] - 2.0).abs() < 0.01
+            && constants[3][3].abs() > 0.001;
+        if fmx_projection {
+            let input = [position[0], position[1], 0.0, 1.0];
+            let mut clip_position = [0.0f32; 4];
+            for component in 0..4 {
+                clip_position[component] = (0..4)
+                    .map(|row| input[row] * constants[row][component])
+                    .sum();
+            }
+            if clip_position[3].abs() > f32::EPSILON {
+                let viewport =
+                    viewport.unwrap_or((0, 0, bounds.width() as u32, bounds.height() as u32));
+                position = [
+                    viewport.0 as f32
+                        + (clip_position[0] / clip_position[3] + 1.0) * viewport.2 as f32 * 0.5,
+                    viewport.1 as f32
+                        + (1.0 - clip_position[1] / clip_position[3]) * viewport.3 as f32 * 0.5,
+                ];
+            }
+        } else if transform_set.iter().any(|&set| set) {
+            let input = [position[0], position[1], 0.0, 1.0];
+            let mut point = input;
+            for matrix in transforms {
+                let mut next = [0.0f32; 4];
+                for column in 0..4 {
+                    next[column] = (0..4)
+                        .map(|row| point[row] * matrix[row * 4 + column])
+                        .sum();
+                }
+                point = next;
+            }
+            if point[3].abs() > f32::EPSILON {
+                let viewport =
+                    viewport.unwrap_or((0, 0, bounds.width() as u32, bounds.height() as u32));
+                position = [
+                    viewport.0 as f32 + (point[0] / point[3] + 1.0) * viewport.2 as f32 * 0.5,
+                    viewport.1 as f32 + (1.0 - point[1] / point[3]) * viewport.3 as f32 * 0.5,
+                ];
+            }
+        }
+        Some((position, color, uv))
     };
 
     for primitive in 0..primitive_count {
@@ -1369,21 +2128,25 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
         let mut triangle = [([0.0f32; 2], 0xffff_ffffu32, [0.0f32; 2]); 3];
         let mut ok = true;
         for (slot, triangle_vertex) in triangle.iter_mut().enumerate() {
-            let index_address = ib_resource.backing + (base + slot) * index_size;
-            let mut raw = [0u8; 4];
-            let vertex_index = if index_size == 2 {
-                let mut small = [0u8; 2];
-                if state.host.read(index_address, &mut small).is_err() {
-                    ok = false;
-                    break;
+            let vertex_index = if let Some(ib_resource) = ib_resource {
+                let index_address = ib_resource.backing + (base + slot) * index_size;
+                let mut raw = [0u8; 4];
+                if index_size == 2 {
+                    let mut small = [0u8; 2];
+                    if state.host.read(index_address, &mut small).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    u16::from_le_bytes(small) as i32
+                } else {
+                    if state.host.read(index_address, &mut raw).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    u32::from_le_bytes(raw) as i32
                 }
-                u16::from_le_bytes(small) as i32
             } else {
-                if state.host.read(index_address, &mut raw).is_err() {
-                    ok = false;
-                    break;
-                }
-                u32::from_le_bytes(raw) as i32
+                (primitive * 3 + slot as u32) as i32
             };
             match read_vertex(vertex_index) {
                 Some(v) => *triangle_vertex = v,
@@ -1396,17 +2159,101 @@ fn d3d9_draw_indexed_primitive<H: Host + Sync>(
         if !ok {
             continue;
         }
+        if backbuffer_draw_sample.is_some() && primitive == 0 {
+            eprintln!(
+                "D3D9-BACKBUFFER-GEOMETRY sample={:?} triangle={triangle:?}",
+                backbuffer_draw_sample
+            );
+        }
+        if fixed_function_glyph_atlas {
+            static GLYPH_TRIANGLE_LOGS: AtomicU64 = AtomicU64::new(0);
+            let sample = GLYPH_TRIANGLE_LOGS.fetch_add(1, Ordering::Relaxed);
+            if super::state::render_timing_enabled() && sample < 12 {
+                eprintln!(
+                    "D3D9-GLYPH-TRIANGLE sample={sample} viewport={viewport:?} clip={clip:?} vertices={triangle:?} texture={}x{} format={} pitch={} blend=({src_blend},{dest_blend})",
+                    texture.map_or(0, |info| info.width),
+                    texture.map_or(0, |info| info.height),
+                    texture.map_or(0, |info| info.format),
+                    texture.map_or(0, |info| info.pitch),
+                );
+            }
+        }
         rasterize_triangle(
-            &mut surface.bitmap,
+            &mut target_bitmap,
             &clip,
             &triangle,
             uv_offset.is_some(),
             texture_bytes
                 .as_ref()
                 .map(|(info, bytes)| (info, bytes.as_slice())),
+            alpha_blend_enabled || fixed_function_glyph_atlas,
+            if fixed_function_glyph_atlas {
+                2
+            } else {
+                src_blend
+            },
+            if fixed_function_glyph_atlas {
+                6
+            } else {
+                dest_blend
+            },
+            (pixel_shader_alpha_mask || fixed_function_glyph_atlas).then_some(pixel_shader_color),
+            opaque_alpha,
         );
     }
-    surface.last_presented_hash = None;
+    if let Some(info) = target_resource {
+        if super::state::render_timing_enabled()
+            && (info.width, info.height) == (64, 64)
+            && texture.is_some_and(|tex| (tex.width, tex.height) == (64, 64))
+        {
+            static CACHE_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let dump = CACHE_DUMPS.fetch_add(1, Ordering::Relaxed);
+            if dump < 8 {
+                if let Some((_, bytes)) = texture_bytes.as_ref() {
+                    let _ = std::fs::write(format!("/tmp/rm12-cache-source-{dump}.bgra"), bytes);
+                }
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-cache-target-{dump}.bgra"),
+                    target_bitmap.bytes(),
+                );
+                eprintln!(
+                    "D3D9-CACHE-DUMP sample={dump} source=64x64 destination={}x{}",
+                    info.width, info.height
+                );
+            }
+        }
+        if super::state::render_timing_enabled()
+            && fixed_function_glyph_atlas
+            && (info.width, info.height) == (64, 64)
+            && texture.is_some_and(|tex| (tex.width, tex.height) == (12, 54))
+        {
+            static GLYPH_BITMAP_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let dump = GLYPH_BITMAP_DUMPS.fetch_add(1, Ordering::Relaxed);
+            if dump < 8 {
+                if let Some((_, bytes)) = texture_bytes.as_ref() {
+                    let _ = std::fs::write(format!("/tmp/rm12-glyph-source-{dump}.bgra"), bytes);
+                }
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-glyph-target-{dump}.bgra"),
+                    target_bitmap.bytes(),
+                );
+                eprintln!(
+                    "D3D9-GLYPH-DUMP sample={dump} source={}x{} format={} destination={}x{} alpha_opaque={opaque_alpha}",
+                    texture.map_or(0, |tex| tex.width),
+                    texture.map_or(0, |tex| tex.height),
+                    texture.map_or(0, |tex| tex.format),
+                    info.width,
+                    info.height,
+                );
+            }
+        }
+        let _ = state.host.write(info.backing, &target_bitmap.bytes());
+    } else if let Ok(mut surfaces) = state.surfaces.lock() {
+        if let Some(surface) = surfaces.get_mut(&hwnd) {
+            surface.bitmap = target_bitmap;
+            surface.last_presented_hash = None;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1416,6 +2263,11 @@ fn rasterize_triangle(
     triangle: &[([f32; 2], u32, [f32; 2]); 3],
     has_uv: bool,
     texture: Option<(&D3d9Resource, &[u8])>,
+    alpha_blend_enabled: bool,
+    src_blend: u32,
+    dest_blend: u32,
+    pixel_shader_color: Option<[f32; 4]>,
+    opaque_alpha: bool,
 ) {
     let (p0, c0, uv0) = triangle[0];
     let (p1, c1, uv1) = triangle[1];
@@ -1460,7 +2312,32 @@ fn rasterize_triangle(
                         .floor()
                         .clamp(0.0, (info.height.max(1) - 1) as f32)
                         as u32;
-                    color = if info.format == D3DFMT_A8 {
+                    color = if let Some(shader_color) = pixel_shader_color {
+                        // The captured FireMonkey PS 2.0 shader is precisely
+                        // `sampled alpha * c0`. The atlas is stored as
+                        // A8R8G8B8, so sampling only its alpha matters.
+                        let sampled_alpha = if info.format == D3DFMT_A8 {
+                            bytes
+                                .get((ty * info.pitch + tx) as usize)
+                                .copied()
+                                .unwrap_or(0)
+                        } else {
+                            bytes
+                                .get((ty * info.pitch + tx * 4 + 3) as usize)
+                                .copied()
+                                .unwrap_or(0)
+                        } as u32;
+                        // D3D shader constants are RGBA vectors; software
+                        // bitmap pixels are stored as 0xAARRGGBB.
+                        let [red, green, blue, brush_alpha] = shader_color
+                            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u32);
+                        let brush = (brush_alpha << 24) | (red << 16) | (green << 8) | blue;
+                        let coverage = (sampled_alpha << 24)
+                            | (sampled_alpha << 16)
+                            | (sampled_alpha << 8)
+                            | sampled_alpha;
+                        modulate_color(brush, coverage)
+                    } else if info.format == D3DFMT_A8 {
                         let offset = (ty * info.pitch + tx) as usize;
                         let alpha = bytes.get(offset).copied().unwrap_or(0) as u32;
                         ((alpha * (color >> 24) / 255) << 24) | (color & 0x00ff_ffff)
@@ -1475,8 +2352,71 @@ fn rasterize_triangle(
                     };
                 }
             }
-            bitmap.blend_pixel(px, py, clip, color);
+            if alpha_blend_enabled {
+                let destination = bitmap.pixel(px, py).unwrap_or(0xff00_0000);
+                let blend = |channel: u32| -> u32 {
+                    let source_component = (color >> channel) & 0xff;
+                    let destination_component = (destination >> channel) & 0xff;
+                    let source_alpha = color >> 24;
+                    let destination_alpha = destination >> 24;
+                    let source_factor = d3d9_blend_factor(
+                        src_blend,
+                        source_component,
+                        destination_component,
+                        source_alpha,
+                        destination_alpha,
+                    );
+                    let destination_factor = d3d9_blend_factor(
+                        dest_blend,
+                        source_component,
+                        destination_component,
+                        source_alpha,
+                        destination_alpha,
+                    );
+                    (source_component * source_factor + destination_component * destination_factor)
+                        .div_ceil(255)
+                        .min(255)
+                };
+                let output_alpha = if opaque_alpha { 0xff } else { blend(24) };
+                let output = (output_alpha << 24) | (blend(16) << 16) | (blend(8) << 8) | blend(0);
+                bitmap.set_pixel(px, py, clip, output);
+            } else {
+                // X8R8G8B8 window surfaces must remain opaque; A8R8G8B8
+                // intermediate surfaces retain their source alpha.
+                let output = if opaque_alpha {
+                    color | 0xff00_0000
+                } else {
+                    color
+                };
+                bitmap.set_pixel(px, py, clip, output);
+            }
         }
+    }
+}
+
+/// Returns one 8-bit D3DBLEND factor. The color and alpha components are
+/// passed separately because SRCALPHA/DESTALPHA apply the same factor to
+/// each color channel.
+fn d3d9_blend_factor(
+    factor: u32,
+    source_component: u32,
+    destination_component: u32,
+    source_alpha: u32,
+    destination_alpha: u32,
+) -> u32 {
+    match factor {
+        1 => 0,   // ZERO
+        2 => 255, // ONE
+        3 => source_component,
+        4 => 255 - source_component,
+        5 => source_alpha,
+        6 => 255 - source_alpha,
+        7 => destination_alpha,
+        8 => 255 - destination_alpha,
+        9 => destination_component,
+        10 => 255 - destination_component,
+        11 => source_alpha.min(255 - destination_alpha), // SRCALPHASAT
+        _ => 0,
     }
 }
 
@@ -1545,19 +2485,7 @@ fn d3d9_create_resource<H: Host + Sync>(
                 call.set_return_u64(0x8000_4005);
                 return;
             };
-            d3d9_resource_method(
-                &state,
-                object,
-                device,
-                kind,
-                index,
-                backing,
-                backing_size,
-                width,
-                height,
-                format,
-                call,
-            );
+            d3d9_resource_method(&state, object, device, kind, index, call);
         }));
         let address = base + PAGE_SIZE + code.len();
         code.extend_from_slice(&entry.stub());
@@ -1592,33 +2520,312 @@ fn d3d9_create_resource<H: Host + Sync>(
                 width,
                 height,
                 format,
-                pitch: width.saturating_mul(
-                    if matches!(kind, D3d9ResourceKind::Texture) && format == D3DFMT_A8 {
-                        1
-                    } else {
-                        4
-                    },
-                ),
+                pitch: width.saturating_mul(d3d9_format_bytes_per_pixel(format) as u32),
                 refcount: 1,
+                parent_texture: None,
+                alpha_mask_shader: false,
             },
         );
     }
     Some(object)
 }
 
+fn d3d9_create_surface_view<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    texture: usize,
+) -> Option<usize> {
+    let parent = state.d3d9_resources.lock().ok()?.get(&texture).copied()?;
+    if !matches!(parent.kind, D3d9ResourceKind::Texture) {
+        return None;
+    }
+    let surface = d3d9_create_resource(
+        state,
+        device,
+        D3d9ResourceKind::Surface,
+        parent.backing_size,
+        parent.width,
+        parent.height,
+        parent.format,
+    )?;
+    d3d9_resource_addref(state, texture);
+    if let Ok(mut resources) = state.d3d9_resources.lock() {
+        if let Some(view) = resources.get_mut(&surface) {
+            view.backing = parent.backing;
+            view.backing_size = parent.backing_size;
+            view.pitch = parent.pitch;
+            view.format = parent.format;
+            view.parent_texture = Some(texture);
+        }
+    }
+    Some(surface)
+}
+
+fn d3d9_get_render_target_data<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    call: &mut ImportCall,
+) {
+    let source_ptr = call.u64(1) as usize;
+    let destination_ptr = call.u64(2) as usize;
+    let mut resources = match state.d3d9_resources.lock() {
+        Ok(resources) => resources,
+        Err(_) => {
+            call.set_return_u64(0x8000_4005);
+            return;
+        }
+    };
+    let (Some(source), Some(destination)) = (
+        resources.get(&source_ptr).copied(),
+        resources.get(&destination_ptr).copied(),
+    ) else {
+        call.set_return_u64(0x8876_086c); // D3DERR_INVALIDCALL
+        return;
+    };
+    let mut destination = destination;
+    if destination.format == 0
+        && matches!(source.kind, D3d9ResourceKind::Surface)
+        && source.width == destination.width
+        && source.height == destination.height
+    {
+        // Some RootsMagic offscreen readback surfaces arrive as UNKNOWN.
+        // The source render target defines the format for this copy.
+        destination.format = source.format;
+        destination.pitch = source.pitch;
+        if let Some(stored) = resources.get_mut(&destination_ptr) {
+            stored.format = source.format;
+            stored.pitch = source.pitch;
+        }
+    }
+    drop(resources);
+    if !matches!(source.kind, D3d9ResourceKind::Surface)
+        || !matches!(destination.kind, D3d9ResourceKind::Surface)
+        || source.width != destination.width
+        || source.height != destination.height
+        || source.format != destination.format
+    {
+        call.set_return_u64(0x8876_086c);
+        return;
+    }
+    let row_bytes = source.width as usize * d3d9_format_bytes_per_pixel(source.format);
+    let rows = source.height as usize;
+    let mut row = vec![0u8; row_bytes];
+    for y in 0..rows {
+        let source_offset = source.backing + y * source.pitch as usize;
+        let destination_offset = destination.backing + y * destination.pitch as usize;
+        if state.host.read(source_offset, &mut row).is_err()
+            || state.host.write(destination_offset, &row).is_err()
+        {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d9_get_render_target<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
+    let index = call.u64(1) as u32;
+    let output = call.u64(2) as usize;
+    if index != 0 || output == 0 {
+        call.set_return_u64(0x8876_086c);
+        return;
+    }
+    let existing = state.d3d9_render.lock().ok().and_then(|render| {
+        render
+            .get(&device)
+            .and_then(|render| render.render_target.or(render.backbuffer))
+    });
+    let target = if let Some(target) = existing {
+        target
+    } else {
+        let hwnd = state
+            .d3d9_render
+            .lock()
+            .ok()
+            .and_then(|render| render.get(&device).and_then(|render| render.hwnd));
+        let Some(hwnd) = hwnd else {
+            call.set_return_u64(0x8876_086c);
+            return;
+        };
+        let surface_size = state.surfaces.lock().ok().and_then(|surfaces| {
+            surfaces
+                .get(&hwnd)
+                .map(|surface| (surface.bitmap.width(), surface.bitmap.height()))
+        });
+        let (width, height) = surface_size.unwrap_or_else(|| real_backbuffer_size(state, hwnd));
+        let Some(target) = d3d9_create_resource(
+            state,
+            device,
+            D3d9ResourceKind::Surface,
+            width as usize * height as usize * 4,
+            width,
+            height,
+            21,
+        ) else {
+            call.set_return_u64(0x8007_000e);
+            return;
+        };
+        if let Ok(mut render) = state.d3d9_render.lock() {
+            let render = render.entry(device).or_default();
+            render.backbuffer = Some(target);
+        }
+        target
+    };
+    d3d9_resource_addref(state, target);
+    if state
+        .host
+        .write(output, &(target as u64).to_le_bytes())
+        .is_ok()
+    {
+        call.set_return_u64(0);
+    } else {
+        call.set_return_u64(0x8007_0057);
+    }
+}
+
+fn d3d9_present_backbuffer<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    hwnd: u64,
+) {
+    let backbuffer = state
+        .d3d9_render
+        .lock()
+        .ok()
+        .and_then(|render| render.get(&device).and_then(|render| render.backbuffer));
+    let Some(info) = backbuffer.and_then(|target| d3d9_resource(state, target)) else {
+        return;
+    };
+    let count = (info.width as usize).saturating_mul(info.height as usize);
+    let byte_count = count.saturating_mul(4);
+    if byte_count == 0 || byte_count > info.backing_size {
+        return;
+    }
+    let mut bytes = vec![0u8; byte_count];
+    if state.host.read(info.backing, &mut bytes).is_err() {
+        return;
+    }
+    let pixels = bytes
+        .chunks_exact(4)
+        .map(|pixel| u32::from_le_bytes(pixel.try_into().unwrap()))
+        .collect();
+    if let Ok(mut surfaces) = state.surfaces.lock() {
+        if let Some(surface) = surfaces.get_mut(&hwnd) {
+            surface.bitmap = tequila_gdi::Bitmap::from_pixels(info.width, info.height, pixels);
+            surface.last_presented_hash = None;
+        }
+    }
+}
+
+fn d3d9_set_render_target<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+) {
+    d3d9_sync_backbuffer_size(state, device);
+    if call.u64(1) != 0 {
+        call.set_return_u64(0x8876_086c);
+        return;
+    }
+    let requested = call.u64(2) as usize;
+    let target = if requested == 0 {
+        state
+            .d3d9_render
+            .lock()
+            .ok()
+            .and_then(|render| render.get(&device).and_then(|render| render.backbuffer))
+    } else {
+        Some(requested)
+    };
+    let Some(target) = target else {
+        call.set_return_u64(0x8876_086c);
+        return;
+    };
+    if !state.d3d9_resources.lock().ok().is_some_and(|resources| {
+        resources
+            .get(&target)
+            .is_some_and(|resource| matches!(resource.kind, D3d9ResourceKind::Surface))
+    }) {
+        call.set_return_u64(0x8876_086c);
+        return;
+    }
+    d3d9_resource_addref(state, target);
+    let old = state.d3d9_render.lock().ok().and_then(|mut render| {
+        let render = render.entry(device).or_default();
+        std::mem::replace(&mut render.render_target, Some(target))
+    });
+    if let Some(old) = old {
+        d3d9_resource_release(state, old);
+    }
+    call.set_return_u64(0);
+}
+
+fn d3d9_sync_backbuffer_size<H: Host + Sync>(state: &Arc<ProcessState<'_, H>>, device: usize) {
+    let (hwnd, backbuffer) = state
+        .d3d9_render
+        .lock()
+        .ok()
+        .and_then(|render| {
+            render
+                .get(&device)
+                .map(|render| (render.hwnd, render.backbuffer))
+        })
+        .unwrap_or((None, None));
+    let (Some(hwnd), Some(backbuffer)) = (hwnd, backbuffer) else {
+        return;
+    };
+    let Some((width, height)) = state.surfaces.lock().ok().and_then(|surfaces| {
+        surfaces
+            .get(&hwnd)
+            .map(|surface| (surface.bitmap.width(), surface.bitmap.height()))
+    }) else {
+        return;
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    if let Ok(mut resources) = state.d3d9_resources.lock() {
+        if let Some(resource) = resources.get_mut(&backbuffer) {
+            resource.width = width;
+            resource.height = height;
+            resource.pitch = width.saturating_mul(4);
+        }
+    }
+    if let Ok(mut render) = state.d3d9_render.lock() {
+        if let Some(render) = render.get_mut(&device) {
+            render.viewport = Some((0, 0, width, height));
+        }
+    }
+}
+
 fn d3d9_resource_method<H: Host + Sync>(
-    state: &ProcessState<'_, H>,
+    state: &Arc<ProcessState<'_, H>>,
     object: usize,
     device: usize,
     kind: D3d9ResourceKind,
     index: usize,
-    backing: usize,
-    backing_size: usize,
-    width: u32,
-    height: u32,
-    format: u32,
     call: &mut ImportCall,
 ) {
+    let Some(resource) = state
+        .d3d9_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&object).copied())
+    else {
+        call.set_return_u64(0x8000_4005);
+        return;
+    };
+    let D3d9Resource {
+        backing,
+        backing_size,
+        width,
+        height,
+        format,
+        ..
+    } = resource;
     static LOGGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     let kind_index = match kind {
         D3d9ResourceKind::Texture => 0,
@@ -1712,8 +2919,7 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
-        16 if matches!(kind, D3d9ResourceKind::Texture) => call.set_return_u64(1),
-        20 if matches!(kind, D3d9ResourceKind::Texture) => {
+        17 if matches!(kind, D3d9ResourceKind::Texture) => {
             let mut desc = [0u8; 32];
             desc[0..4].copy_from_slice(&format.to_le_bytes());
             desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3DRTYPE_SURFACE
@@ -1725,9 +2931,33 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
-        15 if matches!(kind, D3d9ResourceKind::Surface) => {
+        18 if matches!(kind, D3d9ResourceKind::Texture) => {
+            if call.u64(1) != 0 {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+            let output = call.u64(2) as usize;
+            if output == 0 {
+                call.set_return_u64(0x8000_4003);
+                return;
+            }
+            let Some(surface) = d3d9_create_surface_view(state, device, object) else {
+                call.set_return_u64(0x8000_4005);
+                return;
+            };
+            if state
+                .host
+                .write(output, &(surface as u64).to_le_bytes())
+                .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
+        }
+        12 if matches!(kind, D3d9ResourceKind::Surface) => {
             let mut desc = [0u8; 32];
-            desc[0..4].copy_from_slice(&21u32.to_le_bytes()); // D3DFMT_A8R8G8B8
+            desc[0..4].copy_from_slice(&format.to_le_bytes());
             desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3DRTYPE_SURFACE
             desc[24..28].copy_from_slice(&width.to_le_bytes());
             desc[28..32].copy_from_slice(&height.to_le_bytes());
@@ -1741,7 +2971,7 @@ fn d3d9_resource_method<H: Host + Sync>(
         // (it passes level, LOCKED_RECT*, RECT*, flags there). Populate it;
         // returning success with the output untouched leaves pBits as -1 and
         // makes RootsMagic fault while copying the locked pixels.
-        19 | 22 if matches!(kind, D3d9ResourceKind::Texture) => {
+        19 if matches!(kind, D3d9ResourceKind::Texture) => {
             let mut locked = [0u8; 16];
             let pitch = width.saturating_mul(if format == D3DFMT_A8 { 1 } else { 4 });
             locked[0..4].copy_from_slice(&(pitch as i32).to_le_bytes());
@@ -1752,9 +2982,9 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
-        16 if matches!(kind, D3d9ResourceKind::Surface) => {
+        13 if matches!(kind, D3d9ResourceKind::Surface) => {
             let mut locked = [0u8; 16];
-            locked[0..4].copy_from_slice(&(width.saturating_mul(4) as i32).to_le_bytes());
+            locked[0..4].copy_from_slice(&(resource.pitch as i32).to_le_bytes());
             locked[8..16].copy_from_slice(&(backing as u64).to_le_bytes());
             if output_pointer(1, &locked) {
                 call.set_return_u64(0);
@@ -1762,6 +2992,8 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
+        20 if matches!(kind, D3d9ResourceKind::Texture) => call.set_return_u64(0),
+        14 if matches!(kind, D3d9ResourceKind::Surface) => call.set_return_u64(0),
         _ => call.set_return_u64(0),
     }
 }
@@ -2298,6 +3530,7 @@ fn initialize_objects<'h, H: Host + Sync>(
         base + FONT_FACE_VTABLE,
         base + GLYPH_ANALYSIS_VTABLE,
         base + FONT_NAMES_VTABLE,
+        base + D2D_BITMAP_VTABLE,
     ] {
         // Delphi's interface cleanup helper calls the fourth negative vtable
         // slot with a release flag. Keep that private slot valid alongside
@@ -2383,6 +3616,16 @@ fn initialize_objects<'h, H: Host + Sync>(
                 }
             }
         }
+    });
+    let weak = Arc::downgrade(state);
+    let create_bitmap = graphics_entry(state, base, &mut code, 6, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        d2d_create_bitmap(&state, base, call);
+    });
+    let weak = Arc::downgrade(state);
+    let draw_bitmap = graphics_entry(state, base, &mut code, 6, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        d2d_draw_bitmap(&state, call);
     });
     let draw_text = graphics_entry(state, base, &mut code, 8, {
         let weak = Arc::downgrade(state);
@@ -2476,6 +3719,8 @@ fn initialize_objects<'h, H: Host + Sync>(
         })
     };
     target_vtable[17] = fill_rect;
+    target_vtable[4] = create_bitmap;
+    target_vtable[26] = draw_bitmap;
     target_vtable[27] = draw_text;
     target_vtable[28] = draw_text_layout;
     target_vtable[29] = draw_glyph_run;
@@ -2494,6 +3739,99 @@ fn initialize_objects<'h, H: Host + Sync>(
     target_vtable[58] = resize;
     target_vtable[59] = get_target_hwnd;
     put_vtable(state, base + TARGET_VTABLE, &target_vtable)?;
+
+    // ID2D1Bitmap resources returned by CreateBitmap need their own stable
+    // object addresses: DrawBitmap receives those pointers later, after the
+    // caller has released its creation buffers.
+    let mut bitmap_vtable = vec![no_op; 11];
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[0] = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let output = call.u64(2) as usize;
+        if output == 0 {
+            call.set_return_u64(0x8000_4003);
+        } else if state.host.write(output, &call.u64(0).to_le_bytes()).is_ok() {
+            call.set_return_u64(0);
+        } else {
+            call.set_return_u64(0x8007_0057);
+        }
+    });
+    bitmap_vtable[1] = add_ref;
+    bitmap_vtable[2] = add_ref;
+    bitmap_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, factory, 0));
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[4] = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let bitmap = call.u64(0) as usize;
+        let (Some(info), dpi_x, dpi_y) = (
+            state
+                .graphics_bitmaps
+                .lock()
+                .ok()
+                .and_then(|items| items.get(&bitmap).cloned()),
+            call.u64(1) as usize,
+            call.u64(2) as usize,
+        ) else {
+            call.set_return_u64(0x8007_0057);
+            return;
+        };
+        let _ = state.host.write(dpi_x, &info.dpi_x.to_le_bytes());
+        let _ = state.host.write(dpi_y, &info.dpi_y.to_le_bytes());
+        call.set_return_u64(0);
+    });
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[5] = graphics_entry(state, base, &mut code, 1, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let bitmap = call.u64(0) as usize;
+        if let Some(info) = state
+            .graphics_bitmaps
+            .lock()
+            .ok()
+            .and_then(|items| items.get(&bitmap).cloned())
+        {
+            let width = (info.width as f32 * 96.0 / info.dpi_x.max(1.0)).to_bits() as u64;
+            let height = (info.height as f32 * 96.0 / info.dpi_y.max(1.0)).to_bits() as u64;
+            call.set_return_u64(width | (height << 32));
+        } else {
+            call.set_return_u64(0);
+        }
+    });
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[6] = graphics_entry(state, base, &mut code, 1, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let bitmap = call.u64(0) as usize;
+        if let Some(info) = state
+            .graphics_bitmaps
+            .lock()
+            .ok()
+            .and_then(|items| items.get(&bitmap).cloned())
+        {
+            call.set_return_u64(u64::from(info.width) | (u64::from(info.height) << 32));
+        } else {
+            call.set_return_u64(0);
+        }
+    });
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[7] = graphics_entry(state, base, &mut code, 1, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let bitmap = call.u64(0) as usize;
+        if let Some(info) = state
+            .graphics_bitmaps
+            .lock()
+            .ok()
+            .and_then(|items| items.get(&bitmap).cloned())
+        {
+            call.set_return_u64(u64::from(info.pixel_format) | (u64::from(info.alpha_mode) << 32));
+        } else {
+            call.set_return_u64(0);
+        }
+    });
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[10] = graphics_entry(state, base, &mut code, 4, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        d2d_bitmap_copy_from_memory(&state, call);
+    });
+    put_vtable(state, base + D2D_BITMAP_VTABLE, &bitmap_vtable)?;
 
     let bind_dc = graphics_entry(state, base, &mut code, 3, {
         let weak = Arc::downgrade(state);
@@ -2837,6 +4175,19 @@ fn initialize_objects<'h, H: Host + Sync>(
     });
     font_face_vtable[12] = try_get_font_table;
     font_face_vtable[13] = no_op;
+    let weak = Arc::downgrade(state);
+    font_face_vtable[18] = graphics_entry(state, base, &mut code, 2, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let metrics = call.u64(1) as usize;
+        if metrics == 0 {
+            return;
+        }
+        // GetMetrics1 writes 48 bytes. This fallback font has only the
+        // standard metrics populated; leave optional glyph-box/script
+        // metrics zero so DirectWrite uses the base metrics consistently.
+        write_font_metrics(&state, metrics);
+        let _ = state.host.write(metrics + 20, &[0u8; 28]);
+    });
     // Skia probes the DirectWrite variable-font path at slot 55. This face is
     // backed by a static DejaVu font, so return the successful false/empty
     // result and let Skia continue with the ordinary glyph methods. A null
@@ -3411,6 +4762,27 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
             return;
         };
+        static ALPHA_DEST_LOGS: AtomicU64 = AtomicU64::new(0);
+        if ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+            let destination = state.d3d9_resources.lock().ok().and_then(|resources| {
+                resources.iter().find_map(|(object, resource)| {
+                    let start = resource.backing;
+                    let end = start.saturating_add(resource.backing_size);
+                    (texture_ptr >= start && texture_ptr < end).then_some((
+                        *object,
+                        resource.width,
+                        resource.height,
+                        resource.format,
+                        texture_ptr - start,
+                        resource.pitch,
+                    ))
+                })
+            });
+            eprintln!(
+                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} resource={destination:?}",
+                bytes.len()
+            );
+        }
         let sample = DWRITE_TEXTURE_DATA_LOGS.fetch_add(1, Ordering::Relaxed);
         if sample < 8 || sample % 256 == 0 {
             eprintln!(
@@ -3476,6 +4848,28 @@ fn initialize_objects<'h, H: Host + Sync>(
     font_collection_vtable[2] = add_ref;
     font_collection_vtable[3] = get_one;
     font_collection_vtable[4] = get_font_family;
+    // IDWriteFontCollection::GetFontFromFontFace(face, font*) returns the
+    // one host-backed font exposed by this collection.
+    let weak = Arc::downgrade(state);
+    let get_font_from_face = graphics_entry(state, base, &mut code, 3, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let face = call.u64(1) as usize;
+        let output = call.u64(2) as usize;
+        if face == 0 || output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        if state
+            .host
+            .write(output, &(font as u64).to_le_bytes())
+            .is_ok()
+        {
+            call.set_return_u64(0);
+        } else {
+            call.set_return_u64(0x8007_0057);
+        }
+    });
+    font_collection_vtable[5] = get_font_from_face;
     // IDWriteFontCollection::FindFamilyName(name, index*, exists*).
     let weak = Arc::downgrade(state);
     let find_family_name = graphics_entry(state, base, &mut code, 4, move |call| {
@@ -3508,7 +4902,6 @@ fn initialize_objects<'h, H: Host + Sync>(
             "Trebuchet MS",
             "Arial",
             "Segoe UI",
-            "goe UI",
             "DejaVu Sans",
             "sans-serif",
         ]
@@ -3525,7 +4918,7 @@ fn initialize_objects<'h, H: Host + Sync>(
         }
         call.set_return_u64(0);
     });
-    font_collection_vtable[5] = find_family_name;
+    font_collection_vtable[6] = find_family_name;
     put_vtable(
         state,
         base + FONT_COLLECTION_VTABLE,
@@ -3914,6 +5307,9 @@ fn render_glyph_run_alpha(
     let scale = analysis.pixels_per_dip.clamp(0.25, 8.0);
     let size = (run.em_size * scale).ceil().clamp(4.0, 256.0) as i32;
     let font = tequila_gdi::Font::create(-size, 0, 400, false, false, false, 0, "Segoe UI");
+    let font_ascent = host_font()
+        .map(|face| f32::from(face.ascender()) * size as f32 / f32::from(face.units_per_em()))
+        .unwrap_or(font.ascent() as f32);
     let font_data = super::text::font_data(&font);
     let mut bitmap = tequila_gdi::Bitmap::new(width as u32, height as u32, 0);
     let clip = bitmap.bounds();
@@ -3922,9 +5318,9 @@ fn render_glyph_run_alpha(
     let mut positioned = Vec::with_capacity(run.glyphs.len());
     for (index, glyph) in run.glyphs.iter().enumerate() {
         let (x_offset, y_offset) = run.offsets[index];
-        let char = glyph_char(*glyph);
         let left = (x + x_offset * scale).floor() as i32 - bounds[0];
-        let top = (baseline_y - y_offset * scale - font.ascent() as f32).floor() as i32 - bounds[1];
+        let top = (baseline_y - y_offset * scale - font_ascent).floor() as i32 - bounds[1];
+        let char = glyph_char(*glyph);
         positioned.push((char, left, top));
         let advance = run.advances[index];
         x += if advance == 0.0 {
@@ -4178,7 +5574,13 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     let origin_x = f32::from_bits(baseline as u32) * scale;
     let origin_y = f32::from_bits((baseline >> 32) as u32) * scale;
     let mut x = origin_x;
-    let y = origin_y - font.ascent() as f32;
+    let font_ascent = host_font()
+        .map(|face| {
+            let size = font.requested_height.unsigned_abs() as f32;
+            f32::from(face.ascender()) * size / f32::from(face.units_per_em())
+        })
+        .unwrap_or(font.ascent() as f32);
+    let y = origin_y - font_ascent;
     let Some(hwnd) = target_hwnd(state, target) else {
         return;
     };
@@ -4237,6 +5639,328 @@ fn add_code_stub(code: &mut Vec<u8>, base: usize, bytes: Vec<u8>) -> usize {
     let address = base + CODE_OFFSET + code.len();
     code.extend(bytes);
     address
+}
+
+fn d2d_create_bitmap<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    base: usize,
+    call: &mut ImportCall,
+) {
+    let size_ptr = call.u64(1) as usize;
+    let source = call.u64(2) as usize;
+    let pitch = call.u64(3) as u32 as usize;
+    let properties = call.u64(4) as usize;
+    let output = call.u64(5) as usize;
+    if size_ptr == 0 || properties == 0 || output == 0 {
+        call.set_return_u64(0x8007_0057); // E_INVALIDARG
+        return;
+    }
+    let mut size = [0u8; 8];
+    let mut props = [0u8; 16];
+    if state.host.read(size_ptr, &mut size).is_err()
+        || state.host.read(properties, &mut props).is_err()
+    {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let width = u32::from_le_bytes(size[0..4].try_into().unwrap());
+    let height = u32::from_le_bytes(size[4..8].try_into().unwrap());
+    let pixel_format = u32::from_le_bytes(props[0..4].try_into().unwrap());
+    let alpha_mode = u32::from_le_bytes(props[4..8].try_into().unwrap());
+    let dpi_x = f32::from_le_bytes(props[8..12].try_into().unwrap());
+    let dpi_y = f32::from_le_bytes(props[12..16].try_into().unwrap());
+    let valid_dimensions = width > 0
+        && height > 0
+        && width <= 8192
+        && height <= 8192
+        && width.saturating_mul(height) <= 16 * 1024 * 1024;
+    let bytes_per_pixel = match pixel_format {
+        65 => 1,                // DXGI_FORMAT_A8_UNORM
+        28 | 87 | 88 | 91 => 4, // RGBA8/BGRA8/BGRX8 formats
+        _ => 0,
+    };
+    let row_bytes = (width as usize).saturating_mul(bytes_per_pixel);
+    let pitch = if pitch == 0 { row_bytes } else { pitch };
+    if !valid_dimensions || bytes_per_pixel == 0 || pitch < row_bytes {
+        call.set_return_u64(0x8007_0057); // E_INVALIDARG
+        return;
+    }
+
+    let count = state.graphics_bitmap_count.fetch_add(1, Ordering::Relaxed) as usize;
+    if count >= 128 {
+        call.set_return_u64(0x8007_000E); // E_OUTOFMEMORY
+        return;
+    }
+    let object = base + D2D_BITMAP_OBJECTS_OFFSET + count * 0x40;
+    let mut pixels = vec![0u32; width as usize * height as usize];
+    if source != 0 {
+        let mut row = vec![0u8; row_bytes];
+        for y in 0..height as usize {
+            if state.host.read(source + y * pitch, &mut row).is_err() {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+            for x in 0..width as usize {
+                let bytes = &row[x * bytes_per_pixel..(x + 1) * bytes_per_pixel];
+                let mut pixel = match pixel_format {
+                    65 => {
+                        let alpha = u32::from(bytes[0]);
+                        (alpha << 24) | 0x00ff_ffff
+                    }
+                    28 => {
+                        u32::from(bytes[3]) << 24
+                            | u32::from(bytes[0]) << 16
+                            | u32::from(bytes[1]) << 8
+                            | u32::from(bytes[2])
+                    }
+                    88 => {
+                        u32::from(bytes[2]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[0])
+                    }
+                    _ => u32::from_le_bytes(bytes.try_into().unwrap()), // BGRA in memory
+                };
+                if pixel_format != 65 && alpha_mode == 2 {
+                    pixel |= 0xff00_0000;
+                } else if pixel_format != 65 && alpha_mode == 1 {
+                    let alpha = pixel >> 24;
+                    if alpha != 0 && alpha != 255 {
+                        let unpremultiply =
+                            |shift: u32| (((pixel >> shift) & 0xff) * 255 / alpha).min(255);
+                        pixel = (alpha << 24)
+                            | (unpremultiply(16) << 16)
+                            | (unpremultiply(8) << 8)
+                            | unpremultiply(0);
+                    }
+                }
+                pixels[y * width as usize + x] = pixel;
+            }
+        }
+    }
+    let bitmap = D2dBitmap {
+        width,
+        height,
+        dpi_x: if dpi_x.is_finite() && dpi_x > 0.0 {
+            dpi_x
+        } else {
+            96.0
+        },
+        dpi_y: if dpi_y.is_finite() && dpi_y > 0.0 {
+            dpi_y
+        } else {
+            96.0
+        },
+        pixel_format,
+        alpha_mode,
+        pixels,
+    };
+    if state
+        .host
+        .write(object, &((base + D2D_BITMAP_VTABLE) as u64).to_le_bytes())
+        .is_err()
+        || state
+            .host
+            .write(output, &(object as u64).to_le_bytes())
+            .is_err()
+    {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    if let Ok(mut bitmaps) = state.graphics_bitmaps.lock() {
+        bitmaps.insert(object, bitmap);
+    }
+    call.set_return_u64(0);
+}
+
+fn d2d_bitmap_copy_from_memory<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let object = call.u64(0) as usize;
+    let rect_ptr = call.u64(1) as usize;
+    let source = call.u64(2) as usize;
+    let pitch = call.u64(3) as u32 as usize;
+    if source == 0 {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let Some(mut bitmap) = state
+        .graphics_bitmaps
+        .lock()
+        .ok()
+        .and_then(|items| items.get(&object).cloned())
+    else {
+        call.set_return_u64(0x8007_0057);
+        return;
+    };
+    let (left, top, right, bottom) = if rect_ptr == 0 {
+        (0, 0, bitmap.width, bitmap.height)
+    } else {
+        let mut raw = [0u8; 16];
+        if state.host.read(rect_ptr, &mut raw).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        (
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+        )
+    };
+    let bytes_per_pixel = if bitmap.pixel_format == 65 { 1 } else { 4 };
+    let row_bytes = (right.saturating_sub(left) as usize).saturating_mul(bytes_per_pixel);
+    let pitch = if pitch == 0 { row_bytes } else { pitch };
+    if left > right
+        || top > bottom
+        || right > bitmap.width
+        || bottom > bitmap.height
+        || pitch < row_bytes
+    {
+        call.set_return_u64(0x8007_0057);
+        return;
+    }
+    let mut row = vec![0u8; row_bytes];
+    for y in top..bottom {
+        if state
+            .host
+            .read(source + (y - top) as usize * pitch, &mut row)
+            .is_err()
+        {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        for x in left..right {
+            let offset = (x - left) as usize * bytes_per_pixel;
+            let pixel = if bitmap.pixel_format == 65 {
+                (u32::from(row[offset]) << 24) | 0x00ff_ffff
+            } else {
+                u32::from_le_bytes(row[offset..offset + 4].try_into().unwrap())
+            };
+            bitmap.pixels[y as usize * bitmap.width as usize + x as usize] = pixel;
+        }
+    }
+    if let Ok(mut bitmaps) = state.graphics_bitmaps.lock() {
+        bitmaps.insert(object, bitmap);
+    }
+    call.set_return_u64(0);
+}
+
+fn d2d_draw_bitmap<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    static LOGS: AtomicU64 = AtomicU64::new(0);
+    let target = call.u64(0) as usize;
+    let bitmap_object = call.u64(1) as usize;
+    let dest_ptr = call.u64(2) as usize;
+    let opacity = call.f32(3).clamp(0.0, 1.0);
+    let interpolation = call.u64(4) as u32;
+    let source_ptr = call.u64(5) as usize;
+    let Some(bitmap) = state
+        .graphics_bitmaps
+        .lock()
+        .ok()
+        .and_then(|items| items.get(&bitmap_object).cloned())
+    else {
+        if LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+            eprintln!("D2D-DRAWBITMAP missing bitmap={bitmap_object:#x} target={target:#x}");
+        }
+        return;
+    };
+    let Some(hwnd) = target_hwnd(state, target) else {
+        return;
+    };
+    let target_scale = target_scale(state, target);
+    let (dest_left, dest_top, dest_right, dest_bottom) = if dest_ptr == 0 {
+        (
+            0.0,
+            0.0,
+            bitmap.width as f32 * 96.0 / bitmap.dpi_x * target_scale,
+            bitmap.height as f32 * 96.0 / bitmap.dpi_y * target_scale,
+        )
+    } else {
+        let mut raw = [0u8; 16];
+        if state.host.read(dest_ptr, &mut raw).is_err() {
+            return;
+        }
+        let values: [f32; 4] = std::array::from_fn(|index| {
+            f32::from_le_bytes(raw[index * 4..index * 4 + 4].try_into().unwrap()) * target_scale
+        });
+        (values[0], values[1], values[2], values[3])
+    };
+    let (src_left, src_top, src_right, src_bottom) = if source_ptr == 0 {
+        (0.0, 0.0, bitmap.width as f32, bitmap.height as f32)
+    } else {
+        let mut raw = [0u8; 16];
+        if state.host.read(source_ptr, &mut raw).is_err() {
+            return;
+        }
+        let source_scale_x = bitmap.dpi_x / 96.0;
+        let source_scale_y = bitmap.dpi_y / 96.0;
+        (
+            f32::from_le_bytes(raw[0..4].try_into().unwrap()) * source_scale_x,
+            f32::from_le_bytes(raw[4..8].try_into().unwrap()) * source_scale_y,
+            f32::from_le_bytes(raw[8..12].try_into().unwrap()) * source_scale_x,
+            f32::from_le_bytes(raw[12..16].try_into().unwrap()) * source_scale_y,
+        )
+    };
+    let dest_width = dest_right - dest_left;
+    let dest_height = dest_bottom - dest_top;
+    let src_width = src_right - src_left;
+    let src_height = src_bottom - src_top;
+    if dest_width <= 0.0 || dest_height <= 0.0 || src_width <= 0.0 || src_height <= 0.0 {
+        return;
+    }
+    if LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!(
+            "D2D-DRAWBITMAP target={target:#x} hwnd={hwnd:#x} bitmap={bitmap_object:#x} size={}x{} dest=({dest_left:.1},{dest_top:.1},{dest_right:.1},{dest_bottom:.1}) interpolation={interpolation}",
+            bitmap.width, bitmap.height
+        );
+    }
+    let Ok(mut surfaces) = state.surfaces.lock() else {
+        return;
+    };
+    let Some(surface) = surfaces.get_mut(&hwnd) else {
+        return;
+    };
+    let clip = surface.bitmap.bounds();
+    let left = dest_left.floor().max(clip.left as f32) as i32;
+    let top = dest_top.floor().max(clip.top as f32) as i32;
+    let right = dest_right.ceil().min(clip.right as f32) as i32;
+    let bottom = dest_bottom.ceil().min(clip.bottom as f32) as i32;
+    for y in top..bottom {
+        let v = ((y as f32 + 0.5 - dest_top) / dest_height).clamp(0.0, 1.0);
+        for x in left..right {
+            let u = ((x as f32 + 0.5 - dest_left) / dest_width).clamp(0.0, 1.0);
+            let sx = src_left + u * src_width;
+            let sy = src_top + v * src_height;
+            let mut pixel = if interpolation == 0 {
+                bitmap_pixel(&bitmap, sx.floor() as i32, sy.floor() as i32)
+            } else {
+                bitmap_pixel_linear(&bitmap, sx - 0.5, sy - 0.5)
+            };
+            let alpha = (((pixel >> 24) as f32) * opacity).round().clamp(0.0, 255.0) as u32;
+            pixel = (pixel & 0x00ff_ffff) | (alpha << 24);
+            surface.bitmap.blend_pixel(x, y, &clip, pixel);
+        }
+    }
+    surface.last_presented_hash = None;
+}
+
+fn bitmap_pixel(bitmap: &D2dBitmap, x: i32, y: i32) -> u32 {
+    let x = x.clamp(0, bitmap.width.saturating_sub(1) as i32) as usize;
+    let y = y.clamp(0, bitmap.height.saturating_sub(1) as i32) as usize;
+    bitmap.pixels[y * bitmap.width as usize + x]
+}
+
+fn bitmap_pixel_linear(bitmap: &D2dBitmap, x: f32, y: f32) -> u32 {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x.floor();
+    let fy = y - y.floor();
+    let p00 = bitmap_pixel(bitmap, x0, y0);
+    let p10 = bitmap_pixel(bitmap, x0 + 1, y0);
+    let p01 = bitmap_pixel(bitmap, x0, y0 + 1);
+    let p11 = bitmap_pixel(bitmap, x0 + 1, y0 + 1);
+    let channel = |shift: u32| -> u32 {
+        let a = ((p00 >> shift) & 0xff) as f32 * (1.0 - fx) + ((p10 >> shift) & 0xff) as f32 * fx;
+        let b = ((p01 >> shift) & 0xff) as f32 * (1.0 - fx) + ((p11 >> shift) & 0xff) as f32 * fx;
+        (a * (1.0 - fy) + b * fy).round().clamp(0.0, 255.0) as u32
+    };
+    (channel(24) << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
 fn target_hwnd<'h, H: Host + Sync>(state: &ProcessState<'h, H>, object: usize) -> Option<u64> {

@@ -377,7 +377,29 @@ pub fn run(args: &[String]) -> i32 {
             use tequila_host::DisplayEvent;
             for (x, y) in clicks {
                 std::thread::sleep(std::time::Duration::from_secs(3));
-                let Some((id, _)) = headless.surfaces().into_iter().last() else {
+                // RootsMagic can spend several seconds initializing its
+                // graphics and font services before it creates a surface.
+                // Retry rather than dropping the scripted click at the
+                // original three-second mark.
+                let mut surface_id = None;
+                for _ in 0..60 {
+                    surface_id = headless
+                        .surfaces()
+                        .into_iter()
+                        .filter(|(_, surface)| surface.visible)
+                        .max_by_key(|(_, surface)| {
+                            (
+                                surface.focused,
+                                u64::from(surface.width) * u64::from(surface.height),
+                            )
+                        })
+                        .map(|(id, _)| id);
+                    if surface_id.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                let Some(id) = surface_id else {
                     eprintln!("tequila: --click found no surface");
                     return;
                 };
