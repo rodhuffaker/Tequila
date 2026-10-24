@@ -1273,6 +1273,43 @@ fn d3d9_device_method<H: Host + Sync>(
         65 => return d3d9_set_texture(state, device, call),
         81 => return d3d9_draw_primitives(state, device, call, false),
         82 => return d3d9_draw_primitives(state, device, call, true),
+        83 | 84 => {
+            let indexed = index == 84;
+            let data = if indexed {
+                let index_format = call.u64(6) as u32;
+                if !matches!(index_format, 101 | 102) {
+                    call.set_return_u64(0x8876_086c); // D3DERR_INVALIDCALL
+                    return;
+                }
+                D3d9UpData {
+                    vertices: call.u64(7) as usize,
+                    stride: call.u64(8) as u32,
+                    primitive_count: call.u64(4) as u32,
+                    indices: Some((call.u64(5) as usize, index_format)),
+                }
+            } else {
+                D3d9UpData {
+                    vertices: call.u64(3) as usize,
+                    stride: call.u64(4) as u32,
+                    primitive_count: call.u64(2) as u32,
+                    indices: None,
+                }
+            };
+            if data.vertices == 0 || data.stride == 0 || (indexed && data.indices.is_none()) {
+                call.set_return_u64(0x8876_086c); // D3DERR_INVALIDCALL
+                return;
+            }
+            static UP_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
+            let sample = UP_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
+            if sample < 32 {
+                eprintln!(
+                    "D3D9-UP-DRAW sample={sample} method={index} indexed={indexed} vertices={:#x} stride={} indices={:?} primitives={}",
+                    data.vertices, data.stride, data.indices, data.primitive_count
+                );
+            }
+            d3d9_draw_primitives_with_up(state, device, call, indexed, Some(data));
+            return;
+        }
         87 => return d3d9_set_vertex_declaration(state, device, call),
         100 => return d3d9_set_stream_source(state, device, call),
         104 => return d3d9_set_indices(state, device, call),
@@ -1851,14 +1888,39 @@ fn d3d9_draw_primitives<H: Host + Sync>(
     call: &mut ImportCall,
     indexed: bool,
 ) {
+    d3d9_draw_primitives_with_up(state, device, call, indexed, None);
+}
+
+#[derive(Clone, Copy)]
+struct D3d9UpData {
+    vertices: usize,
+    stride: u32,
+    primitive_count: u32,
+    indices: Option<(usize, u32)>,
+}
+
+fn d3d9_draw_primitives_with_up<H: Host + Sync>(
+    state: &Arc<ProcessState<'_, H>>,
+    device: usize,
+    call: &mut ImportCall,
+    indexed: bool,
+    up: Option<D3d9UpData>,
+) {
     call.set_return_u64(0);
     const D3DPT_TRIANGLELIST: u64 = 4;
     if call.u64(1) != D3DPT_TRIANGLELIST {
         return;
     }
-    let base_vertex = call.u64(2) as i32;
-    let start_index = if indexed { call.u64(5) as u32 } else { 0 };
-    let primitive_count = call.u64(if indexed { 6 } else { 3 }) as u32;
+    let base_vertex = if up.is_some() { 0 } else { call.u64(2) as i32 };
+    let start_index = if indexed && up.is_none() {
+        call.u64(5) as u32
+    } else {
+        0
+    };
+    let primitive_count = up.map_or_else(
+        || call.u64(if indexed { 6 } else { 3 }) as u32,
+        |data| data.primitive_count,
+    );
 
     let (
         hwnd,
@@ -1907,14 +1969,31 @@ fn d3d9_draw_primitives<H: Host + Sync>(
             render.render_target,
         )
     };
+    let stream0 = up.map_or(stream0, |data| Some((0, 0, data.stride)));
     let (Some(hwnd), Some((vb, vb_offset, stride))) = (hwnd, stream0) else {
         return;
     };
     let ib_resource = if indexed {
-        let Some(ib) = indices.and_then(|ib| d3d9_resource(state, ib)) else {
-            return;
-        };
-        Some(ib)
+        if let Some((backing, index_format)) = up.and_then(|data| data.indices) {
+            let index_size = if index_format == 102 { 4 } else { 2 };
+            Some(D3d9Resource {
+                kind: D3d9ResourceKind::IndexBuffer,
+                backing,
+                backing_size: (primitive_count as usize).saturating_mul(3 * index_size),
+                width: 0,
+                height: 0,
+                format: index_format,
+                pitch: 0,
+                refcount: 1,
+                parent_texture: None,
+                alpha_mask_shader: false,
+            })
+        } else {
+            let Some(ib) = indices.and_then(|ib| d3d9_resource(state, ib)) else {
+                return;
+            };
+            Some(ib)
+        }
     } else {
         None
     };
@@ -1934,8 +2013,24 @@ fn d3d9_draw_primitives<H: Host + Sync>(
     } else {
         None
     };
-    let Some(vb_resource) = d3d9_resource(state, vb) else {
-        return;
+    let vb_resource = if let Some(data) = up {
+        D3d9Resource {
+            kind: D3d9ResourceKind::VertexBuffer,
+            backing: data.vertices,
+            backing_size: usize::MAX,
+            width: 0,
+            height: 0,
+            format: 0,
+            pitch: data.stride,
+            refcount: 1,
+            parent_texture: None,
+            alpha_mask_shader: false,
+        }
+    } else {
+        let Some(resource) = d3d9_resource(state, vb) else {
+            return;
+        };
+        resource
     };
     let index_size = ib_resource.map_or(2, |ib| if ib.format == 102 { 4 } else { 2 });
     let texture = texture_slot.and_then(|ptr| d3d9_resource(state, ptr));
@@ -1959,6 +2054,20 @@ fn d3d9_draw_primitives<H: Host + Sync>(
     if super::state::render_timing_enabled() {
         let draw_sample = D3D9_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
         if draw_sample < 48 {
+            if std::env::var_os("TEQUILA_D3D9_TEXTURE_TRACE").is_some() {
+                if let Some((info, bytes)) = texture_bytes.as_ref() {
+                    if draw_sample < 32 {
+                        let _ = std::fs::write(
+                            format!("/tmp/rm12-d3d9-texture-{draw_sample}.raw"),
+                            bytes,
+                        );
+                        eprintln!(
+                            "D3D9-TEXTURE-TRACE sample={draw_sample} size={}x{} format={} pitch={} bytes={}",
+                            info.width, info.height, info.format, info.pitch, bytes.len()
+                        );
+                    }
+                }
+            }
             let texture_info = texture.map(|info| {
                 let nonzero = texture_bytes
                     .as_ref()
@@ -2202,6 +2311,24 @@ fn d3d9_draw_primitives<H: Host + Sync>(
         );
     }
     if let Some(info) = target_resource {
+        if std::env::var_os("TEQUILA_D3D9_TEXTURE_TRACE").is_some()
+            && matches!((info.width, info.height), (372, 254) | (360, 208))
+        {
+            static TEXT_TARGET_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let dump = TEXT_TARGET_DUMPS.fetch_add(1, Ordering::Relaxed);
+            if dump < 12 {
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-d3d9-target-{dump}.bgra"),
+                    target_bitmap.bytes(),
+                );
+                eprintln!(
+                    "D3D9-TARGET-TRACE sample={dump} size={}x{} target={:#x}",
+                    info.width,
+                    info.height,
+                    render_target.unwrap_or(0)
+                );
+            }
+        }
         if super::state::render_timing_enabled()
             && (info.width, info.height) == (216, 388)
             && texture.is_some_and(|tex| (tex.width, tex.height) == (216, 388))
@@ -3009,7 +3136,25 @@ fn d3d9_resource_method<H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
             }
         }
-        20 if matches!(kind, D3d9ResourceKind::Texture) => call.set_return_u64(0),
+        20 if matches!(kind, D3d9ResourceKind::Texture) => {
+            if std::env::var_os("TEQUILA_D3D9_TEXTURE_TRACE").is_some() {
+                static UNLOCK_DUMPS: AtomicU64 = AtomicU64::new(0);
+                let sample = UNLOCK_DUMPS.fetch_add(1, Ordering::Relaxed);
+                if sample < 32 {
+                    let mut bytes = vec![0u8; backing_size];
+                    if state.host.read(backing, &mut bytes).is_ok() {
+                        let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+                        let _ =
+                            std::fs::write(format!("/tmp/rm12-d3d9-unlock-{sample}.raw"), &bytes);
+                        eprintln!(
+                            "D3D9-UNLOCK-TRACE sample={sample} size={}x{} format={format} pitch={} bytes={} nonzero={nonzero}",
+                            width, height, resource.pitch, bytes.len()
+                        );
+                    }
+                }
+            }
+            call.set_return_u64(0);
+        }
         14 if matches!(kind, D3d9ResourceKind::Surface) => call.set_return_u64(0),
         _ => call.set_return_u64(0),
     }
@@ -4779,6 +4924,36 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
             return;
         };
+        if std::env::var_os("TEQUILA_DWRITE_ALPHA_TRACE").is_some() {
+            static ALPHA_BITMAP_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let sample = ALPHA_BITMAP_DUMPS.fetch_add(1, Ordering::Relaxed);
+            // RM12's broken fact grid uses 12-DIP runs, while the first
+            // DirectWrite calls are the large person-name banner. Keep
+            // sampling small runs too so traces reach the text that fails.
+            static SMALL_ALPHA_BITMAP_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let small_sample = (analysis.glyph_run.em_size <= 16.0)
+                .then(|| SMALL_ALPHA_BITMAP_DUMPS.fetch_add(1, Ordering::Relaxed));
+            if sample < 32 || small_sample.is_some_and(|sample| sample < 128) {
+                let width = bounds[2].saturating_sub(bounds[0]).max(0) as usize;
+                let height = bounds[3].saturating_sub(bounds[1]).max(0) as usize;
+                let channels = if texture_type == 1 { 3 } else { 1 };
+                let header = format!("P5\n{width} {height}\n255\n");
+                let mut pgm = header.into_bytes();
+                pgm.extend(bytes.chunks_exact(channels).map(|pixel| pixel[0]));
+                let label = if small_sample.is_some_and(|sample| sample < 128) {
+                    format!("small-{}", small_sample.unwrap())
+                } else {
+                    sample.to_string()
+                };
+                let _ = std::fs::write(format!("/tmp/rm12-dwrite-alpha-{label}.pgm"), pgm);
+                eprintln!(
+                    "DWRITE-ALPHA-TRACE sample={sample} small={small_sample:?} em={:?} bounds={bounds:?} glyphs={:?} nonzero={}",
+                    analysis.glyph_run.em_size,
+                    analysis.glyph_run.glyphs,
+                    bytes.iter().filter(|&&value| value != 0).count()
+                );
+            }
+        }
         static ALPHA_DEST_LOGS: AtomicU64 = AtomicU64::new(0);
         if ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
             let destination = state.d3d9_resources.lock().ok().and_then(|resources| {

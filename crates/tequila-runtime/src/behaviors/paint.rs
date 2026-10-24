@@ -2816,15 +2816,25 @@ pub(super) fn register<'h, H: Host + Sync>(
                         call.u64(6) as i32 + src_dc.origin.0,
                         call.u64(7) as i32 + src_dc.origin.1,
                     );
-                    snapshot(&s, &src_dc).map(|b| (b, (sx, sy)))
+                    snapshot(&s, &src_dc).map(|b| (b, (sx, sy), src_dc.hwnd))
                 } else {
-                    Some((Bitmap::new(1, 1, 0), (0, 0)))
+                    Some((Bitmap::new(1, 1, 0), (0, 0), 0))
                 };
                 let snapshot_us = blit_started.map_or(0, |started| started.elapsed().as_micros());
-                let Some((source, from)) = source else {
+                let Some((source, from, source_hwnd)) = source else {
                     return call.set_return_u64(1); // drawing from nothing: nothing is drawn
                 };
-                let trace_rm12 = std::env::var_os("TEQUILA_RM12_BITMAP_TRACE").is_some()
+                static RM12_BITBLT_SAMPLES: AtomicUsize = AtomicUsize::new(0);
+                let bitblt_sample = RM12_BITBLT_SAMPLES.fetch_add(1, Ordering::Relaxed);
+                let trace_enabled = std::env::var_os("TEQUILA_RM12_BITMAP_TRACE").is_some();
+                if trace_enabled && bitblt_sample < 48 {
+                    eprintln!(
+                        "RM12-BITBLT-CALL sample={bitblt_sample} src_hwnd={source_hwnd:#x} dst_hwnd={:#x} src=({}, {}) dst=({}, {}) size={}x{} bitmap={}x{}",
+                        dest.hwnd, from.0, from.1, x, y, w, h, source.width(), source.height()
+                    );
+                }
+                let trace_rm12 = trace_enabled
+                    && (30..32).contains(&bitblt_sample)
                     && source.width() >= 1000
                     && source.height() >= 1000;
                 if trace_rm12 {
