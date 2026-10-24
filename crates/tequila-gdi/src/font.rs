@@ -10,7 +10,7 @@
 
 use crate::draw::glyph;
 use crate::{Bitmap, Rect, GLYPH_HEIGHT, GLYPH_WIDTH};
-use ab_glyph::{point, Font as _, FontArc, PxScale, ScaleFont};
+use ab_glyph::{point, Font as _, FontArc, GlyphId, PxScale, ScaleFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -192,6 +192,50 @@ impl Font {
 }
 
 impl Bitmap {
+    /// Draw glyph IDs from a shaped run without converting them back through
+    /// Unicode. DirectWrite glyph indices are face-specific and that reverse
+    /// mapping loses characters (and often selects the wrong glyph).
+    pub fn text_with_ttf_glyphs_positioned(
+        &mut self,
+        font: &Font,
+        font_data: &Arc<[u8]>,
+        glyphs: &[(u16, i32, i32)],
+        clip: &Rect,
+        fg: u32,
+    ) -> bool {
+        let Some(face) = cached_ttf(font_data) else {
+            return false;
+        };
+        let size = if font.requested_height < 0 {
+            font.requested_height.unsigned_abs() as f32
+        } else {
+            font.height as f32
+        }
+        .clamp(4.0, 512.0);
+        let ascent = face.as_scaled(PxScale::from(size)).ascent();
+        for &(glyph_id, x, y) in glyphs {
+            let glyph = GlyphId(glyph_id)
+                .with_scale_and_position(PxScale::from(size), point(x as f32, y as f32 + ascent));
+            if let Some(outlined) = face.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                let left = bounds.min.x.floor() as i32;
+                let top = bounds.min.y.floor() as i32;
+                outlined.draw(|gx, gy, coverage| {
+                    let alpha = (((fg >> 24) as f32) * coverage).round().clamp(0.0, 255.0) as u32;
+                    if alpha != 0 {
+                        self.blend_pixel(
+                            left.saturating_add(gx as i32),
+                            top.saturating_add(gy as i32),
+                            clip,
+                            (alpha << 24) | (fg & 0x00ff_ffff),
+                        );
+                    }
+                });
+            }
+        }
+        true
+    }
+
     /// Draws individually positioned glyphs from one TrueType/OpenType face.
     /// Looking up and scaling the cached face once per run avoids hashing the
     /// font bytes and taking the cache mutex for every character.

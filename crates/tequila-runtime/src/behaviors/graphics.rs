@@ -2203,6 +2203,23 @@ fn d3d9_draw_primitives<H: Host + Sync>(
     }
     if let Some(info) = target_resource {
         if super::state::render_timing_enabled()
+            && (info.width, info.height) == (216, 388)
+            && texture.is_some_and(|tex| (tex.width, tex.height) == (216, 388))
+        {
+            static EDITOR_SURFACE_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let dump = EDITOR_SURFACE_DUMPS.fetch_add(1, Ordering::Relaxed);
+            if dump < 4 {
+                if let Some((_, bytes)) = texture_bytes.as_ref() {
+                    let _ = std::fs::write(format!("/tmp/rm12-editor-source-{dump}.bgra"), bytes);
+                }
+                let _ = std::fs::write(
+                    format!("/tmp/rm12-editor-target-{dump}.bgra"),
+                    target_bitmap.bytes(),
+                );
+                eprintln!("D3D9-EDITOR-SURFACE-DUMP sample={dump} source=216x388 target=216x388");
+            }
+        }
+        if super::state::render_timing_enabled()
             && (info.width, info.height) == (64, 64)
             && texture.is_some_and(|tex| (tex.width, tex.height) == (64, 64))
         {
@@ -5320,8 +5337,7 @@ fn render_glyph_run_alpha(
         let (x_offset, y_offset) = run.offsets[index];
         let left = (x + x_offset * scale).floor() as i32 - bounds[0];
         let top = (baseline_y - y_offset * scale - font_ascent).floor() as i32 - bounds[1];
-        let char = glyph_char(*glyph);
-        positioned.push((char, left, top));
+        positioned.push((*glyph, left, top));
         let advance = run.advances[index];
         x += if advance == 0.0 {
             host_font()
@@ -5334,10 +5350,11 @@ fn render_glyph_run_alpha(
         } * scale;
     }
     let drawn = font_data.as_ref().is_some_and(|data| {
-        bitmap.text_with_ttf_positioned(&font, data, &positioned, &clip, 0xffff_ffff)
+        bitmap.text_with_ttf_glyphs_positioned(&font, data, &positioned, &clip, 0xffff_ffff)
     });
     if !drawn {
-        for &(ch, left, top) in &positioned {
+        for &(glyph, left, top) in &positioned {
+            let ch = glyph_char(glyph);
             let character = ch.to_string();
             bitmap.text_in(&font, left, top, &character, &clip, 0xffff_ffff, None);
         }
@@ -5593,7 +5610,6 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
         for i in 0..count {
             let start = i * 2;
             let glyph = u16::from_le_bytes([glyph_bytes[start], glyph_bytes[start + 1]]);
-            let ch = glyph_char(glyph);
             let (advance, x_offset, y_offset) = if advances != 0 {
                 let start = i * 4;
                 let advance =
@@ -5615,16 +5631,17 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
             };
             let glyph_x = (x + x_offset).round() as i32;
             let glyph_y = (y - y_offset).round() as i32;
-            positioned.push((ch, glyph_x, glyph_y));
+            positioned.push((glyph, glyph_x, glyph_y));
             x += advance;
         }
         let drawn = font_data.as_ref().is_some_and(|data| {
             surface
                 .bitmap
-                .text_with_ttf_positioned(&font, data, &positioned, &clip, color)
+                .text_with_ttf_glyphs_positioned(&font, data, &positioned, &clip, color)
         });
         if !drawn {
-            for &(ch, glyph_x, glyph_y) in &positioned {
+            for &(glyph, glyph_x, glyph_y) in &positioned {
+                let ch = glyph_char(glyph);
                 let character = ch.to_string();
                 surface
                     .bitmap

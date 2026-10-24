@@ -1,9 +1,12 @@
 # RootsMagic 12 Edit Person rendering investigation
 
-Status: **not fixed**. The latest screenshot still shows the fact table's
-Details text as small horizontal fragments/dots. The same fact's fields and
-sentence in the side panel render as readable text. Do not describe this work
-as a completed rendering fix.
+Status: **fix implemented; visual verification pending**. The latest confirmed
+Edit Person screenshot before this change showed the fact table's Details text
+as small horizontal fragments/dots. DirectWrite glyph runs were being mapped
+from glyph IDs back to guessed Unicode characters before rasterization. The
+DirectWrite path now rasterizes the original glyph IDs from the selected font
+face. The app has been relaunched, but the Edit Person dialog did not reopen
+automatically, so this change is not yet confirmed in that table.
 
 ## What was changed
 
@@ -25,6 +28,10 @@ as a completed rendering fix.
   create its first surface after the original fixed delay.
 - Added environment-gated bitmap capture around large GDI `BitBlt` calls and
   bounded D3D9 cache dumps for tracing. These are diagnostic aids, not a fix.
+- Added glyph-ID-based TrueType rasterization and routed both DirectWrite
+  glyph-run rendering paths through it. This removes the lossy glyph-ID to
+  Unicode reverse lookup for shaped text. Fallback rendering still uses the
+  old mapping if the font data cannot be loaded.
 
 ## What the traces established
 
@@ -56,4 +63,6 @@ filename when viewing them. Keep the editor open on the facts page while
 collecting a trace.
 
 The code builds with `cargo build -p tequila-cli` (three existing compiler
-warnings). No automated tests were run for this investigation.
+warnings). The latest build succeeded. No automated tests were run for this
+investigation. Visual verification still requires reopening Edit Person and
+checking that Details text is readable.
