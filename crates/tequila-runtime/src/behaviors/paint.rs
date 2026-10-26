@@ -1553,6 +1553,26 @@ pub(super) fn register<'h, H: Host + Sync>(
             let Some(source) = snapshot(&s, &src_dc) else {
                 return call.set_return_u64(1);
             };
+            // UpdateLayeredWindow has no trace of its own anywhere in this
+            // file despite being this app's own confirmed path for at
+            // least one popup (see the doc comment above) -- log every
+            // call (capped) so a live capture can tell whether this is the
+            // route a given window's content actually takes.
+            static LAYERED_UPDATE_LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some()
+                && LAYERED_UPDATE_LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                let title = s
+                    .windows
+                    .lock()
+                    .ok()
+                    .and_then(|windows| windows.window(hwnd).map(|w| w.text.clone()))
+                    .unwrap_or_default();
+                let (sw, sh) = (source.width(), source.height());
+                eprintln!(
+                    "WINDOW-LAYERED-UPDATE hwnd={hwnd:#x} title={title:?} size={width}x{height} src_bitmap={sw}x{sh} flags={flags:#x} color_key={color_key:#08x}"
+                );
+            }
             let layered = s
                 .windows
                 .lock()
@@ -2870,7 +2890,12 @@ pub(super) fn register<'h, H: Host + Sync>(
                 static RM12_BITBLT_SAMPLES: AtomicUsize = AtomicUsize::new(0);
                 let bitblt_sample = RM12_BITBLT_SAMPLES.fetch_add(1, Ordering::Relaxed);
                 let trace_enabled = std::env::var_os("TEQUILA_RM12_BITMAP_TRACE").is_some();
-                if trace_enabled && bitblt_sample < 48 {
+                // Was capped at the first 48 calls total, which ordinary
+                // window-chrome/startup BitBlt traffic exhausts long before
+                // a dialog opened later in the session (e.g. Edit Person)
+                // triggers even one -- raised so a live capture can see
+                // that dialog's own blits, not just whatever blitted first.
+                if trace_enabled && bitblt_sample < 20_000 {
                     eprintln!(
                         "RM12-BITBLT-CALL sample={bitblt_sample} src_hwnd={source_hwnd:#x} dst_hwnd={:#x} src=({}, {}) dst=({}, {}) size={}x{} bitmap={}x{}",
                         dest.hwnd, from.0, from.1, x, y, w, h, source.width(), source.height()

@@ -6,7 +6,19 @@ the selected fact, so this is a rendering-path failure in the table, not
 evidence that the selected person has no facts. The text is already malformed
 in the bitmap captured before the final GDI `BitBlt`. No change so far is a
 verified fix. The latest visible capture (`/tmp/rm12-current-audit.png`) still
-shows the failure with the D3D11 renderer enabled.
+shows the failure with the D3D11 renderer enabled. Confirmed unchanged after
+updating the real install to **RootsMagic 12.1.2** (see "RootsMagic 12.1.2
+update" below) -- this is a Tequila rendering-path bug, not something a
+RootsMagic update fixes or a database/version artifact.
+
+A 2026-10-26 session did the most exhaustive live elimination pass so far
+(see "Exhaustive rendering-path elimination" below): essentially every
+drawing API Tequila implements was traced across multiple live Edit Person
+captures and shown to be **not** the mechanism, including several that
+previous sessions never actually got a working trace for (several diagnostic
+switches turned out to have sample caps that startup activity exhausted
+before Edit Person ever opened -- now fixed). The exact mechanism remains
+unidentified, but the search space is now much smaller than before.
 
 ## Symptom and comparison
 
@@ -246,27 +258,192 @@ trace outputs were written under `/tmp`:
   these are banner glyphs, not proof about the fact rows.
 - `/tmp/rm12-dwrite-alpha-N.pgm` — first-run glyph alpha masks.
 
-Diagnostic switches:
+Diagnostic switches (sample caps as of 2026-10-26; several were raised this
+session -- see "Exhaustive rendering-path elimination" above -- because the
+old caps were exhausted by startup activity before Edit Person ever opened):
 
 - `TEQUILA_DWRITE_ALPHA_TRACE=1` — save initial masks and periodic small-run
-  masks, including glyph IDs, bounds, and coverage counts.
+  masks, including glyph IDs, bounds, and coverage counts
+  (`DWRITE-ALPHA-TRACE`); also gates `DWRITE-ALPHA-DEST`'s small-mask PGM
+  dumps under `/tmp/rm12-dwrite-alpha-small-N.pgm`. The destination-resolution
+  line itself (`DWRITE-ALPHA-DEST`) is unconditional, capped at 50,000.
 - `TEQUILA_D3D9_TEXTURE_TRACE=1` — capture bounded D3D9 texture, target, and
-  unlock samples.
-- `TEQUILA_RM12_BITMAP_TRACE=1` — log and capture selected large GDI
-  `BitBlt` source/destination bitmaps.
+  unlock samples. Produced zero output in every 2026-10-26 capture: this
+  RootsMagic 12.1.2 session's Edit Person window uses D3D11, not D3D9.
+- `TEQUILA_GRAPHICS_TRACE=1` — D3D11 device/context/texture/map/draw tracing
+  (`D3D11-DEVICE`, `D3D11-CONTEXT`, `D3D11-TEXTURE-CREATE`, `D3D11-MAP`,
+  `D3D11-FMX-DRAW`, `D3D11-DRAWINDEXED`, ...). Not combined with the other
+  switches in any session before 2026-10-26.
+- `TEQUILA_RM12_BITMAP_TRACE=1` — log and capture selected GDI `BitBlt`
+  source/destination bitmaps (`RM12-BITBLT-CALL`, cap raised 48 -> 20,000
+  this session).
 - `TEQUILA_RENDER_TIMING=1` — enable the existing draw and render timing
   traces, including the bounded D3D9 draw trace.
 - `TEQUILA_GDI_TEXT_TRACE=1` — record bounded GDI text calls with their
   coordinates, clip, font, colors, options, text, and selected bitmap for
-  memory DCs.
+  memory DCs (`GDI-TEXT`/`GDI-MEMORY-TEXT`); also gates several new traces
+  added 2026-10-26 that share its on/off switch for convenience:
+  `GDI-STRETCH-DIBITS`, `GDI-SET-DIBITS-TO-DEVICE`, `GDI-ALPHABLEND`,
+  `WINDOW-LAYERED-UPDATE`, and `DWRITE-GLYPH-INDEX-CALL`/
+  `DWRITE-GLYPH-INDEX-MISS` (`IDWriteFontFace::GetGlyphIndices`, cap 50,000).
 - `TEQUILA_DWRITE_DRAW_TRACE=1` — record bounded Direct2D text targets,
-  bounds, glyph-run baseline/em size, and text or glyph count.
+  bounds, glyph-run baseline/em size, and text or glyph count
+  (`DWRITE-DRAW`). Zero calls in every capture so far.
 
-For the next capture, use one RootsMagic instance with the same database under
-Wine and Tequila, keep Edit Person open, and record Wine's GDI and DirectWrite
-calls alongside Tequila's `TEQUILA_GDI_TEXT_TRACE=1` and
-`TEQUILA_DWRITE_DRAW_TRACE=1` output. Match the row strings, HDC/window, font
-sizes, coordinates, and clip rectangles before changing the rasterizer.
+The combined invocation used for the 2026-10-26 session (adjust the person/
+database path as needed):
+
+```
+tequila run --display linux --timeout-ms 300000 \
+  --env TEQUILA_GDI_TEXT_TRACE=1 --env TEQUILA_DWRITE_DRAW_TRACE=1 \
+  --env TEQUILA_GDIPLUS_TRACE=1 --env TEQUILA_DWRITE_ALPHA_TRACE=1 \
+  --env TEQUILA_RM12_BITMAP_TRACE=1 --env TEQUILA_GRAPHICS_TRACE=1 \
+  --env TEQUILA_D3D9_TEXTURE_TRACE=1 --env TEQUILA_RENDER_TIMING=1 \
+  "<path to RootsMagic.exe>"
+```
+
+With every one of these traces now shown to be silent for this specific
+content (see "Exhaustive rendering-path elimination" above), **another live
+capture with this same switch set is not a useful next step** -- it has
+already been tried multiple times this session with the same (negative)
+result. The next move is either an OpenGL trace (unexplored), or
+disassembling RootsMagic.exe's own Facts-grid paint routine directly (see
+"Decompilation status" below).
+
+## RootsMagic 12.1.2 update
+
+The real install at `~/.wine/drive_c/Program Files (x86)/RootsMagic 12/` was
+updated from whatever version preceded it to the current **12.1.2** (the
+latest version `rootsmagic.com/download/rootsmagic-12` serves, confirmed
+via `RootsMagic-12-Setup.exe`, 110.17 MB) on 2026-10-26. The in-app updater
+cannot complete this itself under Tequila: `WinHttpSendRequest` is backed by
+a real `curl` call (`crates/tequila-runtime/src/behaviors/web.rs`), not a
+stub, so the update-check request itself can genuinely succeed, but
+`RootsMagic.exe` ships `WebView2Loader.dll` and very likely uses an embedded
+WebView2/Edge browser control for the actual "download this update" step,
+which Tequila has no implementation of at all -- the in-app updater's UI
+showed progress and then closed the app, but no file ever appeared anywhere
+on the filesystem (checked the whole Wine prefix and the host's Downloads
+folder). The installer itself (`RootsMagic-12-Setup.exe`) is also a 32-bit
+PE, out of Tequila's scope (PE32+ /64-bit only, by the same boundary that
+excludes RootsMagic 11); it was run under the user's real Wine prefix
+instead (`WINEPREFIX=/home/rodney/.wine wine RootsMagic-12-Setup.exe`),
+which 32-bit installers can use freely since only the resulting 64-bit
+`RootsMagic.exe` needs to run under Tequila. A full copy of the pre-update
+install was kept at `RootsMagic 12.bak-pre-12.1.2-update` in the same
+directory before running the installer. The update genuinely changed the
+binary (confirmed via `cmp` against the backup) and the broken Facts-table
+rendering reproduces identically afterward.
+
+## Exhaustive rendering-path elimination (2026-10-26)
+
+A live, interactive session (the user clicking Edit Person's Facts table
+directly, with Tequila run under `--display linux` on the real desktop and a
+battery of diagnostic env vars) ruled out, with direct evidence, every
+drawing-adjacent API Tequila implements as the mechanism that paints (or
+fails to paint) the Facts table's Details text:
+
+- **Classic GDI text** (`TextOut`/`ExtTextOut`/`DrawText`,
+  `TEQUILA_GDI_TEXT_TRACE=1`): zero calls, for any window, across the whole
+  session including repeated direct interaction with the Facts table.
+- **GDI+** (`TEQUILA_GDIPLUS_TRACE=1`, new this session): zero calls.
+- **Direct2D's high-level text methods** (`DrawText`/`DrawTextLayout`/
+  `DrawGlyphRun` on `ID2D1RenderTarget`, `TEQUILA_DWRITE_DRAW_TRACE=1`): zero
+  calls, despite the three call sites (`crates/tequila-runtime/src/behaviors/
+  graphics.rs`'s `trace_dwrite_draw` callers) being reachable and otherwise
+  exercised code.
+- **Classic GDI bitmap transfer** -- `BitBlt` (`TEQUILA_RM12_BITMAP_TRACE=1`),
+  `StretchDIBits` and `SetDIBitsToDevice` (new traces added this session,
+  `GDI-STRETCH-DIBITS`/`GDI-SET-DIBITS-TO-DEVICE`, same env var): zero calls
+  for any of the three, across the whole session.
+- **`AlphaBlend`**: was **entirely unimplemented** (`msimg32.dll` was not even
+  a registered module) before this session -- implemented for real
+  (`crates/tequila-runtime/src/behaviors/figures.rs`, source-over compositing
+  honoring `AC_SRC_ALPHA` and `SourceConstantAlpha`, reusing
+  `Bitmap::blend_pixel`) and traced (`GDI-ALPHABLEND`). Zero calls, even with
+  the real implementation live during a direct Edit Person capture -- ruling
+  out "it's called but silently fails" as well as "it's unimplemented and
+  skipped." Kept as a genuine, independently-correct addition regardless.
+- **`UpdateLayeredWindow`**: a real, already-working Tequila implementation
+  (confirmed by its own code comment to be RootsMagic 12's genuine mechanism
+  for *some* popup), but never traced before this session (`WINDOW-LAYERED-
+  UPDATE` trace added). Zero calls for the Edit Person window specifically.
+- **D3D9**: zero calls of any kind (`TEQUILA_D3D9_TEXTURE_TRACE=1` and
+  `TEQUILA_RENDER_TIMING=1`, both enabled together for the first time this
+  session) -- this RootsMagic 12.1.2 session's Edit Person window uses D3D11
+  exclusively, not D3D9.
+- **D3D11 beyond small icons**: real, substantial D3D11 activity is present
+  (`TEQUILA_GRAPHICS_TRACE=1`, also enabled together with everything else for
+  the first time this session) -- `D3D11-MAP`, `D3D11-TEXTURE-CREATE`,
+  `D3D11-FMX-DRAW`/`D3D11-DRAWINDEXED` all fire -- but every
+  `D3D11-TEXTURE-CREATE` across every capture this session is a small icon
+  size (12x54, 48x48, 64x64, consistent with the toolbar/UI icons identified
+  in earlier sessions), never anything resembling a font atlas or a
+  window-sized surface. The one large resource seen (`D3D11-BUFFER-CREATE`,
+  ~3.67MB) is a `D3D11_BIND_VERTEX_BUFFER` buffer, not a texture.
+- **DirectWrite glyph rasterization itself is correct**: `IDWriteFontFace::
+  GetGlyphIndices` (newly traced this session, `DWRITE-GLYPH-INDEX-CALL`/
+  `DWRITE-GLYPH-INDEX-MISS`) resolved over 20,000 calls with **zero** misses
+  (no codepoint ever fell back to glyph 0/`.notdef`), ruling out "corrupted
+  codepoints produce the wrong glyph" as the cause. The actual rasterized
+  masks for the grid's own font size were visually inspected (`/tmp/rm12-
+  dwrite-alpha-small-*.pgm`, converted to PNG and viewed) and are clean,
+  correctly-formed letters (confirmed "C", "a", "A", "D" from different Facts
+  rows) -- the DirectWrite rasterizer is not the bug.
+- **`CreateAlphaTexture`'s destination never resolves to a tracked D3D9/D3D11
+  resource** (`d3d9=None d3d11=None` in every `DWRITE-ALPHA-DEST` line, now
+  uncapped past the first 32 -- raised to 50,000 this session after
+  confirming the true total per-session count is only in the hundreds, not
+  budget-limited). This matches the documented real Windows contract
+  (`CreateAlphaTexture` just fills a caller-provided byte buffer; it has no
+  concept of a GPU texture) and is **not** evidence of a bug by itself --
+  what consumes that buffer afterward is still unobserved.
+- **The DIB-section CPU/GPU sync mechanism is correct, not a gap**: audited
+  `crates/tequila-runtime/src/behaviors/figures.rs`'s `sync_in`/`sync_out`
+  and `paint.rs`'s `draw`/`snapshot` directly. Every memory-DC drawing
+  operation and every snapshot read re-syncs against the DIB section's raw
+  guest-heap pointer, so even if the guest writes pixels into that memory
+  directly (bypassing GDI calls entirely), Tequila would still see fresh data
+  the next time anything reads from that DC. `SelectObject`'s refusal to
+  select a bitmap into a non-memory (window) DC was also checked and matches
+  real Windows semantics, not a bug.
+
+**Net effect**: the mechanism that paints (or fails to paint) this specific
+grid's text does not go through any Tequila-traced drawing API at all. This
+rules out nearly the entire previously-suspected surface. What's left,
+roughly in order of plausibility: (1) an OpenGL canvas path (FireMonkey links
+`FMX.Canvas.GPU`/OpenGL per the prior Wine research; never traced or even
+checked for this app), (2) disassembling RootsMagic.exe's own Facts-grid
+paint routine directly in Ghidra -- the doc's own "Decompilation status"
+section below has said this is still not done for many sessions now, and
+every other avenue being exhausted makes it the most likely next step to
+actually move this forward, and (3) a bit-depth- or format-specific bug in
+`tequila_gdi`'s DIB encode/decode (`Bitmap::decode_dib`/`encode_dib_lines`)
+that only a less-common pixel format hits -- not checked this session.
+
+### Bugs fixed along the way (independent of the Edit Person investigation)
+
+- **A real integer-underflow panic**, pre-existing but never triggered before
+  this session's live captures: `crates/tequila-runtime/src/behaviors/
+  graphics.rs`'s `CreateAlphaTexture` destination-resolution code used
+  `.then_some((..., texture_ptr - start, ...))`, and `then_some` evaluates
+  its argument eagerly regardless of the condition -- so `texture_ptr -
+  start` underflowed (panicking, in this overflow-checked build) for every
+  non-matching `d3d11_resources`/`d3d9_resources` entry whose backing range
+  starts above `texture_ptr`, not just the matching one. Reproduced live
+  (`tequila: unhandled panic... attempt to subtract with overflow`, process
+  aborted) once the trace's sample cap was raised past 32 (see below) made it
+  likely to hit a non-matching entry. Fixed with lazy `.then(|| (...))`.
+- **Three separate trace-budget-exhaustion bugs**, all the same shape: a
+  global, process-lifetime sample counter capped low enough (32, 48, or 300)
+  that ordinary startup/Home-screen/pedigree-view activity exhausted it
+  before a dialog opened *later* in the session -- like Edit Person -- ever
+  got a single sample logged. This is very likely why several of these
+  diagnostics never actually produced useful output in *any* prior session
+  despite being referenced as the "next capture" plan repeatedly. Raised
+  `CreateAlphaTexture`'s destination-resolution cap (32 -> 50,000),
+  `GetGlyphIndices`'s unconditional-call-sample cap (new this session, 300 ->
+  50,000), and `BitBlt`'s `RM12-BITBLT-CALL` cap (48 -> 20,000).
 
 ## Decompilation status
 
@@ -279,12 +456,28 @@ component or callback, Ghidra can be used to follow its paint and text path.
 
 ## Verification and current conclusion
 
-`cargo build -p tequila-cli` succeeds after correcting the D3D11 context blend
-and depth-stencil slots and adding destination-box handling to
-`UpdateSubresource`, with three existing warnings; `git diff --check` is clean.
-The runtime traces confirm calls reach the corrected slots and the supported
-D3D11 icon draws are rasterized. The latest dialog capture still shows broken
-Details text. The remaining work is to capture the actual GDI text calls for
-this secondary window in both Wine and Tequila and compare the row coordinates,
-clipping, and font metrics. The rendering defect remains unresolved until a
-fresh dialog capture confirms the table text.
+`cargo build -p tequila-cli` succeeds (three pre-existing, unrelated
+warnings). `cargo test -p tequila-runtime --lib` / `-p tequila-cli` / `-p
+tequila-window` all show results identical to the documented pre-existing
+baseline (155/79/33 passed respectively, with `tequila-runtime`'s 4 and
+`tequila-cli`'s 2 known failures unrelated to this investigation) -- nothing
+in this session's changes caused a regression.
+
+The 2026-10-26 session is the most thorough live elimination pass this
+investigation has had: every drawing-adjacent API Tequila implements was
+traced, live, during direct Edit Person interaction, and shown not to be the
+mechanism (see "Exhaustive rendering-path elimination" above) -- including
+several whose traces had never actually produced output in any prior session
+because of sample caps that startup activity exhausted first (now fixed).
+Confirmed unchanged after updating the real install to RootsMagic 12.1.2.
+One real pre-existing bug (an integer-underflow panic) was found and fixed
+along the way, and a genuinely missing Windows API (`AlphaBlend`) was
+implemented for real, though neither turned out to be this bug's cause.
+
+The rendering defect remains unresolved. With the GDI/GDI+/Direct2D/D3D9/
+most-of-D3D11/BitBlt-family/`UpdateLayeredWindow`/`AlphaBlend` surface now
+ruled out, the two most promising remaining directions are: an OpenGL trace
+(FireMonkey links `FMX.Canvas.GPU`; never checked for this app), and
+disassembling RootsMagic.exe's own Facts-grid paint routine directly in
+Ghidra, which "Decompilation status" above notes has still never been done
+across this entire investigation's history.

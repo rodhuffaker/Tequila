@@ -7329,12 +7329,45 @@ fn initialize_objects<'h, H: Host + Sync>(
             return;
         }
         let mut glyphs = Vec::with_capacity(count * 2);
+        let mut codepoints = Vec::with_capacity(count);
+        let mut misses = 0u32;
         for bytes in codepoint_bytes.chunks_exact(4) {
             let codepoint = u32::from_le_bytes(bytes.try_into().unwrap());
+            codepoints.push(codepoint);
             let glyph = char::from_u32(codepoint)
                 .and_then(|character| face.glyph_index(character))
                 .map_or(0, |glyph| glyph.0);
+            if glyph == 0 && codepoint != 0 {
+                misses += 1;
+            }
             glyphs.extend_from_slice(&glyph.to_le_bytes());
+        }
+        // GetGlyphIndices has no dedicated trace of its own elsewhere in
+        // this file; a codepoint this host font's cmap can't resolve comes
+        // back as glyph 0 (.notdef), which most fonts render as a small
+        // box or dash -- log any such miss (capped) so a run that reaches
+        // this with unresolvable codepoints is visible without a separate
+        // env var.
+        static GLYPH_INDEX_MISS_LOGS: AtomicU64 = AtomicU64::new(0);
+        static GLYPH_INDEX_CALL_LOGS: AtomicU64 = AtomicU64::new(0);
+        let call_sample = GLYPH_INDEX_CALL_LOGS.fetch_add(1, Ordering::Relaxed);
+        if misses > 0 && GLYPH_INDEX_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
+            let chars: String = codepoints
+                .iter()
+                .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
+                .collect();
+            eprintln!(
+                "DWRITE-GLYPH-INDEX-MISS misses={misses}/{count} codepoints={codepoints:04x?} chars={chars:?}"
+            );
+        } else if call_sample < 50_000 {
+            // Unconditional, capped sample of every call (not just misses)
+            // so a run can confirm whether GetGlyphIndices is even reached
+            // for a given screen at all, not only characterize failures.
+            let chars: String = codepoints
+                .iter()
+                .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
+                .collect();
+            eprintln!("DWRITE-GLYPH-INDEX-CALL sample={call_sample} count={count} chars={chars:?}");
         }
         if state.host.write(glyphs_ptr, &glyphs).is_err() {
             call.set_return_u64(0x8007_0057);
@@ -7971,40 +8004,57 @@ fn initialize_objects<'h, H: Host + Sync>(
                 );
             }
         }
+        // Was capped at the first 32 destinations total, which startup's
+        // icon/banner glyphs alone exhaust before a dialog opened later in
+        // the session (e.g. Edit Person) ever rasterizes a single glyph --
+        // raised so a live capture can see where *its* glyph masks land,
+        // not just whatever rasterized first.
         static ALPHA_DEST_LOGS: AtomicU64 = AtomicU64::new(0);
-        if ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+        let small_dest_sample = Some(ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed));
+        if small_dest_sample.is_some_and(|sample| sample < 50_000) {
             let destination = state.d3d9_resources.lock().ok().and_then(|resources| {
                 resources.iter().find_map(|(object, resource)| {
                     let start = resource.backing;
                     let end = start.saturating_add(resource.backing_size);
-                    (texture_ptr >= start && texture_ptr < end).then_some((
-                        *object,
-                        resource.width,
-                        resource.height,
-                        resource.format,
-                        texture_ptr - start,
-                        resource.pitch,
-                    ))
+                    // `then_some` evaluates its argument eagerly even when
+                    // the condition is false, so `texture_ptr - start`
+                    // underflowed (and panicked, in an overflow-checked
+                    // build) on every non-matching entry whose backing
+                    // range starts above `texture_ptr` -- `then(|| ...)`
+                    // only evaluates the closure once the condition holds.
+                    (texture_ptr >= start && texture_ptr < end).then(|| {
+                        (
+                            *object,
+                            resource.width,
+                            resource.height,
+                            resource.format,
+                            texture_ptr - start,
+                            resource.pitch,
+                        )
+                    })
                 })
             });
             let destination_d3d11 = state.d3d11_resources.lock().ok().and_then(|resources| {
                 resources.iter().find_map(|(object, resource)| {
                     let start = resource.backing;
                     let end = start.saturating_add(resource.backing_size);
-                    (texture_ptr >= start && texture_ptr < end).then_some((
-                        *object,
-                        resource.kind,
-                        resource.width,
-                        resource.height,
-                        resource.format,
-                        texture_ptr - start,
-                        resource.pitch,
-                    ))
+                    (texture_ptr >= start && texture_ptr < end).then(|| {
+                        (
+                            *object,
+                            resource.kind,
+                            resource.width,
+                            resource.height,
+                            resource.format,
+                            texture_ptr - start,
+                            resource.pitch,
+                        )
+                    })
                 })
             });
             eprintln!(
-                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} d3d9={destination:?} d3d11={destination_d3d11:?}",
-                bytes.len()
+                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} em={:?} bounds={bounds:?} small_sample={small_dest_sample:?} d3d9={destination:?} d3d11={destination_d3d11:?}",
+                bytes.len(),
+                analysis.glyph_run.em_size
             );
         }
         let sample = DWRITE_TEXTURE_DATA_LOGS.fetch_add(1, Ordering::Relaxed);

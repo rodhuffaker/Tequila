@@ -5,6 +5,7 @@
 //! memory: `StretchBlt`, `StretchDIBits`, `SetDIBitsToDevice`, `GetDIBits`,
 //! `SetDIBits`, `CreateDIBitmap`, `CreateBitmap` and `CreateDIBSection`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -897,6 +898,25 @@ pub(super) fn register<'h, H: Host + Sync>(
                 sy = info.height as i32 - sy - sh.abs();
             }
             let d = (v(1) + dc.origin.0, v(2) + dc.origin.1, v(3), v(4));
+            // Neither this file nor BitBlt's own trace (TEQUILA_RM12_BITMAP_TRACE)
+            // has ever logged StretchDIBits -- a plausible route for a
+            // software-rendered canvas to push a finished bitmap straight
+            // to the screen, unlike BitBlt which copies between two DCs.
+            static STRETCH_DIB_LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some()
+                && STRETCH_DIB_LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                let title = s
+                    .windows
+                    .lock()
+                    .ok()
+                    .and_then(|windows| windows.window(dc.top).map(|w| w.text.clone()))
+                    .unwrap_or_default();
+                eprintln!(
+                    "GDI-STRETCH-DIBITS hwnd={:#x} top={:#x} title={title:?} dest={d:?} src_size={}x{} usage={}",
+                    dc.hwnd, dc.top, info.width, info.height, call.u64(11)
+                );
+            }
             draw(&s, &dc, |bm| {
                 bm.stretch_blit(d, &dc.clip, &image, (sx, sy, sw, sh), rop, pattern)
             });
@@ -944,10 +964,105 @@ pub(super) fn register<'h, H: Host + Sync>(
                 v(2) + dc.origin.1 + h,
             );
             let (sx, sy) = (v(5), v(6) - piece_top);
+            static SET_DIBITS_LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some()
+                && SET_DIBITS_LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                let title = s
+                    .windows
+                    .lock()
+                    .ok()
+                    .and_then(|windows| windows.window(dc.top).map(|w| w.text.clone()))
+                    .unwrap_or_default();
+                eprintln!(
+                    "GDI-SET-DIBITS-TO-DEVICE hwnd={:#x} top={:#x} title={title:?} dest={dest:?} src_size={}x{} lines={lines}",
+                    dc.hwnd, dc.top, info.width, info.height
+                );
+            }
             draw(&s, &dc, |bm| {
                 bm.blit(&dest, &dc.clip, &piece, (sx, sy), Rop::SrcCopy, 0)
             });
             call.set_return_u64(u64::from(lines));
+        },
+    );
+
+    // BOOL AlphaBlend(HDC hdcDest, int xDest, int yDest, int wDest,
+    // int hDest, HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc,
+    // BLENDFUNCTION blend): unlike BitBlt/StretchBlt (replace), this always
+    // source-over blends the source bitmap onto the destination, honoring
+    // per-pixel source alpha (`AC_SRC_ALPHA`, the struct's 4th byte) and/or
+    // a constant blend factor (its 3rd byte, `SourceConstantAlpha`) -- the
+    // standard way a software-rendered canvas composites anti-aliased
+    // coverage (e.g. rasterized glyph masks) onto a background. `msimg32.dll`
+    // was entirely unregistered before this; any guest call would have hit
+    // the unresolved-import exit path. `BLENDFUNCTION` is 4 bytes, passed by
+    // value, so it arrives packed into this argument's low 32 bits.
+    let s = state.clone();
+    registry.register(
+        "GDI.ALPHABLEND",
+        Evidence::Documented,
+        &["msimg32.dll"],
+        "AlphaBlend",
+        11,
+        move |call| {
+            let Some(dest_dc) = dc_of(&s, call.u64(0)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let Some(src_dc) = dc_of(&s, call.u64(5)) else {
+                return fail(&s, call, 0, ERROR_INVALID_HANDLE);
+            };
+            let v = |i| call.u64(i) as i32;
+            let (xd, yd, wd, hd) = (v(1), v(2), v(3), v(4));
+            let (xs, ys, ws, hs) = (v(6), v(7), v(8), v(9));
+            static ALPHA_BLEND_LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some()
+                && ALPHA_BLEND_LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                let title = s
+                    .windows
+                    .lock()
+                    .ok()
+                    .and_then(|windows| windows.window(dest_dc.top).map(|w| w.text.clone()))
+                    .unwrap_or_default();
+                eprintln!(
+                    "GDI-ALPHABLEND hwnd={:#x} top={:#x} title={title:?} dest=({xd},{yd},{wd}x{hd}) src=({xs},{ys},{ws}x{hs}) blend={:#010x}",
+                    dest_dc.hwnd,
+                    dest_dc.top,
+                    call.u64(10)
+                );
+            }
+            if wd <= 0 || hd <= 0 || ws <= 0 || hs <= 0 {
+                return call.set_return_u64(1);
+            }
+            let blend = call.u64(10) as u32;
+            let src_const_alpha = (blend >> 16) & 0xff;
+            let per_pixel_alpha = (blend >> 24) & 0xff != 0; // AC_SRC_ALPHA
+            let Some(source) = snapshot(&s, &src_dc) else {
+                return call.set_return_u64(1);
+            };
+            let (dx0, dy0) = (xd + dest_dc.origin.0, yd + dest_dc.origin.1);
+            let (sx0, sy0) = (xs + src_dc.origin.0, ys + src_dc.origin.1);
+            draw(&s, &dest_dc, |bm| {
+                let clip = dest_dc.clip;
+                for row in 0..hd {
+                    let sy = sy0 + row * hs / hd;
+                    for col in 0..wd {
+                        let sx = sx0 + col * ws / wd;
+                        let Some(pixel) = source.pixel(sx, sy) else {
+                            continue;
+                        };
+                        let src_a = pixel >> 24;
+                        let effective_a = if per_pixel_alpha {
+                            src_a * src_const_alpha / 255
+                        } else {
+                            src_const_alpha
+                        };
+                        let blended = (effective_a << 24) | (pixel & 0x00ff_ffff);
+                        bm.blend_pixel(dx0 + col, dy0 + row, &clip, blended);
+                    }
+                }
+            });
+            call.set_return_u64(1);
         },
     );
 
