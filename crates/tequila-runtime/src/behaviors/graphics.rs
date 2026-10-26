@@ -1117,7 +1117,7 @@ fn d3d11_context_method<H: Host + Sync>(
         }
         12 => d3d11_draw_indexed(state, context, call),
         14 => d3d11_map(state, call),
-        15 => call.set_return_u64(0), // Unmap: writes are already in guest backing.
+        15 => d3d11_unmap(state, call),
         17 => {
             if let Ok(mut render) = state.d3d11_render.lock() {
                 render.entry(context).or_default().input_layout = call.u64(1) as usize;
@@ -2553,9 +2553,24 @@ fn d3d11_create_buffer<H: Host + Sync>(
         return;
     }
     let size = u32::from_le_bytes(desc[0..4].try_into().unwrap()) as usize;
+    let usage = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+    let bind_flags = u32::from_le_bytes(desc[8..12].try_into().unwrap());
+    let cpu_access_flags = u32::from_le_bytes(desc[12..16].try_into().unwrap());
+    let misc_flags = u32::from_le_bytes(desc[16..20].try_into().unwrap());
+    let structure_stride = u32::from_le_bytes(desc[20..24].try_into().unwrap());
     if size == 0 || size > 64 * 1024 * 1024 {
         call.set_return_u64(0x8007_0057);
         return;
+    }
+    if d3d11_trace_enabled(state) {
+        static BUFFER_LOGS: AtomicU64 = AtomicU64::new(0);
+        let sample = BUFFER_LOGS.fetch_add(1, Ordering::Relaxed);
+        if sample < 512 {
+            eprintln!(
+                "D3D11-BUFFER-CREATE sample={sample} bytes={size} usage={usage} bind={bind_flags:#x} cpu={cpu_access_flags:#x} misc={misc_flags:#x} stride={structure_stride} initial_data={:#x}",
+                initial_data_ptr
+            );
+        }
     }
     let mut full_desc = [0; 44];
     full_desc[..24].copy_from_slice(&desc);
@@ -2619,7 +2634,13 @@ fn d3d11_create_texture2d<H: Host + Sync>(
     }
     let width = u32::from_le_bytes(desc[0..4].try_into().unwrap());
     let height = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+    let mip_levels = u32::from_le_bytes(desc[8..12].try_into().unwrap());
+    let array_size = u32::from_le_bytes(desc[12..16].try_into().unwrap());
     let format = u32::from_le_bytes(desc[16..20].try_into().unwrap());
+    let sample_count = u32::from_le_bytes(desc[20..24].try_into().unwrap());
+    let usage = u32::from_le_bytes(desc[28..32].try_into().unwrap());
+    let bind_flags = u32::from_le_bytes(desc[32..36].try_into().unwrap());
+    let cpu_access_flags = u32::from_le_bytes(desc[36..40].try_into().unwrap());
     let bpp = match format {
         61 | 65 => 1, // R8_UNORM / A8_UNORM
         28 | 87 | 88 | 91 => 4,
@@ -2627,6 +2648,29 @@ fn d3d11_create_texture2d<H: Host + Sync>(
     };
     let pitch = width.saturating_mul(bpp);
     let size = (pitch as usize).saturating_mul(height as usize);
+    if d3d11_trace_enabled(state) {
+        static TEXTURE_LOGS: AtomicU64 = AtomicU64::new(0);
+        let sample = TEXTURE_LOGS.fetch_add(1, Ordering::Relaxed);
+        if sample < 512 {
+            let (initial_source, initial_pitch, initial_slice_pitch) = if initial_data_ptr == 0 {
+                (0, 0, 0)
+            } else {
+                let mut data = [0; 16];
+                if state.host.read(initial_data_ptr, &mut data).is_ok() {
+                    (
+                        u64::from_le_bytes(data[..8].try_into().unwrap()) as usize,
+                        u32::from_le_bytes(data[8..12].try_into().unwrap()),
+                        u32::from_le_bytes(data[12..16].try_into().unwrap()),
+                    )
+                } else {
+                    (usize::MAX, 0, 0)
+                }
+            };
+            eprintln!(
+                "D3D11-TEXTURE-CREATE sample={sample} size={width}x{height} mips={mip_levels} array={array_size} fmt={format} samples={sample_count} usage={usage} bind={bind_flags:#x} cpu={cpu_access_flags:#x} initial={initial_source:#x} initial_pitch={initial_pitch} initial_slice={initial_slice_pitch} row_pitch={pitch} bytes={size}"
+            );
+        }
+    }
     if width == 0 || height == 0 || bpp == 0 || size == 0 || size > 64 * 1024 * 1024 {
         call.set_return_u64(0x8007_0057);
         return;
@@ -3091,13 +3135,14 @@ fn d3d11_create_child<H: Host + Sync>(
 }
 
 fn d3d11_map<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
-    let resource = call.u64(1) as usize;
+    let resource_ptr = call.u64(1) as usize;
+    let map_type = call.u64(3) as u32;
     let output = call.u64(5) as usize;
     let Some(resource) = state
         .d3d11_resources
         .lock()
         .ok()
-        .and_then(|r| r.get(&resource).copied())
+        .and_then(|r| r.get(&resource_ptr).copied())
     else {
         call.set_return_u64(0x8007_0057);
         return;
@@ -3107,10 +3152,79 @@ fn d3d11_map<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall)
     mapped[8..12].copy_from_slice(&resource.pitch.to_le_bytes());
     mapped[12..16].copy_from_slice(&(resource.pitch.saturating_mul(resource.height)).to_le_bytes());
     if output != 0 && state.host.write(output, &mapped).is_ok() {
+        if d3d11_trace_enabled(state) {
+            static MAP_LOGS: AtomicU64 = AtomicU64::new(0);
+            let sample = MAP_LOGS.fetch_add(1, Ordering::Relaxed);
+            if sample < 512 {
+                eprintln!(
+                    "D3D11-MAP sample={sample} resource={resource_ptr:#x} kind={:?} type={map_type} backing={:#x} bytes={} row_pitch={} depth_pitch={} output={output:#x}",
+                    resource.kind,
+                    resource.backing,
+                    resource.backing_size,
+                    resource.pitch,
+                    resource.pitch.saturating_mul(resource.height),
+                );
+            }
+        }
         call.set_return_u64(0);
     } else {
         call.set_return_u64(0x8007_0057);
     }
+}
+
+fn d3d11_unmap<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
+    let resource_ptr = call.u64(1) as usize;
+    let resource = state
+        .d3d11_resources
+        .lock()
+        .ok()
+        .and_then(|resources| resources.get(&resource_ptr).copied());
+    let resource = resource.filter(|resource| {
+        matches!(resource.kind, D3d11ResourceKind::Texture2D)
+            && resource.width == 216
+            && resource.height >= 388
+    });
+    if d3d11_trace_enabled(state) {
+        if let Some(resource) = resource {
+            static ATLAS_DUMPS: AtomicU64 = AtomicU64::new(0);
+            let sample = ATLAS_DUMPS.fetch_add(1, Ordering::Relaxed);
+            if sample < 16 {
+                let mut pixels = vec![0; resource.backing_size];
+                if state.host.read(resource.backing, &mut pixels).is_ok() {
+                    let mut ppm =
+                        format!("P6\n{} {}\n255\n", resource.width, resource.height).into_bytes();
+                    let mut alpha =
+                        format!("P5\n{} {}\n255\n", resource.width, resource.height).into_bytes();
+                    for y in 0..resource.height as usize {
+                        let row = y * resource.pitch as usize;
+                        for x in 0..resource.width as usize {
+                            let offset = row + x * 4;
+                            if offset + 4 > pixels.len() {
+                                break;
+                            }
+                            ppm.extend_from_slice(&[
+                                pixels[offset + 2],
+                                pixels[offset + 1],
+                                pixels[offset],
+                            ]);
+                            alpha.push(pixels[offset + 3]);
+                        }
+                    }
+                    let _ = std::fs::write(format!("/tmp/rm12-d3d11-atlas-{sample}.ppm"), ppm);
+                    let _ =
+                        std::fs::write(format!("/tmp/rm12-d3d11-atlas-{sample}-alpha.pgm"), alpha);
+                    eprintln!(
+                    "D3D11-ATLAS-DUMP sample={sample} resource={resource_ptr:#x} size={}x{} pitch={} bytes={}",
+                    resource.width,
+                    resource.height,
+                    resource.pitch,
+                    resource.backing_size,
+                );
+                }
+            }
+        }
+    }
+    call.set_return_u64(0);
 }
 
 fn d3d11_check_feature_support<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
@@ -3699,9 +3813,35 @@ static DWRITE_TEXTURE_BOUNDS_LOGS: AtomicU64 = AtomicU64::new(0);
 static DWRITE_TEXTURE_DATA_LOGS: AtomicU64 = AtomicU64::new(0);
 static D3D9_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
 
-fn trace_dwrite_draw(renderer: &str, text: &str) {
-    if DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
-        eprintln!("DWRITE-DRAW renderer={renderer} text={text:?}");
+fn trace_dwrite_draw<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    renderer: &str,
+    target: usize,
+    details: &str,
+    text: &str,
+) {
+    let enabled = std::env::var_os("TEQUILA_DWRITE_DRAW_TRACE").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off"
+        )
+    }) || state
+        .env_get("TEQUILA_DWRITE_DRAW_TRACE")
+        .is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off"
+            )
+        });
+    let hwnd = target_hwnd(state, target).unwrap_or_default();
+    let title = state
+        .windows
+        .lock()
+        .ok()
+        .and_then(|windows| windows.window(hwnd).map(|window| window.text.clone()))
+        .unwrap_or_default();
+    if enabled && DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 4096 {
+        eprintln!("DWRITE-DRAW renderer={renderer} target={target:#x} hwnd={hwnd:#x} title={title:?} {details} text={text:?}");
     }
 }
 
@@ -7809,14 +7949,15 @@ fn initialize_objects<'h, H: Host + Sync>(
             static SMALL_ALPHA_BITMAP_DUMPS: AtomicU64 = AtomicU64::new(0);
             let small_sample = (analysis.glyph_run.em_size <= 28.0)
                 .then(|| SMALL_ALPHA_BITMAP_DUMPS.fetch_add(1, Ordering::Relaxed));
-            if sample < 32 || small_sample.is_some_and(|sample| sample < 512) {
+            let capture_small = small_sample.is_some_and(|sample| sample < 32 || sample % 64 == 0);
+            if sample < 32 || capture_small {
                 let width = bounds[2].saturating_sub(bounds[0]).max(0) as usize;
                 let height = bounds[3].saturating_sub(bounds[1]).max(0) as usize;
                 let channels = if texture_type == 1 { 3 } else { 1 };
                 let header = format!("P5\n{width} {height}\n255\n");
                 let mut pgm = header.into_bytes();
                 pgm.extend(bytes.chunks_exact(channels).map(|pixel| pixel[0]));
-                let label = if small_sample.is_some_and(|sample| sample < 512) {
+                let label = if capture_small {
                     format!("small-{}", small_sample.unwrap())
                 } else {
                     sample.to_string()
@@ -8528,7 +8669,6 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect::<Vec<_>>(),
     );
-    trace_dwrite_draw("DrawText", &text);
     let mut raw = [0u8; 16];
     if state.host.read(rect_ptr, &mut raw).is_err() {
         return;
@@ -8537,19 +8677,20 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
     let v: [f32; 4] = std::array::from_fn(|i| {
         f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) * scale
     });
-    render_text(
-        state,
-        target,
-        &text,
-        format,
-        tequila_gdi::Rect::new(
-            v[0].floor() as i32,
-            v[1].floor() as i32,
-            v[2].ceil() as i32,
-            v[3].ceil() as i32,
-        ),
-        brush,
+    let rect = tequila_gdi::Rect::new(
+        v[0].floor() as i32,
+        v[1].floor() as i32,
+        v[2].ceil() as i32,
+        v[3].ceil() as i32,
     );
+    trace_dwrite_draw(
+        state,
+        "DrawText",
+        target,
+        &format!("scale={scale:?} format={format:#x} rect={rect:?}"),
+        &text,
+    );
+    render_text(state, target, &text, format, rect, brush);
 }
 
 fn draw_dwrite_layout<'h, H: Host + Sync>(
@@ -8582,15 +8723,15 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect::<Vec<_>>(),
     );
-    trace_dwrite_draw("DrawTextLayout", &text);
-    render_text(
+    let rect = tequila_gdi::Rect::new(x, y, x.saturating_add(width), y.saturating_add(height));
+    trace_dwrite_draw(
         state,
+        "DrawTextLayout",
         target,
+        &format!("scale={scale:?} format={format:#x} rect={rect:?}"),
         &text,
-        format,
-        tequila_gdi::Rect::new(x, y, x.saturating_add(width), y.saturating_add(height)),
-        brush,
     );
+    render_text(state, target, &text, format, rect, brush);
 }
 
 /// Draws ID2D1RenderTarget::DrawGlyphRun. Tequila's software face uses
@@ -8627,7 +8768,17 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
             target_dpi(state, target)
         );
     }
-    trace_dwrite_draw("DrawGlyphRun", &format!("{count} glyphs"));
+    let baseline_x = f32::from_bits(baseline as u32) * scale;
+    let baseline_y = f32::from_bits((baseline >> 32) as u32) * scale;
+    trace_dwrite_draw(
+        state,
+        "DrawGlyphRun",
+        target,
+        &format!(
+            "baseline=({baseline_x:?},{baseline_y:?}) scale={scale:?} em_dip={em_dip:?} em_pixels={em_size:?} glyph_count={count}"
+        ),
+        &format!("{count} glyphs"),
+    );
 
     let mut glyph_bytes = vec![0; count.saturating_mul(2)];
     if state.host.read(indices, &mut glyph_bytes).is_err() {

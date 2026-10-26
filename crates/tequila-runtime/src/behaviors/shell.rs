@@ -17,6 +17,14 @@ fn get_folder<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall) {
     }
     let path = match c.u64(1) as u32 & 0xff {
         5 => s.cwd.lock().expect("cwd mutex").to_windows(),
+        // The 64-bit RootsMagic 12 installation reads its bundled PlaceDB
+        // from the shared common-files directory. CSIDL_PROGRAM_FILES* and
+        // CSIDL_PROGRAM_FILES_COMMON* are common lookup paths for apps that
+        // install data alongside their binaries.
+        0x26 => "C:\\Program Files".to_owned(),
+        0x2a => "C:\\Program Files (x86)".to_owned(),
+        0x2b => "C:\\Program Files\\Common Files".to_owned(),
+        0x2c => "C:\\Program Files (x86)\\Common Files".to_owned(),
         // CSIDL_COMMON_APPDATA: RootsMagic keeps its registration record in
         // ProgramData\RootsMagic\Version N\RootsMagicApp.xml.
         0x23 => "C:\\ProgramData".to_owned(),

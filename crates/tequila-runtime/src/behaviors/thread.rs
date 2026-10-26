@@ -46,6 +46,7 @@ const THREAD_PRIORITY_ERROR_RETURN: u64 = 0x7FFF_FFFF;
 const DEFAULT_THREAD_STACK: u64 = 1 << 20;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const TLS_OUT_OF_INDEXES: u64 = 0xFFFF_FFFF;
+const ROOTSMAGIC_ACTCTX_HANDLE: u64 = 0x7FFF_0000_0000_0001;
 
 const DLLS: &[&str] = &["kernel32.dll", "kernelbase.dll"];
 
@@ -53,6 +54,77 @@ pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
 ) {
+    // BOOL DisableThreadLibraryCalls(HMODULE hModule). Tequila does not send
+    // DLL_THREAD_ATTACH/DETACH notifications, so a loaded module has nothing
+    // to disable here; still report success for a non-null module handle.
+    let actctx_state = state.clone();
+    registry.register(
+        "THREAD.DISABLE_LIBRARY_CALLS",
+        Evidence::Documented,
+        DLLS,
+        "DisableThreadLibraryCalls",
+        1,
+        |call| call.set_return_u64(u64::from(call.u64(0) != 0)),
+    );
+
+    // RootsMagic creates and activates an application context during startup.
+    // Tequila does not currently apply side-by-side manifest redirections, so
+    // provide an opaque context token and accept its activation lifecycle.
+    // This preserves the caller's startup path without claiming to resolve
+    // assemblies differently.
+    registry.register(
+        "RESOURCE.ACTCTX.CREATE",
+        Evidence::Inferred,
+        DLLS,
+        "CreateActCtxW",
+        1,
+        |call| {
+            call.set_return_u64(if call.u64(0) != 0 {
+                ROOTSMAGIC_ACTCTX_HANDLE
+            } else {
+                u64::MAX
+            });
+        },
+    );
+    registry.register(
+        "RESOURCE.ACTCTX.ACTIVATE",
+        Evidence::Inferred,
+        DLLS,
+        "ActivateActCtx",
+        2,
+        move |call| {
+            let cookie = call.u64(0);
+            let output = call.u64(1) as usize;
+            if cookie == ROOTSMAGIC_ACTCTX_HANDLE && output != 0 {
+                if actctx_state
+                    .host
+                    .write(output, &cookie.to_le_bytes())
+                    .is_ok()
+                {
+                    call.set_return_u64(1);
+                    return;
+                }
+            }
+            call.set_return_u64(0);
+        },
+    );
+    registry.register(
+        "RESOURCE.ACTCTX.DEACTIVATE",
+        Evidence::Inferred,
+        DLLS,
+        "DeactivateActCtx",
+        2,
+        |call| call.set_return_u64(u64::from(call.u64(1) == ROOTSMAGIC_ACTCTX_HANDLE)),
+    );
+    registry.register(
+        "RESOURCE.ACTCTX.RELEASE",
+        Evidence::Inferred,
+        DLLS,
+        "ReleaseActCtx",
+        1,
+        |_| {},
+    );
+
     // HANDLE CreateThread(LPSECURITY_ATTRIBUTES, SIZE_T dwStackSize,
     //     LPTHREAD_START_ROUTINE, LPVOID lpParameter, DWORD dwCreationFlags,
     //     LPDWORD lpThreadId)

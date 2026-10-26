@@ -28,6 +28,19 @@ const FONT: u64 = 0x5445_5155_494c_464f;
 const PATH: u64 = 0x5445_5155_494c_5054;
 const PATH_CAPACITY: usize = 64 * 1024;
 
+fn trace_enabled<H: Host>(state: &ProcessState<'_, H>) -> bool {
+    let enabled = |value: &str| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off"
+        )
+    };
+    std::env::var_os("TEQUILA_GDIPLUS_TRACE").is_some_and(|value| enabled(&value.to_string_lossy()))
+        || state
+            .env_get("TEQUILA_GDIPLUS_TRACE")
+            .is_some_and(|value| enabled(&value))
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -575,13 +588,18 @@ pub(super) fn register<'h, H: Host + Sync>(
             let y = f32::from_le_bytes(rect[4..8].try_into().expect("RectF y")).floor() as i32;
             let font = font_from_object(&s, call.u64(3) as usize);
             let font_data = super::text::font_data(&font);
-            if std::env::var_os("TEQUILA_GDIPLUS_TRACE").is_some() {
+            if trace_enabled(&s) {
                 eprintln!(
                     "GDIPLUS-DRAW-STRING text={text:?} font_height={} font_advance={} font_native={} rect=({x},{y})",
                     font.height, font.advance, font.native
                 );
             }
             let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
+                if trace_enabled(&s) {
+                    eprintln!(
+                        "GDIPLUS-DRAW-STRING graphics={graphics:#x} rect=({x},{y}) clip={clip:?} origin={origin:?} text={text:?}"
+                    );
+                }
                 draw_font_text(
                     bitmap,
                     &font,
@@ -642,7 +660,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return call.set_return_u64(INVALID_PARAMETER);
             }
             let _flags = call.u64(6) as u32;
-            if std::env::var_os("TEQUILA_GDIPLUS_TRACE").is_some() {
+            if trace_enabled(&s) {
                 let text: String = chars.iter().collect();
                 eprintln!(
                     "GDIPLUS-DRAW-DRIVER-STRING text={text:?} font_height={} font_advance={} font_native={} positioned={}",
@@ -650,6 +668,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                 );
             }
             let _ = draw_on_window(&s, graphics, |bitmap, clip, origin| {
+                if trace_enabled(&s) {
+                    let text: String = chars.iter().collect();
+                    eprintln!(
+                        "GDIPLUS-DRAW-DRIVER-STRING graphics={graphics:#x} clip={clip:?} origin={origin:?} positioned={} text={text:?}",
+                        positions_ptr != 0
+                    );
+                }
                 let mut pen_x = 0i32;
                 for (index, ch) in chars.iter().enumerate() {
                     let (x, y) = if positions_ptr != 0 {

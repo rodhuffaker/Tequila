@@ -318,7 +318,7 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
     {
         return;
     }
-    let (mut spec, size, visible) = {
+    let (mut spec, size, visible, owner_hwnd) = {
         let ws = state.windows.lock().expect("windows mutex");
         let (Some(w), Some(client), Some((x, y))) = (
             ws.window(hwnd),
@@ -343,13 +343,22 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             width: size.0 + bars_w as u32,
             height: size.1 + w.menu_height() as u32 + bars_h as u32,
             title: w.text.clone(),
+            owner: None,
             visible: w.style & metrics::WS_VISIBLE != 0,
             decorations: w.ex_style & 0x0008_0000 == 0, // WS_EX_LAYERED
             transparent: w.ex_style & 0x0008_0000 != 0,
         };
         let visible = spec.visible;
-        (spec, size, visible)
+        (spec, size, visible, w.owner)
     };
+    if owner_hwnd != 0 {
+        spec.owner = state
+            .surfaces
+            .lock()
+            .expect("surfaces mutex")
+            .get(&owner_hwnd)
+            .map(|surface| surface.id);
+    }
     // Seed the host's cached frame before exposing a new window. That gives
     // dialogs and restored surfaces their real class background immediately,
     // while the guest's first full paint is still underway.
@@ -372,6 +381,21 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             last_presented_hash: None,
         },
     );
+    let region = state
+        .window_regions
+        .lock()
+        .expect("window regions mutex")
+        .get(&hwnd)
+        .map(|region| {
+            region
+                .rects()
+                .into_iter()
+                .map(|r| (r.left, r.top, r.right, r.bottom))
+                .collect()
+        });
+    if let Some(region) = region {
+        let _ = state.display.set_surface_region(id, Some(region));
+    }
     present(state, hwnd);
     if visible {
         set_surface_visible(state, hwnd, true);
@@ -496,6 +520,25 @@ pub(super) fn focus_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
     });
     if let Some(id) = id {
         let _ = state.display.focus_surface(id);
+    }
+}
+
+pub(super) fn set_surface_region<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    region: Option<Vec<(i32, i32, i32, i32)>>,
+) {
+    let top = state.windows.lock().expect("windows mutex").top_level(hwnd);
+    let id = top.and_then(|t| {
+        state
+            .surfaces
+            .lock()
+            .expect("surfaces mutex")
+            .get(&t)
+            .map(|surface| surface.id)
+    });
+    if let Some(id) = id {
+        let _ = state.display.set_surface_region(id, region);
     }
 }
 

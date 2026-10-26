@@ -30,10 +30,72 @@ pub const MATH_MULDIV: &str = "MATH.MULDIV";
 
 const GDI32: &[&str] = &["gdi32.dll"];
 static GDI_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
+static GDI_MEMORY_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
 
-fn trace_gdi_text(renderer: &str, text: &str) {
-    if GDI_TEXT_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
-        eprintln!("GDI-TEXT renderer={renderer} text={text:?}");
+fn trace_gdi_text<H: Host>(
+    state: &State<'_, H>,
+    renderer: &str,
+    hdc: u64,
+    dc: &Dc,
+    font: &Font,
+    x: i32,
+    y: i32,
+    clip: Rect,
+    details: &str,
+    text: &str,
+) {
+    // App startup generates thousands of text calls before the user opens
+    // Edit Person. Scope this diagnostic to the affected secondary windows
+    // and standard error dialogs so the bounded counter remains useful.
+    let title = state
+        .windows
+        .lock()
+        .ok()
+        .and_then(|windows| windows.window(dc.top).map(|window| window.text.clone()))
+        .unwrap_or_default();
+    let title_lower = title.to_ascii_lowercase();
+    let relevant_window = title_lower.contains("edit person")
+        || title_lower.contains("place")
+        || title_lower.trim() == "rootsmagic";
+    let enabled = std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off"
+        )
+    }) || state
+        .env_get("TEQUILA_GDI_TEXT_TRACE")
+        .is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off"
+            )
+        });
+    if enabled {
+        let line = || {
+            format!(
+                "GDI-TEXT renderer={renderer} hdc={hdc:#x} hwnd={:#x} top={:#x} bitmap={:#x} memory={} title={title:?} pos=({x},{y}) origin={:?} clip={clip:?} font={:?}/{}px requested={} weight={} color={:#08x} bk={:#08x}/{} details={details} text={text:?}",
+                dc.hwnd,
+                dc.top,
+                dc.bitmap,
+                dc.memory,
+                dc.origin,
+                font.face,
+                font.height,
+                font.requested_height,
+                font.weight,
+                dc.text_color,
+                dc.bk_color,
+                dc.bk_mode,
+            )
+        };
+        if relevant_window && GDI_TEXT_LOGS.fetch_add(1, Ordering::Relaxed) < 4096 {
+            eprintln!("{}", line());
+        } else if dc.memory {
+            let sample = GDI_MEMORY_TEXT_LOGS.fetch_add(1, Ordering::Relaxed);
+            if sample < 64 || (sample < 8192 && sample % 32 == 0) {
+                eprintln!("GDI-MEMORY-TEXT sample={sample} {}", line());
+            }
+        }
     }
 }
 const USER32: &[&str] = &["user32.dll"];
@@ -917,9 +979,6 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return fail(&s, call, GDI_ERROR, ERROR_INVALID_HANDLE);
                 };
                 let font = font_of(&s, &dc);
-                let Some(ch) = char::from_u32(uchar & !GGO_GLYPH_INDEX) else {
-                    return fail(&s, call, GDI_ERROR, ERROR_INVALID_PARAMETER);
-                };
                 if metrics_ptr != 0 {
                     let mut m = [0u8; 20];
                     m[0..4].copy_from_slice(&(tequila_gdi::GLYPH_WIDTH as u32).to_le_bytes());
@@ -940,6 +999,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                 if buffer_size < required {
                     return fail(&s, call, GDI_ERROR, 122); // ERROR_INSUFFICIENT_BUFFER
                 }
+                let Some(ch) = char::from_u32(uchar & !GGO_GLYPH_INDEX) else {
+                    return fail(&s, call, GDI_ERROR, ERROR_INVALID_PARAMETER);
+                };
                 let rows = tequila_gdi::glyph(ch);
                 let mut bytes = vec![0u8; required];
                 for (row, bits) in rows.iter().enumerate() {
@@ -1039,13 +1101,24 @@ pub(super) fn register<'h, H: Host + Sync>(
                 else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
-                trace_gdi_text(function, &text);
                 let font = font_of(&s, &dc);
                 let (x, y) = if dc.text_align & TA_UPDATECP != 0 {
                     dc.position
                 } else {
                     (call.u64(1) as i32, call.u64(2) as i32)
                 };
+                trace_gdi_text(
+                    &s,
+                    function,
+                    call.u64(0),
+                    &dc,
+                    &font,
+                    x,
+                    y,
+                    dc.clip,
+                    "",
+                    &text,
+                );
                 let width = draw_line(&s, &dc, &font, x, y, &text, dc.clip, None);
                 if dc.text_align & TA_UPDATECP != 0 {
                     update_dc(&s, call.u64(0), |d| d.position = (x + width, y));
@@ -1084,7 +1157,6 @@ pub(super) fn register<'h, H: Host + Sync>(
                         None => return fail(&s, call, 0, ERROR_NOACCESS),
                     }
                 };
-                trace_gdi_text(function, &text);
                 let font = font_of(&s, &dc);
                 let opaque = (options & ETO_OPAQUE != 0).then_some(rect).flatten();
                 let clip = match (options & ETO_CLIPPED != 0, rect) {
@@ -1096,6 +1168,18 @@ pub(super) fn register<'h, H: Host + Sync>(
                 } else {
                     (call.u64(1) as i32, call.u64(2) as i32)
                 };
+                trace_gdi_text(
+                    &s,
+                    function,
+                    call.u64(0),
+                    &dc,
+                    &font,
+                    x,
+                    y,
+                    clip,
+                    &format!("options={options:#x} rect={rect:?}"),
+                    &text,
+                );
                 let width = draw_line(&s, &dc, &font, x, y, &text, clip, opaque);
                 if dc.text_align & TA_UPDATECP != 0 {
                     update_dc(&s, call.u64(0), |d| d.position = (x + width, y));
@@ -1135,9 +1219,20 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some(text) = text_arg(&s, ptr, count, wide) else {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
-                trace_gdi_text(function, &text);
                 let font = font_of(&s, &dc);
                 let width = rect.right - rect.left;
+                trace_gdi_text(
+                    &s,
+                    function,
+                    hdc,
+                    &dc,
+                    &font,
+                    rect.left,
+                    rect.top,
+                    dc.clip,
+                    &format!("rect={rect:?} flags={format:#x}"),
+                    &text,
+                );
                 let flags = LayoutFlags {
                     single_line: format & DT_SINGLELINE != 0,
                     word_break: format & DT_WORDBREAK != 0 && format & DT_SINGLELINE == 0,

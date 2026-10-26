@@ -5,7 +5,8 @@ text as tiny horizontal fragments. The app's right-side fact detail pane shows
 the selected fact, so this is a rendering-path failure in the table, not
 evidence that the selected person has no facts. The text is already malformed
 in the bitmap captured before the final GDI `BitBlt`. No change so far is a
-verified fix.
+verified fix. The latest visible capture (`/tmp/rm12-current-audit.png`) still
+shows the failure with the D3D11 renderer enabled.
 
 ## Symptom and comparison
 
@@ -151,6 +152,30 @@ sampled final `BitBlt` copy as the point where the defect first appears. It
 does not rule out earlier GDI operations or the D3D rendering that produced
 the source bitmap.
 
+### Edit Person paint isolated in the Wine trace
+
+The full Wine trace gives a useful boundary for the failing dialog paint. At
+`1152.946` seconds, `Edit Person` (`HWND 0x6007c`) begins `WM_PAINT` and gets
+an 1880x1288 client DC. Wine's DirectWrite path looks up Tahoma and calls
+`GetGlyphIndices` for a 9-character run; the paint then flushes the window
+surface at `1153.025`. There is no `CreateAlphaTexture`/glyph-analysis call
+and no D3D9 or D3D11 draw/copy in this paint interval. The three nearby
+D3D11 indexed draws occur before the dialog paint and target 12x54/64x64
+icon surfaces. This rules out the currently implemented D3D11 icon shader as
+the source of the Details-row fragments; the remaining text is on the GDI or
+DirectWrite-to-GDI route for this paint.
+
+The Wine run did not enable Wine's `gdi` debug channel, so it does not identify
+whether the row strings arrive through `ExtTextOut`, `TextOut`, `DrawText`, or
+another GDI entry point. Tequila's `GDI-TEXT` trace was capped at the first 24
+calls and omitted coordinates. `TEQUILA_GDI_TEXT_TRACE=1` now records up to
+4096 text calls with the HDC/window, position, clip, font face/size, colors,
+options, and string. The next matched capture should run Wine with
+`WINEDEBUG=+gdi,+dwrite,+d3d11,+d3d` and Tequila with
+`TEQUILA_GDI_TEXT_TRACE=1` plus `TEQUILA_DWRITE_DRAW_TRACE=1`, keeping the
+same Edit Person window visible. The Direct2D trace includes DrawText and
+DrawTextLayout bounds plus DrawGlyphRun baselines and em sizes.
+
 ### Small-glyph capture and atlas upload
 
 The alpha trace saves the first 32 masks and up to 512 small-run masks under
@@ -161,15 +186,36 @@ glyph analysis and CPU-side mask generation are running, but does not prove
 that the masks land correctly in the GPU texture atlas.
 
 The Edit Person Tequila capture logged 34 D3D11 indexed draws, 31 of which
-reached the FireMonkey rasterizer. Their sampled textures were small icon
-textures, not the fact-text glyph atlas. `CreateAlphaTexture` destinations
-were plain guest buffers (`resource=None` in `DWRITE-ALPHA-DEST`). A separate
+reached the FireMonkey rasterizer. The sampled 12x54 alpha texture is the
+toolbar overflow icon (and 48x48/64x64 samples are other UI icons), not the
+fact-text glyph atlas. The saved D3D11 target dumps for those draws are black;
+they do not contain the table text and therefore cannot validate the text
+shader or texture-upload path. Although hundreds of small DirectWrite masks
+are generated, their `CreateAlphaTexture` destinations are plain guest buffers
+(`resource=None` in `DWRITE-ALPHA-DEST`). A separate
 full Wine trace records 438 `Map`/`Unmap` pairs and 73 `CopySubresourceRegion`
 calls, but no `UpdateSubresource` calls. The observed copies use a null source
 box and zero destination offsets. Therefore the new boxed-update handling is
 generic API correctness, not an evidenced glyph-atlas fix. It logs the first
 128 updates when `TEQUILA_GRAPHICS_TRACE=1`, but that path was not exercised
 in either captured run.
+
+### Follow-up live capture (2026-10-24)
+
+RootsMagic was relaunched with bounded text, graphics, and bitmap tracing.
+Edit Person opened and received clicks, but the run produced no `GDI-TEXT`,
+`GDI-MEMORY-TEXT`, `DWRITE-DRAW`, or `RM12-BITBLT-CALL` records for that
+window. The D3D11 draws around the dialog still target 12x54, 48x48, and
+64x64 surfaces. A newly captured 216x388 texture is a person-silhouette
+image, not a fact-text atlas. The sampled 24-pixel DirectWrite alpha masks
+are recognizable glyphs. These captures therefore still do not expose the
+path that draws the broken Details rows, and no rendering change is verified.
+
+The trace limit now samples small alpha masks periodically so later dialog
+glyphs can be inspected. The GDI text trace also samples text drawn into
+memory DCs and includes the selected bitmap handle. The last diagnostic run
+ended with the X display connection closing before a useful memory-DC trace
+was captured; the app is no longer running.
 
 ## Database read-only behavior
 
@@ -202,21 +248,25 @@ trace outputs were written under `/tmp`:
 
 Diagnostic switches:
 
-- `TEQUILA_DWRITE_ALPHA_TRACE=1` — save initial masks and, with the latest
-  build, up to 128 small-run masks.
+- `TEQUILA_DWRITE_ALPHA_TRACE=1` — save initial masks and periodic small-run
+  masks, including glyph IDs, bounds, and coverage counts.
 - `TEQUILA_D3D9_TEXTURE_TRACE=1` — capture bounded D3D9 texture, target, and
   unlock samples.
 - `TEQUILA_RM12_BITMAP_TRACE=1` — log and capture selected large GDI
   `BitBlt` source/destination bitmaps.
 - `TEQUILA_RENDER_TIMING=1` — enable the existing draw and render timing
   traces, including the bounded D3D9 draw trace.
+- `TEQUILA_GDI_TEXT_TRACE=1` — record bounded GDI text calls with their
+  coordinates, clip, font, colors, options, text, and selected bitmap for
+  memory DCs.
+- `TEQUILA_DWRITE_DRAW_TRACE=1` — record bounded Direct2D text targets,
+  bounds, glyph-run baseline/em size, and text or glyph count.
 
-For the next capture, use one RootsMagic instance and keep Edit Person open
-while collecting `TEQUILA_GRAPHICS_TRACE=1` and
-`TEQUILA_DWRITE_ALPHA_TRACE=1`. Confirm that the visible table text is
-readable. If not, follow a specific glyph from its DirectWrite mask through
-the actual map/copy or other upload operation, sampled UVs, and target pixels,
-then compare those same calls in Wine.
+For the next capture, use one RootsMagic instance with the same database under
+Wine and Tequila, keep Edit Person open, and record Wine's GDI and DirectWrite
+calls alongside Tequila's `TEQUILA_GDI_TEXT_TRACE=1` and
+`TEQUILA_DWRITE_DRAW_TRACE=1` output. Match the row strings, HDC/window, font
+sizes, coordinates, and clip rectangles before changing the rasterizer.
 
 ## Decompilation status
 
@@ -232,8 +282,9 @@ component or callback, Ghidra can be used to follow its paint and text path.
 `cargo build -p tequila-cli` succeeds after correcting the D3D11 context blend
 and depth-stencil slots and adding destination-box handling to
 `UpdateSubresource`, with three existing warnings; `git diff --check` is clean.
-The fresh runtime trace confirms calls reach the corrected slots and D3D11
-draws are rasterized. The previous Edit Person capture showed broken Details
-text, and the dialog has not yet been checked with the corrected blend-state
-dispatch. The rendering defect remains unresolved until a fresh dialog
-capture confirms the table text.
+The runtime traces confirm calls reach the corrected slots and the supported
+D3D11 icon draws are rasterized. The latest dialog capture still shows broken
+Details text. The remaining work is to capture the actual GDI text calls for
+this secondary window in both Wine and Tequila and compare the row coordinates,
+clipping, and font metrics. The rendering defect remains unresolved until a
+fresh dialog capture confirms the table text.

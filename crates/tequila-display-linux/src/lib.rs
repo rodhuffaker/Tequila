@@ -34,7 +34,7 @@ use std::thread::JoinHandle;
 
 use tequila_host::{
     DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, Key, PointerButton, SurfaceId,
-    SurfaceSpec,
+    SurfaceRect, SurfaceSpec,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -46,9 +46,14 @@ use winit::platform::x11::EventLoopBuilderExtX11;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 use x11rb::connection::Connection as X11Connection;
+use x11rb::protocol::render::{ConnectionExt as RenderConnectionExt, PictOp, PictType};
 use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
-use x11rb::protocol::xproto::{ClipOrdering, Rectangle, Window as X11Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClipOrdering, ConnectionExt as XprotoConnectionExt, ImageFormat, PropMode, Rectangle,
+    Window as X11Window,
+};
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as X11WrapperConnectionExt;
 
 /// The whole-number DPI multiplier for a desktop scale factor: rounded, and
 /// never less than 1 (a factor of 1.5 gives 2, 1.25 gives 1). `TEQUILA_SCALE`
@@ -112,6 +117,7 @@ enum Command {
     Title(u64, String),
     Visible(u64, bool),
     Focus(u64),
+    Region(u64, Option<Vec<SurfaceRect>>),
     /// A frame to show: its size and ARGB pixels.
     Present(u64, u32, u32, Vec<u32>),
     Shutdown,
@@ -208,6 +214,14 @@ impl DisplayHost for LinuxDisplay {
         self.send(Command::Focus(id.0))
     }
 
+    fn set_surface_region(
+        &self,
+        id: SurfaceId,
+        region: Option<Vec<SurfaceRect>>,
+    ) -> Result<(), DisplayError> {
+        self.send(Command::Region(id.0, region))
+    }
+
     fn set_event_handler(&self, handler: EventHandler) {
         *self.handler.lock().expect("handler mutex") = Some(handler);
     }
@@ -269,7 +283,8 @@ struct Surface {
     window: Arc<Window>,
     buffer: softbuffer::Surface<Arc<Window>, Arc<Window>>,
     frame: Option<(u32, u32, Vec<u32>)>,
-    shape: Option<(RustConnection, X11Window)>,
+    x11: Option<X11Surface>,
+    region: Option<Vec<SurfaceRect>>,
     /// When this surface's focus last changed, to filter out the phantom
     /// key event some host window managers/compositors deliver right along
     /// with a focus change (observed on this project's own dev X11 session:
@@ -280,6 +295,310 @@ struct Surface {
     /// change this fast, so a key event within [`FOCUS_KEY_GUARD`] of the
     /// last focus change is dropped rather than delivered to the guest.
     last_focus_change: Option<std::time::Instant>,
+}
+
+struct X11Surface {
+    connection: RustConnection,
+    window: X11Window,
+    transparent: bool,
+    visual_format: Option<u32>,
+    argb_format: Option<u32>,
+}
+
+/// Presents a transparent ARGB frame through XRender. softbuffer's
+/// framebuffer is RGB-only, so its normal presentation path discards the
+/// guest's per-pixel alpha; an X Shape mask can only approximate that
+/// transparency. Uploading the original ARGB pixels to a depth-32 pixmap
+/// preserves both translucent edges and holes in layered popup windows.
+fn present_argb_x11(
+    surface: &X11Surface,
+    width: usize,
+    height: usize,
+    frame_width: usize,
+    frame: &[u32],
+    force_opaque: bool,
+) -> bool {
+    if width == 0 || height == 0 || width > u16::MAX as usize || height > u16::MAX as usize {
+        return false;
+    }
+    let (Some(visual_format), Some(argb_format)) = (surface.visual_format, surface.argb_format)
+    else {
+        return false;
+    };
+    let connection = &surface.connection;
+    let (Ok(pixmap), Ok(gc), Ok(source), Ok(destination)) = (
+        connection.generate_id(),
+        connection.generate_id(),
+        connection.generate_id(),
+        connection.generate_id(),
+    ) else {
+        return false;
+    };
+    if connection
+        .create_pixmap(32, pixmap, surface.window, width as u16, height as u16)
+        .is_ok_and(|cookie| cookie.check().is_ok())
+        == false
+    {
+        return false;
+    }
+    if connection
+        .create_gc(gc, pixmap, &Default::default())
+        .is_ok_and(|cookie| cookie.check().is_ok())
+        == false
+    {
+        let _ = connection.free_pixmap(pixmap);
+        return false;
+    }
+
+    let row_bytes = width.saturating_mul(4);
+    let max_bytes = usize::from(connection.setup().maximum_request_length).saturating_mul(4);
+    if row_bytes > max_bytes.saturating_sub(64) {
+        let _ = connection.free_gc(gc);
+        let _ = connection.free_pixmap(pixmap);
+        return false;
+    }
+    let rows_per_request = max_bytes
+        .saturating_sub(64)
+        .checked_div(row_bytes)
+        .unwrap_or(0)
+        .max(1);
+    let mut ok = width <= frame_width && height.saturating_mul(frame_width) <= frame.len();
+    if !ok {
+        let _ = connection.free_gc(gc);
+        let _ = connection.free_pixmap(pixmap);
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(row_bytes.saturating_mul(rows_per_request.min(height)));
+    for first_row in (0..height).step_by(rows_per_request) {
+        let rows = rows_per_request.min(height - first_row);
+        bytes.clear();
+        for row in first_row..first_row + rows {
+            for pixel in &frame[row * frame_width..row * frame_width + width] {
+                let pixel = if force_opaque {
+                    pixel | 0xff00_0000
+                } else {
+                    *pixel
+                };
+                let encoded = if connection.setup().image_byte_order
+                    == x11rb::protocol::xproto::ImageOrder::LSB_FIRST
+                {
+                    pixel.to_le_bytes()
+                } else {
+                    pixel.to_be_bytes()
+                };
+                bytes.extend_from_slice(&encoded);
+            }
+        }
+        if connection
+            .put_image(
+                ImageFormat::Z_PIXMAP,
+                pixmap,
+                gc,
+                width as u16,
+                rows as u16,
+                0,
+                first_row as i16,
+                0,
+                32,
+                &bytes,
+            )
+            .is_ok_and(|cookie| cookie.check().is_ok())
+            == false
+        {
+            ok = false;
+            break;
+        }
+    }
+    let mut source_created = false;
+    let mut destination_created = false;
+    if ok {
+        source_created = connection
+            .render_create_picture(source, pixmap, argb_format, &Default::default())
+            .is_ok_and(|cookie| cookie.check().is_ok());
+        ok = source_created;
+    }
+    if ok {
+        destination_created = connection
+            .render_create_picture(
+                destination,
+                surface.window,
+                visual_format,
+                &Default::default(),
+            )
+            .is_ok_and(|cookie| cookie.check().is_ok());
+        ok = destination_created;
+    }
+    if ok {
+        ok = connection
+            .render_composite(
+                PictOp::SRC,
+                source,
+                0u32,
+                destination,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                width as u16,
+                height as u16,
+            )
+            .is_ok_and(|cookie| cookie.check().is_ok());
+    }
+    if destination_created {
+        let _ = connection.render_free_picture(destination);
+    }
+    if source_created {
+        let _ = connection.render_free_picture(source);
+    }
+    let _ = connection.free_gc(gc);
+    let _ = connection.free_pixmap(pixmap);
+    let _ = connection.flush();
+    ok
+}
+
+/// Retains a useful transparent-window fallback when the X server has no
+/// ARGB visual or Render extension.
+fn apply_alpha_shape(
+    surface: &X11Surface,
+    width: usize,
+    height: usize,
+    frame_width: usize,
+    frame: &[u32],
+) {
+    let mut rectangles = Vec::with_capacity(height);
+    for y in 0..height {
+        let row = &frame[y * frame_width..y * frame_width + width];
+        let mut x = 0;
+        while x < width {
+            let Some(start) = row[x..].iter().position(|pixel| pixel >> 24 != 0) else {
+                break;
+            };
+            x += start;
+            let length = row[x..]
+                .iter()
+                .position(|pixel| pixel >> 24 == 0)
+                .unwrap_or(width - x);
+            rectangles.push(Rectangle {
+                x: x as i16,
+                y: y as i16,
+                width: length.min(u16::MAX as usize) as u16,
+                height: 1,
+            });
+            x += length;
+        }
+    }
+    let _ = surface.connection.shape_rectangles(
+        SO::SET,
+        SK::BOUNDING,
+        ClipOrdering::UNSORTED,
+        surface.window,
+        0,
+        0,
+        &rectangles,
+    );
+    let _ = surface.connection.flush();
+}
+
+/// Layered Windows can leave unusable alpha values around a black exterior.
+/// Preserve black glyphs inside the popup by using each row's outermost
+/// nonblack pixels as the window shape.
+fn apply_black_exterior_shape(
+    surface: &X11Surface,
+    width: usize,
+    height: usize,
+    frame_width: usize,
+    frame: &[u32],
+) -> bool {
+    if width == 0
+        || height == 0
+        || width > frame_width
+        || height.saturating_mul(frame_width) > frame.len()
+    {
+        return false;
+    }
+    let black = |x: usize, y: usize| frame[y * frame_width + x] & 0x00ff_ffff == 0;
+    if !black(0, 0)
+        || !black(width - 1, 0)
+        || !black(0, height - 1)
+        || !black(width - 1, height - 1)
+    {
+        return false;
+    }
+
+    let mut rectangles = Vec::with_capacity(height);
+    for y in 0..height {
+        let row = &frame[y * frame_width..y * frame_width + width];
+        let Some(left) = row.iter().position(|pixel| pixel & 0x00ff_ffff != 0) else {
+            continue;
+        };
+        let right = row
+            .iter()
+            .rposition(|pixel| pixel & 0x00ff_ffff != 0)
+            .expect("row has a nonblack pixel")
+            + 1;
+        rectangles.push(Rectangle {
+            x: left as i16,
+            y: y as i16,
+            width: (right - left).min(u16::MAX as usize) as u16,
+            height: 1,
+        });
+    }
+    let applied = surface
+        .connection
+        .shape_rectangles(
+            SO::SET,
+            SK::BOUNDING,
+            ClipOrdering::UNSORTED,
+            surface.window,
+            0,
+            0,
+            &rectangles,
+        )
+        .is_ok_and(|cookie| cookie.check().is_ok());
+    let _ = surface.connection.flush();
+    applied
+}
+
+fn apply_region_shape(
+    surface: &X11Surface,
+    region: Option<&[SurfaceRect]>,
+    width: usize,
+    height: usize,
+) {
+    let full = [(0, 0, width as i32, height as i32)];
+    let region = region.unwrap_or(&full);
+    let rectangles: Vec<_> = region
+        .iter()
+        .filter_map(|&(left, top, right, bottom)| {
+            let left = left.max(0) as usize;
+            let top = top.max(0) as usize;
+            let right = (right.max(0) as usize).min(width);
+            let bottom = (bottom.max(0) as usize).min(height);
+            (left < right && top < bottom && left <= i16::MAX as usize && top <= i16::MAX as usize)
+                .then_some(Rectangle {
+                    x: left as i16,
+                    y: top as i16,
+                    width: (right - left).min(u16::MAX as usize) as u16,
+                    height: (bottom - top).min(u16::MAX as usize) as u16,
+                })
+        })
+        .collect();
+    let _ = surface
+        .connection
+        .shape_rectangles(
+            SO::SET,
+            SK::BOUNDING,
+            ClipOrdering::UNSORTED,
+            surface.window,
+            0,
+            0,
+            &rectangles,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|cookie| cookie.check().map_err(|error| error.to_string()));
+    let _ = surface.connection.flush();
 }
 
 /// How long after a focus change to distrust a key event (see
@@ -309,28 +628,91 @@ impl App {
             .with_inner_size(PhysicalSize::new(spec.width.max(1), spec.height.max(1)))
             .with_position(PhysicalPosition::new(spec.x, spec.y))
             .with_decorations(spec.decorations)
-            .with_transparent(spec.transparent)
+            // X11's ARGB visual path under Cinnamon drops parts of these
+            // layered surfaces during desktop composition. Keep the RGB
+            // frame opaque and apply its outline with X Shape instead.
+            .with_transparent(false)
             .with_visible(spec.visible);
         let Ok(window) = event_loop.create_window(attributes) else {
             return; // no window: this surface's commands will find nothing
         };
         let window = Arc::new(window);
-        let shape = if spec.transparent {
-            let xid = window
-                .window_handle()
-                .ok()
-                .and_then(|handle| match handle.as_raw() {
-                    RawWindowHandle::Xlib(handle) => Some(handle.window as X11Window),
-                    _ => None,
-                });
-            xid.and_then(|xid| {
-                RustConnection::connect(None)
-                    .ok()
-                    .map(|(connection, _)| (connection, xid))
+        let x11 = window
+            .window_handle()
+            .ok()
+            .and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Xlib(handle) => {
+                    Some((handle.window as X11Window, handle.visual_id as u32))
+                }
+                _ => None,
             })
-        } else {
-            None
-        };
+            .and_then(|(xid, visual_id)| {
+                let (connection, screen_num) = RustConnection::connect(None).ok()?;
+                let formats = if spec.transparent {
+                    connection
+                        .render_query_pict_formats()
+                        .ok()
+                        .and_then(|cookie| cookie.reply().ok())
+                } else {
+                    None
+                };
+                let visual_format = formats.as_ref().and_then(|formats| {
+                    formats
+                        .screens
+                        .get(screen_num)?
+                        .depths
+                        .iter()
+                        .flat_map(|depth| &depth.visuals)
+                        .find(|visual| visual.visual == visual_id)
+                        .map(|visual| visual.format)
+                });
+                let argb_format = formats.as_ref().and_then(|formats| {
+                    formats
+                        .formats
+                        .iter()
+                        .find(|format| {
+                            format.type_ == PictType::DIRECT
+                                && format.depth == 32
+                                && format.direct.red_shift == 16
+                                && format.direct.red_mask == 0xff
+                                && format.direct.green_shift == 8
+                                && format.direct.green_mask == 0xff
+                                && format.direct.blue_shift == 0
+                                && format.direct.blue_mask == 0xff
+                                && format.direct.alpha_shift == 24
+                                && format.direct.alpha_mask == 0xff
+                        })
+                        .map(|format| format.id)
+                });
+                Some(X11Surface {
+                    connection,
+                    window: xid,
+                    transparent: spec.transparent,
+                    visual_format,
+                    argb_format,
+                })
+            });
+        if let (Some(owner), Some(surface)) = (spec.owner, x11.as_ref()) {
+            if let Some(owner_window) = self
+                .windows
+                .get(&owner.0)
+                .and_then(|owner_surface| owner_surface.x11.as_ref())
+                .map(|owner_surface| owner_surface.window)
+            {
+                if let Ok(cookie) = surface.connection.intern_atom(false, b"WM_TRANSIENT_FOR") {
+                    if let Ok(reply) = cookie.reply() {
+                        let _ = surface.connection.change_property32(
+                            PropMode::REPLACE,
+                            surface.window,
+                            reply.atom,
+                            AtomEnum::WINDOW,
+                            &[owner_window],
+                        );
+                        let _ = surface.connection.flush();
+                    }
+                }
+            }
+        }
         let Ok(context) = softbuffer::Context::new(window.clone()) else {
             return;
         };
@@ -344,7 +726,8 @@ impl App {
                 window,
                 buffer,
                 frame: None,
-                shape,
+                x11,
+                region: None,
                 last_focus_change: None,
             },
         );
@@ -381,38 +764,42 @@ impl App {
             }
         }
         let _ = buffer.present();
-        if let (Some((connection, xid)), Some((fw, fh, pixels))) = (&s.shape, &s.frame) {
-            // softbuffer presents RGB pixels, so apply the guest's alpha
-            // coverage with the X11 Shape extension. A single horizontal
-            // span per row preserves popup silhouettes without one request
-            // rectangle per pixel.
-            let width = (*fw).min(size.width).min(i16::MAX as u32) as usize;
-            let height = (*fh).min(size.height).min(i16::MAX as u32) as usize;
-            let mut rectangles = Vec::with_capacity(height);
-            for y in 0..height {
-                let row = &pixels[y * *fw as usize..(y + 1) * *fw as usize];
-                if let (Some(left), Some(right)) = (
-                    row[..width].iter().position(|pixel| pixel >> 24 != 0),
-                    row[..width].iter().rposition(|pixel| pixel >> 24 != 0),
-                ) {
-                    rectangles.push(Rectangle {
-                        x: left as i16,
-                        y: y as i16,
-                        width: (right - left + 1).min(u16::MAX as usize) as u16,
-                        height: 1,
-                    });
+        let black_exterior = if let (Some(x11), Some((fw, fh, pixels))) = (&s.x11, &s.frame) {
+            x11.transparent
+                && s.region.is_none()
+                && apply_black_exterior_shape(
+                    x11,
+                    (*fw).min(size.width) as usize,
+                    (*fh).min(size.height) as usize,
+                    *fw as usize,
+                    pixels,
+                )
+        } else {
+            false
+        };
+        let argb_presented = if let (Some(x11), Some((fw, fh, pixels))) = (&s.x11, &s.frame) {
+            if !x11.transparent {
+                false
+            } else {
+                let width = (*fw).min(size.width).min(u16::MAX as u32) as usize;
+                let height = (*fh).min(size.height).min(u16::MAX as u32) as usize;
+                present_argb_x11(x11, width, height, *fw as usize, pixels, black_exterior)
+            }
+        } else {
+            false
+        };
+        if let Some(x11) = &s.x11 {
+            if let Some(region) = &s.region {
+                apply_region_shape(x11, Some(region), size.width as usize, size.height as usize);
+            } else if x11.transparent && !black_exterior {
+                if let Some((fw, fh, pixels)) = &s.frame {
+                    let width = (*fw).min(size.width) as usize;
+                    let height = (*fh).min(size.height) as usize;
+                    if !argb_presented {
+                        apply_alpha_shape(x11, width, height, *fw as usize, pixels);
+                    }
                 }
             }
-            let _ = connection.shape_rectangles(
-                SO::SET,
-                SK::BOUNDING,
-                ClipOrdering::UNSORTED,
-                *xid,
-                0,
-                0,
-                &rectangles,
-            );
-            let _ = connection.flush();
         }
     }
 }
@@ -465,6 +852,21 @@ impl ApplicationHandler<Command> for App {
             Command::Focus(id) => {
                 if let Some(s) = self.windows.get(&id) {
                     s.window.focus_window();
+                }
+            }
+            Command::Region(id, region) => {
+                if let Some(s) = self.windows.get_mut(&id) {
+                    s.region = region;
+                    if let Some(x11) = &s.x11 {
+                        let size = s.window.inner_size();
+                        apply_region_shape(
+                            x11,
+                            s.region.as_deref(),
+                            size.width as usize,
+                            size.height as usize,
+                        );
+                    }
+                    s.window.request_redraw();
                 }
             }
             Command::Present(id, w, h, pixels) => {

@@ -25,6 +25,10 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceId(pub u64);
 
+/// A surface-local rectangle as `(left, top, right, bottom)`, with an
+/// inclusive left/top and exclusive right/bottom edge.
+pub type SurfaceRect = (i32, i32, i32, i32);
+
 /// What a new surface starts as. `x`/`y` are the requested screen position
 /// of its top-left corner; a host may place it elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,8 @@ pub struct SurfaceSpec {
     pub width: u32,
     pub height: u32,
     pub title: String,
+    /// Existing display surface that owns this popup or dialog, if any.
+    pub owner: Option<SurfaceId>,
     pub visible: bool,
     /// Whether the host should draw its normal window frame around this
     /// surface. Layered Win32 popups supply their own shape and frame.
@@ -203,6 +209,16 @@ pub trait DisplayHost: Send + Sync {
     /// Asks for the surface to get the keyboard focus. The host decides;
     /// if it grants it, it reports [`DisplayEvent::Focus`].
     fn focus_surface(&self, id: SurfaceId) -> Result<(), DisplayError>;
+
+    /// Applies the guest window's visible region. `None` restores the full
+    /// rectangular surface; an empty vector hides it entirely.
+    fn set_surface_region(
+        &self,
+        _id: SurfaceId,
+        _region: Option<Vec<SurfaceRect>>,
+    ) -> Result<(), DisplayError> {
+        Ok(())
+    }
 
     /// Where to deliver [`DisplayEvent`]s from now on, replacing any
     /// handler set before. A host may also report changes the program

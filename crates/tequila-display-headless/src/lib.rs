@@ -245,6 +245,7 @@ mod tests {
             width: 2,
             height: 1,
             title: "t".into(),
+            owner: None,
             visible: false,
             decorations: true,
             transparent: false,

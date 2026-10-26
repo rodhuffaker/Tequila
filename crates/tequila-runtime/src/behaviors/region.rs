@@ -726,10 +726,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         },
     );
 
-    // int SetWindowRgn(HWND, HRGN, BOOL redraw): the window's shape. A window
-    // here is always its rectangle, so the region is accepted and remembered
-    // (GetWindowRgn returns it), and, as Windows does, is the system's
-    // afterwards; it changes nothing that is shown.
+    // int SetWindowRgn(HWND, HRGN, BOOL redraw): set the visible window shape.
     let s = state.clone();
     registry.register(
         REGION_CREATE,
@@ -747,15 +744,27 @@ pub(super) fn register<'h, H: Host + Sync>(
             {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             }
-            let mut shapes = s.window_regions.lock().expect("window regions mutex");
-            if call.u64(1) == 0 {
-                shapes.remove(&hwnd);
+            let visible_region = if call.u64(1) == 0 {
+                s.window_regions
+                    .lock()
+                    .expect("window regions mutex")
+                    .remove(&hwnd);
+                None
             } else if let Some(r) = region_of(&s, call.u64(1)) {
-                shapes.insert(hwnd, r);
+                let visible_region = r
+                    .rects()
+                    .into_iter()
+                    .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
+                    .collect();
+                s.window_regions
+                    .lock()
+                    .expect("window regions mutex")
+                    .insert(hwnd, r);
+                Some(visible_region)
             } else {
-                drop(shapes);
                 return fail(&s, call, 0, ERROR_INVALID_HANDLE);
-            }
+            };
+            super::paint::set_surface_region(&s, hwnd, visible_region);
             call.set_return_u64(1);
         },
     );

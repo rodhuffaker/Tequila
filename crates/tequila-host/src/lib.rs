@@ -22,7 +22,7 @@ mod protection;
 
 pub use display::{
     DisplayError, DisplayEvent, DisplayHost, EventHandler, Frame, Key, PointerButton, SurfaceId,
-    SurfaceSpec,
+    SurfaceRect, SurfaceSpec,
 };
 pub use error::HostError;
 pub use faults::{FaultFrame, FaultKind, HostFaults, ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE};
