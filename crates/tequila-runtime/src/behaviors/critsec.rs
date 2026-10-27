@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use tequila_host::Host;
-use tequila_objects::{KernelMutex, Poll, WaitOutcome, Waitable};
+use tequila_objects::{KernelMutex, WaitOutcome, Waitable};
 
 use super::state::ProcessState;
 use crate::evidence::Evidence;
@@ -266,18 +266,26 @@ pub(super) fn register<'h, H: Host + Sync>(
             1,
             move |call| {
                 let lock = get_or_create_srw(&s, call.u64(0));
+                let tid = guest_thread::current_id();
                 match mode {
+                    // Same fast/self-contained protocol as critical
+                    // sections (`KernelMutex::try_enter_fast`/
+                    // `enter_blocking`'s doc comments explain why this is
+                    // safe without the dispatcher's global lock) -- a live
+                    // capture found this specific call the single hottest
+                    // site of that lock's contention in the whole process
+                    // (~39% of all dispatcher-lock acquisitions during a
+                    // RootsMagic 12 maximize burst), well above critical
+                    // sections themselves.
                     "acquire" => {
-                        let waitable: &dyn Waitable = &*lock;
-                        if s.dispatcher
-                            .wait(&[waitable], false, None, guest_thread::current_id())
-                            == WaitOutcome::Shutdown
-                        {
+                        if lock.enter_blocking(tid) == WaitOutcome::Shutdown {
                             call.request_exit(u64::from(s.exiting().unwrap_or(0)));
                         }
                     }
                     _ => {
-                        let _ = lock.release(guest_thread::current_id());
+                        if lock.try_leave_fast_recursive(tid) != Ok(true) {
+                            let _ = lock.leave_freeing(tid);
+                        }
                     }
                 }
             },
@@ -294,15 +302,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             move |call| {
                 let lock = get_or_create_srw(&s, call.u64(0));
                 let tid = guest_thread::current_id();
-                let acquired = s.dispatcher.locked(|| {
-                    if lock.poll(tid) == Poll::NotSignaled {
-                        false
-                    } else {
-                        lock.acquire(tid);
-                        true
-                    }
-                });
-                call.set_return_u64(u64::from(acquired));
+                call.set_return_u64(u64::from(lock.try_enter_fast(tid)));
             },
         );
     }

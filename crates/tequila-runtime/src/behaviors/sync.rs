@@ -202,13 +202,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return;
                 }
                 let cv = condition_variable(&s, address);
-                let waiters = cv.waiters.lock().expect("condition variable mutex");
-                if *waiters != 0 {
-                    if all {
-                        cv.wake.notify_all();
-                    } else {
-                        cv.wake.notify_one();
-                    }
+                if all {
+                    cv.wake_all();
+                } else {
+                    cv.wake_one();
                 }
             },
         );
@@ -467,12 +464,7 @@ fn condition_variable<H: Host>(
         .lock()
         .expect("condition variables mutex")
         .entry(address)
-        .or_insert_with(|| {
-            Arc::new(GuestConditionVariable {
-                waiters: std::sync::Mutex::new(0),
-                wake: std::sync::Condvar::new(),
-            })
-        })
+        .or_insert_with(|| Arc::new(GuestConditionVariable::new()))
         .clone()
 }
 
@@ -482,26 +474,18 @@ fn sleep_condition_variable<H: Host>(state: &ProcessState<'_, H>, call: &mut Imp
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }
     let cv = condition_variable(state, condition);
-    let mut waiters = cv.waiters.lock().expect("condition variable mutex");
-    *waiters += 1;
+    // Snapshot before releasing the critical section, not after: real usage
+    // only ever signals a condition variable while holding the same lock
+    // this just gave up, so any wake that could matter is guaranteed to
+    // land after this snapshot (see `GuestConditionVariable::snapshot`'s
+    // doc comment).
+    let seen = cv.snapshot();
     let thread = guest_thread::current_id();
     if !super::critsec::release_for_condition(state, section, thread) {
-        *waiters -= 1;
         return fail(state, call, 0, ERROR_NOT_OWNER_CODE);
     }
-    let timed_out = if timeout == INFINITE {
-        waiters = cv.wake.wait(waiters).expect("condition variable mutex");
-        false
-    } else {
-        let (guard, result) = cv
-            .wake
-            .wait_timeout(waiters, Duration::from_millis(u64::from(timeout)))
-            .expect("condition variable mutex");
-        waiters = guard;
-        result.timed_out()
-    };
-    *waiters -= 1;
-    drop(waiters);
+    let timeout = (timeout != INFINITE).then(|| Duration::from_millis(u64::from(timeout)));
+    let timed_out = !cv.wait(seen, timeout);
     if super::critsec::reacquire_after_condition(state, section, thread) == WaitOutcome::Shutdown {
         return call.request_exit(u64::from(state.exiting().unwrap_or(0)));
     }
@@ -518,28 +502,26 @@ fn sleep_condition_variable_srw<H: Host>(state: &ProcessState<'_, H>, call: &mut
         return fail(state, call, 0, ERROR_INVALID_PARAMETER);
     }
     let lock = super::critsec::get_or_create_srw(state, lock_address);
-    let thread = guest_thread::current_id();
-    if lock.release(thread).is_err() {
-        return fail(state, call, 0, ERROR_NOT_OWNER_CODE);
-    }
     let cv = condition_variable(state, condition);
-    let mut waiters = cv.waiters.lock().expect("condition variable mutex");
-    *waiters += 1;
-    let timed_out = if timeout == INFINITE {
-        waiters = cv.wake.wait(waiters).expect("condition variable mutex");
-        false
-    } else {
-        let (guard, result) = cv
-            .wake
-            .wait_timeout(waiters, Duration::from_millis(u64::from(timeout)))
-            .expect("condition variable mutex");
-        waiters = guard;
-        result.timed_out()
-    };
-    *waiters -= 1;
-    drop(waiters);
-    let waitable: &dyn Waitable = &*lock;
-    if state.dispatcher.wait(&[waitable], false, None, thread) == WaitOutcome::Shutdown {
+    let seen = cv.snapshot();
+    let thread = guest_thread::current_id();
+    // Same fast/self-contained protocol `AcquireSRWLockExclusive`/
+    // `ReleaseSRWLockExclusive` use now (see their doc comment): every
+    // blocking entry point for a given SRW lock's object must agree on one
+    // protocol, so this release-before-waiting and the reacquire below both
+    // need to match, not just the plain Acquire/Release handlers.
+    match lock.try_leave_fast_recursive(thread) {
+        Ok(true) => {}
+        Ok(false) => {
+            if lock.leave_freeing(thread).is_err() {
+                return fail(state, call, 0, ERROR_NOT_OWNER_CODE);
+            }
+        }
+        Err(_) => return fail(state, call, 0, ERROR_NOT_OWNER_CODE),
+    }
+    let timeout = (timeout != INFINITE).then(|| Duration::from_millis(u64::from(timeout)));
+    let timed_out = !cv.wait(seen, timeout);
+    if lock.enter_blocking(thread) == WaitOutcome::Shutdown {
         return call.request_exit(u64::from(state.exiting().unwrap_or(0)));
     }
     if timed_out {

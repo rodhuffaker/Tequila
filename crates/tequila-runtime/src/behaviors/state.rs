@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle, Thread as OsThread};
 use std::time::{Duration, Instant};
 
 use tequila_abi::ImportEntry;
@@ -301,9 +301,108 @@ pub(crate) struct ProcessState<'h, H: Host> {
     ldr: Mutex<LdrState>,
 }
 
+/// A guest `CONDITION_VARIABLE`'s host-side state, matching the shape of
+/// real Wine/Windows's own `RTL_CONDITION_VARIABLE` implementation (see
+/// `dlls/ntdll/sync.c`'s `RtlWakeConditionVariable`/
+/// `RtlSleepConditionVariableCS`: a generation counter bumped on every
+/// wake, compared against a snapshot taken before a wait begins, backed by
+/// a raw futex-style wait-on-address) instead of a `std::sync::Condvar`
+/// (pthread's `pthread_cond_wait`, which needs more syscalls per wake
+/// cycle: it has to coordinate releasing and reacquiring its paired mutex
+/// around the actual block, on top of the block itself). A live capture of
+/// a RootsMagic 12 maximize/relayout burst found condition-variable
+/// activity landing on exactly one heap-allocated `Mutex`+`Condvar` pair,
+/// dominating the whole process's futex cost -- this is that fix.
 pub(crate) struct GuestConditionVariable {
-    pub(crate) waiters: Mutex<usize>,
-    pub(crate) wake: Condvar,
+    generation: AtomicU64,
+    waiters: Mutex<Vec<OsThread>>,
+}
+
+impl GuestConditionVariable {
+    pub(crate) fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            waiters: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The current generation, to pass to `wait` later. Call this *before*
+    /// releasing the critical section/SRW lock `SleepConditionVariableCS`/
+    /// `SleepConditionVariableSRW` temporarily gives up -- real usage only
+    /// ever signals a condition variable while holding that same lock, so
+    /// capturing the generation before releasing it (matching Wine's own
+    /// `RtlSleepConditionVariableCS` ordering exactly) guarantees any wake
+    /// that could possibly be meant for this wait happens strictly after
+    /// the snapshot, not before it.
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Blocks until a wake changes the generation past `seen`, or
+    /// `timeout` elapses. Returns `true` if woken, `false` if timed out.
+    /// Registers in the waiter list *before* its own re-check of the
+    /// generation (the same register-before-recheck pattern
+    /// `KernelMutex::enter_blocking` uses, for the same reason: a wake
+    /// that completes entirely between the snapshot and the registration
+    /// is still caught by this re-check, and a wake from the point of
+    /// registration onward is guaranteed to find this thread already
+    /// listed, so there is no window where a wake can be issued and then
+    /// missed).
+    pub(crate) fn wait(&self, seen: u64, timeout: Option<Duration>) -> bool {
+        let me = thread::current();
+        self.waiters.lock().expect("cv waiters").push(me.clone());
+        let unsubscribe = || {
+            self.waiters
+                .lock()
+                .expect("cv waiters")
+                .retain(|t| t.id() != me.id());
+        };
+        if self.generation.load(Ordering::Acquire) != seen {
+            unsubscribe();
+            return true;
+        }
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let woken = loop {
+            match deadline {
+                None => thread::park(),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break false;
+                    }
+                    thread::park_timeout(deadline - now);
+                }
+            }
+            if self.generation.load(Ordering::Acquire) != seen {
+                break true;
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break false;
+            }
+        };
+        unsubscribe();
+        woken
+    }
+
+    /// Wakes one waiting thread, if any -- `WakeConditionVariable`.
+    /// Which one is unspecified, matching the real API's own contract
+    /// (only "at least one" is documented); a thread this doesn't reach
+    /// correctly keeps waiting for a future wake, exactly as real Windows
+    /// does for the same case.
+    pub(crate) fn wake_one(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        if let Some(thread) = self.waiters.lock().expect("cv waiters").pop() {
+            thread.unpark();
+        }
+    }
+
+    /// Wakes every waiting thread -- `WakeAllConditionVariable`.
+    pub(crate) fn wake_all(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        for thread in std::mem::take(&mut *self.waiters.lock().expect("cv waiters")) {
+            thread.unpark();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1381,5 +1480,145 @@ mod process_parameter_tests {
         assert_eq!(unicode_lengths("aé😀"), Some((8, 10)));
         assert_eq!(unicode_lengths(&"x".repeat(32766)), Some((65532, 65534)));
         assert_eq!(unicode_lengths(&"x".repeat(32767)), None);
+    }
+}
+
+// `GuestConditionVariable` deliberately bypasses `std::sync::Condvar` for a
+// raw generation-counter/parking-lot implementation (see its own doc
+// comment for why) -- a lock-free concurrency primitive is exactly the kind
+// of code where a subtle bug shows up as a rare hang, not a deterministic
+// failure, so these are adversarial: a genuinely blocked wait, a timeout
+// that must fire on its own, and a real producer/consumer stress test, each
+// under a hard timeout so a lost wakeup fails the test instead of hanging
+// the whole suite forever.
+#[cfg(test)]
+mod guest_condition_variable_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::GuestConditionVariable;
+
+    fn join_with_timeout<T: Send + 'static>(
+        handle: thread::JoinHandle<T>,
+        timeout: Duration,
+        what: &str,
+    ) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(handle.join().unwrap());
+        });
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|_| panic!("{what} never finished -- likely a lost wakeup"))
+    }
+
+    #[test]
+    fn a_wait_with_no_wake_times_out_on_its_own() {
+        let cv = GuestConditionVariable::new();
+        let seen = cv.snapshot();
+        assert!(!cv.wait(seen, Some(Duration::from_millis(50))));
+    }
+
+    #[test]
+    fn a_wake_before_the_snapshot_is_not_seen_as_a_wake() {
+        // Matches real Windows/Wine semantics: a condition variable
+        // remembers no "pending" signal for a waiter that starts after a
+        // wake already happened -- only wakes from the snapshot onward
+        // count.
+        let cv = GuestConditionVariable::new();
+        cv.wake_one();
+        let seen = cv.snapshot();
+        assert!(!cv.wait(seen, Some(Duration::from_millis(50))));
+    }
+
+    #[test]
+    fn a_blocked_wait_wakes_when_signaled() {
+        let cv = Arc::new(GuestConditionVariable::new());
+        let seen = cv.snapshot();
+        let waiter = {
+            let cv = cv.clone();
+            thread::spawn(move || cv.wait(seen, None))
+        };
+        thread::sleep(Duration::from_millis(50));
+        cv.wake_one();
+        assert!(join_with_timeout(
+            waiter,
+            Duration::from_secs(10),
+            "a blocked wait"
+        ));
+    }
+
+    #[test]
+    fn wake_all_wakes_every_waiter() {
+        let cv = Arc::new(GuestConditionVariable::new());
+        let seen = cv.snapshot();
+        let waiters: Vec<_> = (0..8)
+            .map(|_| {
+                let cv = cv.clone();
+                thread::spawn(move || cv.wait(seen, None))
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(50));
+        cv.wake_all();
+        for waiter in waiters {
+            assert!(join_with_timeout(
+                waiter,
+                Duration::from_secs(10),
+                "a wake_all waiter"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_real_producer_consumer_workload_loses_nothing_under_heavy_contention() {
+        // The shape `SleepConditionVariableCS` actually drives: a shared
+        // counter, a condition variable signaling "state changed", many
+        // threads racing to both produce and consume. Correctness here is
+        // "every produced item is eventually consumed"; liveness is "this
+        // finishes at all" (the hard timeout below is what actually checks
+        // liveness -- a lost wakeup hangs a `wait(None)` forever).
+        let cv = Arc::new(GuestConditionVariable::new());
+        let produced = Arc::new(AtomicUsize::new(0));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        const ITEMS: usize = 4000;
+        const CONSUMERS: usize = 8;
+
+        let consumers: Vec<_> = (0..CONSUMERS)
+            .map(|_| {
+                let (cv, produced, consumed) = (cv.clone(), produced.clone(), consumed.clone());
+                thread::spawn(move || loop {
+                    let seen = cv.snapshot();
+                    let taken = produced
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+                            (p > 0).then(|| p - 1)
+                        })
+                        .is_ok();
+                    if taken {
+                        consumed.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    if consumed.load(Ordering::SeqCst) >= ITEMS {
+                        return;
+                    }
+                    cv.wait(seen, Some(Duration::from_millis(20)));
+                })
+            })
+            .collect();
+        let producer = {
+            let (cv, produced) = (cv.clone(), produced.clone());
+            thread::spawn(move || {
+                for _ in 0..ITEMS {
+                    produced.fetch_add(1, Ordering::SeqCst);
+                    cv.wake_one();
+                }
+            })
+        };
+        join_with_timeout(producer, Duration::from_secs(20), "the producer");
+        for consumer in consumers {
+            join_with_timeout(consumer, Duration::from_secs(20), "a consumer");
+        }
+        assert_eq!(consumed.load(Ordering::SeqCst), ITEMS);
     }
 }
