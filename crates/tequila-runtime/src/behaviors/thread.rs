@@ -624,8 +624,8 @@ fn run_guest_thread<H: Host + Sync>(
     state.dispatcher.thread_exited(id);
     state.tls_thread_exited(id);
     // Its queue and windows go with it; anyone waiting on a message sent
-    // to it is answered (under the dispatcher lock, so they wake).
-    let destroyed = state.dispatcher.locked(|| {
+    // to it is answered (under the message signal lock, so they wake).
+    let destroyed = state.message_signal.signal(|| {
         state
             .windows
             .lock()

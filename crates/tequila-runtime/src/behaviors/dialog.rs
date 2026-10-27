@@ -368,7 +368,7 @@ pub(super) fn end<H: Host>(state: &State<'_, H>, hwnd: u64, result: i64) -> bool
     if known {
         show(state, hwnd, false);
         // Wakes the modal loop if it is waiting.
-        state.dispatcher.locked(|| {});
+        state.message_signal.signal(|| {});
     }
     known
 }
@@ -1223,7 +1223,7 @@ pub(super) fn run_modal<H: Host>(state: &State<'_, H>, dialog: u64) -> Result<i6
             Waited::Stop(None) => break,
             Waited::Message(m, 0) => {
                 let thread = guest_thread::current_id();
-                state.dispatcher.locked(|| {
+                state.message_signal.signal(|| {
                     state
                         .windows
                         .lock()

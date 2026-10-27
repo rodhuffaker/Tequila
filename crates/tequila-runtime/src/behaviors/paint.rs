@@ -1197,7 +1197,7 @@ pub(super) fn paint_native<H: Host>(
 /// Asks for `hwnd` to be repainted (and its background erased), as
 /// `InvalidateRect(hwnd, NULL, TRUE)` does.
 pub(super) fn invalidate<H: Host>(state: &State<'_, H>, hwnd: u64) {
-    state.dispatcher.locked(|| {
+    state.message_signal.signal(|| {
         state
             .windows
             .lock()
@@ -1348,7 +1348,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                     None => return fail(&s, call, 0, ERROR_NOACCESS),
                 }
             };
-            let done = s.dispatcher.locked(|| {
+            let done = s.message_signal.signal(|| {
                 let mut ws = s.windows.lock().expect("windows mutex");
                 if hwnd == 0 {
                     for top in ws.top_levels() {
@@ -2318,7 +2318,7 @@ pub(super) fn register<'h, H: Host + Sync>(
             if !known {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             }
-            s.dispatcher.locked(|| {
+            s.message_signal.signal(|| {
                 let mut ws = s.windows.lock().expect("windows mutex");
                 if flags & RDW_INVALIDATE != 0 {
                     ws.invalidate(hwnd, rect, flags & RDW_ERASE != 0, true);

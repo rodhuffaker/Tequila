@@ -568,8 +568,8 @@ pub(super) fn send<H: Host>(
         wants_reply,
     };
     let id = state
-        .dispatcher
-        .locked(|| {
+        .message_signal
+        .signal(|| {
             state
                 .windows
                 .lock()
@@ -587,7 +587,7 @@ pub(super) fn send<H: Host>(
     loop {
         let reply = RefCell::new(None);
         let incoming = RefCell::new(None);
-        let outcome = state.dispatcher.wait_for_until(
+        let outcome = state.message_signal.wait_until(
             || {
                 let mut ws = state.windows.lock().expect("windows mutex");
                 if let Some(r) = ws.take_reply(id) {
@@ -604,8 +604,8 @@ pub(super) fn send<H: Host>(
         match outcome {
             WaitOutcome::Timeout => {
                 state
-                    .dispatcher
-                    .locked(|| state.windows.lock().expect("windows mutex").abandon(id));
+                    .message_signal
+                    .signal(|| state.windows.lock().expect("windows mutex").abandon(id));
                 return Err(SendError::Timeout);
             }
             WaitOutcome::Shutdown => {
@@ -655,7 +655,7 @@ fn run_sent<H: Host>(state: &State<'_, H>, sent: Sent) -> Result<(), GuestExit> 
     } else {
         0
     };
-    state.dispatcher.locked(|| {
+    state.message_signal.signal(|| {
         state
             .windows
             .lock()
@@ -1123,7 +1123,7 @@ pub(super) fn create_window_with<H: Host>(
     // WM_SIZE and WM_MOVE, so it lays itself out before it shows.
     place::send_initial_size(state, hwnd).map_err(GuestExit)?;
     // Created visible: shown now, so it needs painting all over.
-    state.dispatcher.locked(|| {
+    state.message_signal.signal(|| {
         let mut ws = state.windows.lock().expect("windows mutex");
         if ws.is_visible(hwnd) {
             ws.invalidate_shown(hwnd);
@@ -1179,10 +1179,10 @@ fn quit_message<H: Host>(state: &State<'_, H>, code: i32) -> Message {
 
 /// Shows or hides `hwnd` (`ShowWindow`, `SetWindowPos`'s show/hide
 /// flags); returns whether it was visible, or `None` for a window that is
-/// gone. Under the dispatcher lock: a shown window needs painting, which
+/// gone. Under the message signal lock: a shown window needs painting, which
 /// wakes its thread's GetMessage.
 pub(super) fn show<H: Host>(state: &State<'_, H>, hwnd: u64, visible: bool) -> Option<bool> {
-    let (was_visible, top_level) = state.dispatcher.locked(|| {
+    let (was_visible, top_level) = state.message_signal.signal(|| {
         let mut ws = state.windows.lock().expect("windows mutex");
         let was = ws.set_visible(hwnd, visible)?;
         Some((was, ws.window(hwnd).is_some_and(|w| w.parent == 0)))
@@ -1236,10 +1236,10 @@ fn post<H: Host>(
         time: state.tick_count() as u32,
         pt: state.windows.lock().expect("windows mutex").input.cursor,
     };
-    // Under the dispatcher lock, so a thread blocked in GetMessage wakes.
+    // Under the message signal lock, so a thread blocked in GetMessage wakes.
     state
-        .dispatcher
-        .locked(|| state.windows.lock().expect("windows mutex").post(thread, m));
+        .message_signal
+        .signal(|| state.windows.lock().expect("windows mutex").post(thread, m));
 }
 
 fn message_filter<H: Host>(state: &State<'_, H>, call: &ImportCall) -> Option<Filter> {
@@ -1487,7 +1487,7 @@ fn wait_with_timers<H: Host>(
         // asked once per wake-up and its answer remembered, never asked
         // again to find out why the wait ended.
         let held = std::cell::Cell::new(false);
-        let outcome = state.dispatcher.wait_for_until(
+        let outcome = state.message_signal.wait_until(
             || {
                 held.set(condition());
                 held.get()
@@ -2481,7 +2481,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let result = call.u64(0);
             let thread = guest_thread::current_id();
-            let replied = s.dispatcher.locked(|| {
+            let replied = s.message_signal.signal(|| {
                 s.windows
                     .lock()
                     .expect("windows mutex")
@@ -2629,7 +2629,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let code = call.u64(0) as i32;
             let thread = guest_thread::current_id();
-            s.dispatcher.locked(|| {
+            s.message_signal.signal(|| {
                 s.windows
                     .lock()
                     .expect("windows mutex")
@@ -2725,8 +2725,8 @@ pub(super) fn register<'h, H: Host + Sync>(
 
     // UINT_PTR SetTimer(HWND, UINT_PTR nIDEvent, UINT uElapse, TIMERPROC):
     // a window timer returns its id (1 if that is 0), a thread timer
-    // (HWND NULL) a new id of its own; 0 on failure. Under the dispatcher
-    // lock, so a thread waiting for messages wakes to wait the new
+    // (HWND NULL) a new id of its own; 0 on failure. Under the message
+    // signal lock, so a thread waiting for messages wakes to wait the new
     // interval.
     let s = state.clone();
     registry.register(
@@ -2740,7 +2740,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 (call.u64(0), call.u64(1), call.u64(2) as u32, call.u64(3));
             let thread = guest_thread::current_id();
             let now = s.tick_count();
-            let set = s.dispatcher.locked(|| {
+            let set = s.message_signal.signal(|| {
                 s.windows.lock().expect("windows mutex").set_timer(
                     thread,
                     hwnd,
@@ -2768,7 +2768,7 @@ pub(super) fn register<'h, H: Host + Sync>(
         move |call| {
             let (hwnd, id) = (call.u64(0), call.u64(1));
             let thread = guest_thread::current_id();
-            let killed = s.dispatcher.locked(|| {
+            let killed = s.message_signal.signal(|| {
                 s.windows
                     .lock()
                     .expect("windows mutex")

@@ -64,7 +64,7 @@ pub(super) fn notify<H: Host>(
     wparam: u64,
     lparam: u64,
 ) {
-    state.dispatcher.locked(|| {
+    state.message_signal.signal(|| {
         let mut ws = state.windows.lock().expect("windows mutex");
         let Some(owner) = ws.window(hwnd).map(|w| w.thread) else {
             return;
@@ -129,7 +129,7 @@ pub(super) fn place<H: Host>(
     rect: Rect,
     from_host: bool,
 ) -> Result<bool, u64> {
-    let placed = state.dispatcher.locked(|| {
+    let placed = state.message_signal.signal(|| {
         let mut ws = state.windows.lock().expect("windows mutex");
         let placed = ws.place_window(hwnd, rect)?;
         let w = ws.window(hwnd)?;

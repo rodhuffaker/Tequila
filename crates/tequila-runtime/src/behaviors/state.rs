@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle, Thread as OsThread};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use tequila_host::{DisplayHost, Host, Stdio};
 use tequila_memory::{HeapError, Heaps, VirtualSpace};
 use tequila_objects::{
     Dispatcher, File, HandleAttributes, HandleTable, KernelEvent, KernelLog, KernelMutex,
-    ObjectManager, ObjectRef, Process, Pseudo, Resolved, Thread,
+    ObjectManager, ObjectRef, Process, Pseudo, Resolved, Thread, WaitOutcome,
 };
 use tequila_observe::{EventBuilder, EventId, FlightRecorder};
 use tequila_registry::Registry as WindowsRegistry;
@@ -104,6 +104,103 @@ struct Tls {
     values: HashMap<(u32, u32), u64>,
 }
 
+/// A dedicated wake mechanism for a thread's window-message-queue wait
+/// (`GetMessage`/`PeekMessage`'s shared polling helper, and `SendMessage`'s
+/// reply-wait), kept separate from `Dispatcher`'s own lock on purpose.
+///
+/// Every poster of a window message (`InvalidateRect`, `SetTimer`/
+/// `KillTimer`, keyboard/mouse input delivery, `PostMessage`, ...) used to
+/// go through `Dispatcher::locked`, because that is what the message pump's
+/// wait (`Dispatcher::wait_for_until`) was blocked on -- a single lock and
+/// condition variable shared with every *unrelated* kernel-object
+/// operation in the process (events, mutexes, semaphores). A live call-site
+/// breakdown of a RootsMagic 12 session found this the largest single
+/// remaining consumer of the dispatcher's global lock once critical
+/// sections, SRW locks and Event had their own fixes: an `InvalidateRect`
+/// in one thread and a completely unrelated `Event::set()` in another still
+/// serialized against each other, because both funneled through the same
+/// lock to reach the same condition variable.
+///
+/// `signal`/`wait_until` mirror `Dispatcher::locked`/`wait_for_until`'s
+/// exact shapes (lock, mutate, drop, notify; and the condition-recheck
+/// loop with a deadline and a shutdown check), so every caller on both
+/// sides -- every poster, and the two `wait_for_until` call sites in
+/// `window.rs` -- can switch to this with no change in behavior beyond
+/// which lock they share contention with.
+pub(crate) struct MessageSignal {
+    lock: Mutex<()>,
+    changed: Condvar,
+    shutdown: AtomicBool,
+}
+
+impl MessageSignal {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            changed: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    /// Runs `change` under this signal's own lock, then wakes every thread
+    /// waiting on it.
+    pub(crate) fn signal<R>(&self, change: impl FnOnce() -> R) -> R {
+        let guard = self.lock.lock().expect("message signal mutex");
+        let result = change();
+        drop(guard);
+        self.changed.notify_all();
+        result
+    }
+
+    /// Blocks until `condition` holds, `deadline` passes, or the process
+    /// shuts down. `condition` runs with this signal's lock held, exactly
+    /// as `Dispatcher::wait_for_until` documents for its own `condition`.
+    pub(crate) fn wait_until(
+        &self,
+        condition: impl Fn() -> bool,
+        deadline: Option<Instant>,
+    ) -> WaitOutcome {
+        let mut guard = self.lock.lock().expect("message signal mutex");
+        loop {
+            if self.shutdown.load(Ordering::SeqCst) {
+                return WaitOutcome::Shutdown;
+            }
+            if condition() {
+                return WaitOutcome::Signaled(0);
+            }
+            guard = match deadline {
+                None => self.changed.wait(guard).expect("message signal mutex"),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return WaitOutcome::Timeout;
+                    }
+                    self.changed
+                        .wait_timeout(guard, deadline - now)
+                        .expect("message signal mutex")
+                        .0
+                }
+            };
+        }
+    }
+
+    /// Every blocked `wait_until` returns `Shutdown`, now and from here on
+    /// -- the counterpart to `Dispatcher::shutdown`, called alongside it.
+    fn shutdown(&self) {
+        let guard = self.lock.lock().expect("message signal mutex");
+        self.shutdown.store(true, Ordering::SeqCst);
+        drop(guard);
+        self.changed.notify_all();
+    }
+
+    /// Undoes [`MessageSignal::shutdown`], the counterpart to
+    /// `Dispatcher::restart`, called alongside it.
+    fn restart(&self) {
+        let _guard = self.lock.lock().expect("message signal mutex");
+        self.shutdown.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The state the built-in behaviors share: one process's address space,
 /// heaps, kernel objects, handle table, threads and thread-local storage.
 /// Created by [`builtin_registry`](crate::builtin_registry), one per
@@ -119,6 +216,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) file_searches: Mutex<HashMap<u64, (Vec<(String, bool, u64, bool)>, usize)>>,
     pub(crate) next_file_search: AtomicU64,
     pub(crate) dispatcher: Arc<Dispatcher>,
+    pub(crate) message_signal: MessageSignal,
     /// The process and its main thread as objects. The process holds these
     /// references itself; a pseudo-handle resolves to them.
     process: ObjectRef,
@@ -497,6 +595,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             file_searches: Mutex::new(HashMap::new()),
             next_file_search: AtomicU64::new(0x7000_0000_0000_0000),
             dispatcher,
+            message_signal: MessageSignal::new(),
             process,
             main_thread,
             threads: Mutex::new(HashMap::new()),
@@ -1255,6 +1354,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
         *self.accelerators.lock().expect("accelerators mutex") =
             super::accelerator::Tables::default();
         self.dispatcher.restart();
+        self.message_signal.restart();
         guest_thread::reset_for_process();
     }
 
@@ -1268,6 +1368,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             .code
             .get_or_insert(code);
         self.dispatcher.shutdown();
+        self.message_signal.shutdown();
     }
 
     /// `Some(code)` once the process has begun to exit.

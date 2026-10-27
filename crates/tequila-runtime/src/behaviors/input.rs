@@ -388,11 +388,11 @@ pub(super) fn host_event<H: Host>(
                 }
                 (owner, m)
             };
-            // Dispatcher lock first, then a fresh `windows mutex` lock
+            // Message signal lock first, then a fresh `windows mutex` lock
             // inside it — the order every other poster uses, so this
             // can't invert against a caller that still holds `windows
-            // mutex` while waiting for the dispatcher lock.
-            state.dispatcher.locked(|| {
+            // mutex` while waiting for the message signal lock.
+            state.message_signal.signal(|| {
                 state
                     .windows
                     .lock()
@@ -493,7 +493,7 @@ pub(super) fn host_event<H: Host>(
                 };
                 (owner, m)
             };
-            state.dispatcher.locked(|| {
+            state.message_signal.signal(|| {
                 state
                     .windows
                     .lock()
@@ -513,7 +513,7 @@ pub(super) fn host_event<H: Host>(
 /// `WM_VSCROLL`/`WM_HSCROLL` that triggers is collected into `pending`
 /// instead of posted here, same reason as this function's own return:
 /// `ws` is locked by the caller for this whole call, and posting needs the
-/// dispatcher lock taken *before* `windows mutex`, so the caller posts
+/// message signal lock taken *before* `windows mutex`, so the caller posts
 /// everything only after dropping `ws` (see `host_event`'s callers). The
 /// `bool` says whether a bar's look changed, so the frame must be
 /// presented again.
@@ -571,7 +571,7 @@ fn post_mouse<H: Host>(
 }
 
 /// Posts `to_post` and every scroll message in `pending` (`hwnd, which,
-/// code, pos`, from `winbars::route`) under the dispatcher lock, re-locking
+/// code, pos`, from `winbars::route`) under the message signal lock, re-locking
 /// `windows mutex` fresh inside it — never while a caller's own `windows
 /// mutex` guard from before this call is still held, which would take the
 /// two locks in the opposite order `window::post`/everything else does and
@@ -585,7 +585,7 @@ fn post_resolved<H: Host>(
     if to_post.is_none() && pending.is_empty() {
         return;
     }
-    state.dispatcher.locked(|| {
+    state.message_signal.signal(|| {
         let mut ws = state.windows.lock().expect("windows mutex");
         for (hwnd, which, code, pos) in pending {
             super::winbars::scroll_message(&mut ws, hwnd, which, code, pos, time);
@@ -625,9 +625,9 @@ pub(super) fn translate<H: Host>(state: &State<'_, H>, m: &Message) -> bool {
         };
         (owner, units)
     };
-    // Dispatcher lock first, then a fresh `windows mutex` lock inside it —
+    // Message signal lock first, then a fresh `windows mutex` lock inside it —
     // see the comment on the `Key` handler in `host_event`.
-    state.dispatcher.locked(|| {
+    state.message_signal.signal(|| {
         let mut ws = state.windows.lock().expect("windows mutex");
         for unit in units {
             ws.post(
