@@ -251,6 +251,128 @@ fn a_mutex_gives_real_mutual_exclusion() {
     assert_eq!(counter.load(Ordering::SeqCst), 4000);
 }
 
+// ---- critical sections' fast path (TQ-perf) --------------------------------
+//
+// `try_enter_fast`/`enter_blocking`/`try_leave_fast_recursive`/
+// `leave_freeing` deliberately bypass the dispatcher's global lock (see
+// their doc comments in `dispatcher.rs`) -- a lock-free concurrency
+// primitive is exactly the kind of code where a subtle bug shows up as a
+// rare hang, not a deterministic failure, so these are deliberately
+// adversarial: many threads, many iterations, a real contended blocking
+// wait, and a shutdown wake, all under a hard timeout so a lost wakeup
+// fails the test instead of hanging the whole suite forever.
+
+fn critsec_enter(mutex: &KernelMutex, thread: u32) {
+    if !mutex.try_enter_fast(thread) {
+        assert_eq!(mutex.enter_blocking(thread), WaitOutcome::Signaled(0));
+    }
+}
+
+fn critsec_leave(mutex: &KernelMutex, thread: u32) {
+    if mutex.try_leave_fast_recursive(thread) != Ok(true) {
+        mutex.leave_freeing(thread).expect("owned by this thread");
+    }
+}
+
+#[test]
+fn critical_section_fast_path_recurses_and_frees_only_at_zero() {
+    let disp = d();
+    let m = KernelMutex::new(disp, None);
+    assert!(m.try_enter_fast(1));
+    assert!(m.try_enter_fast(1)); // recursive re-entry
+    assert_eq!(m.recursion_count(), 2);
+    assert_eq!(m.try_leave_fast_recursive(1), Ok(true)); // still held
+    assert_eq!(m.owner(), Some(1));
+    assert_eq!(m.try_leave_fast_recursive(1), Ok(false)); // would free: caller must use leave_freeing
+    assert_eq!(m.try_leave_fast_recursive(2), Err(NotOwner)); // not the owner
+    assert!(m.leave_freeing(1).is_ok());
+    assert_eq!(m.owner(), None);
+    assert_eq!(m.leave_freeing(1), Err(NotOwner)); // already free
+}
+
+#[test]
+fn a_blocked_critical_section_enter_wakes_when_released() {
+    let disp = d();
+    let m = Arc::new(KernelMutex::new(disp, None));
+    assert!(m.try_enter_fast(1));
+    let waiter = {
+        let m = m.clone();
+        thread::spawn(move || m.enter_blocking(2))
+    };
+    thread::sleep(MS(50));
+    assert!(m.leave_freeing(1).is_ok());
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(waiter.join().unwrap());
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("a blocked enter_blocking never woke -- lost wakeup"),
+        WaitOutcome::Signaled(0)
+    );
+    assert_eq!(m.owner(), Some(2));
+}
+
+#[test]
+fn critical_section_enter_blocking_wakes_on_shutdown() {
+    let disp = d();
+    let m = Arc::new(KernelMutex::new(disp.clone(), None));
+    assert!(m.try_enter_fast(1));
+    let waiter = {
+        let m = m.clone();
+        thread::spawn(move || m.enter_blocking(2))
+    };
+    thread::sleep(MS(50));
+    disp.shutdown();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(waiter.join().unwrap());
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("enter_blocking never woke on shutdown -- lost wakeup"),
+        WaitOutcome::Shutdown
+    );
+}
+
+#[test]
+fn critical_section_fast_path_gives_real_mutual_exclusion_under_heavy_contention() {
+    let disp = d();
+    let m = Arc::new(KernelMutex::new(disp, None));
+    // A deliberately non-atomic read-modify-write, safe only under the
+    // mutex -- the same shape as `a_mutex_gives_real_mutual_exclusion`,
+    // but through the fast-path functions `EnterCriticalSection`/
+    // `LeaveCriticalSection` actually call, and with enough threads/
+    // iterations to make a genuinely contended, not just uncontended-CAS,
+    // path common.
+    let counter = Arc::new(AtomicUsize::new(0));
+    const THREADS: u32 = 16;
+    const ITERS: usize = 3000;
+    let threads: Vec<_> = (1..=THREADS)
+        .map(|id| {
+            let (m, counter) = (m.clone(), counter.clone());
+            thread::spawn(move || {
+                for _ in 0..ITERS {
+                    critsec_enter(&m, id);
+                    let v = counter.load(Ordering::Relaxed);
+                    counter.store(v + 1, Ordering::Relaxed);
+                    critsec_leave(&m, id);
+                }
+            })
+        })
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for t in threads {
+            t.join().unwrap();
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("critical-section stress test hung -- likely a lost wakeup");
+    assert_eq!(counter.load(Ordering::SeqCst), THREADS as usize * ITERS);
+}
+
 // ---- semaphores ------------------------------------------------------------
 
 #[test]

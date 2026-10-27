@@ -403,6 +403,158 @@ impl KernelMutex {
         }
         Ok(())
     }
+
+    /// Lock-free fast path for `EnterCriticalSection`/`LeaveCriticalSection`
+    /// specifically -- not used by `TryEnterCriticalSection`, SRW locks, or
+    /// any real kernel `Mutex` object's `WaitForSingleObject`/
+    /// `ReleaseMutex`, which keep the slow, dispatcher-locked path
+    /// unconditionally (see below for why the scope stays this narrow).
+    ///
+    /// Perf background: the dispatcher's single process-wide lock, taken by
+    /// every `Enter`/`Leave` regardless of which `CRITICAL_SECTION`,
+    /// serializes completely unrelated critical sections against each
+    /// other. A live capture of a RootsMagic 12 maximize/relayout burst
+    /// (its own allocator wraps very frequent operations in critical
+    /// sections) showed `futex` at 78% of total syscall time, ~212,000
+    /// calls in 16 seconds -- this pair is that bottleneck's fix.
+    ///
+    /// Why only part of this is fast-pathed: `Dispatcher::wait`'s
+    /// poll-then-subscribe sequence for a blocked waiter relies on holding
+    /// the dispatcher lock across both steps to avoid a lost wakeup (a
+    /// releaser freeing and waking between the waiter's poll-check and its
+    /// subscription would wake no one, since the waiter isn't registered
+    /// yet). An *acquire* has no such race: a CAS either succeeds (an
+    /// uncontested transition, nothing to coordinate with anyone) or fails
+    /// (another thread holds it, falling through to the correctly-locked
+    /// slow path untouched). A *recursive* release (one that doesn't reach
+    /// zero) also has no such race: nothing another thread can observe
+    /// changes. Only the release that actually frees the object (count
+    /// reaches zero) keeps the lock -- that's the one case neither of
+    /// these covers, deliberately.
+    pub fn try_enter_fast(&self, thread: u32) -> bool {
+        match self
+            .core
+            .owner
+            .compare_exchange(0, thread, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                self.core.count.store(1, Ordering::Relaxed);
+                self.core.abandoned.store(false, Ordering::Relaxed);
+                true
+            }
+            Err(owner) if owner == thread => {
+                self.core.count.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The release counterpart to [`KernelMutex::try_enter_fast`]: handles
+    /// a recursive release (one that leaves the object still held) without
+    /// the dispatcher lock. Returns `Ok(false)` when this release would
+    /// actually free the object -- the caller falls back to
+    /// [`KernelMutex::release`] (general-purpose: any waiter might still
+    /// be blocked in the slow, dispatcher-locked `Dispatcher::wait`) or to
+    /// [`KernelMutex::leave_freeing`] (only safe when every possible
+    /// waiter on this exact object is known to use
+    /// [`KernelMutex::enter_blocking`] instead -- see that method's doc
+    /// comment).
+    pub fn try_leave_fast_recursive(&self, thread: u32) -> Result<bool, NotOwner> {
+        if self.core.owner.load(Ordering::Relaxed) != thread {
+            return Err(NotOwner);
+        }
+        if self.core.count.load(Ordering::Relaxed) <= 1 {
+            return Ok(false);
+        }
+        self.core.count.fetch_sub(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Releases this object for good, waking its waiters, **without** the
+    /// dispatcher's global lock -- safe only when every thread that might
+    /// block on this exact object uses [`KernelMutex::enter_blocking`]
+    /// (never the generic `Dispatcher::wait`/`try_wait`) to do so. Mixing
+    /// this with the generic blocking path on the same object reintroduces
+    /// the lost-wakeup race [`KernelMutex::try_enter_fast`]'s doc comment
+    /// describes: the generic path's poll-then-subscribe sequence relies on
+    /// a releaser holding the dispatcher lock across both of a waiter's
+    /// steps, which this does not do. Currently used only by critical
+    /// sections (`behaviors/critsec.rs`), whose every blocking entry point
+    /// (`EnterCriticalSection`, and the reacquire step of
+    /// `SleepConditionVariableCS`) goes through `enter_blocking`.
+    pub fn leave_freeing(&self, thread: u32) -> Result<(), NotOwner> {
+        if self.core.owner.load(Ordering::Acquire) != thread {
+            return Err(NotOwner);
+        }
+        self.core.count.store(0, Ordering::Relaxed);
+        self.core.owner.store(0, Ordering::Release);
+        self.core.waiters.wake();
+        Ok(())
+    }
+
+    /// A blocking enter entirely self-contained to this object -- never
+    /// takes the dispatcher's global lock, so unrelated objects never
+    /// serialize against this one (the actual fix for the contention
+    /// `try_enter_fast`'s doc comment measures). Avoids the lost-wakeup
+    /// race the global lock otherwise prevents by subscribing to this
+    /// object's own waiter set *before* its own final re-check, rather
+    /// than relying on a lock held across both steps: any release that
+    /// completes before the re-check is directly visible to it, and any
+    /// release from the point of subscription onward is guaranteed to find
+    /// this thread already registered and wake it (an `unpark` that
+    /// arrives before this thread actually calls `park` still returns
+    /// immediately, per `std::thread`'s own park/unpark permit semantics,
+    /// so there is no window where a wake can be issued and then missed).
+    ///
+    /// Still registers in the dispatcher's own shared `parked` list (its
+    /// own small, dedicated lock -- not the big one) purely so
+    /// `Dispatcher::shutdown`'s process-wide wake still reaches a blocked
+    /// waiter here, and still checks `Dispatcher::is_shutdown` each time
+    /// around its loop.
+    ///
+    /// Every thread that might block on this exact object must go through
+    /// this method, not the generic `Dispatcher::wait`/`try_wait` (see
+    /// [`KernelMutex::leave_freeing`]'s doc comment for why mixing the two
+    /// protocols on the same object is unsafe). `TryEnterCriticalSection`
+    /// is the one exception: it never blocks or parks, so it has no
+    /// poll-then-subscribe sequence to race, and stays on the generic,
+    /// lock-protected `Dispatcher::try_wait` unmodified.
+    pub fn enter_blocking(&self, thread: u32) -> WaitOutcome {
+        if self.try_enter_fast(thread) {
+            return WaitOutcome::Signaled(0);
+        }
+        let me = thread::current();
+        loop {
+            if self.dispatcher.is_shutdown() {
+                return WaitOutcome::Shutdown;
+            }
+            self.core.waiters.subscribe(me.clone());
+            self.dispatcher
+                .parked
+                .lock()
+                .expect("parked list")
+                .push(me.clone());
+            let unsubscribe = || {
+                self.core.waiters.unsubscribe(me.id());
+                self.dispatcher
+                    .parked
+                    .lock()
+                    .expect("parked list")
+                    .retain(|t| t.id() != me.id());
+            };
+            if self.try_enter_fast(thread) {
+                unsubscribe();
+                return WaitOutcome::Signaled(0);
+            }
+            if self.dispatcher.is_shutdown() {
+                unsubscribe();
+                return WaitOutcome::Shutdown;
+            }
+            thread::park();
+            unsubscribe();
+        }
+    }
 }
 
 impl Waitable for KernelMutex {

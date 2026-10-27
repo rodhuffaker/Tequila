@@ -84,6 +84,12 @@ pub(super) fn get_or_create_srw<H: Host>(
         .clone()
 }
 
+// `release_for_condition`/`reacquire_after_condition` back
+// `SleepConditionVariableCS`'s temporary release-and-reacquire of its
+// associated critical section. Both go through the same fast/self-contained
+// protocol as `EnterCriticalSection`/`LeaveCriticalSection` (see
+// `KernelMutex::enter_blocking`'s doc comment for why every blocking path on
+// a `critical_sections` object must agree on one protocol).
 pub(super) fn release_for_condition<H: Host>(
     state: &ProcessState<'_, H>,
     address: u64,
@@ -95,7 +101,14 @@ pub(super) fn release_for_condition<H: Host>(
         .expect("critical sections mutex")
         .get(&address)
         .cloned();
-    section.is_some_and(|section| section.release(thread).is_ok())
+    let Some(section) = section else {
+        return false;
+    };
+    match section.try_leave_fast_recursive(thread) {
+        Ok(true) => true,
+        Ok(false) => section.leave_freeing(thread).is_ok(),
+        Err(_) => false,
+    }
 }
 
 pub(super) fn reacquire_after_condition<H: Host>(
@@ -103,9 +116,7 @@ pub(super) fn reacquire_after_condition<H: Host>(
     address: u64,
     thread: u32,
 ) -> WaitOutcome {
-    let section = get_or_create(state, address);
-    let waitable: &dyn Waitable = &*section;
-    state.dispatcher.wait(&[waitable], false, None, thread)
+    get_or_create(state, address).enter_blocking(thread)
 }
 
 pub(super) fn register<'h, H: Host + Sync>(
@@ -156,11 +167,13 @@ pub(super) fn register<'h, H: Host + Sync>(
         1,
         move |call| {
             let section = get_or_create(&s, call.u64(0));
-            let waitable: &dyn Waitable = &*section;
-            let outcome = s
-                .dispatcher
-                .wait(&[waitable], false, None, guest_thread::current_id());
-            if outcome == WaitOutcome::Shutdown {
+            let tid = guest_thread::current_id();
+            // Entirely self-contained to this object -- see
+            // `KernelMutex::enter_blocking`'s doc comment. Every blocking
+            // entry point for a `critical_sections` object must go through
+            // this, not the generic `Dispatcher::wait`, or the two
+            // protocols can race (same doc comment explains why).
+            if section.enter_blocking(tid) == WaitOutcome::Shutdown {
                 call.request_exit(u64::from(s.exiting().unwrap_or(0)));
             }
         },
@@ -203,7 +216,18 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .get(&call.u64(0))
                 .cloned();
             if let Some(section) = section {
-                let _ = section.release(guest_thread::current_id());
+                let tid = guest_thread::current_id();
+                // A recursive leave (still held afterward) needs no lock at
+                // all; a leave that actually frees the object uses
+                // `leave_freeing`, safe here specifically because
+                // `EnterCriticalSection` (this object's only other blocking
+                // entry point, alongside the condition-variable reacquire
+                // in this same file) goes through the matching
+                // `enter_blocking` protocol -- see that method's doc
+                // comment.
+                if section.try_leave_fast_recursive(tid) != Ok(true) {
+                    let _ = section.leave_freeing(tid);
+                }
             }
         },
     );
