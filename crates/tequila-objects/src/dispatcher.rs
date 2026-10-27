@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 /// wakes threads actually waiting on *that* object, not every thread the
 /// dispatcher currently has parked.
 #[derive(Default)]
-struct WaiterSet(Mutex<Vec<Thread>>);
+pub(crate) struct WaiterSet(Mutex<Vec<Thread>>);
 
 impl WaiterSet {
-    fn subscribe(&self, thread: Thread) {
+    pub(crate) fn subscribe(&self, thread: Thread) {
         self.0.lock().expect("waiter set").push(thread);
     }
 
-    fn unsubscribe(&self, thread: ThreadId) {
+    pub(crate) fn unsubscribe(&self, thread: ThreadId) {
         self.0
             .lock()
             .expect("waiter set")
@@ -24,7 +24,7 @@ impl WaiterSet {
     }
 
     /// Wakes and un-registers every currently subscribed thread.
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         for thread in std::mem::take(&mut *self.0.lock().expect("waiter set")) {
             thread.unpark();
         }
@@ -114,6 +114,26 @@ impl Dispatcher {
         drop(guard);
         self.changed.notify_all();
         self.wake_parked();
+        result
+    }
+
+    /// Like [`Dispatcher::locked`], but without the broad, process-wide
+    /// wake: the state change still happens under the dispatcher lock (so
+    /// it stays atomic with any concurrent multi-object
+    /// `wait`/`try_wait`'s own poll-then-subscribe sequence, exactly as
+    /// `locked` provides), but nothing is woken here -- the caller does
+    /// its own targeted wake afterward (e.g. a `WaiterSet` naming only the
+    /// threads actually waiting on the one object that changed). This is
+    /// the same shape [`KernelMutex::release`]'s "freed" case already
+    /// uses directly against this struct's private `lock` field; exposed
+    /// here so other waitable types in different modules (e.g. `Event`)
+    /// can use it too, instead of waking every parked thread in the
+    /// process for a change only a handful of them could possibly care
+    /// about.
+    pub(crate) fn locked_quiet<R>(&self, change: impl FnOnce() -> R) -> R {
+        let guard = self.lock.lock().expect("dispatcher mutex");
+        let result = change();
+        drop(guard);
         result
     }
 

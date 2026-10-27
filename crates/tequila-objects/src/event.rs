@@ -1,8 +1,9 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::{Thread, ThreadId};
 
-use crate::dispatcher::{Dispatcher, Poll, Waitable};
+use crate::dispatcher::{Dispatcher, Poll, Waitable, WaiterSet};
 use crate::object::{KernelObject, ObjectType};
 
 /// An event: a flag that is signaled or not. A manual-reset event stays
@@ -12,6 +13,20 @@ pub struct Event {
     manual_reset: bool,
     signaled: AtomicBool,
     dispatcher: Arc<Dispatcher>,
+    /// Threads specifically waiting on this event, for `set`'s targeted
+    /// wake (see `Dispatcher::locked_quiet`'s doc comment) -- `SetEvent` is
+    /// one of the most frequently called Windows synchronization APIs in a
+    /// real multi-threaded worker-pool pattern, and the dispatcher's
+    /// generic process-wide wake used to unpark *every* parked thread in
+    /// the whole process on every single call, regardless of what they
+    /// were each actually waiting on: a thundering herd where one signal
+    /// wakes, say, 20 threads, each of which re-takes the dispatcher lock
+    /// just to find its own condition still unmet and park again. The
+    /// state change itself still happens under the dispatcher lock
+    /// (`locked_quiet`), preserving full correctness for a concurrent
+    /// `WaitForMultipleObjects`-style wait that mixes this event with
+    /// other object types -- only the *wake* is narrowed.
+    waiters: WaiterSet,
 }
 
 impl Event {
@@ -20,6 +35,7 @@ impl Event {
             manual_reset,
             signaled: AtomicBool::new(initially_signaled),
             dispatcher,
+            waiters: WaiterSet::default(),
         }
     }
 
@@ -33,12 +49,15 @@ impl Event {
 
     pub fn set(&self) {
         self.dispatcher
-            .locked(|| self.signaled.store(true, Ordering::SeqCst));
+            .locked_quiet(|| self.signaled.store(true, Ordering::SeqCst));
+        self.waiters.wake();
     }
 
     pub fn reset(&self) {
+        // Nothing can be waiting *for* a reset (going signaled -> not), so
+        // this never needs to wake anyone, unlike `set`.
         self.dispatcher
-            .locked(|| self.signaled.store(false, Ordering::SeqCst));
+            .locked_quiet(|| self.signaled.store(false, Ordering::SeqCst));
     }
 }
 
@@ -55,6 +74,14 @@ impl Waitable for Event {
         if !self.manual_reset {
             self.signaled.store(false, Ordering::SeqCst);
         }
+    }
+
+    fn subscribe(&self, thread: Thread) {
+        self.waiters.subscribe(thread);
+    }
+
+    fn unsubscribe(&self, thread: ThreadId) {
+        self.waiters.unsubscribe(thread);
     }
 }
 
