@@ -44,6 +44,15 @@ pub(crate) fn render_timing_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("TEQUILA_RENDER_TIMING").is_some())
 }
 
+/// Enables the per-click / per-command input diagnostics (`INPUT-CLICK`,
+/// `WINDOW-COMMAND`) used to trace control routing. These fire on every
+/// mouse click and every `WM_COMMAND`, so without a gate they flood stderr
+/// during ordinary interactive use; off unless `TEQUILA_INPUT_TRACE` is set.
+pub(crate) fn input_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TEQUILA_INPUT_TRACE").is_some())
+}
+
 /// Milliseconds since the first render timing marker in this host process.
 pub(crate) fn render_timing_ms() -> u128 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();

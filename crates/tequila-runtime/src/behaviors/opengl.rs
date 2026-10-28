@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tequila_gdi::Bitmap;
@@ -224,6 +224,12 @@ pub(super) fn register<'h, H: Host + Sync>(
             if handle == 0 {
                 s.set_last_error(8);
             }
+            static LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_OPENGL_TRACE").is_some()
+                && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                eprintln!("GRAPHICS-OPENGL-CONTEXT-CREATE hdc={:#x} handle={handle:#x}", call.u64(0));
+            }
             call.set_return_u64(handle);
         },
     );
@@ -237,7 +243,14 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let (hdc, handle) = (call.u64(0), call.u64(1));
-            call.set_return_u64(u64::from(make_current(hdc, handle)));
+            let ok = make_current(hdc, handle);
+            static LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_OPENGL_TRACE").is_some()
+                && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                eprintln!("GRAPHICS-OPENGL-CONTEXT-CURRENT hdc={hdc:#x} handle={handle:#x} ok={ok}");
+            }
+            call.set_return_u64(u64::from(ok));
         },
     );
 
@@ -350,10 +363,15 @@ pub(super) fn register<'h, H: Host + Sync>(
             let _proc = unsafe {
                 glXGetProcAddressARB(name.iter().copied().chain([0]).collect::<Vec<_>>().as_ptr())
             };
-            eprintln!(
-                "ROOTSMAGIC-WGL-PROC {:?} -> {_proc:p}",
-                String::from_utf8_lossy(&name)
-            );
+            static LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_OPENGL_TRACE").is_some()
+                && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                eprintln!(
+                    "GRAPHICS-OPENGL-PROC-ADDRESS {:?} -> {_proc:p}",
+                    String::from_utf8_lossy(&name)
+                );
+            }
             call.set_return_u64(0);
         },
     );
@@ -365,7 +383,17 @@ pub(super) fn register<'h, H: Host + Sync>(
         &["gdi32.dll"],
         "SwapBuffers",
         1,
-        move |call| call.set_return_u64(u64::from(swap_buffers(&s, call.u64(0)))),
+        move |call| {
+            let hdc = call.u64(0);
+            let ok = swap_buffers(&s, hdc);
+            static LOGS: AtomicUsize = AtomicUsize::new(0);
+            if std::env::var_os("TEQUILA_OPENGL_TRACE").is_some()
+                && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+            {
+                eprintln!("GRAPHICS-OPENGL-SWAP hdc={hdc:#x} ok={ok}");
+            }
+            call.set_return_u64(u64::from(ok));
+        },
     );
 }
 

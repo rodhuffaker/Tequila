@@ -47,6 +47,12 @@ const FONT_FILE_VTABLE: usize = 0xF50;
 const FONT_FILE_LOADER_VTABLE: usize = 0xF90;
 const FONT_FILE_STREAM_VTABLE: usize = 0xFC0;
 const GLYPH_ANALYSIS_OFFSET: usize = 0x100000;
+/// Scratch space for `IDWriteGeometrySink::AddLines`' point array: well
+/// clear of `GLYPH_ANALYSIS_OFFSET`'s own 0x40000-byte span and still inside
+/// the 2MB region `guest_objects` commits. Reused for every
+/// `GetGlyphRunOutline` call; never freed, since it is only ever written
+/// into and immediately read back by the guest within the same call.
+const GEOMETRY_SINK_SCRATCH_OFFSET: usize = 0x180000;
 const GLYPH_ANALYSIS_CAPACITY: usize = 16_384;
 const FONT_FILE_DATA_OFFSET: usize = 0x40000;
 const TEXT_FORMATS_OFFSET: usize = 0x10000;
@@ -465,14 +471,16 @@ fn d3d9_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>, hwnd: u64) 
     let mut code = Vec::with_capacity(METHOD_COUNT * 32);
     let mut methods = Vec::with_capacity(METHOD_COUNT);
     let weak = Arc::downgrade(state);
+    let d3d9_trace = graphics_trace(state);
     for index in 0..METHOD_COUNT {
         let weak = weak.clone();
         let entry = Box::new(ImportEntry::new(10, move |call| {
-            let first_for_device = LOGGED
-                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-                .lock()
-                .map(|mut seen| seen.insert((object, index)))
-                .unwrap_or(false);
+            let first_for_device = d3d9_trace
+                && LOGGED
+                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                    .lock()
+                    .map(|mut seen| seen.insert((object, index)))
+                    .unwrap_or(false);
             if first_for_device {
                 let args = (0..10)
                     .map(|argument| format!("{:#x}", call.u64(argument)))
@@ -614,6 +622,37 @@ fn d3d11_trace_enabled<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
                     "" | "0" | "false" | "off"
                 )
             })
+}
+
+/// Cached form of [`d3d11_trace_enabled`] for the DirectWrite/Direct2D
+/// diagnostic traces below. The trace environment is fixed at process
+/// start, so it is read once; this matters because some of these traces sit
+/// on hot paths (`GetGlyphIndices` is called tens of thousands of times for
+/// a single screen), where `d3d11_trace_enabled`'s per-call `env_get` mutex
+/// lock and allocation would be pure overhead on every normal run. Without
+/// this gate these traces printed unconditionally, flooding stderr on every
+/// launch (~20k lines just to open RootsMagic's main window).
+fn graphics_trace<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| d3d11_trace_enabled(state))
+}
+
+/// Focused trace for the RootsMagic Edit Person glyph pipeline. This is
+/// separate from the broad graphics trace because glyph analysis runs on a
+/// very hot path and the useful records are only the small-font runs.
+fn rm12_glyph_trace<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_RM12_GLYPH_TRACE").is_some()
+            || state
+                .env_get("TEQUILA_RM12_GLYPH_TRACE")
+                .is_some_and(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off"
+                    )
+                })
+    })
 }
 
 /// Create the guest-facing D3D11 device and immediate context. The COM
@@ -3430,12 +3469,13 @@ fn d3d10_device<'h, H: Host + Sync>(state: &Arc<ProcessState<'h, H>>) -> Option<
     // IDXGIObject::GetParent. That interface needs its own vtable; treating
     // its slot 6 as this D3D10 device's PSSetSamplers caused the invalid call.
     let weak = Arc::downgrade(state);
+    let d3d10_trace = graphics_trace(state);
     for (index, method) in methods.iter_mut().enumerate().skip(3) {
         let weak = weak.clone();
         let entry = Box::new(ImportEntry::new(10, move |call| {
             let slot = index / 64;
             let bit = 1u64 << (index % 64);
-            if LOGGED[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            if d3d10_trace && LOGGED[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
                 let args = (0..10)
                     .map(|argument| format!("{:#x}", call.u64(argument)))
                     .collect::<Vec<_>>();
@@ -6398,7 +6438,7 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8000_4003);
             return;
         }
-        if DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
             eprintln!("DWRITE-QI face iid={iid:02x?}");
         }
         const IID_FONT_FACE5: [u8; 16] = [
@@ -6432,7 +6472,7 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8000_4003);
             return;
         }
-        if DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
             eprintln!("DWRITE-QI font_face iid={iid:02x?}");
         }
         // IDWriteFontFace5 has methods beyond the vtable we implement. Do
@@ -6476,7 +6516,7 @@ fn initialize_objects<'h, H: Host + Sync>(
             }
             let object = base + TEXT_FORMATS_OFFSET + index * 32;
             let size = call.f32(6).clamp(1.0, 256.0);
-            if DWRITE_FORMAT_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+            if graphics_trace(&state) && DWRITE_FORMAT_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
                 eprintln!(
                     "DWRITE-SCALE text-format size_dip={size:?} system_dpi={} weight={} style={} family_ptr={:#x}",
                     state.display.dpi(),
@@ -6862,7 +6902,7 @@ fn initialize_objects<'h, H: Host + Sync>(
             let target = call.u64(0) as usize;
             let dpi_x = call.f32(1);
             let dpi_y = call.f32(2);
-            if DWRITE_DPI_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+            if graphics_trace(&state) && DWRITE_DPI_LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
                 eprintln!(
                     "DWRITE-SCALE SetDpi target={target:#x} dpi=({dpi_x:?},{dpi_y:?}) system_dpi={}",
                     state.display.dpi()
@@ -7093,7 +7133,18 @@ fn initialize_objects<'h, H: Host + Sync>(
     let weak = Arc::downgrade(state);
     let get_metrics = graphics_entry(state, base, &mut code, 2, move |call| {
         let Some(state) = weak.upgrade() else { return };
-        write_font_metrics(&state, call.u64(1) as usize);
+        let this = call.u64(0) as usize;
+        let out = call.u64(1) as usize;
+        static LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if std::env::var_os("TEQUILA_GRAPHICS_TRACE").is_some()
+            && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
+        {
+            eprintln!(
+                "DWRITE-GET-METRICS this={this:#x} this_minus_base={:#x} out={out:#x}",
+                this.wrapping_sub(base)
+            );
+        }
+        write_font_metrics(&state, out);
     });
     resource_vtable[8] = get_metrics;
     resource_vtable[11] = get_metrics;
@@ -7219,7 +7270,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     font_face_vtable[4] = graphics_entry(state, base, &mut code, 3, move |call| {
         let Some(state) = weak.upgrade() else { return };
         let (count_out, files_out) = (call.u64(1) as usize, call.u64(2) as usize);
-        if DWRITE_GLYPH_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        if graphics_trace(&state) && DWRITE_GLYPH_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
             eprintln!("DWRITE-GetFiles count_out={count_out:#x} files_out={files_out:#x}");
         }
         if count_out == 0 {
@@ -7351,7 +7402,10 @@ fn initialize_objects<'h, H: Host + Sync>(
         static GLYPH_INDEX_MISS_LOGS: AtomicU64 = AtomicU64::new(0);
         static GLYPH_INDEX_CALL_LOGS: AtomicU64 = AtomicU64::new(0);
         let call_sample = GLYPH_INDEX_CALL_LOGS.fetch_add(1, Ordering::Relaxed);
-        if misses > 0 && GLYPH_INDEX_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
+        if graphics_trace(&state)
+            && misses > 0
+            && GLYPH_INDEX_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 500
+        {
             let chars: String = codepoints
                 .iter()
                 .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
@@ -7359,10 +7413,11 @@ fn initialize_objects<'h, H: Host + Sync>(
             eprintln!(
                 "DWRITE-GLYPH-INDEX-MISS misses={misses}/{count} codepoints={codepoints:04x?} chars={chars:?}"
             );
-        } else if call_sample < 50_000 {
-            // Unconditional, capped sample of every call (not just misses)
-            // so a run can confirm whether GetGlyphIndices is even reached
-            // for a given screen at all, not only characterize failures.
+        } else if graphics_trace(&state) && call_sample < 50_000 {
+            // Capped sample of every call (not just misses) so a run can
+            // confirm whether GetGlyphIndices is even reached for a given
+            // screen at all, not only characterize failures. Gated behind
+            // TEQUILA_GRAPHICS_TRACE so it stays silent on normal runs.
             let chars: String = codepoints
                 .iter()
                 .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
@@ -7377,6 +7432,139 @@ fn initialize_objects<'h, H: Host + Sync>(
     });
     font_face_vtable[12] = try_get_font_table;
     font_face_vtable[13] = no_op;
+    // IDWriteFontFace::GetGlyphRunOutline(emSize, glyphIndices, glyphAdvances,
+    // glyphOffsets, glyphCount, isSideways, isRightToLeft, geometrySink):
+    // RootsMagic calls this (CONFIRMED live, docs/
+    // ROOTSMAGIC12_EDIT_PERSON_RENDERING.md's 2026-10-26 differential
+    // session) for the same Facts-grid content whose text renders squashed
+    // to near-zero height. This was entirely unimplemented before (silently
+    // no-op'd: returns S_OK without ever calling the guest-supplied sink),
+    // so any caller that measures a glyph run's extent by walking the
+    // geometry this call reports -- rather than by rasterizing it, the
+    // separate and already-correct CreateAlphaTexture path -- would see an
+    // empty outline and a degenerate (zero-height) bounding box regardless
+    // of the glyph's real size. Emit each glyph's real design-space bounding
+    // box as a single filled, closed rectangle figure instead: not
+    // pixel-accurate glyph geometry (lines approximate what should be
+    // bezier-curved letterforms), but geometrically correct in extent, which
+    // is what a layout measurement derived from it would need. Writes the
+    // sink's point data through a small reused scratch buffer
+    // (`GEOMETRY_SINK_SCRATCH_OFFSET`) since `AddLines` takes a pointer the
+    // guest dereferences, not inline values.
+    let weak = Arc::downgrade(state);
+    font_face_vtable[14] = graphics_entry(state, base, &mut code, 9, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let em_size = call.f32(1);
+        let glyphs_ptr = call.u64(2) as usize;
+        let advances_ptr = call.u64(3) as usize;
+        let offsets_ptr = call.u64(4) as usize;
+        let count = (call.u64(5) as usize).min(4096);
+        let sink = call.u64(8) as usize;
+        if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
+            eprintln!(
+                "DWRITE-GLYPH-RUN-OUTLINE em_size={em_size} count={count} sink={sink:#x}"
+            );
+        }
+        if count == 0 || glyphs_ptr == 0 || sink == 0 {
+            call.set_return_u64(0);
+            return;
+        }
+        let Some(face) = host_font() else {
+            call.set_return_u64(0x8000_4005);
+            return;
+        };
+        let mut glyph_bytes = vec![0u8; count * 2];
+        if state.host.read(glyphs_ptr, &mut glyph_bytes).is_err() {
+            call.set_return_u64(0x8007_0057);
+            return;
+        }
+        let mut advance_bytes = vec![0u8; count * 4];
+        let has_advances =
+            advances_ptr != 0 && state.host.read(advances_ptr, &mut advance_bytes).is_ok();
+        let mut offset_bytes = vec![0u8; count * 8];
+        let has_offsets =
+            offsets_ptr != 0 && state.host.read(offsets_ptr, &mut offset_bytes).is_ok();
+        let units_per_em = f32::from(face.units_per_em());
+        let scale = if units_per_em > 0.0 {
+            em_size / units_per_em
+        } else {
+            0.0
+        };
+        let mut vtable_bytes = [0u8; 8];
+        if state.host.read(sink, &mut vtable_bytes).is_err() {
+            call.set_return_u64(0);
+            return;
+        }
+        let sink_vtable = u64::from_le_bytes(vtable_bytes) as usize;
+        let read_slot = |slot: usize| -> u64 {
+            let mut b = [0u8; 8];
+            if state.host.read(sink_vtable + slot * 8, &mut b).is_err() {
+                0
+            } else {
+                u64::from_le_bytes(b)
+            }
+        };
+        let begin_figure = read_slot(5);
+        let add_lines = read_slot(6);
+        let end_figure = read_slot(8);
+        if begin_figure == 0 || add_lines == 0 || end_figure == 0 {
+            call.set_return_u64(0);
+            return;
+        }
+        let pack = |x: f32, y: f32| (u64::from(x.to_bits())) | (u64::from(y.to_bits()) << 32);
+        let mut pen_x = 0.0f32;
+        for i in 0..count {
+            let id = ttf_parser::GlyphId(u16::from_le_bytes([
+                glyph_bytes[i * 2],
+                glyph_bytes[i * 2 + 1],
+            ]));
+            let advance = if has_advances {
+                f32::from_le_bytes(advance_bytes[i * 4..i * 4 + 4].try_into().unwrap())
+            } else {
+                f32::from(face.glyph_hor_advance(id).unwrap_or(0)) * scale
+            };
+            let (offset_x, offset_y) = if has_offsets {
+                (
+                    f32::from_le_bytes(offset_bytes[i * 8..i * 8 + 4].try_into().unwrap()),
+                    f32::from_le_bytes(offset_bytes[i * 8 + 4..i * 8 + 8].try_into().unwrap()),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let origin_x = pen_x + offset_x;
+            pen_x += advance;
+            let Some(bounds) = face.glyph_bounding_box(id) else {
+                continue;
+            };
+            // Design space has Y increasing upward from the baseline;
+            // DirectWrite/Direct2D outline space has Y increasing downward.
+            let left = origin_x + f32::from(bounds.x_min) * scale;
+            let right = origin_x + f32::from(bounds.x_max) * scale;
+            let top = -offset_y - f32::from(bounds.y_max) * scale;
+            let bottom = -offset_y - f32::from(bounds.y_min) * scale;
+            if !(left.is_finite() && right.is_finite() && top.is_finite() && bottom.is_finite())
+                || left == right
+                || top == bottom
+            {
+                continue;
+            }
+            let points = [pack(right, top), pack(right, bottom), pack(left, bottom)];
+            let mut point_bytes = [0u8; 24];
+            for (chunk, value) in point_bytes.chunks_exact_mut(8).zip(points) {
+                chunk.copy_from_slice(&value.to_le_bytes());
+            }
+            let scratch = base + GEOMETRY_SINK_SCRATCH_OFFSET;
+            if state.host.write(scratch, &point_bytes).is_err() {
+                continue;
+            }
+            // D2D1_FIGURE_BEGIN_FILLED = 0.
+            let _ = super::window::call_guest(begin_figure, &[sink as u64, pack(left, top), 0]);
+            // D2D1_FIGURE_END_CLOSED = 1.
+            let _ = super::window::call_guest(add_lines, &[sink as u64, scratch as u64, 3]);
+            let _ = super::window::call_guest(end_figure, &[sink as u64, 1]);
+        }
+        call.set_return_u64(0);
+    });
     let weak = Arc::downgrade(state);
     font_face_vtable[18] = graphics_entry(state, base, &mut code, 2, move |call| {
         let Some(state) = weak.upgrade() else { return };
@@ -7418,7 +7606,7 @@ fn initialize_objects<'h, H: Host + Sync>(
         move |call| {
             let Some(state) = weak.upgrade() else { return };
             let (key_out, size_out) = (call.u64(1) as usize, call.u64(2) as usize);
-            if DWRITE_DIAG_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+            if graphics_trace(&state) && DWRITE_DIAG_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
                 eprintln!("DWRITE-GetReferenceKey key_out={key_out:#x} size_out={size_out:#x}");
             }
             if key_out == 0 || size_out == 0 {
@@ -7719,7 +7907,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     write_factory_vtable[23] = graphics_entry(state, base, &mut code, 9, move |call| {
         let Some(state) = weak.upgrade() else { return };
         let output = call.u64(8) as usize;
-        if DWRITE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+        if graphics_trace(&state) && DWRITE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
             eprintln!(
                 "DWRITE-CreateGlyphRunAnalysis this={:#x} glyph_run={:#x} ppd={:?} transform={:#x} rendering={} measuring={} baseline=({:?},{:?}) output={output:#x} return={:#x}",
                 call.u64(0),
@@ -7823,23 +8011,50 @@ fn initialize_objects<'h, H: Host + Sync>(
         // out, not a bigger bitmap handed back after the fact — still
         // unresolved; see next_step.md.
         let transform = call.u64(2) as usize;
-        let pixels_per_dip = if transform != 0 {
-            let mut m11 = [0u8; 4];
-            if state.host.read(transform, &mut m11).is_ok() {
-                f32::from_le_bytes(m11)
+        // Read the full DWRITE_MATRIX (m11,m12,m21,m22,dx,dy) so an
+        // anisotropic transform (m22 != m11) is visible -- the code below
+        // historically only read m11.
+        let matrix = if transform != 0 {
+            let mut raw = [0u8; 24];
+            if state.host.read(transform, &mut raw).is_ok() {
+                Some(std::array::from_fn::<f32, 6, _>(|i| {
+                    f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap())
+                }))
             } else {
-                1.0
+                None
             }
         } else {
-            1.0
+            None
         };
+        let pixels_per_dip = matrix.map_or(1.0, |m| m[0]);
         let sample = DWRITE_SCALE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed);
-        if sample < 8 || sample % 256 == 0 {
+        if graphics_trace(&state) && (sample < 24 || sample % 64 == 0) {
             eprintln!(
-                "DWRITE-SCALE glyph-analysis sample={sample} em_dip={:?} transform_m11={pixels_per_dip:?} system_dpi={}",
+                "DWRITE-SCALE glyph-analysis sample={sample} em_dip={:?} matrix={matrix:?} baseline=({:?},{:?}) system_dpi={} ret={:#x}",
                 glyph_run.em_size,
-                state.display.dpi()
+                call.f32(7),
+                call.f32(8),
+                state.display.dpi(),
+                call.return_address(),
             );
+        }
+        if rm12_glyph_trace(&state) && glyph_run.em_size <= 18.0 {
+            static SMALL_RUNS: AtomicU64 = AtomicU64::new(0);
+            let sample = SMALL_RUNS.fetch_add(1, Ordering::Relaxed);
+            if sample < 1024 {
+                eprintln!(
+                    "RM12-GLYPH-ANALYSIS sample={sample} source=factory3 em_dip={} ppd={} matrix={matrix:?} baseline=({},{}) glyph_count={} glyph_ids={:?} advances={:?} offsets={:?} ret={:#x}",
+                    glyph_run.em_size,
+                    pixels_per_dip,
+                    call.f32(7),
+                    call.f32(8),
+                    glyph_run.glyphs.len(),
+                    glyph_run.glyphs,
+                    glyph_run.advances,
+                    glyph_run.offsets,
+                    call.return_address(),
+                );
+            }
         }
         let analysis = GlyphAnalysis {
             glyph_run,
@@ -7892,7 +8107,7 @@ fn initialize_objects<'h, H: Host + Sync>(
     let get_alpha_texture_bounds = graphics_entry(state, base, &mut code, 3, move |call| {
         let Some(state) = weak.upgrade() else { return };
         let output = call.u64(2) as usize;
-        if DWRITE_GLYPH_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        if graphics_trace(&state) && DWRITE_GLYPH_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
             eprintln!(
                 "DWRITE-GetAlphaTextureBounds this={:#x} output={output:#x}",
                 call.u64(0)
@@ -7908,11 +8123,35 @@ fn initialize_objects<'h, H: Host + Sync>(
             .ok()
             .and_then(|analyses| analyses.get(&(call.u64(0) as usize)).cloned());
         let Some(bounds) = analysis.as_ref().and_then(glyph_run_bounds) else {
+            if rm12_glyph_trace(&state) {
+                eprintln!(
+                    "RM12-GLYPH-BOUNDS result=failed this={:#x} analysis={analysis:?} ret={:#x}",
+                    call.u64(0),
+                    call.return_address(),
+                );
+            }
             call.set_return_u64(0x8007_0057);
             return;
         };
+        if rm12_glyph_trace(&state)
+            && analysis.as_ref().is_some_and(|item| item.glyph_run.em_size <= 18.0)
+        {
+            static BOUNDS: AtomicU64 = AtomicU64::new(0);
+            let sample = BOUNDS.fetch_add(1, Ordering::Relaxed);
+            if sample < 4096 {
+                let item = analysis.as_ref().expect("checked above");
+                eprintln!(
+                    "RM12-GLYPH-BOUNDS sample={sample} this={:#x} bounds={bounds:?} em_dip={} ppd={} glyph_ids={:?} ret={:#x}",
+                    call.u64(0),
+                    item.glyph_run.em_size,
+                    item.pixels_per_dip,
+                    item.glyph_run.glyphs,
+                    call.return_address(),
+                );
+            }
+        }
         let sample = DWRITE_TEXTURE_BOUNDS_LOGS.fetch_add(1, Ordering::Relaxed);
-        if sample < 8 || sample % 256 == 0 {
+        if graphics_trace(&state) && (sample < 8 || sample % 256 == 0) {
             let analysis = analysis.as_ref().expect("bounds require glyph analysis");
             eprintln!(
                 "DWRITE-SCALE texture-bounds sample={sample} em_dip={:?} pixels_per_dip={:?} dpi={} bounds={bounds:?} size={}x{}",
@@ -8011,7 +8250,7 @@ fn initialize_objects<'h, H: Host + Sync>(
         // not just whatever rasterized first.
         static ALPHA_DEST_LOGS: AtomicU64 = AtomicU64::new(0);
         let small_dest_sample = Some(ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed));
-        if small_dest_sample.is_some_and(|sample| sample < 50_000) {
+        if graphics_trace(&state) && small_dest_sample.is_some_and(|sample| sample < 50_000) {
             let destination = state.d3d9_resources.lock().ok().and_then(|resources| {
                 resources.iter().find_map(|(object, resource)| {
                     let start = resource.backing;
@@ -8058,7 +8297,7 @@ fn initialize_objects<'h, H: Host + Sync>(
             );
         }
         let sample = DWRITE_TEXTURE_DATA_LOGS.fetch_add(1, Ordering::Relaxed);
-        if sample < 8 || sample % 256 == 0 {
+        if graphics_trace(&state) && (sample < 8 || sample % 256 == 0) {
             eprintln!(
                 "DWRITE-SCALE texture-data sample={sample} em_dip={:?} pixels_per_dip={:?} dpi={} texture_type={texture_type} size={}x{} bytes={}",
                 analysis.glyph_run.em_size,
@@ -8068,6 +8307,32 @@ fn initialize_objects<'h, H: Host + Sync>(
                 bounds[3] - bounds[1],
                 bytes.len()
             );
+        }
+        if rm12_glyph_trace(&state) && analysis.glyph_run.em_size <= 18.0 {
+            static MASKS: AtomicU64 = AtomicU64::new(0);
+            let sample = MASKS.fetch_add(1, Ordering::Relaxed);
+            if sample < 4096 {
+                let mut hash = 0xcbf29ce484222325u64;
+                for &byte in &bytes {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                }
+                eprintln!(
+                    "RM12-GLYPH-MASK sample={sample} em_dip={} ppd={} texture_type={texture_type} bounds={bounds:?} mask={}x{} bytes={} fnv64={hash:016x} nonzero={} data={texture_ptr:#x} capacity={} glyph_ids={:?} advances={:?} offsets={:?} baseline=({},{}) ret={:#x}",
+                    analysis.glyph_run.em_size,
+                    analysis.pixels_per_dip,
+                    bounds[2] - bounds[0],
+                    bounds[3] - bounds[1],
+                    bytes.len(),
+                    bytes.iter().filter(|&&byte| byte != 0).count(),
+                    call.u64(4) as u32,
+                    analysis.glyph_run.glyphs,
+                    analysis.glyph_run.advances,
+                    analysis.glyph_run.offsets,
+                    analysis.baseline_x,
+                    analysis.baseline_y,
+                    call.return_address(),
+                );
+            }
         }
         let buffer_size = call.u64(4) as u32 as usize;
         if buffer_size < bytes.len() {
@@ -8169,7 +8434,7 @@ fn initialize_objects<'h, H: Host + Sync>(
                 .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
                 .collect::<Vec<_>>(),
         );
-        if DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
+        if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
             eprintln!("DWRITE-FAMILY requested={requested:?}");
         }
         let found = [
@@ -8274,11 +8539,14 @@ fn logged_no_op<'h, H: Host + Sync>(
     static LOGGED: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashSet<(&'static str, usize)>>,
     > = std::sync::OnceLock::new();
+    let trace = graphics_trace(state);
     graphics_entry(state, base, code, 8, move |call| {
-        let seen = LOGGED.get_or_init(Default::default);
-        if seen.lock().unwrap().insert((label, slot)) {
-            let args: Vec<u64> = (0..8).map(|i| call.u64(i)).collect();
-            eprintln!("DWRITE-DEBUG {label}[{slot}] args={args:x?}");
+        if trace {
+            let seen = LOGGED.get_or_init(Default::default);
+            if seen.lock().unwrap().insert((label, slot)) {
+                let args: Vec<u64> = (0..8).map(|i| call.u64(i)).collect();
+                eprintln!("DWRITE-DEBUG {label}[{slot}] args={args:x?}");
+            }
         }
         call.set_return_u64(0);
     })
@@ -9139,7 +9407,7 @@ fn d2d_draw_bitmap<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut Impor
         .ok()
         .and_then(|items| items.get(&bitmap_object).cloned())
     else {
-        if LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
+        if graphics_trace(state) && LOGS.fetch_add(1, Ordering::Relaxed) < 16 {
             eprintln!("D2D-DRAWBITMAP missing bitmap={bitmap_object:#x} target={target:#x}");
         }
         return;

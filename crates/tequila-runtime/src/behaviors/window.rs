@@ -386,7 +386,7 @@ fn deliver<H: Host>(
     }) else {
         return Ok(0);
     };
-    if message == WM_COMMAND {
+    if message == WM_COMMAND && super::state::input_trace_enabled() {
         let control = lparam;
         let (window_desc, control_desc) = {
             let ws = state.windows.lock().expect("windows mutex");
@@ -1361,7 +1361,9 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
         lparam,
         ..
     } = *m;
-    if message == WM_COMMAND || message == input::WM_LBUTTONDOWN || message == input::WM_LBUTTONUP {
+    if (message == WM_COMMAND || message == input::WM_LBUTTONDOWN || message == input::WM_LBUTTONUP)
+        && super::state::input_trace_enabled()
+    {
         let description = {
             let ws = state.windows.lock().expect("windows mutex");
             ws.window(hwnd).map(|window| {
@@ -1409,8 +1411,9 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
     } else {
         None
     };
-    let input_trace = matches!(message, input::WM_LBUTTONDOWN | input::WM_LBUTTONUP)
-        .then(crate::imports::InputMessageImportTrace::start);
+    let input_trace = (super::state::input_trace_enabled()
+        && matches!(message, input::WM_LBUTTONDOWN | input::WM_LBUTTONUP))
+    .then(crate::imports::InputMessageImportTrace::start);
     let result = call_proc(state, proc, hwnd, message, wparam, lparam)?;
     drop(input_trace);
     drop(paint_profile);

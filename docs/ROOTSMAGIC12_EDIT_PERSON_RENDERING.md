@@ -1,5 +1,15 @@
 # RootsMagic 12 Edit Person rendering investigation
 
+**Current handoff (2026-10-27):** Ghidra analysis and a debugger-launched
+capture have now narrowed the visible Facts-grid fragments to a one-pixel
+clip rectangle applied by a RootsMagic text control before it paints a
+20-pixel-high Skia paragraph. The underlying reason that this control's
+height is one pixel is still unknown, and no Tequila fix has been made. This
+new result supersedes older statements below that the app's paint path had
+not yet been decompiled. See
+[`ROOTSMAGIC12_GHIDRA_HANDOFF_2026-10-27.md`](ROOTSMAGIC12_GHIDRA_HANDOFF_2026-10-27.md)
+for the evidence, paths, commands, mistakes, and next steps.
+
 Status: **unresolved**. Tequila still renders the lower Facts table's Details
 text as tiny horizontal fragments. The app's right-side fact detail pane shows
 the selected fact, so this is a rendering-path failure in the table, not
@@ -19,6 +29,31 @@ previous sessions never actually got a working trace for (several diagnostic
 switches turned out to have sample caps that startup activity exhausted
 before Edit Person ever opened -- now fixed). The exact mechanism remains
 unidentified, but the search space is now much smaller than before.
+
+A same-day follow-up session (see "Reusable virtual-display harness, and
+matching the real-Windows API footprint exactly" below) built a no-root,
+fully scriptable reproduction harness (`Xephyr` + `python-xlib` + ImageMagick)
+and, for the first time, captured the *identical* click sequence under both
+Tequila and the real Wine install with matching trace channels. The result:
+**real Windows shows the exact same "zero calls" footprint** for this
+content (no GDI text, no D2D high-level text draw, no BitBlt family, D3D11
+limited to two icon-quad draws, DirectWrite limited to the glyph-shaping/
+rasterization calls Tequila already implements). This reframes the whole
+investigation: Tequila is not missing a Win32/D3D entry point here, since
+real Windows does not use one either for this content. The bug is far more
+likely a wrong *value* somewhere in the pipeline Tequila already implements
+(a dimension, stride, or metric fed to the untraceable in-process software
+compositor both platforms rely on) rather than a missing implementation.
+
+A continued pass the same day then tested that reframing directly against
+the live repro (see "Byte-for-byte divergence hunt and one real fix
+attempt" below): added tracing to every previously-untraced GDI
+measurement API and found none of them are called either; found and fixed
+a real, confirmed-called, completely unimplemented API
+(`IDWriteFontFace::GetGlyphRunOutline`) -- but verified live, after the
+fix, that it has **no effect** on the symptom and is not even called
+during this specific repro. The API-divergence approach is now considered
+exhausted; decompilation is the clear next step.
 
 ## Symptom and comparison
 
@@ -310,6 +345,75 @@ result. The next move is either an OpenGL trace (unexplored), or
 disassembling RootsMagic.exe's own Facts-grid paint routine directly (see
 "Decompilation status" below).
 
+## Diagnostic-trace gating cleanup (2026-10-27)
+
+Running RootsMagic 12 under Tequila with **no** trace env vars set still
+dumped ~21,000 lines to stderr for a plain launch to the Pedigree view
+(21,179 lines in a 45s headless run), because a large family of the
+investigation's own diagnostics had been left printing *unconditionally*
+(gated only by a per-process sample counter, not by any switch). This was
+both runtime noise the user was seeing on every run and a real startup cost:
+the dominant offender, `DWRITE-GLYPH-INDEX-CALL` (~20,600 of those lines),
+sits on `IDWriteFontFace::GetGlyphIndices`, which is called tens of thousands
+of times per screen, so every launch paid for that many `eprintln!` + format
++ locked-stderr writes, plus (for `DWRITE-ALPHA-DEST`) two mutex-locked linear
+scans of the D3D9/D3D11 resource tables **per rasterized glyph**.
+
+All of these are now gated and silent by default. Specifics:
+
+- A cached `graphics_trace(state)` helper (`graphics.rs`, next to
+  `d3d11_trace_enabled`) reads `TEQUILA_GRAPHICS_TRACE` once via `OnceLock`
+  (checking both host env and the guest `--env`), so gating a 20k-call path
+  costs a relaxed atomic load rather than a per-call `env_get` mutex lock.
+  Every previously-unconditional `DWRITE-*` diagnostic
+  (`DWRITE-GLYPH-INDEX-CALL`/`-MISS`, `-QI`, `-SCALE` text-format/SetDpi/
+  glyph-analysis/texture-bounds/texture-data, `-GetFiles`,
+  `-GetReferenceKey`, `-GetAlphaTextureBounds`, `-ALPHA-DEST`,
+  `-CreateGlyphRunAnalysis`, `-GLYPH-RUN-OUTLINE`, `-FAMILY`, `-DEBUG`) now
+  requires `TEQUILA_GRAPHICS_TRACE`. The dormant `D3D9-DEVICE`/`D3D10-DEVICE`/
+  `D2D-DRAWBITMAP-missing` first-call traces are gated the same way (flag
+  captured once at vtable construction, so no per-call cost).
+  **Note:** this supersedes this document's earlier claim that
+  `DWRITE-GLYPH-INDEX-CALL/-MISS` lived under `TEQUILA_GDI_TEXT_TRACE` -- in
+  the code they were never actually gated at all; they are now under
+  `TEQUILA_GRAPHICS_TRACE` with the rest of the DirectWrite diagnostics.
+- `COM-ACTIVATE` (`com.rs`, `CoCreateInstance`/`CoCreateInstanceEx`
+  activation) now requires a new `TEQUILA_COM_TRACE`.
+- `FILE-DIALOG` (`common_dialog.rs`, every `GetOpenFileName`/`GetSaveFileName`
+  -- exercised by RootsMagic for database open/import/export/media attach,
+  and which echoed the user's real file paths to stderr) now requires a new
+  `TEQUILA_FILE_DIALOG_TRACE`.
+- `INPUT-CLICK` (`input.rs`) and `WINDOW-COMMAND`/`WINDOW-DISPATCH`
+  (`window.rs`) fired on every click and every `WM_COMMAND`, so they flooded
+  stderr during ordinary *interactive* use. Gated behind a new
+  `input_trace_enabled()` (`state.rs`, `TEQUILA_INPUT_TRACE`), matching the
+  existing `render_timing_enabled()` convention.
+
+After the cleanup a plain headless launch emits 2 lines (the legitimate
+`tequila: applied ... null-border compatibility guard` and the timeout
+notice); `--env TEQUILA_GRAPHICS_TRACE=1` restores the full ~8k-line
+DirectWrite trace, so the investigation workflow is unchanged. No behavior
+other than stderr output changed; `cargo build -p tequila-cli` is clean (same
+3 pre-existing warnings) and `cargo test -p tequila-runtime --lib` matches
+the documented baseline (154 passed; the same ~10 load-sensitive GUI-sim
+timeout failures, confirmed identical on a stashed baseline, i.e. not a
+regression). Still ungated but **dormant for RootsMagic** (its FireMonkey
+build uses the D3D11 canvas path, never D3D9 -- zero D3D9 calls in every
+capture): the `D3D9-TRANSFORM`/`-VS-CONSTANTS`/`-RESOURCE`/`-TARGET`/
+`-EDITOR-SURFACE-DUMP` draw traces in `graphics.rs`. They cost nothing here
+and would only surface if the D3D9 backend ever activated; gating them with
+`graphics_trace` is a loose end for a future pass.
+
+This cleanup did **not** touch the Facts-table rendering defect itself, which
+remains unresolved per the conclusion below. One incidental datapoint: in the
+no-trace-env headless runs above, the captured `DWRITE-SCALE texture-bounds`
+values for the Pedigree screen's glyphs (at the headless default
+`system_dpi=96`, `pixels_per_dip=1.0`) have correct, non-collapsed heights
+(e.g. `bounds=[0,-11,10,1] size=10x12`), consistent with the long-standing
+observation that startup/Pedigree text renders fine and only the Edit Person
+Facts grid (at the real desktop's HiDPI) is squashed -- i.e. this run did not
+reproduce the defect and is not evidence either way about its cause.
+
 ## RootsMagic 12.1.2 update
 
 The real install at `~/.wine/drive_c/Program Files (x86)/RootsMagic 12/` was
@@ -445,6 +549,291 @@ that only a less-common pixel format hits -- not checked this session.
   `GetGlyphIndices`'s unconditional-call-sample cap (new this session, 300 ->
   50,000), and `BitBlt`'s `RM12-BITBLT-CALL` cap (48 -> 20,000).
 
+## Reusable virtual-display harness, and matching the real-Windows API footprint exactly (2026-10-26)
+
+A follow-up same-day session built a fully scriptable, no-root reproduction
+harness and used it to run the *exact same click sequence* against Tequila
+and against the real Wine install, captured under matching conditions for
+the first time in this investigation's history.
+
+### The harness
+
+The host has no `Xvfb`/`xdotool` installed and no passwordless `sudo`, so
+installing them was not an option. Instead:
+
+- **`Xephyr :99 -screen 1920x1080`** — a nested X server that runs as an
+  ordinary user (already installed; no root needed) and gives both Tequila
+  (`--display linux`) and real `wine` a virtual display that never touches
+  the user's actual desktop.
+- **`python3 -m venv` + `python-xlib`** (installed with `pip install --user`
+  into the venv, no root needed) — an `XTest`-based synthetic click/
+  move script (`/tmp/rm12-xinput.py` in that session's scratch space) sends
+  real mouse events to `:99` only.
+- **ImageMagick's `import -window <id>`** (already installed) — screenshots
+  either the whole virtual screen or a specific window by id.
+- New top-level windows spawn off-screen or tiny by default under Xephyr
+  (observed at both negative coordinates and a ~280x260 default size); move/
+  resize them into view first with a one-line `python-xlib`
+  `window.configure(x=, y=, width=, height=)` call, then screenshot.
+
+This combination reproduced the broken Facts-table rendering on demand,
+screenshot-verified, with no live human interaction and no risk to the
+user's real session — a capability this investigation did not have before
+(every prior live session needed the user physically present to click).
+
+### Sharper visual characterization
+
+Zooming into the broken cells (`convert -crop ... -resize 400%`) shows the
+defect is **not** the "short dotted/dashed fragments" description used
+throughout this document until now. It is **glyphs with normal horizontal
+spacing and advance widths, squashed to only a few pixels of vertical
+height** — consistent with a near-zero Y-scale applied somewhere between
+correct glyph rasterization and final compositing, not stride/row
+corruption shuffling pixels sideways. This matches the user's own
+description of the symptom as "microscopic" text rather than garbled text.
+
+### The real-Windows oracle shows the identical "zero calls" footprint
+
+The same click sequence (Edit menu → Edit person) was run against the real
+install under `wine` on the same `:99` display, with
+`WINEDEBUG=+gdi,+d3d11,+d3d9,+dwrite,+d2d`. Isolating the trace delta for
+opening Edit Person (~767,000 lines, dominated by one-time font-fallback
+startup noise) and tallying by function:
+
+- **`gdi` channel (1,581 lines, 7 distinct functions)**: `NtGdiExtGetObjectW`,
+  `alloc_gdi_handle`/`free_gdi_handle`/`NtGdiDeleteObjectApp` (handle
+  bookkeeping), `SelectObject`, `GetObjectW`. **No `ExtTextOut`, `TextOut`,
+  `DrawText`, `BitBlt`, or `StretchDIBits` of any kind.**
+- **`d3d11` channel (365 lines)**: exactly **2** `DrawIndexed` calls
+  (`index_count 6` each — one textured quad, matching Tequila's own
+  icon-quad shape) and exactly **3** `CreateTexture2D` calls, all with a
+  CPU-write `Map`/`DrawIndexed` pattern matching Tequila's existing icon
+  path. **Nothing resembling a text atlas or window-sized surface** — the
+  same conclusion this document already reached for Tequila, now confirmed
+  independently for real Windows.
+- **`dwrite` channel**: the only non-boilerplate activity is
+  `GetGlyphIndices` (1,025 calls), then `CreateGlyphRunAnalysis` (107) →
+  `GetAlphaTextureBounds` (80) → `CreateAlphaTexture` (27) — **the exact
+  same glyph-shaping-then-rasterize pipeline Tequila already implements**,
+  called in the same order. **No `DrawGlyphRun`, no `IDWriteTextLayout`
+  method of any kind, no `DrawText`/`DrawTextLayout`.**
+
+**This is the most significant finding of this investigation to date.**
+Every "zero calls" result this document has accumulated for Tequila (GDI
+text, D2D high-level text draw, BitBlt family, meaningful D3D11 textures)
+is now confirmed to be **correct, Windows-matching behavior**, not a
+Tequila implementation gap — real Windows's FireMonkey/Skia canvas
+composites rasterized glyph coverage onto its window surface through pure
+in-process memory writes that no Win32 trace channel can see, on both
+platforms alike. The practical implication: **hunting for a missing or
+mishandled Win32/D3D entry point is very unlikely to be the fix.** The bug
+is much more likely a wrong *value* Tequila hands back somewhere in the
+traced part of the pipeline it already implements — a dimension, stride,
+pitch, or metric — that the untraceable software compositor on the Tequila
+side then uses to place pixels differently than the same compositor does
+on real Windows. Candidates not yet individually eliminated:
+`GetAlphaTextureBounds`/`CreateAlphaTexture`'s reported bounds and buffer
+layout for *this specific* grid's font size (the alpha masks visually
+inspected so far, in this and prior sessions, were spot checks, not an
+exhaustive per-call audit against Wine's `GetAlphaTextureBounds` values
+line-for-line), and `IDWriteFontFace::GetDesignGlyphMetrics`/`GetMetrics`
+(both called 76+79 times in the Wine trace; Tequila's own implementation
+was not re-audited this session).
+
+### Two specific hypotheses checked and ruled out this session
+
+- **DirectWrite `IDWriteTextLayout`/`IDWriteTextFormat` objects share a
+  24-slot `resource_vtable`** (`crates/tequila-runtime/src/behaviors/
+  graphics.rs`, `text_layout_entry`/`resource_vtable` construction) with
+  completely different real-interface meanings at the same slot numbers
+  (e.g. slot 15 is `CreateTextFormat` on the factory but `GetFlowDirection`
+  on a real `IDWriteTextLayout`), and none of `IDWriteTextLayout`'s own
+  methods (`Draw`, `GetMetrics`, `GetLineMetrics`, `SetMaxWidth/Height` —
+  all at slot ≥28, past the allocated array's length) are implemented at
+  all. This is a real, independently-valid architectural gap worth fixing
+  eventually, but a fresh Tequila trace with full tracing enabled
+  (`TEQUILA_GRAPHICS_TRACE=1` plus the `logged_no_op` instrumentation
+  already in the code) shows the app never calls slots outside the
+  implemented 0–23 range on these objects during this exact repro — so it
+  is **ruled out as this bug's direct cause**, though still worth fixing.
+- **D3D11's glyph-atlas upload path** (`d3d11_update_resource` in
+  `graphics.rs`, implementing `UpdateSubresource`): read closely for a
+  stride/pitch bug in the per-row copy loop (the natural place for a
+  Y-squash to be introduced). The row-by-row copy correctly uses the
+  source's own pitch for reads and the destination resource's own pitch for
+  writes, offset by the update box's `top`/`left`. No bug found by
+  inspection, and (per the real-Windows trace above) this path is not
+  reached for text content on either platform regardless.
+
+### An independently-reproducible, unrelated blank-rendering bug
+
+While building click sequences to reach Edit Person, the top toolbar's
+**Edit dropdown menu** (a different control, `FMTCustomPopupForm`) was
+found to render **completely blank** under Tequila (`--display headless`,
+confirmed both via `--dump-frame` and via the Xephyr harness) despite
+`DWRITE-GLYPH-INDEX-CALL` firing correctly for every menu item's text
+("Edit person", "Delete", "Unlink", ...). Uniquely among every capture in
+this entire investigation's history, this is the **first time a
+window-sized (238x296, matching the popup's own size) D3D11 texture** was
+observed being created, CPU-mapped, and run through the `D3D11-FMX-
+PIPELINE`/`D3D11-FMX-DRAW` composite-quad path
+(`crates/tequila-runtime/src/behaviors/graphics.rs`) — every other capture
+in this document's history saw only small icon-sized textures. The popup's
+content never reaches the dumped frame regardless. This was not chased to
+a root cause and may or may not share a mechanism with the Facts-grid bug;
+it is a separate, cleanly reproducible lead for a future session. Repro:
+open RootsMagic 12 under Tequila, select a person in the Pedigree view
+(selected by default on launch), click the **Edit** menu in the toolbar.
+
+### OpenGL: added tracing, inconclusive
+
+`crates/tequila-runtime/src/behaviors/opengl.rs` had a real but entirely
+untraced `wglCreateContext`/`wglMakeCurrent`/`SwapBuffers` implementation,
+plus one *unconditional* `eprintln` on every `wglGetProcAddress` call
+(`"ROOTSMAGIC-WGL-PROC"`, no env-var gate — a pre-existing smell). This
+session added `TEQUILA_OPENGL_TRACE`-gated tracing to all four entry
+points, matching the project's established trace-switch pattern, and
+folded the previously-unconditional `wglGetProcAddress` logging under the
+same new switch. `cargo build -p tequila-cli` succeeds (same 3 pre-existing
+warnings, none new). **This was not exercised against a live capture this
+session** (time was spent on the higher-value Wine differential capture
+instead) — whether RootsMagic's Edit Person dialog ever calls
+`wglCreateContext` remains unconfirmed by direct observation, though the
+real-Windows D3D11 trace above (exactly 2 icon-quad draws, no GL-adjacent
+activity) makes an OpenGL-based text path for this content look unlikely
+regardless.
+
+### Verified: no regression
+
+`cargo build -p tequila-cli`: 0 errors, 3 pre-existing warnings (none new).
+`cargo test -p tequila-runtime --lib -p tequila-cli -p tequila-window`,
+run twice (once under heavy concurrent background load, once without):
+pass counts matched the documented baseline (155/79/33) with the same
+known-flaky failures either way (a handful of this suite's GUI-simulation
+tests have internal timeouts sensitive to machine load — their fail count
+varied 9–10 across the two runs, but identically with or without this
+session's `opengl.rs` change, confirming it is pre-existing flakiness, not
+a regression).
+
+## Byte-for-byte divergence hunt and one real fix attempt (2026-10-26, continued)
+
+Following the real-Windows-footprint-matching session above, a continued
+same-day session took its own advice: instead of further narrowing which
+Win32 API is missing, it audited whether the APIs Tequila *does* implement
+in this pipeline return values that could plausibly cause a near-zero
+reported glyph/line height, checking each one live against the running
+repro rather than by inspection alone. All of the following were tested
+empirically, not just reasoned about:
+
+- **GDI text-measurement calls** (`GetTextMetricsA/W`, `GetTextExtentPoint32A/W`,
+  `GetTextExtentExPointA/W` in `crates/tequila-runtime/src/behaviors/
+  text.rs`) had **no tracing at all** before this session -- a real gap,
+  since every prior "zero calls" finding in this document was about
+  *drawing* calls, never measurement calls. Added `TEQUILA_GDI_TEXT_TRACE`-
+  gated tracing (`GDI-TEXT-METRICS`/`GDI-TEXT-EXTENT`/`GDI-TEXT-EXTENT-EX`)
+  to all of them and re-ran the live repro: **zero calls**. This app does
+  not use classic GDI measurement for this content either, consistent with
+  everything else already established about it bypassing GDI entirely.
+- **`GetFontData`** (same file): a code comment already in the source claims
+  "RootsMagic's Skia text bridge uses this to obtain font tables for
+  shaping" -- a plausible route for Skia to compute its own line-height
+  from raw `hhea`/`OS2` table bytes, independent of any DirectWrite metric
+  call. Added tracing (`GDI-GET-FONT-DATA`) and re-ran: **zero calls**. Not
+  exercised in this repro; this specific path is not the mechanism (at
+  least not for this capture).
+- **`IDWriteFontFace::GetGlyphRunOutline`** (vtable slot 14): **confirmed
+  called live** by the real app (`DWRITE-DEBUG font_face[14]`, a slot this
+  document had not previously identified by name) and **confirmed
+  completely unimplemented** -- it fell through to the generic
+  `logged_no_op`, which returns `S_OK` without ever touching the
+  guest-supplied `IDWriteGeometrySink`. This looked like the strongest lead
+  of the session: a real API, confirmed exercised, confirmed to silently
+  report "this glyph has no geometry at all" to any caller that measures a
+  run's extent by walking its outline rather than by rasterizing it.
+  **Implemented it for real** (`crates/tequila-runtime/src/behaviors/
+  graphics.rs`, `font_face_vtable[14]`): for each glyph in the run, computes
+  its real design-space bounding box (same `ttf_parser`/`host_font()` data
+  `GetDesignGlyphMetrics` already uses), and reports it to the sink as a
+  single filled, closed rectangle figure via real calls back into the
+  guest's `BeginFigure`/`AddLines`/`EndFigure` vtable methods (using the
+  existing `window::call_guest` mechanism already used elsewhere for
+  dialog procs and enum callbacks; a new fixed scratch region,
+  `GEOMETRY_SINK_SCRATCH_OFFSET`, stages the `AddLines` point array in
+  guest memory since that method takes a pointer, not inline values). This
+  is not pixel-accurate glyph geometry (lines approximate what should be
+  curves) but is geometrically correct in *extent*, which is what an
+  extent measurement derived from it would need.
+  `cargo build -p tequila-cli`: clean, same 3 pre-existing warnings.
+  `cargo test -p tequila-runtime --lib`: 154 passed, same flaky-under-load
+  failure set as the undisturbed baseline (re-confirmed by running the
+  suite both right before and right after this change) -- no regression.
+  **Re-ran the live capture to check visually: no change.** The two Facts
+  rows are pixel-identical to before the fix (confirmed by diffing zoomed
+  crops of both captures). More tellingly, **`GetGlyphRunOutline` was not
+  even called** during this specific repro of opening Edit Person -- the
+  one live call this document ever observed for this symbol must have come
+  from different content (something else on the Pedigree/startup screens,
+  given the global once-per-process dedup in `logged_no_op`). **This rules
+  it out as the Facts-grid mechanism specifically**, though the
+  implementation is kept (not reverted) since it is independently correct
+  behavior for whatever *does* call it, verified safe, and a strict
+  improvement over silently reporting empty geometry.
+
+**Net effect of this continued session**: every metric- or measurement-
+providing API Tequila implements in this pipeline has now been checked
+live against this exact repro and either (a) shown not to be called at all
+for this content, or (b) shown to return values indistinguishable from
+correct (D3D11's `UpdateSubresource` pixel-copy math, read closely, has no
+stride bug; `GetDesignGlyphMetrics` was already in place and visually
+spot-checked as correct in the prior session). The one genuine gap found
+and fixed (`GetGlyphRunOutline`) does not affect this symptom. **The
+divergence-hunting approach across traced Win32/DirectWrite APIs has now
+been exhausted as far as is practical without a disassembler**: the bug
+almost certainly lives inside RootsMagic.exe's own Skia-based compositing
+code, operating on values or a code path this investigation cannot observe
+by tracing Windows API boundaries alone. Ghidra/objdump decompilation of
+that routine (see "Decompilation status" below, never yet attempted across
+this entire investigation) is the only remaining concrete next step; this
+session did not attempt it due to no Ghidra installation being available
+and the time already spent.
+
+## `GetMetrics`/`host_font()` hardcoding checked and ruled out (2026-10-26, continued)
+
+One more specific, cheap-to-check lead: `host_font()` (`graphics.rs`) is a
+single process-wide `OnceLock` backed by a *hardcoded*
+`Font::create(-16, 0, 400, false, false, false, 0, "Segoe UI")`, used by
+`write_font_metrics` to answer `IDWriteFontFace::GetMetrics`/
+`IDWriteFont::GetMetrics` for literally every font object the guest ever
+creates, regardless of the family/weight/size actually requested -- and
+this document's own earlier Wine trace identified this control's real font
+as Tahoma, not Segoe UI. Worth checking given the vertical-only symptom,
+and also worth checking whether the `resource_vtable` slot-collision this
+document already found for `IDWriteTextLayout`/`IDWriteTextFormat` objects
+(`resource_vtable[8]`/`[11]` both point at this same `get_metrics` closure,
+but on a *real* `IDWriteTextFormat` those slot numbers are
+`SetIncrementalTabStop`/`GetTextAlignment`, not `GetMetrics` -- a type
+confusion, not just a missing feature) is actually exercised for this
+content, since `resource_vtable[5,6,9]` (real `SetWordWrapping`/
+`SetReadingDirection`/`SetTrimming`) were already confirmed called on a
+`TextFormat` object in this exact repro.
+
+Added tracing to the `get_metrics` closure logging the raw `this` pointer
+(so a text-format/layout object's address, which lives in a distinct,
+non-overlapping offset range from the font/font-face singletons, would be
+immediately visible) and re-ran the live repro with `TEQUILA_GRAPHICS_TRACE=1`
+through the same open-Edit-Person click sequence used throughout this
+session. **Result: zero calls, total, for the entire session** (startup
+through Pedigree through opening Edit Person) -- `IDWriteFontFace::
+GetMetrics`/`IDWriteFont::GetMetrics` is never invoked at all for this
+content, on either the legitimate font objects or (confirming the
+slot-collision is not exercised here) the text-format objects. Both the
+hardcoded-font-identity concern and the vtable-collision concern are
+therefore **ruled out** for this specific bug -- not because the values
+would be correct, but because the call never happens. This continues the
+pattern established by every other metrics/measurement API check this
+session: nothing that determines this control's vertical layout goes
+through a traced DirectWrite or GDI call at all.
+
 ## Decompilation status
 
 The Edit Person paint routine has **not** yet been identified and decompiled
@@ -476,8 +865,22 @@ implemented for real, though neither turned out to be this bug's cause.
 
 The rendering defect remains unresolved. With the GDI/GDI+/Direct2D/D3D9/
 most-of-D3D11/BitBlt-family/`UpdateLayeredWindow`/`AlphaBlend` surface now
-ruled out, the two most promising remaining directions are: an OpenGL trace
-(FireMonkey links `FMX.Canvas.GPU`; never checked for this app), and
-disassembling RootsMagic.exe's own Facts-grid paint routine directly in
-Ghidra, which "Decompilation status" above notes has still never been done
-across this entire investigation's history.
+ruled out -- confirmed to be ruled out on real Windows too, for the same
+reason (not that Tequila lacks an implementation, but that this content
+never uses those APIs on either platform) -- and, as of the same-day
+continued session, every metric/measurement API in the pipeline either
+confirmed not called for this content (GDI `GetTextMetrics`/
+`GetTextExtentPoint32`/`GetTextExtentExPoint`, `GetFontData`) or checked
+and found correct (`GetDesignGlyphMetrics`, D3D11 `UpdateSubresource`), **a
+real gap was found and fixed (`GetGlyphRunOutline`) and verified, live, to
+not be the cause either** -- the API-divergence approach this document has
+pursued across two full sessions now is considered exhausted. The
+remaining path is disassembling RootsMagic.exe's own Facts-grid paint
+routine directly in Ghidra or `objdump` (see "Decompilation status" below,
+never yet attempted across this entire investigation's history), since the
+actual compositing step is, on both platforms, inside the guest binary's
+own code (almost certainly Skia, per existing code comments in
+`graphics.rs`) rather than anything externally callable. No Ghidra
+installation is available on this machine; standing one up (or using
+`objdump`-based manual disassembly, as prior unrelated investigations in
+this codebase have done) is the concrete next step for a future session.

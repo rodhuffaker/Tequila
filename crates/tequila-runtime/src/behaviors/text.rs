@@ -32,6 +32,22 @@ const GDI32: &[&str] = &["gdi32.dll"];
 static GDI_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
 static GDI_MEMORY_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
 
+fn gdi_text_trace_enabled<H: Host>(state: &State<'_, H>) -> bool {
+    std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some_and(|value| {
+        !matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "off"
+        )
+    }) || state
+        .env_get("TEQUILA_GDI_TEXT_TRACE")
+        .is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off"
+            )
+        })
+}
+
 fn trace_gdi_text<H: Host>(
     state: &State<'_, H>,
     renderer: &str,
@@ -57,19 +73,7 @@ fn trace_gdi_text<H: Host>(
     let relevant_window = title_lower.contains("edit person")
         || title_lower.contains("place")
         || title_lower.trim() == "rootsmagic";
-    let enabled = std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some_and(|value| {
-        !matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "off"
-        )
-    }) || state
-        .env_get("TEQUILA_GDI_TEXT_TRACE")
-        .is_some_and(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "false" | "off"
-            )
-        });
+    let enabled = gdi_text_trace_enabled(state);
     if enabled {
         let line = || {
             format!(
@@ -634,7 +638,19 @@ pub(super) fn register<'h, H: Host + Sync>(
                 let Some(dc) = dc_of(&s, call.u64(0)) else {
                     return fail(&s, call, 0, ERROR_INVALID_HANDLE);
                 };
-                let bytes = text_metrics_bytes(&font_of(&s, &dc), wide);
+                let font = font_of(&s, &dc);
+                let bytes = text_metrics_bytes(&font, wide);
+                if gdi_text_trace_enabled(&s) {
+                    static LOGS: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if LOGS.fetch_add(1, Ordering::Relaxed) < 2000 {
+                        let m = font.metrics();
+                        eprintln!(
+                            "GDI-TEXT-METRICS face={:?} requested_height={} height={} ascent={} descent={} internal_leading={}",
+                            font.face, font.requested_height, m.height, m.ascent, m.descent, m.internal_leading
+                        );
+                    }
+                }
                 if s.host.write(call.u64(1) as usize, &bytes).is_err() {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 }
@@ -659,6 +675,15 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return fail(&s, call, u64::from(u32::MAX), ERROR_INVALID_HANDLE);
             };
             let font = font_of(&s, &dc);
+            if gdi_text_trace_enabled(&s) {
+                static LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if LOGS.fetch_add(1, Ordering::Relaxed) < 2000 {
+                    eprintln!(
+                        "GDI-GET-FONT-DATA face={:?} requested_height={} table={:#x} offset={} length={}",
+                        font.face, font.requested_height, call.u64(1), call.u64(2), call.u64(4)
+                    );
+                }
+            }
             let Some(data) = font_data(&font) else {
                 return call.set_return_u64(u64::from(u32::MAX));
             };
@@ -872,9 +897,20 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 };
                 let font = font_of(&s, &dc);
+                let width = measured_text_width(&font, &text);
                 let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&measured_text_width(&font, &text).to_le_bytes());
+                b[..4].copy_from_slice(&width.to_le_bytes());
                 b[4..].copy_from_slice(&font.height.to_le_bytes());
+                if gdi_text_trace_enabled(&s) {
+                    static LOGS: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    if LOGS.fetch_add(1, Ordering::Relaxed) < 2000 {
+                        eprintln!(
+                            "GDI-TEXT-EXTENT face={:?} requested_height={} font_height={} width={} text={text:?}",
+                            font.face, font.requested_height, font.height, width
+                        );
+                    }
+                }
                 if out == 0 || s.host.write(out as usize, &b).is_err() {
                     return fail(&s, call, 0, ERROR_NOACCESS);
                 }
@@ -937,9 +973,20 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                 }
                 if size_ptr != 0 {
+                    let width = measured_text_width(&font, &text);
                     let mut b = [0u8; 8];
-                    b[..4].copy_from_slice(&measured_text_width(&font, &text).to_le_bytes());
+                    b[..4].copy_from_slice(&width.to_le_bytes());
                     b[4..].copy_from_slice(&font.height.to_le_bytes());
+                    if gdi_text_trace_enabled(&s) {
+                        static LOGS: std::sync::atomic::AtomicUsize =
+                            std::sync::atomic::AtomicUsize::new(0);
+                        if LOGS.fetch_add(1, Ordering::Relaxed) < 2000 {
+                            eprintln!(
+                                "GDI-TEXT-EXTENT-EX face={:?} requested_height={} font_height={} width={} text={text:?}",
+                                font.face, font.requested_height, font.height, width
+                            );
+                        }
+                    }
                     if s.host.write(size_ptr as usize, &b).is_err() {
                         return fail(&s, call, 0, ERROR_NOACCESS);
                     }

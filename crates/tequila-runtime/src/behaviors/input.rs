@@ -536,7 +536,9 @@ fn post_mouse<H: Host>(
     } else {
         ws.window_at(top, cx, cy)
     };
-    if message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK {
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK)
+        && super::state::input_trace_enabled()
+    {
         let window = ws.window(target);
         let class = window
             .and_then(|w| ws.class(&tequila_window::ClassKey::Atom(w.class_atom)))

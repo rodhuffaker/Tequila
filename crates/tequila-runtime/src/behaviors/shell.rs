@@ -1,6 +1,8 @@
 //! Small shell path services used by applications.
+use super::guest::{read_ansi, read_wide};
 use super::state::ProcessState;
 use crate::{evidence::Evidence, registry::Registry};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tequila_abi::ImportCall;
 use tequila_host::Host;
@@ -8,6 +10,47 @@ use tequila_host::Host;
 const S_OK: u64 = 0;
 const E_INVALIDARG: u64 = 0x8007_0057;
 const E_POINTER: u64 = 0x8000_4003;
+
+/// `ShellExecute` returns an `HINSTANCE` that is > 32 on success.
+const SHELL_EXECUTE_OK: u64 = 33;
+
+/// Opens a URL (or `mailto:` etc.) with the host's default handler via
+/// `xdg-open`. RootsMagic calls `ShellExecuteW("open", "https://...")` to
+/// send the user to the FamilySearch sign-in page; it meanwhile listens on a
+/// local socket for the OAuth redirect (handled by `winsock`). Launching the
+/// real host browser lets that whole flow complete. Non-URL targets (e.g. a
+/// local document path, which would be a guest `C:\...` path we cannot map
+/// here) are accepted as a no-op success so the caller still proceeds.
+fn shell_execute<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall, wide: bool) {
+    let file_ptr = c.u64(2) as usize;
+    let file = if file_ptr == 0 {
+        String::new()
+    } else if wide {
+        read_wide(s.host, file_ptr, 4096).unwrap_or_default()
+    } else {
+        read_ansi(s.host, file_ptr, 4096).unwrap_or_default()
+    };
+    let target = file.trim();
+    if s.env_get("TEQUILA_WINSOCK_TRACE").is_some()
+        || std::env::var_os("TEQUILA_WINSOCK_TRACE").is_some()
+    {
+        eprintln!("SHELL-EXECUTE target={target:?}");
+    }
+    let is_url = ["http://", "https://", "mailto:", "ftp://", "ftps://", "file://"]
+        .iter()
+        .any(|scheme| target.len() >= scheme.len() && target[..scheme.len()].eq_ignore_ascii_case(scheme));
+    if is_url {
+        let _ = Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    // Whether or not we launched anything, report success (> 32) so the guest
+    // continues its flow (e.g. begins waiting on its redirect listener).
+    c.set_return_u64(SHELL_EXECUTE_OK);
+}
 
 fn get_folder<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall) {
     let out = c.u64(4) as usize;
@@ -92,5 +135,25 @@ pub(super) fn register<'h, H: Host + Sync>(r: &mut Registry<'h>, s: &Arc<Process
         "ShellAboutW",
         4,
         |c| c.set_return_u64(1),
+    );
+
+    // ShellExecuteW/A: launch URLs in the host browser (see `shell_execute`).
+    let state = s.clone();
+    r.register(
+        "SHELL.EXECUTE.W",
+        Evidence::Inferred,
+        &["shell32.dll"],
+        "ShellExecuteW",
+        6,
+        move |c| shell_execute(&state, c, true),
+    );
+    let state = s.clone();
+    r.register(
+        "SHELL.EXECUTE.A",
+        Evidence::Inferred,
+        &["shell32.dll"],
+        "ShellExecuteA",
+        6,
+        move |c| shell_execute(&state, c, false),
     );
 }

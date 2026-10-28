@@ -49,8 +49,8 @@ use x11rb::connection::Connection as X11Connection;
 use x11rb::protocol::render::{ConnectionExt as RenderConnectionExt, PictOp, PictType};
 use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
 use x11rb::protocol::xproto::{
-    AtomEnum, ClipOrdering, ConnectionExt as XprotoConnectionExt, ImageFormat, PropMode, Rectangle,
-    Window as X11Window,
+    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as XprotoConnectionExt, ImageFormat,
+    PropMode, Rectangle, StackMode, Window as X11Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as X11WrapperConnectionExt;
@@ -303,6 +303,19 @@ struct X11Surface {
     transparent: bool,
     visual_format: Option<u32>,
     argb_format: Option<u32>,
+}
+
+/// Raises an X11 window to the top of the stacking order. A direct
+/// `ConfigureWindow` stacking request is honored by the window manager even
+/// when its focus-stealing prevention would demote winit's `focus_window`
+/// (`_NET_ACTIVE_WINDOW`) to a mere taskbar highlight -- which is why newly
+/// shown RootsMagic windows and dialogs were appearing behind their parent.
+fn raise_x11(surface: &X11Surface) {
+    let _ = surface.connection.configure_window(
+        surface.window,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    );
+    let _ = surface.connection.flush();
 }
 
 /// Presents a transparent ARGB frame through XRender. softbuffer's
@@ -847,11 +860,21 @@ impl ApplicationHandler<Command> for App {
             Command::Visible(id, visible) => {
                 if let Some(s) = self.windows.get(&id) {
                     s.window.set_visible(visible);
+                    // Showing a top-level window should bring it forward;
+                    // raise it explicitly (see `raise_x11`).
+                    if visible {
+                        if let Some(x11) = &s.x11 {
+                            raise_x11(x11);
+                        }
+                    }
                 }
             }
             Command::Focus(id) => {
                 if let Some(s) = self.windows.get(&id) {
                     s.window.focus_window();
+                    if let Some(x11) = &s.x11 {
+                        raise_x11(x11);
+                    }
                 }
             }
             Command::Region(id, region) => {

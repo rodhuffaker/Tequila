@@ -21,6 +21,7 @@ tequila-display-headless = { path = "../tequila-display-headless" }
 ab_glyph = "0.2.32"
 serde_json = "1"
 ttf-parser = "0.25"
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 
 [dev-dependencies]
 tequila-host-linux = { path = "../tequila-host-linux" }

@@ -561,6 +561,23 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     Some(object)
 }
 
+/// Cached gate for the COM class-activation diagnostics
+/// (`TEQUILA_COM_TRACE`). These `CoCreateInstance`/`CoCreateInstanceEx`
+/// activation lines were previously printed unconditionally, adding stderr
+/// noise to every launch; they stay silent now unless the switch is set.
+fn com_trace<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_COM_TRACE").is_some()
+            || state.env_get("TEQUILA_COM_TRACE").is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off"
+                )
+            })
+    })
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -1783,11 +1800,13 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             let mut request_iid = [0u8; 16];
             let _ = s.host.read(call.u64(3) as usize, &mut request_iid);
-            eprintln!(
-                "COM-ACTIVATE api=CoCreateInstance clsid={clsid:02x?} iid={request_iid:02x?} context={:#x} outer={:#x}",
-                call.u64(2),
-                call.u64(1),
-            );
+            if com_trace(&s) {
+                eprintln!(
+                    "COM-ACTIVATE api=CoCreateInstance clsid={clsid:02x?} iid={request_iid:02x?} context={:#x} outer={:#x}",
+                    call.u64(2),
+                    call.u64(1),
+                );
+            }
             if s.host.write(output, &0u64.to_le_bytes()).is_err() {
                 return call.set_return_u64(E_POINTER);
             }
@@ -1861,10 +1880,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                 if s.host.write(output, &(dialog as u64).to_le_bytes()).is_err() {
                     return call.set_return_u64(E_POINTER);
                 }
-                eprintln!("COM-ACTIVATE result=IFileOpenDialog object={dialog:#x}");
+                if com_trace(&s) {
+                    eprintln!("COM-ACTIVATE result=IFileOpenDialog object={dialog:#x}");
+                }
                 return call.set_return_u64(S_OK);
             }
-            eprintln!("COM-ACTIVATE result=REGDB_E_CLASSNOTREG clsid={clsid:02x?}");
+            if com_trace(&s) {
+                eprintln!("COM-ACTIVATE result=REGDB_E_CLASSNOTREG clsid={clsid:02x?}");
+            }
             call.set_return_u64(u64::from(REGDB_E_CLASSNOTREG));
         },
     );
@@ -1903,7 +1926,9 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             let mut clsid = [0u8; 16];
             let _ = s.host.read(call.u64(0) as usize, &mut clsid);
-            eprintln!("COM-ACTIVATE api=CoCreateInstanceEx clsid={clsid:02x?} interfaces={count}");
+            if com_trace(&s) {
+                eprintln!("COM-ACTIVATE api=CoCreateInstanceEx clsid={clsid:02x?} interfaces={count}");
+            }
             for i in 0..count {
                 let base = i * 24;
                 results[base + 8..base + 16].fill(0);

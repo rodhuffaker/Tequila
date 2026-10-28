@@ -35,6 +35,7 @@ struct Request {
     headers: Vec<String>,
     response: Option<Response>,
     cursor: usize,
+    pending_body: Vec<u8>,
 }
 #[derive(Default)]
 struct Handles {
@@ -113,7 +114,18 @@ pub(super) fn register<'h, H: Host + Sync>(
         DLLS,
         "InternetSetOptionW",
         4,
-        |call| call.set_return_u64(1),
+        |call| {
+            if std::env::var_os("TEQUILA_HTTP_TRACE").is_some() {
+                eprintln!(
+                    "WININET-SET-OPTION handle={:#x} option={} value_ptr={:#x} value_len={}",
+                    call.u64(0),
+                    call.u64(1),
+                    call.u64(2),
+                    call.u64(3)
+                );
+            }
+            call.set_return_u64(1);
+        },
     );
 
     let s = state.clone();
@@ -214,6 +226,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                                 headers,
                                 response: Some(response),
                                 cursor: 0,
+                                pending_body: Vec::new(),
                             },
                         );
                     }
@@ -376,6 +389,63 @@ pub(super) fn register<'h, H: Host + Sync>(
     );
 
     let s = state.clone();
+    let h = handles.clone();
+    registry.register(
+        "WININET.REQUEST.HEADERS.ADD",
+        Evidence::Inferred,
+        DLLS,
+        "HttpAddRequestHeadersW",
+        4,
+        move |call| {
+            let id = call.u64(0);
+            let text = read_wide(s.host, call.u64(1) as usize, 32768).unwrap_or_default();
+            if std::env::var_os("TEQUILA_HTTP_TRACE").is_some() {
+                eprintln!("WININET-ADD-HEADERS id={id:#x} text={text:?}");
+            }
+            if let Ok(mut h) = h.lock() {
+                if let Some(r) = h.requests.get_mut(&id) {
+                    r.headers.extend(
+                        text.lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .map(str::to_owned),
+                    );
+                }
+            }
+            call.set_return_u64(1);
+        },
+    );
+    // HttpSendRequestExW/InternetWriteFile/HttpEndRequestW: the async/chunked
+    // send path. InternetWriteFile stages the body in `pending_body` instead
+    // of performing any I/O; HttpEndRequestW is where the real request
+    // actually goes out, mirroring HttpSendRequestW's own body-then-send
+    // shape but spread across three calls.
+    let s = state.clone();
+    let h = handles.clone();
+    registry.register(
+        "WININET.REQUEST.SEND.EX",
+        Evidence::Inferred,
+        DLLS,
+        "HttpSendRequestExW",
+        5,
+        move |call| {
+            let id = call.u64(0);
+            if std::env::var_os("TEQUILA_HTTP_TRACE").is_some() {
+                eprintln!("WININET-SEND-REQUEST-EX id={id:#x}");
+            }
+            if let Ok(mut h) = h.lock() {
+                if let Some(r) = h.requests.get_mut(&id) {
+                    r.pending_body.clear();
+                } else {
+                    s.set_last_error(6);
+                    call.set_return_u64(0);
+                    return;
+                }
+            }
+            call.set_return_u64(1);
+        },
+    );
+    let s = state.clone();
+    let h = handles.clone();
     registry.register(
         "WININET.REQUEST.WRITE",
         Evidence::Inferred,
@@ -383,36 +453,83 @@ pub(super) fn register<'h, H: Host + Sync>(
         "InternetWriteFile",
         4,
         move |call| {
+            let id = call.u64(0);
+            let input = call.u64(1) as usize;
+            let length = (call.u64(2) as usize).min(16 * 1024 * 1024);
+            let mut chunk = vec![0u8; length];
+            let read_ok = length == 0 || s.host.read(input, &mut chunk).is_ok();
+            if read_ok {
+                if let Ok(mut h) = h.lock() {
+                    if let Some(r) = h.requests.get_mut(&id) {
+                        r.pending_body.extend_from_slice(&chunk);
+                    }
+                }
+            }
+            if std::env::var_os("TEQUILA_HTTP_TRACE").is_some() {
+                eprintln!("WININET-WRITE id={id:#x} len={length} ok={read_ok}");
+            }
             let written = call.u64(3) as usize;
             if written != 0 {
-                let _ = s.host.write(written, &(call.u64(2) as u32).to_le_bytes());
+                let _ = s
+                    .host
+                    .write(written, &(if read_ok { length } else { 0 } as u32).to_le_bytes());
             }
-            call.set_return_u64(1);
+            call.set_return_u64(u64::from(read_ok));
         },
     );
+    let s = state.clone();
+    let h = handles.clone();
     registry.register(
-        "WININET.REQUEST.NOOP",
-        Evidence::Inferred,
-        DLLS,
-        "HttpAddRequestHeadersW",
-        4,
-        |call| call.set_return_u64(1),
-    );
-    registry.register(
-        "WININET.REQUEST.NOOP",
-        Evidence::Inferred,
-        DLLS,
-        "HttpSendRequestExW",
-        5,
-        |call| call.set_return_u64(1),
-    );
-    registry.register(
-        "WININET.REQUEST.NOOP",
+        "WININET.REQUEST.END",
         Evidence::Inferred,
         DLLS,
         "HttpEndRequestW",
         4,
-        |call| call.set_return_u64(1),
+        move |call| {
+            let id = call.u64(0);
+            let Some((url, method, mut headers, body)) = h.lock().ok().and_then(|hs| {
+                hs.requests.get(&id).map(|r| {
+                    (
+                        r.url.clone(),
+                        r.method.clone(),
+                        r.headers.clone(),
+                        r.pending_body.clone(),
+                    )
+                })
+            }) else {
+                s.set_last_error(6);
+                call.set_return_u64(0);
+                return;
+            };
+            if !headers
+                .iter()
+                .any(|v| v.to_ascii_lowercase().starts_with("user-agent:"))
+            {
+                headers.push("User-Agent: RootsMagic/12".into());
+            }
+            if std::env::var_os("TEQUILA_HTTP_TRACE").is_some() {
+                eprintln!(
+                    "WININET-END-REQUEST id={id:#x} method={method} url={url:?} headers={headers:?} body_len={}",
+                    body.len()
+                );
+            }
+            match web::request(&method, &url, &headers, &body) {
+                Ok(response) => {
+                    if let Ok(mut hs) = h.lock() {
+                        if let Some(r) = hs.requests.get_mut(&id) {
+                            r.response = Some(response);
+                            r.cursor = 0;
+                            r.pending_body.clear();
+                        }
+                    }
+                    call.set_return_u64(1);
+                }
+                Err(_) => {
+                    s.set_last_error(12029);
+                    call.set_return_u64(0);
+                }
+            }
+        },
     );
     let h = handles;
     registry.register(

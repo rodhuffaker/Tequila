@@ -239,6 +239,26 @@ fn write_custom_pattern<H: tequila_host::HostMemory>(
     host.write(pattern_address, &bytes).map_err(|_| ())
 }
 
+/// Cached gate for the file-dialog diagnostics (`TEQUILA_FILE_DIALOG_TRACE`).
+/// These lines log the resolved open/save paths, which RootsMagic exercises
+/// for every database open, import, export and media attach; they printed
+/// unconditionally before, adding stderr noise (and echoing the user's file
+/// paths) on every such dialog. Silent now unless the switch is set.
+fn file_dialog_trace<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_FILE_DIALOG_TRACE").is_some()
+            || state
+                .env_get("TEQUILA_FILE_DIALOG_TRACE")
+                .is_some_and(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off"
+                    )
+                })
+    })
+}
+
 pub(super) fn register<'h, H: Host + Sync>(
     registry: &mut Registry<'h>,
     state: &Arc<ProcessState<'h, H>>,
@@ -302,7 +322,9 @@ pub(super) fn register<'h, H: Host + Sync>(
             1,
             move |call| {
                 let ptr = call.u64(0) as usize;
-                eprintln!("FILE-DIALOG call api={name} ptr={ptr:#x}");
+                if file_dialog_trace(&s) {
+                    eprintln!("FILE-DIALOG call api={name} ptr={ptr:#x}");
+                }
                 let mut size = [0; 4];
                 let error = if ptr == 0 || s.host.read(ptr, &mut size).is_err() {
                     2
@@ -312,7 +334,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                     0
                 };
                 if error != 0 {
-                    eprintln!("FILE-DIALOG invalid api={name} ptr={ptr:#x} error={error}");
+                    if file_dialog_trace(&s) {
+                        eprintln!("FILE-DIALOG invalid api={name} ptr={ptr:#x} error={error}");
+                    }
                     guest_thread::set_common_dialog_error(error);
                     call.set_return_u64(0);
                     return;
@@ -320,7 +344,9 @@ pub(super) fn register<'h, H: Host + Sync>(
 
                 let mut bytes = [0u8; 152];
                 if s.host.read(ptr, &mut bytes).is_err() {
-                    eprintln!("FILE-DIALOG invalid api={name} ptr={ptr:#x} error=2 stage=structure_read");
+                    if file_dialog_trace(&s) {
+                        eprintln!("FILE-DIALOG invalid api={name} ptr={ptr:#x} error=2 stage=structure_read");
+                    }
                     guest_thread::set_common_dialog_error(2);
                     call.set_return_u64(0);
                     return;
@@ -396,16 +422,18 @@ pub(super) fn register<'h, H: Host + Sync>(
                         .ok()
                         .map(|p| p.host)
                 });
-                eprintln!(
-                    "FILE-DIALOG enter api={name} ptr={ptr:#x} size={} flags={flags:#010x} filter_index={index} initial_dir={:?} initial_file={:?} title={:?} default_ext={:?} filters={:?} initial_dir_host={:?}",
-                    u32::from_le_bytes(size),
-                    decoded_initial_path,
-                    decode(initial_name),
-                    decode(title),
-                    default_extension,
-                    filters,
-                    resolved_initial_path,
-                );
+                if file_dialog_trace(&s) {
+                    eprintln!(
+                        "FILE-DIALOG enter api={name} ptr={ptr:#x} size={} flags={flags:#010x} filter_index={index} initial_dir={:?} initial_file={:?} title={:?} default_ext={:?} filters={:?} initial_dir_host={:?}",
+                        u32::from_le_bytes(size),
+                        decoded_initial_path,
+                        decode(initial_name),
+                        decode(title),
+                        default_extension,
+                        filters,
+                        resolved_initial_path,
+                    );
+                }
                 let request = tequila_host::FileDialogRequest {
                     filters,
                     filter_index,
@@ -416,17 +444,21 @@ pub(super) fn register<'h, H: Host + Sync>(
                     title: decode(title),
                 };
                 let Some(selection) = s.host.pick_file(&request) else {
-                    eprintln!("FILE-DIALOG picker_return api={name} outcome=cancel_or_backend_failure");
+                    if file_dialog_trace(&s) {
+                        eprintln!("FILE-DIALOG picker_return api={name} outcome=cancel_or_backend_failure");
+                    }
                     guest_thread::set_common_dialog_error(0);
                     call.set_return_u64(0);
                     return;
                 };
                 let selected_host = selection.path;
-                eprintln!(
-                    "FILE-DIALOG picker_return api={name} outcome=selected path={:?} filter_index={}",
-                    selected_host,
-                    selection.filter_index,
-                );
+                if file_dialog_trace(&s) {
+                    eprintln!(
+                        "FILE-DIALOG picker_return api={name} outcome=selected path={:?} filter_index={}",
+                        selected_host,
+                        selection.filter_index,
+                    );
+                }
                 if selection.filter_index as usize > request.filters.len()
                     || (!request.filters.is_empty() && selection.filter_index == 0)
                 {
@@ -435,14 +467,18 @@ pub(super) fn register<'h, H: Host + Sync>(
                     return;
                 }
                 let Some(mut selected) = s.namespace.windows_path(&selected_host) else {
-                    eprintln!(
-                        "FILE-DIALOG invalid api={name} error=0x3002 stage=host_path_to_windows path={selected_host:?}"
-                    );
+                    if file_dialog_trace(&s) {
+                        eprintln!(
+                            "FILE-DIALOG invalid api={name} error=0x3002 stage=host_path_to_windows path={selected_host:?}"
+                        );
+                    }
                     guest_thread::set_common_dialog_error(0x3002); // FNERR_INVALIDFILENAME
                     call.set_return_u64(0);
                     return;
                 };
-                eprintln!("FILE-DIALOG mapped api={name} guest_path={selected:?}");
+                if file_dialog_trace(&s) {
+                    eprintln!("FILE-DIALOG mapped api={name} guest_path={selected:?}");
+                }
                 if save {
                     if let Some(ext) = default_extension.as_deref().filter(|ext| !ext.is_empty()) {
                         let file_name = selected.rsplit(['\\', '/']).next().unwrap_or("");
