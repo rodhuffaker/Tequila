@@ -40,13 +40,15 @@ struct Options<'a> {
     /// confirming a window actually rendered visible content rather than
     /// a blank surface, without needing a desktop.
     dump_frame: Option<&'a str>,
-    /// `--click X,Y` (repeatable, headless only): injects a left click at
-    /// that point on the most recently created surface, 3 seconds after
-    /// the previous click (or startup, for the first one). A coarse way to
+    /// `--click X,Y[,N]` (repeatable, headless only): injects N left clicks
+    /// (default 1; `2` = a double-click, needed to open dialogs like Edit
+    /// Person from a list or grid) at that point on the focused surface,
+    /// 3 seconds after the previous click (or startup, for the first one).
+    /// A coarse way to
     /// script past a screen with nothing to wait on besides a fixed delay;
     /// `tests.rs`'s headless probes wait on a window title appearing
     /// instead, when the guest gives one to wait on.
-    clicks: Vec<(i32, i32)>,
+    clicks: Vec<(i32, i32, u32)>,
     /// Everything after a literal `--`: the guest's own arguments, passed
     /// through untouched. `tequila`'s own flags must come before the path;
     /// nothing after `--` is looked at.
@@ -132,11 +134,22 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
             }
             "--click" => {
                 let spec = iter.next().ok_or("--click needs a value like X,Y")?;
-                let (x, y) = spec.split_once(',').ok_or("bad --click: expected X,Y")?;
-                clicks.push((
-                    x.parse::<i32>().map_err(|_| "bad --click: expected X,Y")?,
-                    y.parse::<i32>().map_err(|_| "bad --click: expected X,Y")?,
-                ));
+                let mut parts = spec.split(',');
+                let x = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .ok_or("bad --click: expected X,Y[,N]")?;
+                let y = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .ok_or("bad --click: expected X,Y[,N]")?;
+                // Optional third field: number of clicks (2 = double-click).
+                let count = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                clicks.push((x, y, count));
             }
             "--" if path.is_some() => {
                 if dump_frame.is_some() && display == "linux" {
@@ -375,7 +388,7 @@ pub fn run(args: &[String]) -> i32 {
         let clicks = options.clicks.clone();
         std::thread::spawn(move || {
             use tequila_host::DisplayEvent;
-            for (x, y) in clicks {
+            for (x, y, count) in clicks {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 // RootsMagic can spend several seconds initializing its
                 // graphics and font services before it creates a surface.
@@ -404,21 +417,28 @@ pub fn run(args: &[String]) -> i32 {
                     return;
                 };
                 headless.inject(id, DisplayEvent::PointerMoved { x, y });
-                headless.inject(
-                    id,
-                    DisplayEvent::PointerButton {
-                        button: tequila_host::PointerButton::Left,
-                        pressed: true,
-                    },
-                );
-                headless.inject(
-                    id,
-                    DisplayEvent::PointerButton {
-                        button: tequila_host::PointerButton::Left,
-                        pressed: false,
-                    },
-                );
-                eprintln!("tequila: --click injected at ({x}, {y})");
+                // `count` presses in quick succession: 2 = a double-click,
+                // which RootsMagic needs to open Edit Person from a list/grid.
+                for i in 0..count {
+                    if i > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                    }
+                    headless.inject(
+                        id,
+                        DisplayEvent::PointerButton {
+                            button: tequila_host::PointerButton::Left,
+                            pressed: true,
+                        },
+                    );
+                    headless.inject(
+                        id,
+                        DisplayEvent::PointerButton {
+                            button: tequila_host::PointerButton::Left,
+                            pressed: false,
+                        },
+                    );
+                }
+                eprintln!("tequila: --click injected at ({x}, {y}) x{count}");
             }
         });
     }

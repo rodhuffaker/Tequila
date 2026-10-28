@@ -1,6 +1,306 @@
 # RootsMagic 12 Edit Person rendering investigation
 
-**Current handoff (2026-10-27):** Ghidra analysis and a debugger-launched
+**Current handoff (2026-10-28):** A live GDB session (reliable harness, see
+below) traced the full value chain behind the one-pixel clip and **ruled out
+DPI**. The Details cells are not mis-drawn and not mis-clipped by accident --
+their actual **row/content height is a real value of exactly `1.0`**, while
+width and column positions are computed correctly. The `1.0` is RootsMagic's
+own grid row height for the Details ("comment"/HTML) rows; healthy cells in
+the same dialog get correct heights (48/34/21 px) through the same machinery.
+The remaining open question is *why the content-height measurement for the
+Details rows resolves to ~1 under Tequila but ~20 under Wine* -- it is not
+DPI, not the clip, and not a missing draw API.
+
+## Live GDB findings (2026-10-28)
+
+### DPI hypothesis tested and REJECTED
+
+A session hypothesized the bug was Tequila reporting the real desktop's HiDPI
+(`96 * round(scale_factor)`, e.g. 192, via
+`crates/tequila-display-linux/src/lib.rs` `scale_for`) and honoring
+RootsMagic's PerMonitorV2 manifest, while DPI-unaware Wine reports 96 on the
+same display. **Disproved live:** running with `TEQUILA_SCALE=1` (so Tequila
+reports 96, exactly like Wine) still reproduces the squashed Facts grid --
+"everything is just smaller, works the same." The old note that "headless at
+96 does not reproduce" was never an actual test of the Edit Person Facts grid
+(only Pedigree text). DPI is not the trigger; the collapse is DPI-independent.
+
+### The mechanism, confirmed by hardware watchpoint
+
+The paint routine `FUN_140907170` clips the canvas to the control's own bounds
+at `+0x44`(w)/`+0x48`(h)/`+0x4c`(x)/`+0x50`(y), then paints the (correct,
+~20px) Skia paragraph into that strip. A Python GDB breakpoint on
+`FUN_140907170` sampling those floats across a live Edit Person session
+captured **530 collapsed cells, every one with `h == 1.000` exactly**, while
+`w` varied correctly (446/222/126/96) and `x=2, y=14.5`. So horizontal layout
+is right; only the height is frozen near 1.
+
+A hardware **watchpoint** on a bad cell's `+0x48` (armed on first sight, fired
+on dialog resize) showed the writers are FireMonkey's record/sync helpers, not
+the text class:
+
+- `FUN_14028e620` is the cell-record **constructor**; it seeds bounds from the
+  constant `_DAT_142c67044 = {65535.0, 65535.0}` (an "unconstrained" sentinel,
+  **not** 1.0) and `+0x58 = 1.0f` (a separate flag/field).
+- `FUN_14028ee20(dest, src_float_ptr)` **copies** `{w,h}` (8 bytes at `+0x44`)
+  from a source into the control -- so the `1.0` is propagated, not a default.
+- `FUN_14000de60` is just `memset` (construction clear); a red herring.
+
+### Tracing the source of the `1.0`
+
+Backtrace of the `FUN_14028ee20` call (reliable immediate frames):
+`FUN_14028ee20` <- `FUN_1402c4ba0` (+0xb5) <- an unlabeled text-control vtable
+method at **`~0x901001`** (near the text-renderer vtable `0x140900730`).
+`FUN_1402c4ba0` builds the cell record from a **rectangle** `param_2`:
+`width = FUN_140027650(rect)`, `height = FUN_140027630(rect)`, then
+`FUN_14028ee20(record, {width,height})`. The rectangle handed in by the
+`~0x901000` method already has **height = 1** -- i.e. this is the grid's
+**row height** for the Details rows. (Watching the source size directly is
+unreliable: it is a reused stack scratch at `~0x7ffff24a82d0`, so writes to it
+include unrelated reuse -- one false hit even landed in Tequila's own
+`tequila_abi::import::dispatch`.)
+
+### The grid builds a height-1 row rect (reliable), caller chain is not
+
+The copy source is a `TRectF {left,top,right,bottom}` whose **`bottom - top`
+is 1** (e.g. `top=14.5, bottom=15.5` -- exactly the observed clip). It is
+built by `FUN_1402c4ba0`, which creates the cell record from that rect
+(`width = FUN_140027650(rect) = right-left`, `height = FUN_140027630(rect) =
+bottom-top`). A breakpoint on `FUN_1402c4ba0` fires reliably and always shows
+`height = 1.0` for the Details cells. `FUN_1402c4ba0` has **no Ghidra-visible
+callers** (vtable-dispatched), and it lives in the TMS grid code region
+(`0x1413xxxxx`, near `FUN_1413afba0`, the cell-model text setter).
+
+**Important tooling limit reached here.** Walking *above* `FUN_1402c4ba0` is
+not reliable with these tools:
+
+- GDB cannot unwind guest frames (no CFI), so `bt` is mostly garbage past
+  frame 0.
+- A hand-rolled stack scan for return addresses produces false positives
+  (e.g. `0x141343637`, which is consistent across captures and even sits at
+  `[RSP]` at `FUN_1402c4ba0` entry, decodes to the *middle* of a `mulsd` --
+  it is **not** a call-return boundary). FireMonkey/Delphi uses non-standard
+  call/exception frames, so `[RSP]` is not a plain return address here.
+- Ghidra left most of the `0x1413xxxxx` grid region unlabeled, so
+  "nearest-marker" address->function attribution is unreliable (it wrongly
+  blamed `FUN_141342be0`; a breakpoint on that entry never fired during Edit
+  Person). Treat any grid-function name derived that way with suspicion.
+
+### Net conclusion and the clean way forward
+
+The bug is **not** in drawing, clipping, DPI, or glyph rasterization. The
+Details/"comment" grid rows (`tmsfmxcommentgridcellpopup`) are handed a
+**row/cell rect of height 1** by RootsMagic's own TMS grid layout, so the
+correctly laid-out 20px paragraph is clipped to a 1px strip. Width/columns
+are correct, other rows size correctly, and the paint-path Skia paragraph
+measures 20px -- so the collapse is specific to how the grid computes the
+**Details row/cell height**, which deterministically resolves to 1 (it is
+re-produced on every relayout/resize, so it is a wrong value, not a missing
+trigger). Reliable static tracing bottoms out at `FUN_1402c4ba0`.
+
+### Wine differential DONE -- height-1 is Tequila-specific (not a red herring)
+
+The real Wine install was run under `winedbg --gdb --no-start --port N` with a
+batch gdb client attaching the identical `break *0x1402c4ba0`. Key facts:
+
+- RootsMagic maps at the **same base `0x140000000`** under Wine (no ASLR;
+  bytes at `0x1402c4ba0` match the file exactly), so the same guest
+  breakpoints work. `winedbg --gdb` exposes all PE modules to gdb cleanly.
+- Wine's `FUN_1402c4ba0` produced **normal heights** (startup cells h=48, 36;
+  `w>80` filter), and -- decisively -- the **Edit Person dialog rendered
+  perfectly under Wine**: every Details row full height and readable
+  (screenshot `wine-editperson.png`: Birth/Chr/Death/Burial with dates and
+  places, ~20px rows). Under Tequila the identical rows are h=1.
+
+**Conclusion: the height-1 collapse is Tequila-specific.** Same binary, same
+grid code, same base -- Wine gives the Details rows real heights, Tequila
+gives them 1. So RootsMagic's grid is collapsing these rows because of a
+value Tequila supplies differently somewhere upstream of the rect it hands to
+`FUN_1402c4ba0`. The remaining task is to diff that upstream value between the
+two platforms (both harnesses now work and use the same addresses).
+
+### Skia content measurement RULED OUT (2026-10-28)
+
+To test whether the row height comes from a collapsed text measurement, a GDB
+probe on `sk4d_paragraph_layout` (guest `0x180010ef0`, bootstrapped off the
+first `FUN_140907170` hit because sk4d loads after the `run.rs:564` anchor)
+read each paragraph's resulting height (`+0x238`) across a full Edit Person
+session (open + resize). Result: **zero paragraphs measured < 6px; every one
+was normal (17, 19, 23, 26px)**, with realistic longest-line widths. Combined
+with the Facts paint paragraph already known to be 20px, this means **Skia
+measures the content correctly under Tequila** -- the grid has correct content
+heights and still assigns these HTML/"comment" rows a height of 1.
+
+So the divergent value is **not text/measurement**. Ruled out now, in order:
+DPI, Skia/text measurement, all drawing/clip APIs, glyph rasterization,
+missing Win32/D3D entry points. The height-1 is produced by RootsMagic's grid
+row-height math for the HTML-comment cells specifically (fixed cells get
+correct heights -- 48/34/21 under Tequila, matching Wine's 48/36), from some
+**non-text** input that differs between the platforms. (Note: the sk4d probe
+is too heavy -- it starves the paint thread and renders Edit Person blank/slow;
+use it only for this measurement question, not for interactive capture.)
+
+**Best remaining reliable step:** a Wine-vs-Tequila differential on the
+`FUN_1402c4ba0` arguments for the Details cell (it is a light breakpoint, no
+blank-window issue): dump the rect plus the other args (`param_1` object
+fields, `param_3`/`param_5`, which set cell attributes) under both platforms
+and diff. If a non-rect input differs, that is the lead; if only the rect
+height differs, the divergence is purely in the (overlapping-Delphi, not
+statically walkable) grid row-height computation and will need a methodical
+instruction-level Wine/Tequila trace.
+
+### Refined picture: the ROW is fine, the content ELEMENT is collapsed (2026-10-28)
+
+A light full-context capture at `FUN_1402c4ba0` (dumping the rect + all other
+args + the `p1` object's first 0x70 bytes) for the wide cells showed it builds
+BOTH kinds of cell in the Edit Person layout:
+
+- `rect [18, 7, 548, 23]` -> h=16 (a correct cell/row).
+- `rect [2, 14.5, 448, 15.5]` -> h=1 (collapsed). Its span `14.5->15.5` is the
+  exact vertical center of the `7->23` row (center 15).
+
+So **the row is a correct ~16px; the collapsed thing is the HTML content
+element *inside* the row, sized to 1px and vertically centered.** That matches
+the clip and the "microscopic text" symptom exactly.
+
+Decisive for localization: **every `FUN_1402c4ba0` argument is identical
+between the fine (h=16) and collapsed (h=1) cells** -- same `p1` object, same
+vtable (`+0x00 = 0x1409010a8`), same attribute args (`p3`/`p5`/`p6`/...),
+same `p1` fields (`+0x40=2.0, +0x48=1.0, +0x58=1.0, +0x68=1.0`). The *only*
+difference is the pre-computed **rect height**. So the element height is
+decided entirely upstream; the call boundary leaks nothing about its source.
+The upstream computation is the overlapping-Delphi grid code that cannot be
+reliably walked (confirmed again: `[RSP]` at `FUN_1402c4ba0` resolves
+mid-instruction). The Wine arg-diff would only re-confirm "only the rect
+differs," so it was not pursued further.
+
+**Net:** the bug is an HTML-content-element auto-size producing height 1 inside
+a correct row, under Tequila only, driven by a non-text value in the grid's
+element-sizing math that no available tracing method can reach. Every other
+hypothesis (DPI, Skia/text measurement, drawing/clip APIs, glyph raster,
+missing Win32/D3D entry points, the `FUN_1402c4ba0` arg set) is eliminated.
+A future attempt needs either an instruction-level recorded trace (gdb
+`record`/reverse, if it can be made to work under the guest) of the element's
+rect construction, or patient Delphi RE of the TMS grid's HTML-cell layout.
+
+Gotchas for the Wine harness (for next session): RootsMagic loads WebView2/
+Edge at startup, whose Chromium code fires an `int3` ("debugger detected") that
+halts gdb -- the driver must survive foreign `SIGTRAP`s (loop past them, or
+clear PEB.BeingDebugged) to get past startup to Edit Person. Filter
+`FUN_1402c4ba0` by `w>80` (or the Details width) to skip the many `w=0`
+sub-cells and keep the sample budget for the dialog.
+
+### Reverse-debugging / unwinding attempts -- all defeated (2026-10-28)
+
+To reach the upstream rect-height computation above `FUN_1402c4ba0`, every
+available call-stack / history technique was tried against the collapsed
+Details cell. All failed on the same hostile property of the TMS grid's
+Delphi-generated code:
+
+- **`[RSP]` return address:** `0x141343637` -- decodes mid-`mulsd`, not a
+  call boundary.
+- **Stack scan for return addresses:** false positives (values that look like
+  code pointers but are data / mid-instruction).
+- **Frame-pointer (rbp) unwind:** at `FUN_1402c4ba0` entry, `rbp=0x7ffff24a8300`,
+  `[rbp+8]=0x141348644` -- but `0x141348644` points into a **UTF-16 string
+  constant** ("...BACKGROUND..."), not code. The grid code does not keep
+  standard rbp frames.
+- **`record full` + reverse-watchpoint:** works in principle (records memory,
+  so reverse watchpoints are valid), but the cell1->cell2 window is far too
+  large; single-stepping froze RootsMagic so hard the window manager offered
+  "Wait / Force Quit". Not usable for this app.
+- **`record btrace` (Intel PT, low overhead):** `perf_event_paranoid` lowered
+  to 1, btrace verified working on `/bin/true`. But on RootsMagic's heavily
+  multi-threaded `continue` (constant thread create/exit in the log) gdb
+  exited / detached after enabling it. btrace also records only branches, not
+  memory, so reverse *watchpoints* don't work with it -- only `bt` (which needs
+  the caller descent to have been recorded first) and `reverse-stepi`. Never
+  got a clean run on this inferior.
+
+Also note: after dozens of launch/kill cycles (compounded by a parallel codex
+session debugging the same bug), the `--display linux` harness became
+collision-prone -- stale/detached tequila processes held the display/log and
+new launches failed to take over cleanly. `tequila run --display headless`
+still starts RootsMagic fine, so tequila is healthy; it is the live X capture
+loop that degraded. A fresh boot (or a fresh login session) is recommended
+before the next live attempt.
+
+### Bottom line / how to actually finish this
+
+The bug is **completely characterized and confirmed Tequila-specific**: the
+HTML content element inside the (correct ~16px) Details row is given height 1
+and vertically centered (`element_top = row_top + (row_height-1)/2`, verified:
+`14.5 = 7 + (16-1)/2`). The `1` is produced by RootsMagic's own TMS grid
+element-sizing, from a non-text value that differs under Tequila. Every other
+hypothesis is eliminated (DPI, Skia/text measurement, drawing/clip APIs, glyph
+raster, missing Win32/D3D entry points, the full `FUN_1402c4ba0` arg set).
+
+The single remaining unknown -- which instruction computes that `1` -- sits in
+overlapping-instruction, non-standard-frame Delphi grid code that defeats every
+unwinding method, in an app too multi-threaded for gdb's `record`. Realistic
+ways to cross it in a future session (fresh environment):
+1. **btrace with `set scheduler-locking step` + a tight window**, so only the
+   layout thread runs during the recorded `continue` (avoids the multi-thread
+   failure), then `bt`/`reverse-stepi` from the collapsed cell. The most
+   promising, if the single-thread window doesn't deadlock on a cross-thread
+   wait.
+2. **A Tequila-side instrumentation hook**: since the value is in-process and
+   Tequila controls the guest's memory, add a temporary hook that dumps the
+   grid's row/element-height state, rather than trying to unwind.
+3. **Patient manual RE** of the Delphi rect-builder starting from the one
+   reliable anchor, `FUN_1402c4ba0`, following indirect/vtable calls by setting
+   breakpoints and observing which fire (not by static disassembly).
+
+### Original plan (now partly executed)
+
+Run the identical `break *0x1402c4ba0` under the real Wine install
+(which renders this dialog correctly; RootsMagic maps at the same
+`0x140000000` base under Wine, so the same guest breakpoint works -- via
+`winedbg --gdb RootsMagic.exe` + a gdb client). Two outcomes, both decisive:
+- Wine's rect height is ~15-20 -> height-1 is confirmed the bug; the divergence
+  is in the grid's row-height computation reading some value Tequila supplies
+  differently. Compare the two platforms' inputs at `FUN_1402c4ba0` / the cell
+  measurement to find it.
+- Wine's rect height is *also* 1 -> height-1 is **not** the bug; the real
+  difference is elsewhere (how the 1px strip is drawn/overflowed), which would
+  redirect the whole investigation. Either way the ambiguity is resolved in
+  one capture.
+
+An alternative Tequila-side probe: instrument the comment-cell content-height
+measurement (sk4d paragraph layout `0x180010ef0`, height `+0x238`) during Edit
+Person and compare to the 20px paint path; and check whether an
+auto-row-height re-measure/invalidation message is undelivered (relevant to
+the recent TQ22a message-queue work).
+
+### Reusable no-root GDB harness (works under `ptrace_scope=1`)
+
+Attaching is blocked (`ptrace_scope=1`, no passwordless sudo), so launch
+Tequila *as a child* of GDB. What finally worked, after several dead ends:
+
+- Drive everything from a **Python `-x` driver** (`gdb -batch -x driver.py`).
+  GDB's command-script multi-line blocks (`commands`/`python ... end`) are
+  mis-parsed when the script resumes after a `run` stop ("unexpected token
+  end"); a `.py` driver using `gdb.execute(...)` avoids this entirely.
+- Anchor a guest-address breakpoint by first stopping at a **host** symbol
+  that runs after the PE is mapped but before it executes:
+  `break run.rs:564` (just before `run_image`); then `set language c` (so
+  `*(int*)0x...` casts parse in guest frames with no debug info), then set the
+  guest breakpoints at fixed base `0x140000000`.
+- **`handle SIGSEGV nostop noprint pass` is required** -- RootsMagic/FireMonkey
+  routinely trigger access violations its own SEH handles; without `pass` GDB
+  steals them and the app dies at startup.
+- Python `gdb.Breakpoint` subclasses whose `stop()` returns `False` log
+  without halting the UI; hardware watchpoints (`WP_WRITE`) do work on guest
+  addresses this way.
+- Use absolute paths in a standalone launch script; stale GDBs sharing one log
+  file caused much confusion.
+
+See [`ROOTSMAGIC12_GHIDRA_HANDOFF_2026-10-27.md`](ROOTSMAGIC12_GHIDRA_HANDOFF_2026-10-27.md)
+for the earlier (single-capture) handoff that this supersedes.
+
+---
+
+**Prior handoff (2026-10-27):** Ghidra analysis and a debugger-launched
 capture have now narrowed the visible Facts-grid fragments to a one-pixel
 clip rectangle applied by a RootsMagic text control before it paints a
 20-pixel-high Skia paragraph. The underlying reason that this control's
