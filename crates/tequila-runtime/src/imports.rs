@@ -544,7 +544,20 @@ fn resolved_entry<'a>(
         guest_thread::set_call_event(outer_call);
         let elapsed = started.map(|started| started.elapsed());
         if render_timing {
-            if elapsed.is_some_and(|elapsed| elapsed >= std::time::Duration::from_millis(25)) {
+            // Imports that are *meant* to block or that only wrap nested work
+            // are skipped: a long wall-clock time on a wait, the message pump,
+            // or a window-proc wrapper is the thread correctly idling or
+            // nesting other calls, never slow runtime code. Leaving them in
+            // drowns the real signal under hundreds of idle-wait lines. Leaf
+            // I/O (network, paint, GDI) is kept — that is where slowness means
+            // something.
+            let structural = matches!(
+                behavior,
+                "SYNC.WAIT" | "SYNC.WAIT_MULTIPLE" | "MESSAGE.DISPATCH" | "WINDOW.PROC.CALL"
+            );
+            if !structural
+                && elapsed.is_some_and(|elapsed| elapsed >= std::time::Duration::from_millis(25))
+            {
                 let arguments = (0..arity)
                     .map(|index| format!("{:#x}", call.u64(index)))
                     .collect::<Vec<_>>();
