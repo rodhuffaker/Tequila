@@ -266,7 +266,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                     // Nothing goes out yet; WinHttpReceiveResponse will send.
                     return call.set_return_u64(1);
                 }
-                (r.url.clone(), r.method.clone(), finalize_headers(r.headers.clone()))
+                (
+                    r.url.clone(),
+                    r.method.clone(),
+                    finalize_headers(r.headers.clone()),
+                )
             };
             let response = match web::request(&method, &url, &request_headers, &body) {
                 Ok(r) => r,

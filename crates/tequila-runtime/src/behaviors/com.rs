@@ -1927,7 +1927,9 @@ pub(super) fn register<'h, H: Host + Sync>(
             let mut clsid = [0u8; 16];
             let _ = s.host.read(call.u64(0) as usize, &mut clsid);
             if com_trace(&s) {
-                eprintln!("COM-ACTIVATE api=CoCreateInstanceEx clsid={clsid:02x?} interfaces={count}");
+                eprintln!(
+                    "COM-ACTIVATE api=CoCreateInstanceEx clsid={clsid:02x?} interfaces={count}"
+                );
             }
             for i in 0..count {
                 let base = i * 24;

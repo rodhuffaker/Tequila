@@ -36,9 +36,13 @@ fn shell_execute<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall, wide: boo
     {
         eprintln!("SHELL-EXECUTE target={target:?}");
     }
-    let is_url = ["http://", "https://", "mailto:", "ftp://", "ftps://", "file://"]
-        .iter()
-        .any(|scheme| target.len() >= scheme.len() && target[..scheme.len()].eq_ignore_ascii_case(scheme));
+    let is_url = [
+        "http://", "https://", "mailto:", "ftp://", "ftps://", "file://",
+    ]
+    .iter()
+    .any(|scheme| {
+        target.len() >= scheme.len() && target[..scheme.len()].eq_ignore_ascii_case(scheme)
+    });
     if is_url {
         let _ = Command::new("xdg-open")
             .arg(target)

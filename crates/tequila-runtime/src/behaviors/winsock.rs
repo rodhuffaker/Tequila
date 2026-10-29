@@ -200,14 +200,12 @@ pub(super) fn register<'h, H: Host + Sync>(
     // Copied (bool) into each closure so it stays silent and cost-free on a
     // normal run.
     let trace = std::env::var_os("TEQUILA_WINSOCK_TRACE").is_some()
-        || state
-            .env_get("TEQUILA_WINSOCK_TRACE")
-            .is_some_and(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "" | "0" | "false" | "off"
-                )
-            });
+        || state.env_get("TEQUILA_WINSOCK_TRACE").is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off"
+            )
+        });
 
     let s = state.clone();
     registry.register(
@@ -273,18 +271,46 @@ pub(super) fn register<'h, H: Host + Sync>(
     // big-endian), safe to implement with no socket behind them. Leaving
     // `htonl` unimplemented previously aborted the whole process on the
     // FamilySearch path. `to_be`/`from_be` are correct on any host endianness.
-    registry.register("WINSOCK.HTONL", Evidence::Documented, DLLS, "htonl", 1, |call| {
-        call.set_return_u64(u64::from((call.u64(0) as u32).to_be()));
-    });
-    registry.register("WINSOCK.NTOHL", Evidence::Documented, DLLS, "ntohl", 1, |call| {
-        call.set_return_u64(u64::from(u32::from_be(call.u64(0) as u32)));
-    });
-    registry.register("WINSOCK.HTONS", Evidence::Documented, DLLS, "htons", 1, |call| {
-        call.set_return_u64(u64::from((call.u64(0) as u16).to_be()));
-    });
-    registry.register("WINSOCK.NTOHS", Evidence::Documented, DLLS, "ntohs", 1, |call| {
-        call.set_return_u64(u64::from(u16::from_be(call.u64(0) as u16)));
-    });
+    registry.register(
+        "WINSOCK.HTONL",
+        Evidence::Documented,
+        DLLS,
+        "htonl",
+        1,
+        |call| {
+            call.set_return_u64(u64::from((call.u64(0) as u32).to_be()));
+        },
+    );
+    registry.register(
+        "WINSOCK.NTOHL",
+        Evidence::Documented,
+        DLLS,
+        "ntohl",
+        1,
+        |call| {
+            call.set_return_u64(u64::from(u32::from_be(call.u64(0) as u32)));
+        },
+    );
+    registry.register(
+        "WINSOCK.HTONS",
+        Evidence::Documented,
+        DLLS,
+        "htons",
+        1,
+        |call| {
+            call.set_return_u64(u64::from((call.u64(0) as u16).to_be()));
+        },
+    );
+    registry.register(
+        "WINSOCK.NTOHS",
+        Evidence::Documented,
+        DLLS,
+        "ntohs",
+        1,
+        |call| {
+            call.set_return_u64(u64::from(u16::from_be(call.u64(0) as u16)));
+        },
+    );
 
     // socket(af, type, protocol): only AF_INET/AF_INET6 stream sockets.
     let shared = sockets.clone();
@@ -352,7 +378,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                         s.table.insert(handle, Sock::Listener(listener));
                     }
                     if trace {
-                        eprintln!("WINSOCK bind handle={handle:#x} addr={addr} actual={actual:?} -> ok");
+                        eprintln!(
+                            "WINSOCK bind handle={handle:#x} addr={addr} actual={actual:?} -> ok"
+                        );
                     }
                     call.set_return_u64(0);
                 }
@@ -382,7 +410,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .map(|s| matches!(s.table.get(&call.u64(0)), Some(Sock::Listener(_))))
                 .unwrap_or(false);
             if trace {
-                eprintln!("WINSOCK listen handle={:#x} is_listener={is_listener}", call.u64(0));
+                eprintln!(
+                    "WINSOCK listen handle={:#x} is_listener={is_listener}",
+                    call.u64(0)
+                );
             }
             if is_listener {
                 call.set_return_u64(0);
@@ -422,7 +453,10 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return call.set_return_u64(INVALID_SOCKET);
             };
             if trace {
-                eprintln!("WINSOCK accept handle={:#x} waiting for connection...", call.u64(0));
+                eprintln!(
+                    "WINSOCK accept handle={:#x} waiting for connection...",
+                    call.u64(0)
+                );
             }
             match listener.accept() {
                 Ok((stream, peer)) => {
@@ -581,7 +615,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                     if trace {
                         let head = String::from_utf8_lossy(&buf[..read.min(160)]);
-                        eprintln!("WINSOCK recv handle={handle:#x} cap={len} read={read} head={head:?}");
+                        eprintln!(
+                            "WINSOCK recv handle={handle:#x} cap={len} read={read} head={head:?}"
+                        );
                     }
                     call.set_return_u64(read as u64);
                 }
@@ -907,7 +943,10 @@ fn write_addrinfo_chain<H: Host + Sync>(
         .map(|addr| ADDRINFO + addr.len())
         .sum::<usize>()
         .max(1);
-    let base = state.host.reserve(total.next_multiple_of(4096), None).ok()?;
+    let base = state
+        .host
+        .reserve(total.next_multiple_of(4096), None)
+        .ok()?;
     let mut cursor = base;
     for (index, (addr, bytes)) in addrs.iter().zip(&sockaddrs).enumerate() {
         let node = cursor;
@@ -917,7 +956,11 @@ fn write_addrinfo_chain<H: Host + Sync>(
         } else {
             sockaddr + bytes.len()
         };
-        let family: u32 = if addr.is_ipv4() { AF_INET as u32 } else { AF_INET6 as u32 };
+        let family: u32 = if addr.is_ipv4() {
+            AF_INET as u32
+        } else {
+            AF_INET6 as u32
+        };
         let mut record = [0u8; ADDRINFO];
         record[0..4].copy_from_slice(&0u32.to_le_bytes()); // ai_flags
         record[4..8].copy_from_slice(&family.to_le_bytes()); // ai_family

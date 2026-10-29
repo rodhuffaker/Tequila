@@ -228,7 +228,10 @@ pub(super) fn register<'h, H: Host + Sync>(
             if std::env::var_os("TEQUILA_OPENGL_TRACE").is_some()
                 && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
             {
-                eprintln!("GRAPHICS-OPENGL-CONTEXT-CREATE hdc={:#x} handle={handle:#x}", call.u64(0));
+                eprintln!(
+                    "GRAPHICS-OPENGL-CONTEXT-CREATE hdc={:#x} handle={handle:#x}",
+                    call.u64(0)
+                );
             }
             call.set_return_u64(handle);
         },
@@ -248,7 +251,9 @@ pub(super) fn register<'h, H: Host + Sync>(
             if std::env::var_os("TEQUILA_OPENGL_TRACE").is_some()
                 && LOGS.fetch_add(1, Ordering::Relaxed) < 2000
             {
-                eprintln!("GRAPHICS-OPENGL-CONTEXT-CURRENT hdc={hdc:#x} handle={handle:#x} ok={ok}");
+                eprintln!(
+                    "GRAPHICS-OPENGL-CONTEXT-CURRENT hdc={hdc:#x} handle={handle:#x} ok={ok}"
+                );
             }
             call.set_return_u64(u64::from(ok));
         },

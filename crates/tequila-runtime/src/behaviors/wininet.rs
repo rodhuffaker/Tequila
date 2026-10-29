@@ -470,9 +470,10 @@ pub(super) fn register<'h, H: Host + Sync>(
             }
             let written = call.u64(3) as usize;
             if written != 0 {
-                let _ = s
-                    .host
-                    .write(written, &(if read_ok { length } else { 0 } as u32).to_le_bytes());
+                let _ = s.host.write(
+                    written,
+                    &(if read_ok { length } else { 0 } as u32).to_le_bytes(),
+                );
             }
             call.set_return_u64(u64::from(read_ok));
         },
