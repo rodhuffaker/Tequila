@@ -2957,11 +2957,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                 }
                 if let Some(started) = blit_started {
                     let total_us = started.elapsed().as_micros();
-                    if total_us >= 25_000 {
+                    if total_us >= 2_000 {
                         eprintln!(
-                            "RENDER-BITBLT size={}x{} snapshot_us={snapshot_us} draw_us={}",
+                            "RENDER-BITBLT size={}x{} src={}x{} snapshot_us={snapshot_us} draw_us={}",
                             w,
                             h,
+                            source.width(),
+                            source.height(),
                             total_us.saturating_sub(snapshot_us)
                         );
                     }

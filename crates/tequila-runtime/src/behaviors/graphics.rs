@@ -5034,6 +5034,11 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
         state.host.read(info.backing, &mut bytes).ok()?;
         Some((info, bytes))
     });
+    // Focused, uncapped trace for glyph composites only (the fill color a
+    // mask/atlas run is drawn with, and where on screen). Unlike D3D9-DRAW it
+    // is not capped at the first 48 draws, so a later hover/highlight repaint
+    // is captured. Low volume because it fires only on glyph draws.
+    let glyph_fill_trace = std::env::var_os("TEQUILA_GLYPH_FILL_TRACE").is_some();
     if super::state::render_timing_enabled() {
         let draw_sample = D3D9_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
         if draw_sample < 48 {
@@ -5255,6 +5260,22 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
             eprintln!(
                 "D3D9-BACKBUFFER-GEOMETRY sample={:?} triangle={triangle:?}",
                 backbuffer_draw_sample
+            );
+        }
+        if glyph_fill_trace
+            && primitive == 0
+            && (pixel_shader_alpha_mask || fixed_function_glyph_atlas)
+        {
+            eprintln!(
+                "GLYPH-FILL hwnd={hwnd:#x} alpha_mask={pixel_shader_alpha_mask} atlas={fixed_function_glyph_atlas} c0={pixel_shader_color:?} vtx_colors=[{:#010x},{:#010x},{:#010x}] pos=[{:?},{:?},{:?}] clip={clip:?} tex={}x{} blend=({src_blend},{dest_blend})",
+                triangle[0].1,
+                triangle[1].1,
+                triangle[2].1,
+                triangle[0].0,
+                triangle[1].0,
+                triangle[2].0,
+                texture.map_or(0, |info| info.width),
+                texture.map_or(0, |info| info.height),
             );
         }
         if fixed_function_glyph_atlas {
