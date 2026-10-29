@@ -34,6 +34,11 @@ const ALT_STACK_BYTES: usize = 1024 * 1024;
 /// an unwinder may look a little below).
 const STACK_GAP: u64 = 256;
 
+// `si_code` for a single-step `SIGTRAP` (`TRAP_TRACE`): the trap flag stepped
+// one instruction, as opposed to an `int3` breakpoint. The `libc` crate does
+// not name it.
+const TRAP_TRACE: libc::c_int = 2;
+
 // `si_code` values of `SIGFPE` (the `libc` crate does not name them).
 const FPE_INTDIV: libc::c_int = 1;
 const FPE_INTOVF: libc::c_int = 2;
@@ -172,6 +177,8 @@ fn classify(
             0,
         ),
         libc::SIGILL => (FaultKind::IllegalInstruction, 0, 0),
+        // `SIGTRAP`: a single-step (trap flag) or an `int3` breakpoint.
+        _ if code == TRAP_TRACE => (FaultKind::SingleStep, 0, 0),
         _ => (FaultKind::Breakpoint, 0, 0),
     }
 }

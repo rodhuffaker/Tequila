@@ -40,10 +40,10 @@ const DLLS: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll"];
 
 /// `CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS | FLOATING_POINT`: what a
 /// captured context holds.
-const CONTEXT_CAPTURED: u32 = 0x10000F;
+pub(super) const CONTEXT_CAPTURED: u32 = 0x10000F;
 
 /// The offsets of a Windows x64 `CONTEXT`.
-mod at {
+pub(super) mod at {
     pub const FLAGS: usize = 0x30;
     pub const MXCSR: usize = 0x34;
     pub const EFLAGS: usize = 0x44;
@@ -1222,6 +1222,18 @@ pub(super) fn register<'h, H: Host + Sync>(
             // Safety: `FaultFrame` is plain integers, and `bytes` is exactly its size.
             let frame: FaultFrame =
                 unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const FaultFrame) };
+            // A breakpoint set by the diagnostic probe (TEQUILA_PROBE_BP) is
+            // serviced and the guest resumed here, never raised at the guest.
+            if super::probe::enabled(&s) {
+                super::probe::arm(&s);
+                let kind = FaultKind::from_u32(frame.kind);
+                if let Some(breakpoint @ (FaultKind::Breakpoint | FaultKind::SingleStep)) = kind {
+                    let is_breakpoint = matches!(breakpoint, FaultKind::Breakpoint);
+                    if super::probe::on_trap(&s, call, &frame, is_breakpoint) {
+                        return;
+                    }
+                }
+            }
             let stack = read_bytes(&s, frame.gpr[4], 128).map(|bytes| {
                 bytes
                     .chunks_exact(8)
