@@ -44,6 +44,7 @@ mod msgbox;
 mod opengl;
 mod paint;
 mod place;
+mod probe;
 mod process;
 mod query;
 mod rebar;
@@ -387,6 +388,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
         }),
         modules: Box::new(move |modules| {
             loaded.set_modules(modules);
+            probe::arm(&loaded);
         }),
     });
     registry

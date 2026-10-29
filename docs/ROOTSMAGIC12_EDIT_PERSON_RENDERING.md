@@ -1,6 +1,237 @@
 # RootsMagic 12 Edit Person rendering investigation
 
-**Current handoff (2026-10-28):** A live GDB session (reliable harness, see
+**Current handoff (2026-10-28, session 8 — DirectWrite pool exhaustion fixed and visually verified).**
+The Facts row collapse came from two monotonically allocated DirectWrite
+pools. `CreateTextFormat` exhausted its 128-object pool first; after that pool
+was enlarged, `CreateTextLayout` exhausted its 224-object pool. Both failures
+returned `E_OUTOFMEMORY`. `FUN_14133b920` takes its failure path with an empty
+rect, then its common epilogue adds 1 DIP to the bottom edge, producing the
+observed `{0,0,0,1}` rect. This is why the earlier larger format pool only
+moved the failure from hit 128 to hit 224.
+
+The source now interns formats by size/weight/style/stretch and layouts by
+text, format, dimensions, and GDI-compatible options. Identical objects are
+reused across redraws. The layout arena is moved to `0x200000`, after the
+existing 2 MiB graphics arena, and the reservation is expanded to 6 MiB with
+capacity for 1,024 distinct layouts. The COM object pools no longer consume
+one entry for each repaint.
+
+Verification: `cargo build --release -p tequila-cli` succeeded with three
+pre-existing warnings. A live probe at the helper return logged only normal
+19-DIP rects and no collapsed rects. The rebuilt Edit Person Facts screenshot
+shows all five Details rows fully readable. Capture:
+`/tmp/rm12-layout-cache-check-edit-person.png`. The probe output is
+`/tmp/rm12-layout-cache-check.log`.
+
+**Prior handoff (2026-10-28, session 5 — caller clamp traced).** The direct
+caller at `0x14134934b` copies its input rect from `[RBP+0x1d0]` to
+`[RBP+0x1c0]`, then may clamp the copy's bottom edge using the float at
+`[RBP+0x1bc]`. In one live capture, all 404 pre-copy source rectangles were
+normal height (13.5–26 DIP); none were under 2 DIP. The 1 DIP height is thus
+introduced by this clamp or the value it consumes, not by the source rect.
+
+The value at `[RBP+0x1bc]` is an out parameter from a preceding call to
+`FUN_141342ca0` at `0x141349291`. A probe at its return (`0x141349296`) captured
+236 rows: ordinary source rectangles (13.5–56 DIP) had a clamp output of 0.
+That is not the collapsed Details path. The later call at `0x141349616` is the
+verified one that passes the adjusted rectangle into the grid element. A live
+probe at its return (`0x14134961b`) captured 728 Details rows with
+`[RBP+0x1c0]` exactly 1 DIP high (for example `[2,14.5,98,15.5]`) while
+`[RBP+0x1bc]` remained 0. The source rect was 13.5 DIP high earlier at
+`0x14134934b`. Thus the bad height is established before or during this later
+call, independently of the zero clamp output. Current capture:
+`/tmp/rm12-adjusted-rect.log`.
+
+Next, probe the call instruction at `0x141349616`, with explicit re-arm at its
+return `0x14134961b` and `TEQUILA_PROBE_HEIGHT_RBP_OFFSET=0x1ac` (no height
+filter). The probe's float window will expose locals `[RBP+0x1ac..0x1d8]`,
+including the branch selector at `+0x1b3`, adjusted rect at `+0x1c0`, and source
+rect at `+0x1d0`, before the callee runs. This should tell whether the caller
+has already written the 1 DIP rect or the callee does it.
+
+`probe.rs` now supports `TEQUILA_PROBE_RBP_RECT_VALUE_OFFSET` to dump an inline
+`TRectF` at `[RBP+offset]` and use its height for optional filtering. Release
+build succeeded. The initial source/height capture is
+`/tmp/rm12-precopy-rect.log`.
+
+**Current handoff (2026-10-28, session 4 — live Details-row capture).**
+This session verified repeated breakpoints and captured the Edit Person Facts rows. Read this section first, then the older
+"Current handoff" below for the full characterization (which is unchanged).
+
+### DirectWrite layout vtable collision found (2026-10-28)
+
+`text_layout_entry` returned layout objects with the 24-entry generic
+`RESOURCE_VTABLE`, but RootsMagic calls `IDWriteTextLayout::GetMetrics` and
+`GetOverhangMetrics` at slots 60 and 61 (`+0x1e0` and `+0x1e8`). Since
+`WRITE_FACTORY_VTABLE` starts at `RESOURCE_VTABLE + 0x100`, those reads
+dispatched to unrelated factory slots 28 and 29. A separate 64-entry layout
+vtable is now installed at `TEXT_LAYOUT_VTABLE`; its metrics methods write the
+expected output structures. The first attempted location overlapped generated
+code, was caught by a startup crash, and was moved to the unused `0x1f0000`
+area before the successful build.
+
+With the field offset corrected, a live `TEQUILA_GRAPHICS_TRACE=1` run showed
+15-DIP text layouts returning 18-DIP heights (for example, “Marie Andersen”
+returned 18). The Edit Person screenshot from that run still showed the
+Details fragments, so this vtable defect is real but **not yet demonstrated
+to cause the one-pixel element**. Startup exhausted the first 64-entry trace
+sample budget before the Facts table was opened; a later markup-filtered
+capture was started but did not produce a usable result. The current working
+tree keeps the vtable correction, and the missing evidence is whether the
+markup-bearing Details cells call this metrics path at all.
+
+### Decision: the `--trace-file` approach was tried and abandoned as structurally blind
+
+The flight recorder (`--trace-file <path>`, writes every event as NDJSON;
+`crates/tequila-observe/src/recorder.rs`, `event.rs`) was evaluated as a way to
+"diff the one wrong API return value" and rejected after measurement:
+
+- **Volume:** a 30 s headless startup produced **2.75 GB / 5.48 M lines**
+  (~183 k lines/s), 95 % of it `CRT.STRING`/`HEAP.*`/`TEXT.*`/`THREAD.ID` noise.
+  The write path is a single global `Mutex<BufWriter>` serialized per import
+  call, which would starve the paint thread during an interactive Edit Person
+  capture (same failure mode as the sk4d probe).
+- **Blind to out-params (decisive):** each `Event` records `arguments` (the
+  integer register args + caller + symbol) and `result` = `{returned: <RAX>,
+  exit_requested}` — i.e. **only the return register, never the caller's output
+  buffer.** `WINDOW.RECT.GET` (GetClientRect/GetWindowRect, 20.8 k calls)
+  therefore records only `returned: 0x1` (the BOOL); the actual `RECT` written
+  to `*arg1` is invisible. The collapsed height is a dimension in an out-param,
+  so the recorder cannot see it.
+- **What *is* visible was clean:** APIs that return a dimension in RAX are
+  captured. `SYSTEM.METRICS.GET` (GetSystemMetrics) was scanned across the whole
+  trace — nothing anomalous (SM_REMOTESESSION=0, screen 1024×768 headless, no
+  metric returning 1 into a layout). There is **no** `GDI.DEVICE.CAPS`
+  (GetDeviceCaps), `TEXT.METRICS` (GetTextMetrics), or text-extent behavior at
+  all — the grid does not measure via GDI.
+- **Architectural reason it can't work:** FireMonkey draws the whole grid on one
+  form HWND and computes per-cell layout in its own scene graph. The collapsed
+  element height is computed *inside* FireMonkey and never crosses the Tequila
+  import boundary — exactly what the exhaustive API elimination (below) already
+  concluded. So no amount of boundary tracing, even enriched to capture
+  out-params, is likely to surface this value.
+
+(Behavior-frequency breakdown and the GetSystemMetrics scan were done with
+streaming `grep`/`python3` over the NDJSON; the 2.75 GB smoke file has been
+deleted. Re-running `--trace-file` for this bug is **not** a useful next step.)
+
+### In-process software-breakpoint probe (`TEQUILA_PROBE_BP`)
+
+The flight recorder cannot expose the FireMonkey-local rectangle, so the probe
+patches guest code directly. It is armed from the `modules` process hook after
+static modules are mapped and before TLS callbacks or the entry point.
+
+A breakpoint hit restores the original entry byte, logs the registers and
+`TRectF` at `rdx`, and sets a temporary `int3` at the function return address.
+When the function returns, Tequila restores that byte and re-arms the entry
+breakpoint. This avoids the runtime resume trampoline's missing EFLAGS restore;
+setting TF through `request_resume` did not work. Both breakpoint and return
+handling run in `EXCEPTION.FAULT` behavior, never in signal context. Another
+thread can still pass the restored entry during the short disabled window.
+
+**Code in the working tree:**
+
+- `crates/tequila-runtime/src/behaviors/probe.rs` implements configuration,
+  post-load arming, return-site re-arming, optional height filtering, and the
+  register/stack/rectangle dump.
+- `crates/tequila-runtime/src/behaviors/mod.rs` arms the probe from the
+  post-load `modules` process hook. `seh.rs` routes probe-owned breakpoint
+  faults to it and resumes them.
+- `crates/tequila-host-linux/src/faults.rs` distinguishes `SIGTRAP` with
+  `si_code == TRAP_TRACE` as `FaultKind::SingleStep`. The current probe no
+  longer depends on that path; this remains a separate correctness fix.
+
+**Settings:**
+
+- `TEQUILA_PROBE_BP`: comma/space-separated hex guest addresses.
+- `TEQUILA_PROBE_OUT`: output path; defaults to `tequila-probe.log`.
+- `TEQUILA_PROBE_MAX`: maximum logged samples; defaults to 200000.
+- `TEQUILA_PROBE_HEIGHT_MAX`: optional maximum `rdx` rectangle height to log.
+- `TEQUILA_PROBE_KEEP`: ordinary samples retained before height filtering;
+  defaults to 12.
+- `TEQUILA_PROBE_RECT_STACK_OFFSET`: read the rectangle pointer from
+  `[RSP+offset]`; otherwise the selected argument register is used.
+- `TEQUILA_PROBE_RECT_REGISTER`: one of `rcx`, `rdx` (default), `r8`, or `r9`.
+- `TEQUILA_PROBE_HEIGHT_RBP_OFFSET`: read a float at `[RBP+offset]` for
+  filtering and record that float plus a small stack window.
+- `TEQUILA_PROBE_RBP_RECT_POINTER_OFFSET`: also dump a rectangle pointer from
+  `[RBP+offset]` for tracing upstream geometry.
+- `TEQUILA_PROBE_RBP_RECT_VALUE_OFFSET`: dump a `TRectF` stored inline at
+  `[RBP+offset]` and use its height for optional filtering.
+- `TEQUILA_PROBE_REARM_AT`: explicit instruction address for re-arming after a
+  hit when the current stack frame has no usable return address.
+
+### Breakpoint cycle verification
+
+A headless run at `0x140907170` with `TEQUILA_PROBE_MAX=50` wrote 50 hits and
+continued until the requested 15-second timeout. Repeated hits confirm that the
+return-site breakpoint restores and re-arms the entry breakpoint. An earlier
+attempt to set TF through `request_resume` recorded only one hit; the resume
+assembly does not restore EFLAGS. An attempted `iretq` workaround crashed and
+was reverted.
+
+### Live Edit Person capture
+
+The interactive run used `TEQUILA_PROBE_BP=0x1402c4ba0`,
+`TEQUILA_PROBE_HEIGHT_MAX=2`, `TEQUILA_PROBE_KEEP=12`, and
+`TEQUILA_PROBE_MAX=100`. I opened Marie Andersen's Edit Person dialog in the
+read-only `pockenthal.rmtree` database. The broken Details fragments were
+visible in the lower Facts table; the screenshot is `/tmp/rm12-editperson-filtered.png`
+and the log is `/tmp/rm12-row-probe.log`.
+
+The log contains 94 samples: 12 ordinary startup samples with `h=48`, then 82
+Details-grid samples with `h=1`. A representative Details rectangle is
+`[2, 14.5, 448, 15.5]` (`w=446`, `h=1`); other collapsed widths include 126
+and 96 px. This confirms the one-pixel rectangle is passed into
+`FUN_1402c4ba0` before the text-control paint routine clips or draws it. The
+48 px startup samples came through the same constructor but are from a different
+UI element, so they are not a same-grid healthy-row control.
+
+### Upstream call-site capture
+
+A second live capture probed the verified virtual-call site `0x141343631`
+inside the grid layout path, with `TEQUILA_PROBE_REARM_AT=0x141343637` and
+`TEQUILA_PROBE_RBP_RECT_POINTER_OFFSET=0x450`. The explicit re-arm address is
+the instruction immediately after the virtual call; this frame has no usable
+return address on its stack. The capture produced 84 samples: 82 Details-row
+calls had `h=1` both in the rectangle passed to the virtual method and in the
+upstream rectangle pointer read from `[RBP+0x450]`. The two ordinary samples
+had `h=16` in both places. Thus this layout method receives the collapsed
+height already present; its adjustment does not create the one-pixel row.
+
+The Ghidra label `FUN_141342be0` did not fire when probed, so it is not
+established as the live method entry. The saved upstream pointer is a source
+rectangle, but the code that constructs it (or supplies it to this grid path)
+is still unidentified. The previous GDB stack scan was not a dependable way
+to name callers. Continue from the verified call site and trace the data
+producer of `[RBP+0x450]`; compare it with a healthy row in the same dialog.
+
+### How to run the probe
+
+```bash
+# Re-arm smoke check
+TEQUILA_PROBE_BP=0x140907170 TEQUILA_PROBE_OUT=/tmp/probe.log TEQUILA_PROBE_MAX=50 \
+  ./target/release/tequila run --display headless --timeout-ms 15000 "<RootsMagic.exe>"
+
+# Interactive Details-row capture
+TEQUILA_PROBE_BP=0x1402c4ba0 TEQUILA_PROBE_OUT=/tmp/rm12-row-probe.log \
+TEQUILA_PROBE_MAX=100 TEQUILA_PROBE_HEIGHT_MAX=2 TEQUILA_PROBE_KEEP=12 \
+  ./target/release/tequila run --display linux --timeout-ms 600000 "<RootsMagic.exe>"
+
+# Grid-call source rectangle capture
+TEQUILA_PROBE_BP=0x141343631 TEQUILA_PROBE_REARM_AT=0x141343637 \
+TEQUILA_PROBE_RBP_RECT_POINTER_OFFSET=0x450 \
+TEQUILA_PROBE_OUT=/tmp/rm12-grid-callsite.log TEQUILA_PROBE_MAX=100 \
+TEQUILA_PROBE_HEIGHT_MAX=2 TEQUILA_PROBE_KEEP=12 \
+  ./target/release/tequila run --display linux --timeout-ms 600000 "<RootsMagic.exe>"
+```
+
+Everything from here down is the prior handoff and the full characterization —
+unchanged and still the source of truth for the bug itself.
+
+---
+
+**Prior handoff (2026-10-28):** A live GDB session (reliable harness, see
 below) traced the full value chain behind the one-pixel clip and **ruled out
 DPI**. The Details cells are not mis-drawn and not mis-clipped by accident --
 their actual **row/content height is a real value of exactly `1.0`**, while

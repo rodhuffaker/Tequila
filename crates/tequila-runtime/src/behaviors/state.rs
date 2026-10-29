@@ -351,10 +351,12 @@ pub(crate) struct ProcessState<'h, H: Host> {
     /// Stable host dispatch entries used by the guest-side graphics COM objects.
     pub(crate) graphics_entries: Mutex<Vec<Box<ImportEntry<'h>>>>,
     pub(crate) graphics_brush_count: AtomicU32,
-    /// Number of DirectWrite text format objects allocated in the graphics arena.
-    pub(crate) graphics_text_format_count: AtomicU32,
+    /// Interned DirectWrite text formats, keyed by their modeled attributes.
+    pub(crate) graphics_text_formats: Mutex<HashMap<(u32, u32, u32, u32), usize>>,
     /// Number of DirectWrite text layout objects allocated in the graphics arena.
     pub(crate) graphics_text_layout_count: AtomicU32,
+    /// Interned DirectWrite text layouts, keyed by their modeled content and constraints.
+    pub(crate) graphics_text_layouts: Mutex<HashMap<super::graphics::TextLayoutKey, usize>>,
     /// Number of DirectWrite glyph analysis objects allocated in the graphics arena.
     pub(crate) graphics_glyph_analysis_count: AtomicU32,
     /// Arguments retained by IDWriteGlyphRunAnalysis stand-ins.
@@ -663,8 +665,9 @@ impl<'h, H: Host> ProcessState<'h, H> {
             d3d11_children: Mutex::new(HashMap::new()),
             graphics_entries: Mutex::new(Vec::new()),
             graphics_brush_count: AtomicU32::new(0),
-            graphics_text_format_count: AtomicU32::new(0),
+            graphics_text_formats: Mutex::new(HashMap::new()),
             graphics_text_layout_count: AtomicU32::new(0),
+            graphics_text_layouts: Mutex::new(HashMap::new()),
             graphics_glyph_analysis_count: AtomicU32::new(0),
             graphics_glyph_analyses: Mutex::new(HashMap::new()),
             graphics_bitmaps: Mutex::new(HashMap::new()),

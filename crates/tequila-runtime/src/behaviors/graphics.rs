@@ -13,7 +13,7 @@ use super::state::ProcessState;
 use crate::{evidence::Evidence, registry::Registry};
 
 const DXGI_ERROR_UNSUPPORTED: u64 = 0x887A_0004;
-const PAGE_COUNT: usize = 512;
+const PAGE_COUNT: usize = 1536;
 const FACTORY_OBJECT: usize = 0x100;
 const TARGET_OBJECT: usize = 0x120;
 const DC_TARGET_OBJECT: usize = 0x1a0;
@@ -46,6 +46,12 @@ const FONT_NAMES_VTABLE: usize = 0xF00;
 const FONT_FILE_VTABLE: usize = 0xF50;
 const FONT_FILE_LOADER_VTABLE: usize = 0xF90;
 const FONT_FILE_STREAM_VTABLE: usize = 0xFC0;
+// IDWriteTextLayout extends IDWriteTextFormat beyond the generic resource
+// methods. Keep its full vtable in its own allocation: RESOURCE_VTABLE is
+// adjacent to WRITE_FACTORY_VTABLE, so indexing a short shared table at
+// IDWriteTextLayout::GetMetrics (slot 60) otherwise dispatches into the
+// factory's unrelated slot 28.
+const TEXT_LAYOUT_VTABLE: usize = 0x1F0000;
 const GLYPH_ANALYSIS_OFFSET: usize = 0x100000;
 /// Scratch space for `IDWriteGeometrySink::AddLines`' point array: well
 /// clear of `GLYPH_ANALYSIS_OFFSET`'s own 0x40000-byte span and still inside
@@ -55,11 +61,16 @@ const GLYPH_ANALYSIS_OFFSET: usize = 0x100000;
 const GEOMETRY_SINK_SCRATCH_OFFSET: usize = 0x180000;
 const GLYPH_ANALYSIS_CAPACITY: usize = 16_384;
 const FONT_FILE_DATA_OFFSET: usize = 0x40000;
+// 256 32-byte format objects fit in the gap before text-layout objects. The
+// handler interns identical formats, so redraws do not consume this pool.
 const TEXT_FORMATS_OFFSET: usize = 0x10000;
-const TEXT_LAYOUTS_OFFSET: usize = 0x12000;
-// Keep layouts below the glyph-analysis area at 0x100000. Each layout gets
-// one 4 KiB slot, enough for its metadata and up to 2,000 UTF-16 code units.
-const TEXT_LAYOUT_CAPACITY: usize = 224;
+const TEXT_FORMAT_CAPACITY: usize = 256;
+// Place layouts after the existing 2 MiB graphics arena so they cannot overlap
+// the font file data, glyph analysis, or geometry-sink scratch.
+const TEXT_LAYOUTS_OFFSET: usize = 0x200000;
+// Each interned layout gets one 4 KiB slot, enough for metadata and up to
+// 2,000 UTF-16 code units.
+const TEXT_LAYOUT_CAPACITY: usize = 1024;
 const CODE_OFFSET: usize = PAGE_SIZE;
 
 #[derive(Clone, Debug)]
@@ -79,6 +90,18 @@ pub(crate) struct D2dBitmap {
     pixel_format: u32,
     alpha_mode: u32,
     pixels: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct TextLayoutKey {
+    format: usize,
+    max_width: u32,
+    max_height: u32,
+    text: Vec<u8>,
+    gdi_compatible: bool,
+    pixels_per_dip: u32,
+    use_gdi_natural: u64,
+    transform: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -6506,22 +6529,35 @@ fn initialize_objects<'h, H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
                 return;
             }
-            let index = state
-                .graphics_text_format_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                as usize;
-            if index >= 128 {
+            let size = call.f32(6).clamp(1.0, 256.0);
+            let weight = call.u64(3) as u32;
+            let style = call.u64(4) as u32;
+            let stretch = call.u64(5) as u32;
+            let key = (size.to_bits(), weight, style, stretch);
+            let Ok(mut formats) = state.graphics_text_formats.lock() else {
+                call.set_return_u64(0x8007_000E);
+                return;
+            };
+            if let Some(&object) = formats.get(&key) {
+                if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8007_0057);
+                }
+                return;
+            }
+            let index = formats.len();
+            if index >= TEXT_FORMAT_CAPACITY {
                 call.set_return_u64(0x8007_000E);
                 return;
             }
             let object = base + TEXT_FORMATS_OFFSET + index * 32;
-            let size = call.f32(6).clamp(1.0, 256.0);
             if graphics_trace(&state) && DWRITE_FORMAT_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
                 eprintln!(
                     "DWRITE-SCALE text-format size_dip={size:?} system_dpi={} weight={} style={} family_ptr={:#x}",
                     state.display.dpi(),
-                    call.u64(3),
-                    call.u64(4),
+                    weight,
+                    style,
                     call.u64(1)
                 );
             }
@@ -6531,12 +6567,17 @@ fn initialize_objects<'h, H: Host + Sync>(
             let _ = state.host.write(object + 8, &size.to_le_bytes());
             let _ = state
                 .host
-                .write(object + 12, &(call.u64(3) as u32).to_le_bytes());
+                .write(object + 12, &weight.to_le_bytes());
             let _ = state
                 .host
-                .write(object + 16, &(call.u64(4) as u32).to_le_bytes());
-            let _ = state.host.write(output, &(object as u64).to_le_bytes());
-            call.set_return_u64(0);
+                .write(object + 16, &style.to_le_bytes());
+            let _ = state.host.write(object + 20, &stretch.to_le_bytes());
+            if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+                formats.insert(key, object);
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
         }
     });
     let create_text_layout = text_layout_entry(state, base, &mut code, false);
@@ -7150,6 +7191,34 @@ fn initialize_objects<'h, H: Host + Sync>(
     resource_vtable[11] = get_metrics;
     put_vtable(state, base + RESOURCE_VTABLE, &resource_vtable)?;
 
+    // IDWriteTextLayout inherits the format interface, then adds methods
+    // through GetOverhangMetrics (slot 61). Its object must not share the
+    // short generic resource vtable: slot 60 is GetMetrics and slot 61 is
+    // GetOverhangMetrics.
+    let get_text_metrics = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 2, move |call| {
+            if let Some(state) = weak.upgrade() {
+                write_text_layout_metrics(&state, call.u64(0) as usize, call.u64(1) as usize);
+            }
+            call.set_return_u64(0);
+        })
+    };
+    let mut text_layout_vtable = resource_vtable.clone();
+    text_layout_vtable.resize(64, no_op);
+    text_layout_vtable[60] = get_text_metrics;
+    let weak = Arc::downgrade(state);
+    text_layout_vtable[61] = graphics_entry(state, base, &mut code, 2, move |call| {
+        if let Some(state) = weak.upgrade() {
+            let output = call.u64(1) as usize;
+            if output != 0 {
+                let _ = state.host.write(output, &[0; 16]);
+            }
+        }
+        call.set_return_u64(0);
+    });
+    put_vtable(state, base + TEXT_LAYOUT_VTABLE, &text_layout_vtable)?;
+
     // Expose the selected host font through distinct IDWriteFont and
     // IDWriteFontFace objects. Their vtables are not interchangeable: slot 13
     // is CreateFontFace on IDWriteFont and ReleaseFontTable on IDWriteFontFace.
@@ -7461,9 +7530,7 @@ fn initialize_objects<'h, H: Host + Sync>(
         let count = (call.u64(5) as usize).min(4096);
         let sink = call.u64(8) as usize;
         if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
-            eprintln!(
-                "DWRITE-GLYPH-RUN-OUTLINE em_size={em_size} count={count} sink={sink:#x}"
-            );
+            eprintln!("DWRITE-GLYPH-RUN-OUTLINE em_size={em_size} count={count} sink={sink:#x}");
         }
         if count == 0 || glyphs_ptr == 0 || sink == 0 {
             call.set_return_u64(0);
@@ -8134,7 +8201,9 @@ fn initialize_objects<'h, H: Host + Sync>(
             return;
         };
         if rm12_glyph_trace(&state)
-            && analysis.as_ref().is_some_and(|item| item.glyph_run.em_size <= 18.0)
+            && analysis
+                .as_ref()
+                .is_some_and(|item| item.glyph_run.em_size <= 18.0)
         {
             static BOUNDS: AtomicU64 = AtomicU64::new(0);
             let sample = BOUNDS.fetch_add(1, Ordering::Relaxed);
@@ -8569,6 +8638,40 @@ fn text_layout_entry<'h, H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
                 return;
             }
+            let text_ptr = call.u64(1) as usize;
+            let length = (call.u64(2) as usize).min(2000);
+            let Some(bytes) = read_utf16(&state, text_ptr, length) else {
+                call.set_return_u64(0x8007_0057);
+                return;
+            };
+            let max_width = call.f32(4).max(0.0);
+            let max_height = call.f32(5).max(0.0);
+            let key = TextLayoutKey {
+                format: call.u64(3) as usize,
+                max_width: max_width.to_bits(),
+                max_height: max_height.to_bits(),
+                text: bytes.clone(),
+                gdi_compatible,
+                pixels_per_dip: if gdi_compatible {
+                    call.f32(6).to_bits()
+                } else {
+                    0
+                },
+                use_gdi_natural: if gdi_compatible { call.u64(7) } else { 0 },
+                transform: if gdi_compatible { call.u64(8) } else { 0 },
+            };
+            let Ok(mut layouts) = state.graphics_text_layouts.lock() else {
+                call.set_return_u64(0x8007_000E);
+                return;
+            };
+            if let Some(&object) = layouts.get(&key) {
+                if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+                    call.set_return_u64(0);
+                } else {
+                    call.set_return_u64(0x8007_0057);
+                }
+                return;
+            }
             let index = state
                 .graphics_text_layout_count
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -8578,17 +8681,9 @@ fn text_layout_entry<'h, H: Host + Sync>(
                 return;
             }
             let object = base + TEXT_LAYOUTS_OFFSET + index * 4096;
-            let text_ptr = call.u64(1) as usize;
-            let length = (call.u64(2) as usize).min(2000);
-            let Some(bytes) = read_utf16(&state, text_ptr, length) else {
-                call.set_return_u64(0x8007_0057);
-                return;
-            };
-            let max_width = call.f32(4).max(0.0);
-            let max_height = call.f32(5).max(0.0);
             let _ = state
                 .host
-                .write(object, &((base + RESOURCE_VTABLE) as u64).to_le_bytes());
+                .write(object, &((base + TEXT_LAYOUT_VTABLE) as u64).to_le_bytes());
             let _ = state.host.write(object + 8, &call.u64(3).to_le_bytes());
             let _ = state.host.write(object + 16, &max_width.to_le_bytes());
             let _ = state.host.write(object + 20, &max_height.to_le_bytes());
@@ -8596,10 +8691,97 @@ fn text_layout_entry<'h, H: Host + Sync>(
                 .host
                 .write(object + 24, &(length as u32).to_le_bytes());
             let _ = state.host.write(object + 32, &bytes);
-            let _ = state.host.write(output, &(object as u64).to_le_bytes());
-            call.set_return_u64(0);
+            if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+                layouts.insert(key, object);
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
         }
     })
+}
+
+/// Writes the IDWriteTextLayout::GetMetrics result for Tequila's compact
+/// layout object. DirectWrite reports these dimensions in DIPs; the renderer
+/// applies the target scale later, so do the same here.
+fn write_text_layout_metrics<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    layout: usize,
+    output: usize,
+) {
+    if layout == 0 || output == 0 {
+        return;
+    }
+    let mut raw = [0u8; 24];
+    if state.host.read(layout + 8, &mut raw).is_err() {
+        return;
+    }
+    let format = u64::from_le_bytes(raw[0..8].try_into().expect("format pointer")) as usize;
+    let layout_width = f32::from_le_bytes(raw[8..12].try_into().expect("layout width"));
+    let layout_height = f32::from_le_bytes(raw[12..16].try_into().expect("layout height"));
+    let length =
+        (u32::from_le_bytes(raw[16..20].try_into().expect("text length")) as usize).min(2000);
+    let mut size_bytes = [0u8; 4];
+    let size = if format != 0 && state.host.read(format + 8, &mut size_bytes).is_ok() {
+        f32::from_le_bytes(size_bytes).clamp(1.0, 256.0)
+    } else {
+        16.0
+    };
+    let text = read_utf16(state, layout + 32, length)
+        .map(|bytes| {
+            String::from_utf16_lossy(
+                &bytes
+                    .chunks_exact(2)
+                    .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_default();
+    let plain_chars = text
+        .chars()
+        .filter(|ch| !matches!(ch, '<' | '>' | '&' | ';'))
+        .count();
+    let line_count = if text.is_empty() {
+        0
+    } else {
+        let lower = text.to_ascii_lowercase();
+        1 + text.matches('\n').count() + lower.matches("<br").count()
+    };
+    let line_height = size * 1.2;
+    let width = ((plain_chars as f32) * size * 0.55).min(layout_width.max(0.0));
+    // DWRITE_TEXT_METRICS.height is the formatted content height. The
+    // layoutHeight field is only the initial layout-box constraint and may be
+    // smaller than the content height; clamping to it collapses callers that
+    // use a 1-DIP layout box to measure text.
+    let height = if text.is_empty() {
+        size
+    } else {
+        line_height * line_count as f32
+    };
+    static MARKUP_METRICS_LOGS: AtomicU64 = AtomicU64::new(0);
+    static METRICS_LOGS: AtomicU64 = AtomicU64::new(0);
+    static SHORT_METRICS_LOGS: AtomicU64 = AtomicU64::new(0);
+    let markup = text.contains('<') || text.contains('&');
+    if graphics_trace(state)
+        && (((height <= 2.0 || layout_height <= 2.0)
+            && SHORT_METRICS_LOGS.fetch_add(1, Ordering::Relaxed) < 256)
+            || (markup && MARKUP_METRICS_LOGS.fetch_add(1, Ordering::Relaxed) < 128)
+            || METRICS_LOGS.fetch_add(1, Ordering::Relaxed) < 64)
+    {
+        eprintln!(
+            "DWRITE-LAYOUT-METRICS markup={markup} layout={layout:#x} output={output:#x} format={format:#x} size={size} text={text:?} max=({layout_width},{layout_height}) result=({width},{height}) lines={line_count}"
+        );
+    }
+    let mut metrics = [0u8; 36];
+    for (index, value) in [0.0, 0.0, width, width, height, layout_width, layout_height]
+        .into_iter()
+        .enumerate()
+    {
+        metrics[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    metrics[28..32].copy_from_slice(&u32::from(line_count != 0).to_le_bytes());
+    metrics[32..36].copy_from_slice(&(line_count as u32).to_le_bytes());
+    let _ = state.host.write(output, &metrics);
 }
 
 fn read_utf16<'h, H: Host + Sync>(
