@@ -23,10 +23,10 @@
 //! run the restored instruction, which is acceptable for sampling and keeps the
 //! servicing simple.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tequila_abi::{ImportCall, CONTEXT_SIZE};
@@ -78,8 +78,11 @@ struct Probe {
     /// Optional instruction after the probed call, used to re-arm when the
     /// current stack frame has no usable return address.
     rearm_at: Option<u64>,
-    /// Set once the `int3` bytes have been written into the guest.
-    armed: AtomicBool,
+    /// Addresses whose `int3` has actually been written into the guest. A
+    /// breakpoint in a dynamically-loaded DLL (e.g. one brought in by
+    /// `LoadLibrary`) is not mappable at process start, so `arm` is re-run on
+    /// each module load and patches only the addresses not already in here.
+    armed_addrs: Mutex<HashSet<u64>>,
 }
 
 /// Reads a probe setting from the host environment or, failing that, the
@@ -168,7 +171,7 @@ fn probe<H: Host + Sync>(s: &ProcessState<'_, H>) -> Option<&'static Probe> {
                 rbp_rect_pointer_offset,
                 rbp_rect_value_offset,
                 rearm_at,
-                armed: AtomicBool::new(false),
+                armed_addrs: Mutex::new(HashSet::new()),
             })
         })
         .as_ref()
@@ -186,16 +189,19 @@ pub(super) fn enabled<H: Host + Sync>(s: &ProcessState<'_, H>) -> bool {
 /// code can reach them.
 pub(super) fn arm<H: Host + Sync>(s: &ProcessState<'_, H>) {
     let Some(probe) = probe(s) else { return };
-    if probe.armed.swap(true, Ordering::SeqCst) {
-        return;
-    }
+    let mut armed = probe.armed_addrs.lock().expect("probe armed mutex");
     let mut breakpoints = probe.breakpoints.lock().expect("probe breakpoints mutex");
     for (&address, original) in breakpoints.iter_mut() {
-        let Some(byte) = patch_int3(s, address) else {
-            eprintln!("tequila: probe cannot patch {address:#x}; skipping");
+        if armed.contains(&address) {
             continue;
-        };
-        *original = byte;
+        }
+        // Not yet mappable (e.g. a DLL not loaded at this point); retry on the
+        // next module load rather than warning.
+        if let Some(byte) = patch_int3(s, address) {
+            *original = byte;
+            armed.insert(address);
+            eprintln!("tequila: probe armed {address:#x}");
+        }
     }
 }
 
@@ -229,6 +235,22 @@ pub(super) fn on_trap<H: Host + Sync>(
         if let Some(return_bp) = returns.remove(&address) {
             if !write_bytes(s, address, &[return_bp.original]) {
                 eprintln!("tequila: probe cannot restore return site {address:#x}");
+            }
+            // The probed function has just returned here: rax (gpr[0]) holds its
+            // return value. With TEQUILA_PROBE_RET set, log it so a function
+            // that returns 0 for a specific case (e.g. a skipped glyph run) can
+            // be caught.
+            if std::env::var_os("TEQUILA_PROBE_RET").is_some() {
+                let mut out = probe.out.lock().expect("probe output mutex");
+                let targets: Vec<String> =
+                    return_bp.targets.iter().map(|t| format!("{t:#x}")).collect();
+                let _ = writeln!(
+                    out,
+                    "RET site={address:#x} rax={:#x} for=[{}]",
+                    frame.gpr[0],
+                    targets.join(",")
+                );
+                let _ = out.flush();
             }
             if probe.hits.load(Ordering::Relaxed) < probe.max {
                 let breakpoints = probe.breakpoints.lock().expect("probe breakpoints mutex");
@@ -336,6 +358,21 @@ pub(super) fn on_trap<H: Host + Sync>(
             }
         }
     }
+    // Optional diagnostic: at a `sk4d_paint_set_alphaf` breakpoint the per-draw
+    // opacity arrives as a scalar `f32` in XMM1. With TEQUILA_PROBE_FORCE_ALPHA
+    // set, rewrite an incoming 0.0 to 1.0 so a draw FMX requested at opacity 0
+    // becomes visible — this distinguishes "selected label drawn at alpha 0"
+    // from "selected label never drawn at all".
+    if std::env::var_os("TEQUILA_PROBE_FORCE_ALPHA").is_some() {
+        let incoming = f32::from_bits((frame.xmm[1] & 0xFFFF_FFFF) as u32);
+        if incoming == 0.0 {
+            let mut patched = frame.clone();
+            patched.xmm[1] = (frame.xmm[1] & !0xFFFF_FFFFu128) | u128::from(1.0f32.to_bits());
+            resume(call, &patched, address, frame.eflags);
+            return true;
+        }
+    }
+
     resume(call, frame, address, frame.eflags);
     true
 }
@@ -408,11 +445,11 @@ fn dump<H: Host>(
     rbp_height: Option<f32>,
 ) {
     let gpr = &frame.gpr;
-    let (rcx, rdx, rsp, r8) = (gpr[1], gpr[2], gpr[4], gpr[8]);
+    let (rcx, rdx, rsp, r8, r9) = (gpr[1], gpr[2], gpr[4], gpr[8], gpr[9]);
 
     let mut line = String::with_capacity(512);
     line.push_str(&format!(
-        "bp={address:#x} hit={hit} tid={} rcx={rcx:#x} rdx={rdx:#x} rectptr={rect_pointer:#x} r8={r8:#x} rsp={rsp:#x}",
+        "bp={address:#x} hit={hit} tid={} rcx={rcx:#x} rdx={rdx:#x} rectptr={rect_pointer:#x} r8={r8:#x} r9={r9:#x} rsp={rsp:#x}",
         thread()
     ));
 
@@ -425,7 +462,7 @@ fn dump<H: Host>(
 
     // Return address and a stack window, to locate the (vtable-dispatched)
     // caller that computed the rectangle.
-    if let Some(bytes) = read_bytes(s, rsp, 8 * 32) {
+    if let Some(bytes) = read_bytes(s, rsp, 8 * 96) {
         let quads: Vec<String> = bytes
             .chunks_exact(8)
             .map(|q| format!("{:#x}", u64::from_le_bytes(q.try_into().expect("qword"))))
@@ -433,8 +470,9 @@ fn dump<H: Host>(
         line.push_str(&format!(" ret={} stack=[{}]", quads[0], quads.join(",")));
     }
 
-    // The first 0x40 bytes of the object at rcx and the rect source at r8.
-    for (name, ptr) in [("rcx", rcx), ("r8", r8)] {
+    // The first 0x40 bytes of the object at rcx, the image at rdx, r8, and r9
+    // (draw_image_rect's destination rect / translate deltas live in r9/xmm).
+    for (name, ptr) in [("rcx", rcx), ("rdx", rdx), ("r8", r8), ("r9", r9)] {
         if let Some(bytes) = read_bytes(s, ptr, 0x40) {
             let quads: Vec<String> = bytes
                 .chunks_exact(8)
@@ -487,6 +525,25 @@ fn dump<H: Host>(
     // xmm0..xmm5 raw (volatile float registers, where rect math may live).
     let xmm: Vec<String> = frame.xmm[..6].iter().map(|x| format!("{x:#x}")).collect();
     line.push_str(&format!(" xmm=[{}]", xmm.join(",")));
+
+    // sk4d_canvas_draw_image_rect: the SkPaint is arg 5 at [rsp+0x30], and its
+    // SkColor4f (r,g,b,a floats) is at paint+0x30. Dump it to see the colour a
+    // glyph is actually drawn with.
+    if std::env::var_os("TEQUILA_PROBE_PAINT_COLOR").is_some() {
+        if let Some(pbytes) = read_bytes(s, frame.gpr[4].wrapping_add(0x30), 8) {
+            let paint = u64::from_le_bytes(pbytes.try_into().expect("8 bytes"));
+            if let Some(cbytes) = read_bytes(s, paint.wrapping_add(0x30), 16) {
+                let c: Vec<f32> = cbytes
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes")))
+                    .collect();
+                line.push_str(&format!(
+                    " paint={paint:#x} color4f=[{:.2},{:.2},{:.2},{:.2}]",
+                    c[0], c[1], c[2], c[3]
+                ));
+            }
+        }
+    }
 
     let mut out = probe.out.lock().expect("probe output mutex");
     let _ = writeln!(out, "{line}");

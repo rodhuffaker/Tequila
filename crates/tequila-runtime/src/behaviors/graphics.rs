@@ -6607,7 +6607,22 @@ fn initialize_objects<'h, H: Host + Sync>(
     let get_font_collection =
         add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
     let get_font = add_code_stub(&mut code, base, output_object_stub(2, font, 0));
-    let get_first_matching_font = add_code_stub(&mut code, base, output_object_stub(4, font, 0));
+    let get_first_matching_font = {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, &mut code, 5, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            if graphics_trace(&state) {
+                eprintln!("DWRITE-SEQ matchfont weight={}", call.u64(1) as u32);
+            }
+            let out = call.u64(4) as usize;
+            if out == 0 {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
+            let _ = state.host.write(out, &(font as u64).to_le_bytes());
+            call.set_return_u64(0);
+        })
+    };
     let get_one = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
     let get_dpi = {
         let weak = Arc::downgrade(state);
@@ -7854,12 +7869,20 @@ fn initialize_objects<'h, H: Host + Sync>(
         }
         call.set_return_u64(0);
     });
+    // IDWriteLocalizedStrings::GetStringLength / GetString. Report the family
+    // RootsMagic actually asks for ("Segoe UI"), with a length that matches the
+    // string written below. The previous name ("Trebuchet MS") disagreed with
+    // the requested family and its reported length (11) was one short of the
+    // string, which can make Skia's by-name font/style matching fail.
+    const FAMILY_NAME: &str = "Segoe UI";
     let weak = Arc::downgrade(state);
     names_vtable[7] = graphics_entry(state, base, &mut code, 3, move |call| {
         let Some(state) = weak.upgrade() else { return };
         let ptr = call.u64(2) as usize;
         if ptr != 0 {
-            let _ = state.host.write(ptr, &11u32.to_le_bytes());
+            let _ = state
+                .host
+                .write(ptr, &(FAMILY_NAME.len() as u32).to_le_bytes());
         }
         call.set_return_u64(0);
     });
@@ -7868,8 +7891,8 @@ fn initialize_objects<'h, H: Host + Sync>(
         let Some(state) = weak.upgrade() else { return };
         let ptr = call.u64(2) as usize;
         let size = call.u64(3) as usize;
-        if ptr != 0 && size >= 12 {
-            let bytes: Vec<u8> = "Trebuchet MS"
+        if ptr != 0 && size > FAMILY_NAME.len() {
+            let bytes: Vec<u8> = FAMILY_NAME
                 .encode_utf16()
                 .chain([0])
                 .flat_map(u16::to_le_bytes)
@@ -8289,6 +8312,12 @@ fn initialize_objects<'h, H: Host + Sync>(
             return;
         };
         let texture_type = call.u64(1) as u32;
+        if graphics_trace(&state) {
+            eprintln!(
+                "DWRITE-DRAWGLYPH em={} glyphs={:?} bounds={bounds:?}",
+                analysis.glyph_run.em_size, analysis.glyph_run.glyphs
+            );
+        }
         let Some(bytes) = render_glyph_run_alpha(&analysis, bounds, texture_type) else {
             call.set_return_u64(0x8007_0057);
             return;
@@ -8527,15 +8556,12 @@ fn initialize_objects<'h, H: Host + Sync>(
         if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
             eprintln!("DWRITE-FAMILY requested={requested:?}");
         }
-        let found = [
-            "Trebuchet MS",
-            "Arial",
-            "Segoe UI",
-            "DejaVu Sans",
-            "sans-serif",
-        ]
-        .iter()
-        .any(|family| requested.eq_ignore_ascii_case(family));
+        // Every family resolves to the single host font, so report any
+        // requested family as present (index 0). A hardcoded whitelist here
+        // made Skia treat an unlisted family (e.g. a bold/semibold subfamily
+        // FMX requests for a selected label) as missing and skip the run.
+        let _ = &requested;
+        let found = true;
         if index_ptr != 0 {
             let _ = state.host.write(
                 index_ptr,

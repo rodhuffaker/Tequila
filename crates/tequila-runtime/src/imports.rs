@@ -37,6 +37,7 @@ thread_local! {
 }
 
 static RENDER_TIMING_ENABLED: OnceLock<bool> = OnceLock::new();
+static IMPORT_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
 
 /// Marks one guest mouse message so imports made by its handler are visible
 /// in a narrowly scoped diagnostic run.
@@ -542,6 +543,20 @@ fn resolved_entry<'a>(
         guest_thread::set_call_event(call_id);
         adapter(call);
         guest_thread::set_call_event(outer_call);
+        // General per-import trace for API-divergence diffing (set
+        // TEQUILA_IMPORT_TRACE). Logs every call's symbol, args and return so a
+        // Tequila stream can be diffed against a Wine +relay stream to find an
+        // API whose return value flips an in-guest (FMX) rendering decision.
+        if *IMPORT_TRACE_ENABLED.get_or_init(|| std::env::var_os("TEQUILA_IMPORT_TRACE").is_some()) {
+            let args = (0..arity)
+                .map(|index| format!("{:#x}", call.u64(index)))
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!(
+                "IMPORT behavior={behavior} symbol={symbol} args=[{args}] ret={:#x}",
+                call.returned_u64()
+            );
+        }
         let elapsed = started.map(|started| started.elapsed());
         if render_timing {
             // Imports that are *meant* to block or that only wrap nested work

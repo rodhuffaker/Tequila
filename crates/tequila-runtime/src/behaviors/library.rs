@@ -630,6 +630,10 @@ fn load_dynamic<H: Host + Sync>(s: &State<'_, H>, requested: &str) -> LoadOutcom
         .collect();
     let bases: Vec<u64> = infos.iter().map(|m| m.base).collect();
     s.append_modules(infos);
+    // A probe breakpoint may target a DLL this load just mapped (e.g. one
+    // brought in via LoadLibrary, like sk4d.dll); re-arm so it attaches now
+    // that the pages exist. `arm` only patches addresses not already armed.
+    super::probe::arm(s);
     {
         let modules = s.modules.lock().expect("modules mutex");
         let mut lifetimes = s.module_lifetimes.lock().expect("module lifetimes mutex");
