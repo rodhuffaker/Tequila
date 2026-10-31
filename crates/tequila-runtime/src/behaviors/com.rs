@@ -252,6 +252,15 @@ const IID_IUNKNOWN: [u8; 16] = [
 const IID_IOLE_OBJECT: [u8; 16] = [
     0x12, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
 ];
+const IID_IOLE_IN_PLACE_OBJECT: [u8; 16] = [
+    0x13, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_IOLE_WINDOW: [u8; 16] = [
+    0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_IOLE_IN_PLACE_SITE: [u8; 16] = [
+    0x19, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
 const IID_IPERSIST_STREAM_INIT: [u8; 16] = [
     0x80, 0x23, 0xd5, 0x7f, 0x07, 0x4e, 0x1b, 0x10, 0xae, 0x2d, 0x08, 0x00, 0x2b, 0x2e, 0xc7, 0x13,
 ];
@@ -481,6 +490,17 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         "BrowserEventPointUnadvise",
         "BrowserEventPointEnumConnections",
     ];
+    let in_place_names = [
+        "BrowserInPlaceQueryInterface",
+        "BrowserInPlaceAddRef",
+        "BrowserInPlaceRelease",
+        "BrowserInPlaceGetWindow",
+        "BrowserInPlaceContextSensitiveHelp",
+        "BrowserInPlaceDeactivate",
+        "BrowserInPlaceUIDeactivate",
+        "BrowserInPlaceSetObjectRects",
+        "BrowserInPlaceReactivateAndUndo",
+    ];
     let mut web_names = vec![
         "BrowserWebQueryInterface",
         "BrowserWebAddRef",
@@ -520,6 +540,7 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     let dispatch_methods = resolve(&dispatch_names);
     let connection_methods = resolve(&connection_names);
     let connection_point_methods = resolve(&connection_point_names);
+    let in_place_methods = resolve(&in_place_names);
     let web_methods = resolve(&web_names);
     if ole_methods.contains(&0)
         || persist_methods.contains(&0)
@@ -527,6 +548,7 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         || dispatch_methods.contains(&0)
         || connection_methods.contains(&0)
         || connection_point_methods.contains(&0)
+        || in_place_methods.contains(&0)
         || web_methods.contains(&0)
     {
         return None;
@@ -536,7 +558,7 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     // pointers. IOleObject::GetClientSite must report S_OK and a null site
     // before one has been assigned; E_NOTIMPL makes Delphi's OLE host treat
     // control activation as failed.
-    let object = state.heaps.alloc(heap, 72, true).ok()?;
+    let object = state.heaps.alloc(heap, 128, true).ok()?;
     let ole_vtable = state.heaps.alloc(heap, ole_methods.len() * 8, true).ok()?;
     let persist_vtable = state
         .heaps
@@ -557,6 +579,10 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     let connection_point_vtable = state
         .heaps
         .alloc(heap, connection_point_methods.len() * 8, true)
+        .ok()?;
+    let in_place_vtable = state
+        .heaps
+        .alloc(heap, in_place_methods.len() * 8, true)
         .ok()?;
     let web_vtable = state.heaps.alloc(heap, web_methods.len() * 8, true).ok()?;
     let ole_table: Vec<u8> = ole_methods.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -580,6 +606,10 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         .iter()
         .flat_map(|p| p.to_le_bytes())
         .collect();
+    let in_place_table: Vec<u8> = in_place_methods
+        .iter()
+        .flat_map(|p| p.to_le_bytes())
+        .collect();
     let web_table: Vec<u8> = web_methods.iter().flat_map(|p| p.to_le_bytes()).collect();
     if state.host.write(ole_vtable, &ole_table).is_err()
         || state.host.write(persist_vtable, &persist_table).is_err()
@@ -593,6 +623,7 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
             .host
             .write(connection_point_vtable, &connection_point_table)
             .is_err()
+        || state.host.write(in_place_vtable, &in_place_table).is_err()
         || state.host.write(web_vtable, &web_table).is_err()
         || state
             .host
@@ -622,10 +653,39 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
             .host
             .write(object + 56, &(connection_point_vtable as u64).to_le_bytes())
             .is_err()
+        || state
+            .host
+            .write(object + 72, &(in_place_vtable as u64).to_le_bytes())
+            .is_err()
     {
         return None;
     }
     Some(object)
+}
+
+/// Calls one method on a guest COM interface while we're already inside a
+/// guest import callback. This is the normal OLE pattern: the object calls
+/// back into the host's IOleInPlaceSite while handling IOleObject::DoVerb.
+fn call_com_method<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    interface: usize,
+    method: usize,
+    args: &[u64],
+) -> Option<u64> {
+    if interface == 0 {
+        return None;
+    }
+    let mut vtable = [0u8; 8];
+    state.host.read(interface, &mut vtable).ok()?;
+    let vtable = u64::from_le_bytes(vtable) as usize;
+    let method_address = vtable.checked_add(method.checked_mul(8)?)?;
+    let mut function = [0u8; 8];
+    state.host.read(method_address, &mut function).ok()?;
+    let function = u64::from_le_bytes(function);
+    let mut call_args = Vec::with_capacity(args.len() + 1);
+    call_args.push(interface as u64);
+    call_args.extend_from_slice(args);
+    super::window::call_guest(function, &call_args).ok()
 }
 
 /// Cached gate for the COM class-activation diagnostics
@@ -1122,6 +1182,15 @@ pub(super) fn register<'h, H: Host + Sync>(
         ("BrowserEventPointAdvise", 3),
         ("BrowserEventPointUnadvise", 2),
         ("BrowserEventPointEnumConnections", 2),
+        ("BrowserInPlaceQueryInterface", 3),
+        ("BrowserInPlaceAddRef", 1),
+        ("BrowserInPlaceRelease", 1),
+        ("BrowserInPlaceGetWindow", 2),
+        ("BrowserInPlaceContextSensitiveHelp", 2),
+        ("BrowserInPlaceDeactivate", 1),
+        ("BrowserInPlaceUIDeactivate", 1),
+        ("BrowserInPlaceSetObjectRects", 3),
+        ("BrowserInPlaceReactivateAndUndo", 1),
         ("BrowserWebQueryInterface", 3),
         ("BrowserWebAddRef", 1),
         ("BrowserWebRelease", 1),
@@ -1140,244 +1209,164 @@ pub(super) fn register<'h, H: Host + Sync>(
             DLLS,
             symbol,
             argc,
-            move |call| match symbol {
-                "SpellFactoryQueryInterface" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "SpellFactoryAddRef" | "SpellFactoryRelease" => call.set_return_u64(1),
-                "SpellFactoryGetSupportedLanguages" => {
-                    let output = call.u64(1) as usize;
-                    let Some(enumerator) = allocate_empty_string_enum(&s) else {
-                        return call.set_return_u64(E_OUTOFMEMORY);
-                    };
-                    if output == 0
-                        || s.host
-                            .write(output, &(enumerator as u64).to_le_bytes())
-                            .is_err()
-                    {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "SpellFactoryIsSupported" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &0u32.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "SpellFactoryCreateSpellChecker" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(0x8004_500au64);
-                    }
-                }
-                "SpellEnumQueryInterface" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "SpellEnumAddRef" | "SpellEnumRelease" => call.set_return_u64(1),
-                "SpellEnumNext" => {
-                    let fetched = call.u64(3) as usize;
-                    if fetched != 0 && s.host.write(fetched, &0u32.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(1); // S_FALSE: the empty enum has no next item.
-                    }
-                }
-                "SpellEnumSkip" => call.set_return_u64(1), // S_FALSE: nothing to skip.
-                "SpellEnumReset" => call.set_return_u64(S_OK),
-                "SpellEnumClone" => {
-                    let output = call.u64(1) as usize;
-                    let Some(enumerator) = allocate_empty_string_enum(&s) else {
-                        return call.set_return_u64(E_OUTOFMEMORY);
-                    };
-                    if output == 0
-                        || s.host
-                            .write(output, &(enumerator as u64).to_le_bytes())
-                            .is_err()
-                    {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
-                        if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
+            move |call| {
+                if com_trace(&s) && symbol.starts_with("Browser") {
+                    let args: Vec<_> = (0..argc.min(7)).map(|index| call.u64(index)).collect();
+                    eprintln!("COM-BROWSER method={symbol} args={args:#x?}");
+                    if matches!(
+                        symbol,
+                        "BrowserQueryInterface"
+                            | "BrowserPersistQueryInterface"
+                            | "BrowserControlQueryInterface"
+                            | "BrowserDispatchQueryInterface"
+                            | "BrowserConnectionQueryInterface"
+                            | "BrowserEventPointQueryInterface"
+                            | "BrowserInPlaceQueryInterface"
+                            | "BrowserConnectionFindPoint"
+                    ) {
+                        let iid_ptr = call.u64(1) as usize;
+                        let mut iid = [0u8; 16];
+                        if s.host.read(iid_ptr, &mut iid).is_ok() {
+                            eprintln!("COM-BROWSER-IID method={symbol} iid={iid:02x?}");
                         }
-                    } else if iid == IID_IPERSIST_STREAM_INIT {
-                        if s.host
-                            .write(output, &(call.u64(0) + 8).to_le_bytes())
-                            .is_err()
+                    }
+                }
+                match symbol {
+                    "SpellFactoryQueryInterface" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &call.u64(0).to_le_bytes()).is_err()
                         {
                             call.set_return_u64(E_POINTER);
                         } else {
                             call.set_return_u64(S_OK);
                         }
-                    } else if iid == IID_IOLE_CONTROL {
-                        if s.host
-                            .write(output, &(call.u64(0) + 16).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IDISPATCH {
-                        if s.host
-                            .write(output, &(call.u64(0) + 24).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_ICONNECTION_POINT_CONTAINER {
-                        if s.host
-                            .write(output, &(call.u64(0) + 32).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IWEB_BROWSER2 {
-                        if s.host
-                            .write(output, &(call.u64(0) + 40).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else {
-                        let _ = s.host.write(output, &0u64.to_le_bytes());
-                        call.set_return_u64(E_NOINTERFACE);
                     }
-                }
-                "BrowserAddRef" | "BrowserRelease" => call.set_return_u64(1),
-                "BrowserPersistQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else if iid == IID_IPERSIST_STREAM_INIT {
-                        if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
-                        if s.host
-                            .write(output, &(call.u64(0) - 8).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IOLE_CONTROL {
-                        if s.host
-                            .write(output, &(call.u64(0) + 8).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IDISPATCH {
-                        if s.host
-                            .write(output, &(call.u64(0) + 16).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_ICONNECTION_POINT_CONTAINER {
-                        if s.host
-                            .write(output, &(call.u64(0) + 24).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IWEB_BROWSER2 {
-                        if s.host
-                            .write(output, &(call.u64(0) + 32).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else {
-                        let _ = s.host.write(output, &0u64.to_le_bytes());
-                        call.set_return_u64(E_NOINTERFACE);
-                    }
-                }
-                "BrowserPersistAddRef" | "BrowserPersistRelease" => call.set_return_u64(1),
-                "BrowserPersistGetClassID" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &CLSID_WEB_BROWSER).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserPersistIsDirty" => call.set_return_u64(1), // S_FALSE
-                "BrowserPersistLoad" | "BrowserPersistSave" | "BrowserPersistInitNew" => {
-                    call.set_return_u64(S_OK)
-                }
-                "BrowserPersistGetSizeMax" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &[0; 8]).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserDispatchQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        let offset = match iid {
-                            IID_IDISPATCH => Some(0),
-                            IID_ICONNECTION_POINT_CONTAINER => Some(8),
-                            IID_IWEB_BROWSER2 => Some(16),
-                            IID_IOLE_CONTROL => Some(-8),
-                            IID_IPERSIST_STREAM_INIT => Some(-16),
-                            IID_IUNKNOWN | IID_IOLE_OBJECT => Some(-24),
-                            _ => None,
+                    "SpellFactoryAddRef" | "SpellFactoryRelease" => call.set_return_u64(1),
+                    "SpellFactoryGetSupportedLanguages" => {
+                        let output = call.u64(1) as usize;
+                        let Some(enumerator) = allocate_empty_string_enum(&s) else {
+                            return call.set_return_u64(E_OUTOFMEMORY);
                         };
-                        if let Some(offset) = offset {
-                            let this = call.u64(0) as i64;
+                        if output == 0
+                            || s.host
+                                .write(output, &(enumerator as u64).to_le_bytes())
+                                .is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "SpellFactoryIsSupported" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &0u32.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "SpellFactoryCreateSpellChecker" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(0x8004_500au64);
+                        }
+                    }
+                    "SpellEnumQueryInterface" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &call.u64(0).to_le_bytes()).is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "SpellEnumAddRef" | "SpellEnumRelease" => call.set_return_u64(1),
+                    "SpellEnumNext" => {
+                        let fetched = call.u64(3) as usize;
+                        if fetched != 0 && s.host.write(fetched, &0u32.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(1); // S_FALSE: the empty enum has no next item.
+                        }
+                    }
+                    "SpellEnumSkip" => call.set_return_u64(1), // S_FALSE: nothing to skip.
+                    "SpellEnumReset" => call.set_return_u64(S_OK),
+                    "SpellEnumClone" => {
+                        let output = call.u64(1) as usize;
+                        let Some(enumerator) = allocate_empty_string_enum(&s) else {
+                            return call.set_return_u64(E_OUTOFMEMORY);
+                        };
+                        if output == 0
+                            || s.host
+                                .write(output, &(enumerator as u64).to_le_bytes())
+                                .is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
+                            if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IOLE_IN_PLACE_OBJECT || iid == IID_IOLE_WINDOW {
                             if s.host
-                                .write(output, &(this + offset).to_le_bytes())
+                                .write(output, &(call.u64(0) + 72).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IPERSIST_STREAM_INIT {
+                            if s.host
+                                .write(output, &(call.u64(0) + 8).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IOLE_CONTROL {
+                            if s.host
+                                .write(output, &(call.u64(0) + 16).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IDISPATCH {
+                            if s.host
+                                .write(output, &(call.u64(0) + 24).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_ICONNECTION_POINT_CONTAINER {
+                            if s.host
+                                .write(output, &(call.u64(0) + 32).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IWEB_BROWSER2 {
+                            if s.host
+                                .write(output, &(call.u64(0) + 40).to_le_bytes())
                                 .is_err()
                             {
                                 call.set_return_u64(E_POINTER);
@@ -1389,140 +1378,66 @@ pub(super) fn register<'h, H: Host + Sync>(
                             call.set_return_u64(E_NOINTERFACE);
                         }
                     }
-                }
-                "BrowserDispatchAddRef" | "BrowserDispatchRelease" => call.set_return_u64(1),
-                "BrowserDispatchGetTypeInfoCount" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &0u32.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserDispatchGetTypeInfo" => {
-                    let output = call.u64(3) as usize;
-                    if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(0x8000_4001); // E_NOTIMPL
-                    }
-                }
-                "BrowserDispatchGetIDsOfNames" => {
-                    let (count, output) = (call.u64(2) as usize, call.u64(4) as usize);
-                    let Some(size) = count.checked_mul(4).filter(|size| *size <= 4096) else {
-                        return call.set_return_u64(E_INVALIDARG);
-                    };
-                    if output == 0 || s.host.write(output, &vec![0; size]).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserDispatchInvoke" => {
-                    let result = call.u64(6) as usize;
-                    let arg_error = call.u64(8) as usize;
-                    if (result != 0 && s.host.write(result, &[0; 16]).is_err())
-                        || (arg_error != 0 && s.host.write(arg_error, &0u32.to_le_bytes()).is_err())
-                    {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserControlQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else if iid == IID_IOLE_CONTROL {
-                        if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                    "BrowserAddRef" | "BrowserRelease" => call.set_return_u64(1),
+                    "BrowserPersistQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
                             call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IDISPATCH {
-                        if s.host
-                            .write(output, &(call.u64(0) + 8).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_ICONNECTION_POINT_CONTAINER {
-                        if s.host
-                            .write(output, &(call.u64(0) + 16).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IWEB_BROWSER2 {
-                        if s.host
-                            .write(output, &(call.u64(0) + 24).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IPERSIST_STREAM_INIT {
-                        if s.host
-                            .write(output, &(call.u64(0) - 8).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
-                        if s.host
-                            .write(output, &(call.u64(0) - 16).to_le_bytes())
-                            .is_err()
-                        {
-                            call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else {
-                        let _ = s.host.write(output, &0u64.to_le_bytes());
-                        call.set_return_u64(E_NOINTERFACE);
-                    }
-                }
-                "BrowserControlAddRef" | "BrowserControlRelease" => call.set_return_u64(1),
-                "BrowserControlGetControlInfo" => {
-                    let output = call.u64(1) as usize;
-                    let mut info = [0u8; 24];
-                    info[..4].copy_from_slice(&24u32.to_le_bytes());
-                    if output == 0 || s.host.write(output, &info).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserControlOnMnemonic"
-                | "BrowserControlOnAmbientPropertyChange"
-                | "BrowserControlFreezeEvents" => call.set_return_u64(S_OK),
-                "BrowserConnectionQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        let offset = match iid {
-                            IID_ICONNECTION_POINT_CONTAINER => Some(0),
-                            IID_IWEB_BROWSER2 => Some(8),
-                            IID_IDISPATCH => Some(-8),
-                            IID_IOLE_CONTROL => Some(-16),
-                            IID_IPERSIST_STREAM_INIT => Some(-24),
-                            IID_IUNKNOWN | IID_IOLE_OBJECT => Some(-32),
-                            _ => None,
-                        };
-                        if let Some(offset) = offset {
-                            let this = call.u64(0) as i64;
+                        } else if iid == IID_IPERSIST_STREAM_INIT {
+                            if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
                             if s.host
-                                .write(output, &(this + offset).to_le_bytes())
+                                .write(output, &(call.u64(0) - 8).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IOLE_CONTROL {
+                            if s.host
+                                .write(output, &(call.u64(0) + 8).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IOLE_IN_PLACE_OBJECT || iid == IID_IOLE_WINDOW {
+                            if s.host
+                                .write(output, &(call.u64(0) + 64).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IDISPATCH {
+                            if s.host
+                                .write(output, &(call.u64(0) + 16).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_ICONNECTION_POINT_CONTAINER {
+                            if s.host
+                                .write(output, &(call.u64(0) + 24).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IWEB_BROWSER2 {
+                            if s.host
+                                .write(output, &(call.u64(0) + 32).to_le_bytes())
                                 .is_err()
                             {
                                 call.set_return_u64(E_POINTER);
@@ -1534,109 +1449,158 @@ pub(super) fn register<'h, H: Host + Sync>(
                             call.set_return_u64(E_NOINTERFACE);
                         }
                     }
-                }
-                "BrowserConnectionAddRef" | "BrowserConnectionRelease" => call.set_return_u64(1),
-                "BrowserConnectionEnumPoints" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(0x8000_4001); // E_NOTIMPL
+                    "BrowserPersistAddRef" | "BrowserPersistRelease" => call.set_return_u64(1),
+                    "BrowserPersistGetClassID" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &CLSID_WEB_BROWSER).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
                     }
-                }
-                "BrowserConnectionFindPoint" => {
-                    let iid_ptr = call.u64(1) as usize;
-                    let output = call.u64(2) as usize;
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else if iid == DIID_DWEB_BROWSER_EVENTS2 {
-                        if s.host
-                            .write(output, &(call.u64(0) + 24).to_le_bytes())
-                            .is_err()
+                    "BrowserPersistIsDirty" => call.set_return_u64(1), // S_FALSE
+                    "BrowserPersistLoad" | "BrowserPersistSave" | "BrowserPersistInitNew" => {
+                        call.set_return_u64(S_OK)
+                    }
+                    "BrowserPersistGetSizeMax" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &[0; 8]).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserDispatchQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            let offset = match iid {
+                                IID_IDISPATCH => Some(0),
+                                IID_ICONNECTION_POINT_CONTAINER => Some(8),
+                                IID_IWEB_BROWSER2 => Some(16),
+                                IID_IOLE_CONTROL => Some(-8),
+                                IID_IPERSIST_STREAM_INIT => Some(-16),
+                                IID_IUNKNOWN | IID_IOLE_OBJECT => Some(-24),
+                                IID_IOLE_IN_PLACE_OBJECT | IID_IOLE_WINDOW => Some(48),
+                                _ => None,
+                            };
+                            if let Some(offset) = offset {
+                                let this = call.u64(0) as i64;
+                                if s.host
+                                    .write(output, &(this + offset).to_le_bytes())
+                                    .is_err()
+                                {
+                                    call.set_return_u64(E_POINTER);
+                                } else {
+                                    call.set_return_u64(S_OK);
+                                }
+                            } else {
+                                let _ = s.host.write(output, &0u64.to_le_bytes());
+                                call.set_return_u64(E_NOINTERFACE);
+                            }
+                        }
+                    }
+                    "BrowserDispatchAddRef" | "BrowserDispatchRelease" => call.set_return_u64(1),
+                    "BrowserDispatchGetTypeInfoCount" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &0u32.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserDispatchGetTypeInfo" => {
+                        let output = call.u64(3) as usize;
+                        if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+                        }
+                    }
+                    "BrowserDispatchGetIDsOfNames" => {
+                        let (count, output) = (call.u64(2) as usize, call.u64(4) as usize);
+                        let Some(size) = count.checked_mul(4).filter(|size| *size <= 4096) else {
+                            return call.set_return_u64(E_INVALIDARG);
+                        };
+                        if output == 0 || s.host.write(output, &vec![0; size]).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserDispatchInvoke" => {
+                        let result = call.u64(6) as usize;
+                        let arg_error = call.u64(8) as usize;
+                        if (result != 0 && s.host.write(result, &[0; 16]).is_err())
+                            || (arg_error != 0
+                                && s.host.write(arg_error, &0u32.to_le_bytes()).is_err())
                         {
                             call.set_return_u64(E_POINTER);
                         } else {
                             call.set_return_u64(S_OK);
                         }
-                    } else {
-                        let _ = s.host.write(output, &0u64.to_le_bytes());
-                        call.set_return_u64(0x8004_0200); // CONNECT_E_NOCONNECTION
                     }
-                }
-                "BrowserEventPointQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else if iid == IID_ICONNECTION_POINT || iid == IID_IUNKNOWN {
-                        if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                    "BrowserControlQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
                             call.set_return_u64(E_POINTER);
-                        } else {
-                            call.set_return_u64(S_OK);
-                        }
-                    } else {
-                        let _ = s.host.write(output, &0u64.to_le_bytes());
-                        call.set_return_u64(E_NOINTERFACE);
-                    }
-                }
-                "BrowserEventPointAddRef" | "BrowserEventPointRelease" => call.set_return_u64(1),
-                "BrowserEventPointGetConnectionInterface" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &DIID_DWEB_BROWSER_EVENTS2).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserEventPointGetContainer" => {
-                    let output = call.u64(1) as usize;
-                    let container = call.u64(0).wrapping_sub(24);
-                    if output == 0 || s.host.write(output, &container.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserEventPointAdvise" => {
-                    let (sink, cookie) = (call.u64(1), call.u64(2) as usize);
-                    if sink == 0
-                        || cookie == 0
-                        || s.host.write(cookie, &1u32.to_le_bytes()).is_err()
-                    {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
-                    }
-                }
-                "BrowserEventPointUnadvise" => call.set_return_u64(S_OK),
-                "BrowserEventPointEnumConnections" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(0x8000_4001); // E_NOTIMPL
-                    }
-                }
-                "BrowserWebQueryInterface" => {
-                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
-                    let mut iid = [0u8; 16];
-                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        let offset = match iid {
-                            IID_IWEB_BROWSER2 => Some(0),
-                            IID_ICONNECTION_POINT_CONTAINER => Some(-8),
-                            IID_IDISPATCH => Some(-16),
-                            IID_IOLE_CONTROL => Some(-24),
-                            IID_IPERSIST_STREAM_INIT => Some(-32),
-                            IID_IUNKNOWN | IID_IOLE_OBJECT => Some(-40),
-                            _ => None,
-                        };
-                        if let Some(offset) = offset {
-                            let this = call.u64(0) as i64;
+                        } else if iid == IID_IOLE_CONTROL {
+                            if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IOLE_IN_PLACE_OBJECT || iid == IID_IOLE_WINDOW {
                             if s.host
-                                .write(output, &(this + offset).to_le_bytes())
+                                .write(output, &(call.u64(0) + 56).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IDISPATCH {
+                            if s.host
+                                .write(output, &(call.u64(0) + 8).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_ICONNECTION_POINT_CONTAINER {
+                            if s.host
+                                .write(output, &(call.u64(0) + 16).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IWEB_BROWSER2 {
+                            if s.host
+                                .write(output, &(call.u64(0) + 24).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IPERSIST_STREAM_INIT {
+                            if s.host
+                                .write(output, &(call.u64(0) - 8).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else if iid == IID_IUNKNOWN || iid == IID_IOLE_OBJECT {
+                            if s.host
+                                .write(output, &(call.u64(0) - 16).to_le_bytes())
                                 .is_err()
                             {
                                 call.set_return_u64(E_POINTER);
@@ -1648,122 +1612,482 @@ pub(super) fn register<'h, H: Host + Sync>(
                             call.set_return_u64(E_NOINTERFACE);
                         }
                     }
-                }
-                "BrowserWebAddRef" | "BrowserWebRelease" => call.set_return_u64(1),
-                "BrowserWebGeneric" | "BrowserWebNavigate" | "BrowserWebNavigate2" => {
-                    call.set_return_u64(S_OK)
-                }
-                "BrowserWebGetVisible" => {
-                    let output = call.u64(1) as usize;
-                    let object = (call.u64(0) as usize).wrapping_sub(40);
-                    let visible_slot = object + 64;
-                    let mut visible = [0u8; 2];
-                    if output == 0
-                        || s.host.read(visible_slot, &mut visible).is_err()
-                        || s.host.write(output, &visible).is_err()
-                    {
-                        call.set_return_u64(E_POINTER);
-                    } else {
+                    "BrowserControlAddRef" | "BrowserControlRelease" => call.set_return_u64(1),
+                    "BrowserControlGetControlInfo" => {
+                        let output = call.u64(1) as usize;
+                        let mut info = [0u8; 24];
+                        info[..4].copy_from_slice(&24u32.to_le_bytes());
+                        if output == 0 || s.host.write(output, &info).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserControlOnMnemonic"
+                    | "BrowserControlOnAmbientPropertyChange"
+                    | "BrowserControlFreezeEvents" => call.set_return_u64(S_OK),
+                    "BrowserConnectionQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            let offset = match iid {
+                                IID_ICONNECTION_POINT_CONTAINER => Some(0),
+                                IID_IWEB_BROWSER2 => Some(8),
+                                IID_IDISPATCH => Some(-8),
+                                IID_IOLE_CONTROL => Some(-16),
+                                IID_IPERSIST_STREAM_INIT => Some(-24),
+                                IID_IUNKNOWN | IID_IOLE_OBJECT => Some(-32),
+                                IID_IOLE_IN_PLACE_OBJECT | IID_IOLE_WINDOW => Some(40),
+                                _ => None,
+                            };
+                            if let Some(offset) = offset {
+                                let this = call.u64(0) as i64;
+                                if s.host
+                                    .write(output, &(this + offset).to_le_bytes())
+                                    .is_err()
+                                {
+                                    call.set_return_u64(E_POINTER);
+                                } else {
+                                    call.set_return_u64(S_OK);
+                                }
+                            } else {
+                                let _ = s.host.write(output, &0u64.to_le_bytes());
+                                call.set_return_u64(E_NOINTERFACE);
+                            }
+                        }
+                    }
+                    "BrowserConnectionAddRef" | "BrowserConnectionRelease" => {
+                        call.set_return_u64(1)
+                    }
+                    "BrowserConnectionEnumPoints" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+                        }
+                    }
+                    "BrowserConnectionFindPoint" => {
+                        let iid_ptr = call.u64(1) as usize;
+                        let output = call.u64(2) as usize;
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else if iid == DIID_DWEB_BROWSER_EVENTS2 {
+                            if s.host
+                                .write(output, &(call.u64(0) + 24).to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else {
+                            let _ = s.host.write(output, &0u64.to_le_bytes());
+                            call.set_return_u64(0x8004_0200); // CONNECT_E_NOCONNECTION
+                        }
+                    }
+                    "BrowserInPlaceQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            let object = call.u64(0).wrapping_sub(72);
+                            let interface = match iid {
+                                IID_IUNKNOWN | IID_IOLE_OBJECT => Some(object),
+                                IID_IOLE_IN_PLACE_OBJECT | IID_IOLE_WINDOW => Some(object + 72),
+                                IID_IPERSIST_STREAM_INIT => Some(object + 8),
+                                IID_IOLE_CONTROL => Some(object + 16),
+                                IID_IDISPATCH => Some(object + 24),
+                                IID_ICONNECTION_POINT_CONTAINER => Some(object + 32),
+                                IID_IWEB_BROWSER2 => Some(object + 40),
+                                _ => None,
+                            };
+                            if let Some(interface) = interface {
+                                if s.host.write(output, &interface.to_le_bytes()).is_err() {
+                                    call.set_return_u64(E_POINTER);
+                                } else {
+                                    call.set_return_u64(S_OK);
+                                }
+                            } else {
+                                let _ = s.host.write(output, &0u64.to_le_bytes());
+                                call.set_return_u64(E_NOINTERFACE);
+                            }
+                        }
+                    }
+                    "BrowserInPlaceAddRef" | "BrowserInPlaceRelease" => call.set_return_u64(1),
+                    "BrowserInPlaceGetWindow" => {
+                        let object = (call.u64(0) as usize).wrapping_sub(72);
+                        let output = call.u64(1) as usize;
+                        let mut window = [0u8; 8];
+                        if output == 0
+                            || s.host.read(object + 112, &mut window).is_err()
+                            || s.host.write(output, &window).is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserInPlaceUIDeactivate" => {
+                        let object = (call.u64(0) as usize).wrapping_sub(72);
+                        let mut site = [0u8; 8];
+                        if s.host.read(object + 88, &mut site).is_ok() {
+                            let site = u64::from_le_bytes(site) as usize;
+                            if site != 0 {
+                                let _ = call_com_method(&s, site, 10, &[0]); // OnUIDeactivate
+                            }
+                        }
                         call.set_return_u64(S_OK);
                     }
-                }
-                "BrowserWebSetVisible" => {
-                    let object = (call.u64(0) as usize).wrapping_sub(40);
-                    if s.host
-                        .write(object + 64, &(call.u64(1) as u16).to_le_bytes())
-                        .is_err()
-                    {
-                        call.set_return_u64(E_POINTER);
-                    } else {
+                    "BrowserInPlaceDeactivate" => {
+                        let object = (call.u64(0) as usize).wrapping_sub(72);
+                        let mut site = [0u8; 8];
+                        if s.host.read(object + 88, &mut site).is_ok() {
+                            let site = u64::from_le_bytes(site) as usize;
+                            if site != 0 {
+                                let _ = call_com_method(&s, site, 11, &[]); // OnInPlaceDeactivate
+                            }
+                        }
                         call.set_return_u64(S_OK);
                     }
-                }
-                "BrowserWebBusy" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &0i16.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
+                    "BrowserInPlaceContextSensitiveHelp" | "BrowserInPlaceSetObjectRects" => {
+                        call.set_return_u64(S_OK)
                     }
-                }
-                "BrowserWebReadyState" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &4i32.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
+                    "BrowserInPlaceReactivateAndUndo" => call.set_return_u64(0x8000_4001), // E_NOTIMPL
+                    "BrowserEventPointQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else if iid == IID_ICONNECTION_POINT || iid == IID_IUNKNOWN {
+                            if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                                call.set_return_u64(E_POINTER);
+                            } else {
+                                call.set_return_u64(S_OK);
+                            }
+                        } else {
+                            let _ = s.host.write(output, &0u64.to_le_bytes());
+                            call.set_return_u64(E_NOINTERFACE);
+                        }
                     }
-                }
-                "BrowserSetClientSite" => {
-                    let this = call.u64(0) as usize;
-                    let site = call.u64(1);
-                    call.set_return_u64(browser_set_client_site(s.host, this, site));
-                }
-                "BrowserGetClientSite" => {
-                    let this = call.u64(0) as usize;
-                    let output = call.u64(1) as usize;
-                    call.set_return_u64(browser_get_client_site(s.host, this, output));
-                }
-                "BrowserSetHostNames"
-                | "BrowserClose"
-                | "BrowserSetMoniker"
-                | "BrowserInitFromData"
-                | "BrowserUpdate"
-                | "BrowserIsUpToDate"
-                | "BrowserSetExtent"
-                | "BrowserUnadvise"
-                | "BrowserSetColorScheme"
-                | "BrowserDoVerb" => call.set_return_u64(S_OK),
-                "BrowserGetMoniker"
-                | "BrowserGetClipboardData"
-                | "BrowserEnumVerbs"
-                | "BrowserGetUserType"
-                | "BrowserEnumAdvise" => {
-                    let output_index = match symbol {
-                        "BrowserGetMoniker" => 3,
-                        "BrowserGetClipboardData" | "BrowserGetUserType" => 2,
-                        _ => 1,
-                    };
-                    let output = call.u64(output_index) as usize;
-                    if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(0x8000_4001); // E_NOTIMPL
+                    "BrowserEventPointAddRef" | "BrowserEventPointRelease" => {
+                        call.set_return_u64(1)
                     }
-                }
-                "BrowserGetUserClassID" => {
-                    let output = call.u64(1) as usize;
-                    if output == 0 || s.host.write(output, &CLSID_WEB_BROWSER).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
+                    "BrowserEventPointGetConnectionInterface" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &DIID_DWEB_BROWSER_EVENTS2).is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
                     }
-                }
-                "BrowserGetExtent" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &[0; 8]).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
+                    "BrowserEventPointGetContainer" => {
+                        let output = call.u64(1) as usize;
+                        let container = call.u64(0).wrapping_sub(24);
+                        if output == 0 || s.host.write(output, &container.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
                     }
-                }
-                "BrowserAdvise" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &1u32.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
+                    "BrowserEventPointAdvise" => {
+                        let (sink, cookie) = (call.u64(1), call.u64(2) as usize);
+                        if sink == 0
+                            || cookie == 0
+                            || s.host.write(cookie, &1u32.to_le_bytes()).is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
                     }
-                }
-                "BrowserGetMiscStatus" => {
-                    let output = call.u64(2) as usize;
-                    if output == 0 || s.host.write(output, &0u32.to_le_bytes()).is_err() {
-                        call.set_return_u64(E_POINTER);
-                    } else {
-                        call.set_return_u64(S_OK);
+                    "BrowserEventPointUnadvise" => call.set_return_u64(S_OK),
+                    "BrowserEventPointEnumConnections" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+                        }
                     }
+                    "BrowserWebQueryInterface" => {
+                        let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                        let mut iid = [0u8; 16];
+                        if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            let offset = match iid {
+                                IID_IWEB_BROWSER2 => Some(0),
+                                IID_ICONNECTION_POINT_CONTAINER => Some(-8),
+                                IID_IDISPATCH => Some(-16),
+                                IID_IOLE_CONTROL => Some(-24),
+                                IID_IPERSIST_STREAM_INIT => Some(-32),
+                                IID_IUNKNOWN | IID_IOLE_OBJECT => Some(-40),
+                                IID_IOLE_IN_PLACE_OBJECT | IID_IOLE_WINDOW => Some(32),
+                                _ => None,
+                            };
+                            if let Some(offset) = offset {
+                                let this = call.u64(0) as i64;
+                                if s.host
+                                    .write(output, &(this + offset).to_le_bytes())
+                                    .is_err()
+                                {
+                                    call.set_return_u64(E_POINTER);
+                                } else {
+                                    call.set_return_u64(S_OK);
+                                }
+                            } else {
+                                let _ = s.host.write(output, &0u64.to_le_bytes());
+                                call.set_return_u64(E_NOINTERFACE);
+                            }
+                        }
+                    }
+                    "BrowserWebAddRef" | "BrowserWebRelease" => call.set_return_u64(1),
+                    "BrowserWebGeneric" | "BrowserWebNavigate" | "BrowserWebNavigate2" => {
+                        call.set_return_u64(S_OK)
+                    }
+                    "BrowserWebGetVisible" => {
+                        let output = call.u64(1) as usize;
+                        let object = (call.u64(0) as usize).wrapping_sub(40);
+                        let visible_slot = object + 64;
+                        let mut visible = [0u8; 2];
+                        if output == 0
+                            || s.host.read(visible_slot, &mut visible).is_err()
+                            || s.host.write(output, &visible).is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserWebSetVisible" => {
+                        let object = (call.u64(0) as usize).wrapping_sub(40);
+                        if s.host
+                            .write(object + 64, &(call.u64(1) as u16).to_le_bytes())
+                            .is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserWebBusy" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &0i16.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserWebReadyState" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &4i32.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserSetClientSite" => {
+                        let this = call.u64(0) as usize;
+                        let site = call.u64(1);
+                        call.set_return_u64(browser_set_client_site(s.host, this, site));
+                    }
+                    "BrowserGetClientSite" => {
+                        let this = call.u64(0) as usize;
+                        let output = call.u64(1) as usize;
+                        call.set_return_u64(browser_get_client_site(s.host, this, output));
+                    }
+                    "BrowserSetHostNames"
+                    | "BrowserClose"
+                    | "BrowserSetMoniker"
+                    | "BrowserInitFromData"
+                    | "BrowserUpdate"
+                    | "BrowserIsUpToDate"
+                    | "BrowserSetExtent"
+                    | "BrowserUnadvise"
+                    | "BrowserSetColorScheme" => call.set_return_u64(S_OK),
+                    "BrowserDoVerb" => {
+                        let this = call.u64(0) as usize;
+                        let verb = call.u64(1) as i32;
+                        let client_site = call.u64(3) as usize;
+                        let parent = call.u64(5);
+                        if this == 0 || s.host.write(this + 80, &parent.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else if verb != -4 && verb != -5 {
+                            call.set_return_u64(S_OK);
+                        } else {
+                            let position = call.u64(6) as usize;
+                            let mut rect_bytes = [0u8; 16];
+                            if position == 0 || s.host.read(position, &mut rect_bytes).is_err() {
+                                call.set_return_u64(E_POINTER);
+                                return;
+                            }
+                            let coord = |offset: usize| {
+                                i32::from_le_bytes(
+                                    rect_bytes[offset..offset + 4].try_into().unwrap(),
+                                )
+                            };
+                            let (left, top, right, bottom) =
+                                (coord(0), coord(4), coord(8), coord(12));
+                            let rect = tequila_window::Placement {
+                                x: left,
+                                y: top,
+                                width: right.saturating_sub(left).max(1),
+                                height: bottom.saturating_sub(top).max(1),
+                            };
+                            let browser_window = match super::window::create_window_with(
+                                &s,
+                                super::window::NewWindow {
+                                    ex_style: 0,
+                                    class: super::window::ClassName::Atom(
+                                        super::controls::STATIC_ATOM,
+                                    ),
+                                    class_ptr: super::controls::STATIC_ATOM as u64,
+                                    name: None,
+                                    name_ptr: 0,
+                                style: tequila_window::metrics::WS_CHILD,
+                                    rect,
+                                    parent,
+                                    menu: 0,
+                                    instance: 0,
+                                    param: 0,
+                                    wide: true,
+                                    unicode: Some(true),
+                                },
+                            ) {
+                                Ok(hwnd) => hwnd,
+                                Err(_) => {
+                                    call.set_return_u64(0x8000_4005); // E_FAIL
+                                    return;
+                                }
+                            };
+                            if s.host
+                                .write(this + 112, &browser_window.to_le_bytes())
+                                .is_err()
+                            {
+                                call.set_return_u64(E_POINTER);
+                                return;
+                            }
+                        if com_trace(&s) {
+                            eprintln!(
+                                "COM-BROWSER child-window hwnd={browser_window:#x} parent={parent:#x} rect=({left},{top},{right},{bottom})"
+                            );
+                        }
+                            let result = (|| -> Option<u64> {
+                                let heap = s.heaps.process_heap().ok()?;
+                                let scratch = s.heaps.alloc(heap, 112, true).ok()?;
+                                let result = (|| {
+                                    s.host.write(scratch, &IID_IOLE_IN_PLACE_SITE).ok()?;
+                                    let hr = call_com_method(
+                                        &s,
+                                        client_site,
+                                        0,
+                                        &[scratch as u64, (scratch + 16) as u64],
+                                    )?;
+                                    if hr != S_OK {
+                                        return Some(hr);
+                                    }
+                                    let mut site_bytes = [0u8; 8];
+                                    s.host.read(scratch + 16, &mut site_bytes).ok()?;
+                                    let site = u64::from_le_bytes(site_bytes) as usize;
+                                    let hr = call_com_method(&s, site, 5, &[])?; // CanInPlaceActivate
+                                    if hr != S_OK {
+                                        return Some(hr);
+                                    }
+                                    let hr = call_com_method(&s, site, 6, &[])?; // OnInPlaceActivate
+                                    if hr != S_OK {
+                                        return Some(hr);
+                                    }
+                                    s.host.write(scratch + 72, &32u32.to_le_bytes()).ok()?;
+                                    let hr = call_com_method(
+                                        &s,
+                                        site,
+                                        8,
+                                        &[
+                                            (scratch + 24) as u64,
+                                            (scratch + 32) as u64,
+                                            (scratch + 40) as u64,
+                                            (scratch + 56) as u64,
+                                            (scratch + 72) as u64,
+                                        ],
+                                    )?; // GetWindowContext
+                                    if hr != S_OK {
+                                        return Some(hr);
+                                    }
+                                    s.host.write(this + 88, &(site as u64).to_le_bytes()).ok()?;
+                                    let mut frame_doc = [0u8; 16];
+                                    s.host.read(scratch + 24, &mut frame_doc).ok()?;
+                                    s.host.write(this + 96, &frame_doc).ok()?;
+                                    Some(S_OK)
+                                })();
+                                let _ = s.heaps.free(heap, scratch);
+                                result
+                            })()
+                            .unwrap_or(0x8000_4005); // E_FAIL
+                            if com_trace(&s) {
+                                eprintln!(
+                                    "COM-BROWSER in-place activation verb={verb} hr={result:#x}"
+                                );
+                            }
+                            call.set_return_u64(result);
+                        }
+                    }
+                    "BrowserGetMoniker"
+                    | "BrowserGetClipboardData"
+                    | "BrowserEnumVerbs"
+                    | "BrowserGetUserType"
+                    | "BrowserEnumAdvise" => {
+                        let output_index = match symbol {
+                            "BrowserGetMoniker" => 3,
+                            "BrowserGetClipboardData" | "BrowserGetUserType" => 2,
+                            _ => 1,
+                        };
+                        let output = call.u64(output_index) as usize;
+                        if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(0x8000_4001); // E_NOTIMPL
+                        }
+                    }
+                    "BrowserGetUserClassID" => {
+                        let output = call.u64(1) as usize;
+                        if output == 0 || s.host.write(output, &CLSID_WEB_BROWSER).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserGetExtent" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &[0; 8]).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserAdvise" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &1u32.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    "BrowserGetMiscStatus" => {
+                        let output = call.u64(2) as usize;
+                        if output == 0 || s.host.write(output, &0u32.to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    }
+                    _ => call.set_return_u64(S_OK),
                 }
-                _ => call.set_return_u64(S_OK),
             },
         );
     }
@@ -2023,16 +2347,21 @@ pub(super) fn register<'h, H: Host + Sync>(
                 if s.host.read(call.u64(3) as usize, &mut iid).is_err() {
                     return call.set_return_u64(E_POINTER);
                 }
-                if iid != IID_IUNKNOWN && iid != IID_IOLE_OBJECT && iid != IID_IWEB_BROWSER2 {
+                if iid != IID_IUNKNOWN
+                    && iid != IID_IOLE_OBJECT
+                    && iid != IID_IOLE_IN_PLACE_OBJECT
+                    && iid != IID_IOLE_WINDOW
+                    && iid != IID_IWEB_BROWSER2
+                {
                     return call.set_return_u64(E_NOINTERFACE);
                 }
                 let Some(browser) = allocate_browser_ole_object(&s) else {
                     return call.set_return_u64(E_OUTOFMEMORY);
                 };
-                let interface = if iid == IID_IWEB_BROWSER2 {
-                    browser + 40
-                } else {
-                    browser
+                let interface = match iid {
+                    IID_IWEB_BROWSER2 => browser + 40,
+                    IID_IOLE_IN_PLACE_OBJECT | IID_IOLE_WINDOW => browser + 72,
+                    _ => browser,
                 };
                 if s.host
                     .write(output, &(interface as u64).to_le_bytes())
