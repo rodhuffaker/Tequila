@@ -89,6 +89,19 @@ pub(crate) struct GlyphAnalysis {
     baseline_y: f32,
 }
 
+/// Content that determines the glyph analysis bitmap. Floats are keyed by
+/// their exact bit patterns so identical redraws share a stable COM object.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct GlyphAnalysisKey {
+    em_size: u32,
+    glyphs: Vec<u16>,
+    advances: Vec<u32>,
+    offsets: Vec<(u32, u32)>,
+    pixels_per_dip: u32,
+    baseline_x: u32,
+    baseline_y: u32,
+}
+
 #[derive(Clone)]
 pub(crate) struct D2dBitmap {
     width: u32,
@@ -8121,38 +8134,41 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8000_4003);
             return;
         }
-        let index = state
-            .graphics_glyph_analysis_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-        if index >= GLYPH_ANALYSIS_CAPACITY {
-            call.set_return_u64(0x8007_000E);
-            return;
-        }
-        let object = base + GLYPH_ANALYSIS_OFFSET + index * 16;
         let Some(glyph_run) = read_glyph_run(&state, call.u64(1) as usize) else {
+            trace_glyph_analysis_failure(&state, "factory", 0x8007_0057, call.u64(1) as usize);
             call.set_return_u64(0x8007_0057);
             return;
         };
+        let em_size = glyph_run.em_size;
+        let glyph_count = glyph_run.glyphs.len();
+        let pixels_per_dip = call.f32(2).clamp(0.25, 8.0);
+        let baseline_x = call.f32(6);
+        let baseline_y = call.f32(7);
         let analysis = GlyphAnalysis {
             glyph_run,
-            pixels_per_dip: call.f32(2).clamp(0.25, 8.0),
-            baseline_x: call.f32(6),
-            baseline_y: call.f32(7),
+            pixels_per_dip,
+            baseline_x,
+            baseline_y,
         };
-        if state
-            .host
-            .write(
-                object,
-                &((base + GLYPH_ANALYSIS_VTABLE) as u64).to_le_bytes(),
-            )
-            .is_err()
-        {
-            call.set_return_u64(0x8000_4005);
-            return;
-        }
-        if let Ok(mut analyses) = state.graphics_glyph_analyses.lock() {
-            analyses.insert(object, analysis);
-        }
+        let (object, reused, allocated) = match intern_glyph_analysis(&state, base, analysis) {
+            Ok(result) => result,
+            Err(status) => {
+                trace_glyph_analysis_failure(&state, "factory", status, call.u64(1) as usize);
+                call.set_return_u64(status as u64);
+                return;
+            }
+        };
+        trace_glyph_analysis_intern(
+            &state,
+            if reused { "reuse" } else { "new" },
+            allocated,
+            object,
+            glyph_count,
+            em_size,
+            pixels_per_dip,
+            baseline_x,
+            baseline_y,
+        );
         if state
             .host
             .write(output, &(object as u64).to_le_bytes())
@@ -8170,20 +8186,13 @@ fn initialize_objects<'h, H: Host + Sync>(
     write_factory_vtable[30] = graphics_entry(state, base, &mut code, 10, move |call| {
         let Some(state) = weak.upgrade() else { return };
         let output = call.u64(9) as usize;
-        let glyph_run = call.u64(1) as usize;
+        let glyph_run_ptr = call.u64(1) as usize;
         if output == 0 {
             call.set_return_u64(0x8000_4003);
             return;
         }
-        let index = state
-            .graphics_glyph_analysis_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-        if index >= GLYPH_ANALYSIS_CAPACITY {
-            call.set_return_u64(0x8007_000E);
-            return;
-        }
-        let object = base + GLYPH_ANALYSIS_OFFSET + index * 16;
-        let Some(glyph_run) = read_glyph_run(&state, glyph_run) else {
+        let Some(glyph_run) = read_glyph_run(&state, glyph_run_ptr) else {
+            trace_glyph_analysis_failure(&state, "factory3", 0x8007_0057, glyph_run_ptr);
             call.set_return_u64(0x8007_0057);
             return;
         };
@@ -8252,6 +8261,10 @@ fn initialize_objects<'h, H: Host + Sync>(
                 );
             }
         }
+        let em_size = glyph_run.em_size;
+        let glyph_count = glyph_run.glyphs.len();
+        let baseline_x = call.f32(7);
+        let baseline_y = call.f32(8);
         let analysis = GlyphAnalysis {
             glyph_run,
             pixels_per_dip: if pixels_per_dip.is_finite() && pixels_per_dip > 0.0 {
@@ -8259,23 +8272,32 @@ fn initialize_objects<'h, H: Host + Sync>(
             } else {
                 1.0
             },
-            baseline_x: call.f32(7),
-            baseline_y: call.f32(8),
+            baseline_x,
+            baseline_y,
         };
-        if state
-            .host
-            .write(
-                object,
-                &((base + GLYPH_ANALYSIS_VTABLE) as u64).to_le_bytes(),
-            )
-            .is_err()
-        {
-            call.set_return_u64(0x8000_4005);
-            return;
-        }
-        if let Ok(mut analyses) = state.graphics_glyph_analyses.lock() {
-            analyses.insert(object, analysis);
-        }
+        let (object, reused, allocated) = match intern_glyph_analysis(&state, base, analysis) {
+            Ok(result) => result,
+            Err(status) => {
+                trace_glyph_analysis_failure(&state, "factory3", status, glyph_run_ptr);
+                call.set_return_u64(status as u64);
+                return;
+            }
+        };
+        trace_glyph_analysis_intern(
+            &state,
+            if reused { "reuse" } else { "new" },
+            allocated,
+            object,
+            glyph_count,
+            em_size,
+            if pixels_per_dip.is_finite() && pixels_per_dip > 0.0 {
+                pixels_per_dip
+            } else {
+                1.0
+            },
+            baseline_x,
+            baseline_y,
+        );
         if state
             .host
             .write(output, &(object as u64).to_le_bytes())
@@ -9084,6 +9106,112 @@ fn read_glyph_run<'h, H: Host + Sync>(
         advances,
         offsets,
     })
+}
+
+fn glyph_analysis_key(analysis: &GlyphAnalysis) -> GlyphAnalysisKey {
+    GlyphAnalysisKey {
+        em_size: analysis.glyph_run.em_size.to_bits(),
+        glyphs: analysis.glyph_run.glyphs.clone(),
+        advances: analysis
+            .glyph_run
+            .advances
+            .iter()
+            .map(|value| value.to_bits())
+            .collect(),
+        offsets: analysis
+            .glyph_run
+            .offsets
+            .iter()
+            .map(|(x, y)| (x.to_bits(), y.to_bits()))
+            .collect(),
+        pixels_per_dip: analysis.pixels_per_dip.to_bits(),
+        baseline_x: analysis.baseline_x.to_bits(),
+        baseline_y: analysis.baseline_y.to_bits(),
+    }
+}
+
+/// Reuse the stable glyph-analysis COM object for identical runs. The guest
+/// calls Release on these objects, but the existing COM stub does not reclaim
+/// storage; interning prevents each repaint from consuming another arena slot.
+fn intern_glyph_analysis<'h, H: Host + Sync>(
+    state: &ProcessState<'h, H>,
+    base: usize,
+    analysis: GlyphAnalysis,
+) -> Result<(usize, bool, usize), u32> {
+    let key = glyph_analysis_key(&analysis);
+    let mut keys = state
+        .graphics_glyph_analysis_keys
+        .lock()
+        .map_err(|_| 0x8000_4005u32)?;
+    let count = state
+        .graphics_glyph_analysis_count
+        .load(std::sync::atomic::Ordering::Relaxed) as usize;
+    if let Some(&object) = keys.get(&key) {
+        return Ok((object, true, count));
+    }
+    if count >= GLYPH_ANALYSIS_CAPACITY {
+        return Err(0x8007_000E);
+    }
+
+    let object = base + GLYPH_ANALYSIS_OFFSET + count * 16;
+    let mut analyses = state
+        .graphics_glyph_analyses
+        .lock()
+        .map_err(|_| 0x8000_4005u32)?;
+    state
+        .host
+        .write(
+            object,
+            &((base + GLYPH_ANALYSIS_VTABLE) as u64).to_le_bytes(),
+        )
+        .map_err(|_| 0x8000_4005u32)?;
+    analyses.insert(object, analysis);
+    keys.insert(key, object);
+    state
+        .graphics_glyph_analysis_count
+        .store((count + 1) as u32, std::sync::atomic::Ordering::Relaxed);
+    Ok((object, false, count + 1))
+}
+
+fn trace_glyph_analysis_intern<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    action: &str,
+    allocated: usize,
+    object: usize,
+    glyph_count: usize,
+    em_size: f32,
+    pixels_per_dip: f32,
+    baseline_x: f32,
+    baseline_y: f32,
+) {
+    static LOGS: AtomicU64 = AtomicU64::new(0);
+    if graphics_trace(state) && LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
+        eprintln!(
+            "DWRITE-GLYPH-ANALYSIS {action} allocated={allocated}/{GLYPH_ANALYSIS_CAPACITY} object={object:#x} glyphs={} em={} ppd={} baseline=({}, {})",
+            glyph_count,
+            em_size,
+            pixels_per_dip,
+            baseline_x,
+            baseline_y
+        );
+    }
+}
+
+fn trace_glyph_analysis_failure<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    overload: &str,
+    status: u32,
+    glyph_run: usize,
+) {
+    static LOGS: AtomicU64 = AtomicU64::new(0);
+    let allocated = state
+        .graphics_glyph_analysis_count
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if graphics_trace(state) && LOGS.fetch_add(1, Ordering::Relaxed) < 128 {
+        eprintln!(
+            "DWRITE-GLYPH-ANALYSIS-FAIL overload={overload} status={status:#010x} allocated={allocated}/{GLYPH_ANALYSIS_CAPACITY} glyph_run={glyph_run:#x}"
+        );
+    }
 }
 
 fn sfnt_table_range(font: &[u8], tag: [u8; 4]) -> Option<(usize, usize)> {

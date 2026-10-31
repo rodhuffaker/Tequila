@@ -357,10 +357,13 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) graphics_text_layout_count: AtomicU32,
     /// Interned DirectWrite text layouts, keyed by their modeled content and constraints.
     pub(crate) graphics_text_layouts: Mutex<HashMap<super::graphics::TextLayoutKey, usize>>,
-    /// Number of DirectWrite glyph analysis objects allocated in the graphics arena.
+    /// Number of unique interned DirectWrite glyph analysis objects allocated.
     pub(crate) graphics_glyph_analysis_count: AtomicU32,
     /// Arguments retained by IDWriteGlyphRunAnalysis stand-ins.
     pub(crate) graphics_glyph_analyses: Mutex<HashMap<usize, super::graphics::GlyphAnalysis>>,
+    /// Stable glyph analysis objects keyed by the complete modeled run input.
+    pub(crate) graphics_glyph_analysis_keys:
+        Mutex<HashMap<super::graphics::GlyphAnalysisKey, usize>>,
     pub(crate) graphics_bitmaps: Mutex<HashMap<usize, super::graphics::D2dBitmap>>,
     pub(crate) graphics_bitmap_count: AtomicU32,
     /// Each Direct2D render target's DPI (`SetDpi`), by its guest object
@@ -673,6 +676,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_text_layouts: Mutex::new(HashMap::new()),
             graphics_glyph_analysis_count: AtomicU32::new(0),
             graphics_glyph_analyses: Mutex::new(HashMap::new()),
+            graphics_glyph_analysis_keys: Mutex::new(HashMap::new()),
             graphics_bitmaps: Mutex::new(HashMap::new()),
             graphics_bitmap_count: AtomicU32::new(0),
             graphics_target_dpi: Mutex::new(HashMap::new()),
