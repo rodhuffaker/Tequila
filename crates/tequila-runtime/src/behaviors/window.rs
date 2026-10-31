@@ -47,6 +47,7 @@ pub const WINDOW_CREATE: &str = "WINDOW.CREATE";
 pub const WINDOW_DESTROY: &str = "WINDOW.DESTROY";
 pub const WINDOW_QUERY: &str = "WINDOW.QUERY";
 pub const WINDOW_SHOW: &str = "WINDOW.SHOW";
+pub const WINDOW_PARENT_SET: &str = "WINDOW.PARENT.SET";
 pub const WINDOW_LONG_GET: &str = "WINDOW.LONG.GET";
 pub const WINDOW_LONG_SET: &str = "WINDOW.LONG.SET";
 pub const WINDOW_TEXT_GET: &str = "WINDOW.TEXT.GET";
@@ -2210,6 +2211,52 @@ pub(super) fn register<'h, H: Host + Sync>(
                 paint::focus_surface(&s, hwnd);
             }
             call.set_return_u64(u64::from(was_visible));
+        },
+    );
+
+    // HWND SetParent(HWND child, HWND new_parent): update the parent
+    // relationship without changing WS_CHILD/WS_POPUP, as the Win32 API
+    // requires. The caller is responsible for making style changes when it
+    // wants child-window behavior as well.
+    let s = state.clone();
+    registry.register(
+        WINDOW_PARENT_SET,
+        Evidence::Documented,
+        DLLS,
+        "SetParent",
+        2,
+        move |call| {
+            let (hwnd, new_parent) = (call.u64(0), call.u64(1));
+            let mut windows = s.windows.lock().expect("windows mutex");
+            if !windows.is_window(hwnd) || (new_parent != 0 && !windows.is_window(new_parent)) {
+                drop(windows);
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            }
+            if new_parent != 0 && windows.subtree(hwnd).contains(&new_parent) {
+                drop(windows);
+                return fail(&s, call, 0, ERROR_INVALID_PARAMETER);
+            }
+            let Some(window) = windows.window_mut(hwnd) else {
+                drop(windows);
+                return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
+            };
+            let (style, old_parent) = (
+                window.style,
+                std::mem::replace(&mut window.parent, new_parent),
+            );
+            drop(windows);
+            if std::env::var_os("TEQUILA_WINDOW_TRACE").is_some() {
+                eprintln!(
+                    "WINDOW-SET-PARENT hwnd={hwnd:#x} new_parent={new_parent:#x} old_parent={old_parent:#x} style={style:#x}"
+                );
+            }
+            // SetParent can return NULL on success when the old parent was
+            // NULL. Clear last error in that case so callers can distinguish
+            // it from failure, as the Win32 API requires.
+            if old_parent == 0 {
+                s.set_last_error(0);
+            }
+            call.set_return_u64(old_parent);
         },
     );
 

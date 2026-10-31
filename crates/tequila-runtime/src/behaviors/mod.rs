@@ -241,6 +241,7 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
         host,
         ProcessOptions {
             namespace,
+            current_directory: None,
             command_line,
             image_path: String::new(),
             environment,
@@ -255,6 +256,8 @@ pub fn builtin_registry_with_environment<'h, H: Host + Sync + 'h>(
 pub struct ProcessOptions {
     /// Which host directory each drive letter is.
     pub namespace: Namespace,
+    /// Initial Windows current directory, if the embedding host supplies one.
+    pub current_directory: Option<tequila_fs::WinCwd>,
     /// What `GetCommandLineA`/`W` return.
     pub command_line: String,
     /// Image path exposed in PEB.ProcessParameters, supplied independently
@@ -289,6 +292,7 @@ pub fn builtin_registry_with_options<'h, H: Host + Sync + 'h>(
     let state = Arc::new(state::ProcessState::new(
         host,
         options.namespace,
+        options.current_directory,
         options.command_line,
         options.image_path,
         options.environment,

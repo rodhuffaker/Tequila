@@ -26,6 +26,7 @@ struct Options<'a> {
     timeout_ms: Option<u64>,
     path: &'a str,
     drives: Vec<(char, &'a str)>,
+    cwd: Option<&'a str>,
     /// `--display headless|linux`: where windows are shown. Headless (the
     /// default) needs no desktop and shows nothing; `linux` opens real
     /// windows on the session's X11 or Wayland display.
@@ -76,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
     let mut timeout_ms = None;
     let mut path = None;
     let mut drives = Vec::new();
+    let mut cwd = None;
     let mut env = Vec::new();
     let mut display = "headless";
     let mut dump_frame = None;
@@ -106,6 +108,9 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                         format!("bad --drive '{spec}': expected LETTER=DIRECTORY")
                     })?,
                 );
+            }
+            "--cwd" => {
+                cwd = Some(iter.next().ok_or("--cwd needs a host directory")?.as_str());
             }
             "--display" => {
                 display = match iter.next().map(String::as_str) {
@@ -161,6 +166,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                     timeout_ms,
                     path: path.expect("checked above"),
                     drives,
+                    cwd,
                     display,
                     env,
                     dump_frame,
@@ -181,6 +187,7 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
         timeout_ms,
         path: path.ok_or("no executable given")?,
         drives,
+        cwd,
         display,
         env,
         dump_frame,
@@ -376,6 +383,33 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
+    let current_directory = if let Some(host_dir) = options.cwd {
+        let host_path = match Path::new(host_dir).canonicalize() {
+            Ok(path) if path.is_dir() => path,
+            _ => {
+                eprintln!("tequila: --cwd is not an existing directory: '{host_dir}'");
+                return EXIT_USAGE;
+            }
+        };
+        let Some(windows_path) = namespace.windows_path(&host_path) else {
+            eprintln!("tequila: --cwd is outside the mapped filesystem: '{host_dir}'");
+            return EXIT_USAGE;
+        };
+        let drive = windows_path.chars().next().unwrap_or('C');
+        match tequila_fs::parse(&windows_path, &tequila_fs::WinCwd::root(drive)) {
+            Ok(tequila_fs::Parsed::Path(path)) => Some(tequila_fs::WinCwd {
+                drive: path.drive,
+                dir: path.components,
+            }),
+            _ => {
+                eprintln!("tequila: invalid --cwd: '{host_dir}'");
+                return EXIT_USAGE;
+            }
+        }
+    } else {
+        None
+    };
+
     // Built explicitly (rather than left to the registry's own default)
     // only when `--dump-frame` or `--click` needs a handle to read surfaces
     // back from, or inject into, after/during the run.
@@ -489,6 +523,7 @@ pub fn run(args: &[String]) -> i32 {
         provider.as_ref(),
         ProcessOptions {
             namespace,
+            current_directory,
             command_line,
             image_path,
             environment,
@@ -660,7 +695,7 @@ fn dump_frames(headless: &HeadlessDisplay, dir: &str) {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] [--click X,Y]... <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--cwd HOST-DIR] [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] [--click X,Y]... <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }

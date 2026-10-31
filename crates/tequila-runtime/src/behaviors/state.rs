@@ -548,6 +548,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
     pub(crate) fn new(
         host: &'h H,
         namespace: Namespace,
+        current_directory: Option<WinCwd>,
         command_line: String,
         image_path: String,
         environment: Vec<(String, String)>,
@@ -597,7 +598,8 @@ impl<'h, H: Host> ProcessState<'h, H> {
             );
         }
 
-        let cwd = WinCwd::root(namespace.first_drive().unwrap_or('C'));
+        let cwd = current_directory
+            .unwrap_or_else(|| WinCwd::root(namespace.first_drive().unwrap_or('C')));
         Self {
             host,
             heaps: Heaps::new(host, space.clone()),
