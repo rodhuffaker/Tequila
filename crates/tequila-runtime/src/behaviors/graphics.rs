@@ -2,6 +2,7 @@
 //! and DirectWrite factory setup path and draws supported text on software
 //! surfaces.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -22,7 +23,9 @@ const WRITE_FACTORY_OBJECT: usize = 0x140;
 const FALLBACK_BUILDER_OBJECT: usize = 0x150;
 const FONT_COLLECTION_OBJECT: usize = 0x160;
 const FONT_FAMILY_OBJECT: usize = 0x170;
-const FONT_OBJECT: usize = 0x180;
+// Keep the IDWriteFont object away from the adjacent FONT_FACE_OBJECT; the
+// object stores its weight/stretch/style after the vtable pointer.
+const FONT_OBJECT: usize = 0x4F00;
 const FONT_FACE_OBJECT: usize = 0x190;
 const FONT_NAMES_OBJECT: usize = 0x1C0;
 const FONT_FILE_OBJECT: usize = 0x1D0;
@@ -39,6 +42,8 @@ const FONT_FAMILY_VTABLE: usize = 0x900;
 const BRUSHES_OFFSET: usize = 0xB00;
 const D2D_BITMAP_VTABLE: usize = 0x1400;
 const D2D_BITMAP_OBJECTS_OFFSET: usize = 0x2000;
+const FONT_VARIANTS_OFFSET: usize = 0x5000;
+const FONT_VARIANT_CAPACITY: usize = 64;
 const FONT_VTABLE: usize = 0xA80;
 const FONT_FACE_VTABLE: usize = 0xC00;
 const GLYPH_ANALYSIS_VTABLE: usize = 0xE00;
@@ -46,6 +51,9 @@ const FONT_NAMES_VTABLE: usize = 0xF00;
 const FONT_FILE_VTABLE: usize = 0xF50;
 const FONT_FILE_LOADER_VTABLE: usize = 0xF90;
 const FONT_FILE_STREAM_VTABLE: usize = 0xFC0;
+const IID_IDWRITE_FONT: [u8; 16] = [
+    0x96, 0x66, 0xd1, 0xac, 0x14, 0x8c, 0x5d, 0x4f, 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x38,
+];
 // IDWriteTextLayout extends IDWriteTextFormat beyond the generic resource
 // methods. Keep its full vtable in its own allocation: RESOURCE_VTABLE is
 // adjacent to WRITE_FACTORY_VTABLE, so indexing a short shared table at
@@ -3883,19 +3891,31 @@ fn trace_dwrite_draw<H: Host + Sync>(
     details: &str,
     text: &str,
 ) {
-    let enabled = std::env::var_os("TEQUILA_DWRITE_DRAW_TRACE").is_some_and(|value| {
-        !matches!(
-            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "off"
-        )
-    }) || state
-        .env_get("TEQUILA_DWRITE_DRAW_TRACE")
-        .is_some_and(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "false" | "off"
-            )
-        });
+    let setting = std::env::var("TEQUILA_DWRITE_DRAW_TRACE")
+        .ok()
+        .or_else(|| state.env_get("TEQUILA_DWRITE_DRAW_TRACE"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let enabled = !matches!(setting.as_str(), "" | "0" | "false" | "off");
+    let sidebar_only = setting == "sidebar";
+    let sidebar_label = matches!(
+        text,
+        "Home"
+            | "File"
+            | "People"
+            | "Places"
+            | "Sources"
+            | "Media"
+            | "Tasks"
+            | "Addresses"
+            | "Search"
+            | "Publish"
+            | "Tools"
+            | "Settings"
+            | "FamilySearch"
+            | "Ancestry"
+    );
     let hwnd = target_hwnd(state, target).unwrap_or_default();
     let title = state
         .windows
@@ -3903,7 +3923,10 @@ fn trace_dwrite_draw<H: Host + Sync>(
         .ok()
         .and_then(|windows| windows.window(hwnd).map(|window| window.text.clone()))
         .unwrap_or_default();
-    if enabled && DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 4096 {
+    if enabled
+        && (!sidebar_only || sidebar_label)
+        && DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 4096
+    {
         eprintln!("DWRITE-DRAW renderer={renderer} target={target:#x} hwnd={hwnd:#x} title={title:?} {details} text={text:?}");
     }
 }
@@ -6483,23 +6506,21 @@ fn initialize_objects<'h, H: Host + Sync>(
             return;
         }
         if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 64 {
-            eprintln!("DWRITE-QI face iid={iid:02x?}");
+            eprintln!("DWRITE-QI font iid={iid:02x?}");
         }
-        const IID_FONT_FACE5: [u8; 16] = [
-            0xa5, 0xf3, 0xef, 0x98, 0x67, 0xb6, 0x9a, 0x47, 0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f,
-            0xdc, 0x29,
-        ];
-        if iid == IID_FONT_FACE5 {
+        if iid == IID_IUNKNOWN || iid == IID_IDWRITE_FONT {
+            if state
+                .host
+                .write(output, &call.u64(0).to_le_bytes())
+                .is_err()
+            {
+                call.set_return_u64(0x8000_4003);
+            } else {
+                call.set_return_u64(0);
+            }
+        } else {
             let _ = state.host.write(output, &0u64.to_le_bytes());
             call.set_return_u64(0x8000_4002);
-        } else if state
-            .host
-            .write(output, &(font as u64).to_le_bytes())
-            .is_ok()
-        {
-            call.set_return_u64(0);
-        } else {
-            call.set_return_u64(0x8007_0057);
         }
     });
     let weak = Arc::downgrade(state);
@@ -6611,20 +6632,67 @@ fn initialize_objects<'h, H: Host + Sync>(
     let get_font_collection =
         add_code_stub(&mut code, base, output_object_stub(1, font_collection, 0));
     let get_font = add_code_stub(&mut code, base, output_object_stub(2, font, 0));
+    let font_variants = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let get_first_matching_font = {
         let weak = Arc::downgrade(state);
+        let font_variants = Arc::clone(&font_variants);
         graphics_entry(state, base, &mut code, 5, move |call| {
             let Some(state) = weak.upgrade() else { return };
+            let weight = call.u64(1) as u32;
+            let stretch = call.u64(2) as u32;
+            let style = call.u64(3) as u32;
             if graphics_trace(&state) {
-                eprintln!("DWRITE-SEQ matchfont weight={}", call.u64(1) as u32);
+                eprintln!("DWRITE-SEQ matchfont weight={weight} stretch={stretch} style={style}");
             }
             let out = call.u64(4) as usize;
             if out == 0 {
                 call.set_return_u64(0x8007_0057);
                 return;
             }
-            let _ = state.host.write(out, &(font as u64).to_le_bytes());
-            call.set_return_u64(0);
+            let object = if (weight, stretch, style) == (400, 5, 0) {
+                font
+            } else {
+                let key = (weight, stretch, style);
+                let Ok(mut variants) = font_variants.lock() else {
+                    call.set_return_u64(0x8007_000E);
+                    return;
+                };
+                if let Some(&object) = variants.get(&key) {
+                    object
+                } else {
+                    let index = variants.len();
+                    if index >= FONT_VARIANT_CAPACITY {
+                        call.set_return_u64(0x8007_000E);
+                        return;
+                    }
+                    let object = base + FONT_VARIANTS_OFFSET + index * 32;
+                    if state
+                        .host
+                        .write(object, &((base + FONT_VTABLE) as u64).to_le_bytes())
+                        .is_err()
+                        || state.host.write(object + 8, &weight.to_le_bytes()).is_err()
+                        || state
+                            .host
+                            .write(object + 12, &stretch.to_le_bytes())
+                            .is_err()
+                        || state.host.write(object + 16, &style.to_le_bytes()).is_err()
+                    {
+                        call.set_return_u64(0x8007_0057);
+                        return;
+                    }
+                    variants.insert(key, object);
+                    object
+                }
+            };
+            if state
+                .host
+                .write(out, &(object as u64).to_le_bytes())
+                .is_ok()
+            {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(0x8007_0057);
+            }
         })
     };
     let get_one = add_code_stub(&mut code, base, vec![0xb8, 1, 0, 0, 0, 0xc3]);
@@ -7269,9 +7337,22 @@ fn initialize_objects<'h, H: Host + Sync>(
     font_vtable[1] = add_ref;
     font_vtable[2] = add_ref;
     font_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, font_family, 0));
-    font_vtable[4] = add_code_stub(&mut code, base, vec![0xb8, 0x90, 0x01, 0, 0, 0xc3]);
-    font_vtable[5] = add_code_stub(&mut code, base, vec![0xb8, 5, 0, 0, 0, 0xc3]);
-    font_vtable[6] = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
+    let font_property = |offset: usize, code: &mut Vec<u8>| {
+        let weak = Arc::downgrade(state);
+        graphics_entry(state, base, code, 1, move |call| {
+            let Some(state) = weak.upgrade() else { return };
+            let this = call.u64(0) as usize;
+            let mut bytes = [0u8; 4];
+            if this == 0 || state.host.read(this + offset, &mut bytes).is_err() {
+                call.set_return_u64(0);
+            } else {
+                call.set_return_u64(u32::from_le_bytes(bytes) as u64);
+            }
+        })
+    };
+    font_vtable[4] = font_property(8, &mut code); // GetWeight
+    font_vtable[5] = font_property(12, &mut code); // GetStretch
+    font_vtable[6] = font_property(16, &mut code); // GetStyle
     font_vtable[7] = add_code_stub(&mut code, base, vec![0x31, 0xc0, 0xc3]);
     // IDWriteFont::GetFaceNames(this, names**) has its output in argument 1.
     // Writing argument 2 leaves the caller's pointer uninitialized and turns
@@ -8620,6 +8701,18 @@ fn initialize_objects<'h, H: Host + Sync>(
     }
     state
         .host
+        .write(font + 8, &400u32.to_le_bytes())
+        .map_err(|_| ())?;
+    state
+        .host
+        .write(font + 12, &5u32.to_le_bytes())
+        .map_err(|_| ())?;
+    state
+        .host
+        .write(font + 16, &0u32.to_le_bytes())
+        .map_err(|_| ())?;
+    state
+        .host
         .write(base + CODE_OFFSET, &code)
         .map_err(|_| ())?;
     Ok(())
@@ -9246,7 +9339,10 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
         state,
         "DrawText",
         target,
-        &format!("scale={scale:?} format={format:#x} rect={rect:?}"),
+        &format!(
+            "scale={scale:?} format={format:#x} rect={rect:?} brush_color={:#010x}",
+            read_brush_color(state, brush).unwrap_or(0xff00_0000)
+        ),
         &text,
     );
     render_text(state, target, &text, format, rect, brush);
@@ -9287,7 +9383,10 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
         state,
         "DrawTextLayout",
         target,
-        &format!("scale={scale:?} format={format:#x} rect={rect:?}"),
+        &format!(
+            "scale={scale:?} format={format:#x} rect={rect:?} brush_color={:#010x}",
+            read_brush_color(state, brush).unwrap_or(0xff00_0000)
+        ),
         &text,
     );
     render_text(state, target, &text, format, rect, brush);
@@ -9342,6 +9441,41 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     let mut glyph_bytes = vec![0; count.saturating_mul(2)];
     if state.host.read(indices, &mut glyph_bytes).is_err() {
         return;
+    }
+    let trace_sidebar = std::env::var("TEQUILA_DWRITE_DRAW_TRACE")
+        .ok()
+        .or_else(|| state.env_get("TEQUILA_DWRITE_DRAW_TRACE"))
+        .is_some_and(|setting| setting.trim().eq_ignore_ascii_case("sidebar"));
+    if trace_sidebar {
+        let text: String = glyph_bytes
+            .chunks_exact(2)
+            .map(|bytes| glyph_char(u16::from_le_bytes([bytes[0], bytes[1]])))
+            .collect();
+        if matches!(
+            text.as_str(),
+            "Home"
+                | "File"
+                | "People"
+                | "Places"
+                | "Sources"
+                | "Media"
+                | "Tasks"
+                | "Addresses"
+                | "Search"
+                | "Publish"
+                | "Tools"
+                | "Settings"
+                | "FamilySearch"
+                | "Ancestry"
+        ) {
+            let hwnd = target_hwnd(state, target).unwrap_or_default();
+            eprintln!(
+                "DWRITE-SIDEBAR hwnd={hwnd:#x} text={text:?} baseline=({:?},{:?}) em={em_size:?} color={:#010x}",
+                f32::from_bits(baseline as u32) * scale,
+                f32::from_bits((baseline >> 32) as u32) * scale,
+                read_brush_color(state, brush).unwrap_or(0xff00_0000)
+            );
+        }
     }
     let mut advance_bytes = vec![0; count.saturating_mul(4)];
     if advances != 0 && state.host.read(advances, &mut advance_bytes).is_err() {
