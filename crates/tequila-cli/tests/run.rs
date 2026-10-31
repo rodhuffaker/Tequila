@@ -959,7 +959,7 @@ fn a_painting_guest_presents_the_same_frame_every_time() {
         .filter(|e| e["behavior"] == "DISPLAY.PRESENT" && e["arguments"]["width"] == 200)
         .collect();
     assert_eq!(presents.len(), 3, "parent paint, child paint, GetDC");
-    assert_eq!(presents[2]["result"]["hash"], "e1847cf232d5c909");
+    assert_eq!(presents[2]["result"]["hash"], "ea5231ca5a5dac24");
     for behavior in [
         "PAINT.BEGIN",
         "PAINT.END",

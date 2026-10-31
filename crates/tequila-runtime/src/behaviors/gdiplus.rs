@@ -945,6 +945,7 @@ fn draw_on_window<H: Host + Sync>(
                 let mut surfaces = state.surfaces.lock().ok()?;
                 let surface = surfaces.get_mut(&top)?;
                 draw(&mut surface.bitmap, &clip, origin);
+                surface.mark_dirty();
             }
             super::paint::present(state, top);
         }

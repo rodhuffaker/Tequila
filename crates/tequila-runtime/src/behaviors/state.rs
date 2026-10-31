@@ -225,7 +225,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) file_searches: Mutex<HashMap<u64, (Vec<(String, bool, u64, bool)>, usize)>>,
     pub(crate) next_file_search: AtomicU64,
     pub(crate) dispatcher: Arc<Dispatcher>,
-    pub(crate) message_signal: MessageSignal,
+    pub(crate) message_signal: Arc<MessageSignal>,
     /// The process and its main thread as objects. The process holds these
     /// references itself; a pseudo-handle resolves to them.
     process: ObjectRef,
@@ -561,9 +561,10 @@ impl<'h, H: Host> ProcessState<'h, H> {
         // The display host reports on its own thread: queue what it says,
         // and wake whoever waits on a message queue to act on it.
         let host_events: HostEvents = Arc::default();
-        let (queue, wake) = (host_events.clone(), dispatcher.clone());
+        let message_signal = Arc::new(MessageSignal::new());
+        let (queue, wake) = (host_events.clone(), message_signal.clone());
         display.set_event_handler(Arc::new(move |surface, event| {
-            wake.locked(|| {
+            wake.signal(|| {
                 queue
                     .lock()
                     .expect("host events mutex")
@@ -606,7 +607,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             file_searches: Mutex::new(HashMap::new()),
             next_file_search: AtomicU64::new(0x7000_0000_0000_0000),
             dispatcher,
-            message_signal: MessageSignal::new(),
+            message_signal,
             process,
             main_thread,
             threads: Mutex::new(HashMap::new()),

@@ -310,6 +310,35 @@ fn a_packed_dib_is_decoded_in_each_depth_and_orientation() {
     assert!(Bitmap::from_dib(&[0u8; 8]).is_none());
 }
 
+#[test]
+fn direct_32bpp_dib_normalization_matches_bitmap_decode() {
+    for top_down in [false, true] {
+        let height = if top_down { -2i32 } else { 2i32 };
+        let mut header = Vec::new();
+        header.extend(40u32.to_le_bytes());
+        header.extend(2i32.to_le_bytes());
+        header.extend(height.to_le_bytes());
+        header.extend(1u16.to_le_bytes());
+        header.extend(32u16.to_le_bytes());
+        header.extend([0u8; 4]); // BI_RGB
+        header.extend([0u8; 12]);
+        header.extend(0u32.to_le_bytes());
+        header.extend([0u8; 4]);
+        let info = DibInfo::parse(&header).expect("valid 32-bit DIB");
+        let raw = [0x0011_2233u32, 0x0044_5566, 0x0077_8899, 0x00aa_bbcc];
+        let expected =
+            Bitmap::from_32bpp_dib_words(&info, raw.to_vec()).expect("decoded 32-bit DIB");
+        let mut actual = Bitmap::new(2, 2, 0);
+        let raw_bytes = raw
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>();
+        actual.pixels_as_bytes_mut().copy_from_slice(&raw_bytes);
+        actual.normalize_32bpp_dib_in_place(top_down);
+        assert_eq!(actual, expected, "top_down={top_down}");
+    }
+}
+
 mod region {
     use crate::{Bitmap, CombineMode, Rect, Region};
 

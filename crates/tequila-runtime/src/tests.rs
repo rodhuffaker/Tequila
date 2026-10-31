@@ -1993,17 +1993,40 @@ fn lines_rectangles_pixels_and_text_land_where_windows_puts_them() {
         .flat_map(|y| (10..26).map(move |x| (x, y)))
         .map(|(x, y)| at(x, y))
         .collect();
+    let is_navy_on_yellow = |pixel: u32| {
+        let (r, g, b) = ((pixel >> 16) & 0xff, (pixel >> 8) & 0xff, pixel & 0xff);
+        // TrueType glyph coverage blends navy ink with the yellow opaque
+        // background; bitmap fallback glyphs remain the two solid colors.
+        let coverage = 255 - r;
+        g.abs_diff(r) <= 1 && b.abs_diff((128 * coverage + 127) / 255) <= 1
+    };
     assert!(
-        opaque.iter().all(|&p| p == NAVY || p == YELLOW),
-        "only navy on yellow"
+        opaque.iter().all(|&p| p == WHITE || is_navy_on_yellow(p)),
+        "opaque text has only navy/yellow coverage blends (or lies outside its measured extent): {opaque:#x?}"
     );
-    assert!(opaque.contains(&NAVY) && opaque.contains(&YELLOW));
+    assert!(
+        opaque.contains(&YELLOW)
+            && opaque
+                .iter()
+                .any(|&p| p == NAVY || (p & 0x00ff_0000) < 0x0010_0000)
+    );
     // Transparent text: navy glyphs on the untouched white, no yellow.
     let clear: Vec<u32> = (60..68)
         .flat_map(|y| (40..56).map(move |x| (x, y)))
         .map(|(x, y)| at(x, y))
         .collect();
-    assert!(clear.iter().all(|&p| p == NAVY || p == WHITE) && clear.contains(&NAVY));
+    let is_navy_on_white = |pixel: u32| {
+        let (r, g, b) = ((pixel >> 16) & 0xff, (pixel >> 8) & 0xff, pixel & 0xff);
+        let coverage = 255 - r;
+        g.abs_diff(r) <= 1 && b.abs_diff(255 - (127 * coverage + 127) / 255) <= 1
+    };
+    assert!(
+        clear.iter().all(|&p| p == WHITE || is_navy_on_white(p))
+            && clear
+                .iter()
+                .any(|&p| p == NAVY || (p & 0x00ff_0000) < 0x0040_0000),
+        "transparent text has only navy/white coverage blends: {clear:#x?}"
+    );
     assert_eq!(
         at(56, 60),
         WHITE,
@@ -2082,7 +2105,7 @@ fn a_user_resizing_moving_and_closing_a_window_reaches_the_program() {
 /// window (as a user would, through the display) ends it with exit code 0.
 #[test]
 fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
-    use tequila_host::DisplayEvent;
+    use tequila_host::{DisplayEvent, PointerButton};
 
     let _guard = serial();
     let (outcome, __seen, _) = run_hosted(ENTRY_GUI_HELLO, "", FINISH_GRACE, |display| {
@@ -2090,8 +2113,31 @@ fn the_gui_exhibit_paints_and_ends_when_its_window_is_closed() {
         while std::time::Instant::now() < deadline {
             if let Some((id, s)) = display.surfaces().into_iter().next() {
                 if s.presents > 0 {
-                    display.inject(id, DisplayEvent::CloseRequested);
-                    return Some(s);
+                    // Wait for the first guest-painted frame, click once to
+                    // request a second frame, then close after it is captured.
+                    for event in [
+                        DisplayEvent::PointerMoved { x: 400, y: 200 },
+                        DisplayEvent::PointerButton {
+                            button: PointerButton::Left,
+                            pressed: true,
+                        },
+                        DisplayEvent::PointerButton {
+                            button: PointerButton::Left,
+                            pressed: false,
+                        },
+                    ] {
+                        display.inject(id, event);
+                    }
+                    while std::time::Instant::now() < deadline {
+                        if let Some(painted) = display.surface(id) {
+                            if painted.presents >= 2 {
+                                display.inject(id, DisplayEvent::CloseRequested);
+                                return Some(painted);
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    return None;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(2));

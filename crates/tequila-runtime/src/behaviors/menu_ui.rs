@@ -307,6 +307,13 @@ fn attached<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) -> u64 {
             .unwrap_or(0)
     }
 }
+
+/// Whether the menu compositor contributes a frame outside the client
+/// bitmap for this window.
+pub(super) fn has_present_overlay<H: Host>(s: &ProcessState<'_, H>, hwnd: u64) -> bool {
+    attached(s, hwnd) != 0
+}
+
 pub(super) fn track<H: Host>(
     s: &ProcessState<'_, H>,
     hwnd: u64,
@@ -851,6 +858,7 @@ pub(super) fn host_event<H: Host>(
         redraw = true;
     }
     if redraw {
+        paint::invalidate_presentation(s, hwnd);
         paint::present(s, hwnd);
     }
     let selected_command = command;
@@ -1065,6 +1073,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                         u64::from(size.width() as u16) | (u64::from(size.height() as u16) << 16),
                     );
                 }
+                paint::invalidate_presentation(&s, hwnd);
                 paint::present(&s, hwnd);
                 call.set_return_u64(1);
             },

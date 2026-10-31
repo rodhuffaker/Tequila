@@ -1132,15 +1132,9 @@ mod tests {
         assert_eq!(scale_for(1000.0), 16, "and not absurdly large");
     }
 
-    /// A 2x2 frame of four different colors (BGRA8).
-    fn frame() -> Vec<u8> {
-        [
-            [0x10, 0x20, 0x30, 0xFF], // 0x00302010 after masking
-            [0x11, 0x21, 0x31, 0xFF],
-            [0x12, 0x22, 0x32, 0xFF],
-            [0x13, 0x23, 0x33, 0xFF],
-        ]
-        .concat()
+    /// A 2x2 frame of four different ARGB pixels (stored as BGRA8 bytes).
+    fn frame() -> [u32; 4] {
+        [0xFF30_2010, 0xFF31_2111, 0xFF32_2212, 0xFF33_2313]
     }
 
     #[test]

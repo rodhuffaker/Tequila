@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tequila_host::Host;
+use tequila_host::{Host, HostMemory};
 
 use super::state::ProcessState;
 use crate::{evidence::Evidence, registry::Registry};
@@ -47,6 +47,29 @@ const IID_I_FILE_DIALOG: [u8; 16] = [
 const IID_I_SHELL_ITEM: [u8; 16] = [
     0x1e, 0x6d, 0x82, 0x43, 0x18, 0xe7, 0xee, 0x42, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe,
 ];
+
+fn browser_set_client_site<H: HostMemory>(host: &H, this: usize, site: u64) -> u64 {
+    let Some(slot) = this.checked_add(48) else {
+        return E_POINTER;
+    };
+    if host.write(slot, &site.to_le_bytes()).is_err() {
+        E_POINTER
+    } else {
+        S_OK
+    }
+}
+
+fn browser_get_client_site<H: HostMemory>(host: &H, this: usize, output: usize) -> u64 {
+    let (Some(slot), true) = (this.checked_add(48), output != 0) else {
+        return E_POINTER;
+    };
+    let mut site = [0u8; 8];
+    if host.read(slot, &mut site).is_err() || host.write(output, &site).is_err() {
+        E_POINTER
+    } else {
+        S_OK
+    }
+}
 
 #[derive(Default, Clone)]
 struct FileOpenDialogState {
@@ -241,8 +264,15 @@ const IID_IDISPATCH: [u8; 16] = [
 const IID_ICONNECTION_POINT_CONTAINER: [u8; 16] = [
     0x84, 0xb2, 0x96, 0xb1, 0xb4, 0xba, 0x1a, 0x10, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07,
 ];
+const IID_ICONNECTION_POINT: [u8; 16] = [
+    0x86, 0xb2, 0x96, 0xb1, 0xb4, 0xba, 0x1a, 0x10, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07,
+];
 const IID_IWEB_BROWSER2: [u8; 16] = [
     0x61, 0x16, 0x0c, 0xd3, 0xaf, 0xcd, 0xd0, 0x11, 0x8a, 0x3e, 0x00, 0xc0, 0x4f, 0xc9, 0xe2, 0x6e,
+];
+// DWebBrowserEvents2, the connection point used by the embedded WebBrowser control.
+const DIID_DWEB_BROWSER_EVENTS2: [u8; 16] = [
+    0xa0, 0x15, 0xa7, 0x34, 0x87, 0x65, 0xd0, 0x11, 0x92, 0x4a, 0x00, 0x20, 0xaf, 0xc7, 0xac, 0x4d,
 ];
 const MAX_MULTI_QI: usize = 64;
 static NEXT_GUID: AtomicU64 = AtomicU64::new(1);
@@ -441,6 +471,16 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         "BrowserConnectionEnumPoints",
         "BrowserConnectionFindPoint",
     ];
+    let connection_point_names = [
+        "BrowserEventPointQueryInterface",
+        "BrowserEventPointAddRef",
+        "BrowserEventPointRelease",
+        "BrowserEventPointGetConnectionInterface",
+        "BrowserEventPointGetContainer",
+        "BrowserEventPointAdvise",
+        "BrowserEventPointUnadvise",
+        "BrowserEventPointEnumConnections",
+    ];
     let mut web_names = vec![
         "BrowserWebQueryInterface",
         "BrowserWebAddRef",
@@ -452,9 +492,14 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     ];
     web_names.extend((0..64).map(|_| "BrowserWebGeneric"));
     web_names[11] = "BrowserWebNavigate";
+    // IWebBrowser2's full inherited vtable offsets (including IDispatch).
+    // In particular Navigate2 is slot 52 and ReadyState is slot 56; slot 49
+    // is put_MenuBar and slot 32 is Quit.
     web_names[31] = "BrowserWebBusy";
-    web_names[32] = "BrowserWebReadyState";
-    web_names[49] = "BrowserWebNavigate2";
+    web_names[40] = "BrowserWebGetVisible";
+    web_names[41] = "BrowserWebSetVisible";
+    web_names[52] = "BrowserWebNavigate2";
+    web_names[56] = "BrowserWebReadyState";
     let resolve = |names: &[&str]| -> Vec<u64> {
         names
             .iter()
@@ -474,18 +519,24 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     let control_methods = resolve(&control_names);
     let dispatch_methods = resolve(&dispatch_names);
     let connection_methods = resolve(&connection_names);
+    let connection_point_methods = resolve(&connection_point_names);
     let web_methods = resolve(&web_names);
     if ole_methods.contains(&0)
         || persist_methods.contains(&0)
         || control_methods.contains(&0)
         || dispatch_methods.contains(&0)
         || connection_methods.contains(&0)
+        || connection_point_methods.contains(&0)
         || web_methods.contains(&0)
     {
         return None;
     }
     let heap = state.heaps.process_heap().ok()?;
-    let object = state.heaps.alloc(heap, 48, true).ok()?;
+    // Keep the IOleClientSite assigned by the host after the six interface
+    // pointers. IOleObject::GetClientSite must report S_OK and a null site
+    // before one has been assigned; E_NOTIMPL makes Delphi's OLE host treat
+    // control activation as failed.
+    let object = state.heaps.alloc(heap, 72, true).ok()?;
     let ole_vtable = state.heaps.alloc(heap, ole_methods.len() * 8, true).ok()?;
     let persist_vtable = state
         .heaps
@@ -502,6 +553,10 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
     let connection_vtable = state
         .heaps
         .alloc(heap, connection_methods.len() * 8, true)
+        .ok()?;
+    let connection_point_vtable = state
+        .heaps
+        .alloc(heap, connection_point_methods.len() * 8, true)
         .ok()?;
     let web_vtable = state.heaps.alloc(heap, web_methods.len() * 8, true).ok()?;
     let ole_table: Vec<u8> = ole_methods.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -521,6 +576,10 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         .iter()
         .flat_map(|p| p.to_le_bytes())
         .collect();
+    let connection_point_table: Vec<u8> = connection_point_methods
+        .iter()
+        .flat_map(|p| p.to_le_bytes())
+        .collect();
     let web_table: Vec<u8> = web_methods.iter().flat_map(|p| p.to_le_bytes()).collect();
     if state.host.write(ole_vtable, &ole_table).is_err()
         || state.host.write(persist_vtable, &persist_table).is_err()
@@ -529,6 +588,10 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         || state
             .host
             .write(connection_vtable, &connection_table)
+            .is_err()
+        || state
+            .host
+            .write(connection_point_vtable, &connection_point_table)
             .is_err()
         || state.host.write(web_vtable, &web_table).is_err()
         || state
@@ -554,6 +617,10 @@ fn allocate_browser_ole_object<H: Host + Sync>(state: &ProcessState<'_, H>) -> O
         || state
             .host
             .write(object + 40, &(web_vtable as u64).to_le_bytes())
+            .is_err()
+        || state
+            .host
+            .write(object + 56, &(connection_point_vtable as u64).to_le_bytes())
             .is_err()
     {
         return None;
@@ -1047,6 +1114,14 @@ pub(super) fn register<'h, H: Host + Sync>(
         ("BrowserConnectionRelease", 1),
         ("BrowserConnectionEnumPoints", 2),
         ("BrowserConnectionFindPoint", 3),
+        ("BrowserEventPointQueryInterface", 3),
+        ("BrowserEventPointAddRef", 1),
+        ("BrowserEventPointRelease", 1),
+        ("BrowserEventPointGetConnectionInterface", 2),
+        ("BrowserEventPointGetContainer", 2),
+        ("BrowserEventPointAdvise", 3),
+        ("BrowserEventPointUnadvise", 2),
+        ("BrowserEventPointEnumConnections", 2),
         ("BrowserWebQueryInterface", 3),
         ("BrowserWebAddRef", 1),
         ("BrowserWebRelease", 1),
@@ -1054,6 +1129,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         ("BrowserWebNavigate", 6),
         ("BrowserWebNavigate2", 6),
         ("BrowserWebBusy", 2),
+        ("BrowserWebGetVisible", 2),
+        ("BrowserWebSetVisible", 2),
         ("BrowserWebReadyState", 2),
     ] {
         let s = state.clone();
@@ -1468,11 +1545,77 @@ pub(super) fn register<'h, H: Host + Sync>(
                     }
                 }
                 "BrowserConnectionFindPoint" => {
+                    let iid_ptr = call.u64(1) as usize;
                     let output = call.u64(2) as usize;
+                    let mut iid = [0u8; 16];
+                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                        call.set_return_u64(E_POINTER);
+                    } else if iid == DIID_DWEB_BROWSER_EVENTS2 {
+                        if s.host
+                            .write(output, &(call.u64(0) + 24).to_le_bytes())
+                            .is_err()
+                        {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    } else {
+                        let _ = s.host.write(output, &0u64.to_le_bytes());
+                        call.set_return_u64(0x8004_0200); // CONNECT_E_NOCONNECTION
+                    }
+                }
+                "BrowserEventPointQueryInterface" => {
+                    let (iid_ptr, output) = (call.u64(1) as usize, call.u64(2) as usize);
+                    let mut iid = [0u8; 16];
+                    if iid_ptr == 0 || output == 0 || s.host.read(iid_ptr, &mut iid).is_err() {
+                        call.set_return_u64(E_POINTER);
+                    } else if iid == IID_ICONNECTION_POINT || iid == IID_IUNKNOWN {
+                        if s.host.write(output, &call.u64(0).to_le_bytes()).is_err() {
+                            call.set_return_u64(E_POINTER);
+                        } else {
+                            call.set_return_u64(S_OK);
+                        }
+                    } else {
+                        let _ = s.host.write(output, &0u64.to_le_bytes());
+                        call.set_return_u64(E_NOINTERFACE);
+                    }
+                }
+                "BrowserEventPointAddRef" | "BrowserEventPointRelease" => call.set_return_u64(1),
+                "BrowserEventPointGetConnectionInterface" => {
+                    let output = call.u64(1) as usize;
+                    if output == 0 || s.host.write(output, &DIID_DWEB_BROWSER_EVENTS2).is_err() {
+                        call.set_return_u64(E_POINTER);
+                    } else {
+                        call.set_return_u64(S_OK);
+                    }
+                }
+                "BrowserEventPointGetContainer" => {
+                    let output = call.u64(1) as usize;
+                    let container = call.u64(0).wrapping_sub(24);
+                    if output == 0 || s.host.write(output, &container.to_le_bytes()).is_err() {
+                        call.set_return_u64(E_POINTER);
+                    } else {
+                        call.set_return_u64(S_OK);
+                    }
+                }
+                "BrowserEventPointAdvise" => {
+                    let (sink, cookie) = (call.u64(1), call.u64(2) as usize);
+                    if sink == 0
+                        || cookie == 0
+                        || s.host.write(cookie, &1u32.to_le_bytes()).is_err()
+                    {
+                        call.set_return_u64(E_POINTER);
+                    } else {
+                        call.set_return_u64(S_OK);
+                    }
+                }
+                "BrowserEventPointUnadvise" => call.set_return_u64(S_OK),
+                "BrowserEventPointEnumConnections" => {
+                    let output = call.u64(1) as usize;
                     if output == 0 || s.host.write(output, &0u64.to_le_bytes()).is_err() {
                         call.set_return_u64(E_POINTER);
                     } else {
-                        call.set_return_u64(0x8004_0200); // CONNECT_E_NOCONNECTION
+                        call.set_return_u64(0x8000_4001); // E_NOTIMPL
                     }
                 }
                 "BrowserWebQueryInterface" => {
@@ -1510,6 +1653,31 @@ pub(super) fn register<'h, H: Host + Sync>(
                 "BrowserWebGeneric" | "BrowserWebNavigate" | "BrowserWebNavigate2" => {
                     call.set_return_u64(S_OK)
                 }
+                "BrowserWebGetVisible" => {
+                    let output = call.u64(1) as usize;
+                    let object = (call.u64(0) as usize).wrapping_sub(40);
+                    let visible_slot = object + 64;
+                    let mut visible = [0u8; 2];
+                    if output == 0
+                        || s.host.read(visible_slot, &mut visible).is_err()
+                        || s.host.write(output, &visible).is_err()
+                    {
+                        call.set_return_u64(E_POINTER);
+                    } else {
+                        call.set_return_u64(S_OK);
+                    }
+                }
+                "BrowserWebSetVisible" => {
+                    let object = (call.u64(0) as usize).wrapping_sub(40);
+                    if s.host
+                        .write(object + 64, &(call.u64(1) as u16).to_le_bytes())
+                        .is_err()
+                    {
+                        call.set_return_u64(E_POINTER);
+                    } else {
+                        call.set_return_u64(S_OK);
+                    }
+                }
                 "BrowserWebBusy" => {
                     let output = call.u64(1) as usize;
                     if output == 0 || s.host.write(output, &0i16.to_le_bytes()).is_err() {
@@ -1526,19 +1694,27 @@ pub(super) fn register<'h, H: Host + Sync>(
                         call.set_return_u64(S_OK);
                     }
                 }
-                "BrowserSetClientSite"
-                | "BrowserSetHostNames"
+                "BrowserSetClientSite" => {
+                    let this = call.u64(0) as usize;
+                    let site = call.u64(1);
+                    call.set_return_u64(browser_set_client_site(s.host, this, site));
+                }
+                "BrowserGetClientSite" => {
+                    let this = call.u64(0) as usize;
+                    let output = call.u64(1) as usize;
+                    call.set_return_u64(browser_get_client_site(s.host, this, output));
+                }
+                "BrowserSetHostNames"
                 | "BrowserClose"
                 | "BrowserSetMoniker"
                 | "BrowserInitFromData"
-                | "BrowserDoVerb"
                 | "BrowserUpdate"
                 | "BrowserIsUpToDate"
                 | "BrowserSetExtent"
                 | "BrowserUnadvise"
-                | "BrowserSetColorScheme" => call.set_return_u64(S_OK),
-                "BrowserGetClientSite"
-                | "BrowserGetMoniker"
+                | "BrowserSetColorScheme"
+                | "BrowserDoVerb" => call.set_return_u64(S_OK),
+                "BrowserGetMoniker"
                 | "BrowserGetClipboardData"
                 | "BrowserEnumVerbs"
                 | "BrowserGetUserType"
@@ -1969,4 +2145,36 @@ pub(super) fn register<'h, H: Host + Sync>(
         0,
         |call| call.set_return_u64(0),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tequila_host::{HostMemory, Protection};
+    use tequila_host_linux::LinuxHostMemory;
+
+    #[test]
+    fn browser_client_site_starts_null_and_round_trips() {
+        let host = LinuxHostMemory::new();
+        let base = host.reserve(0x1000, None).expect("reserve guest memory");
+        host.protect(base, 0x1000, Protection::READ_WRITE)
+            .expect("make guest memory writable");
+        let output = base + 0x100;
+
+        assert_eq!(browser_get_client_site(&host, base, output), S_OK);
+        let mut actual = [0xff; 8];
+        host.read(output, &mut actual)
+            .expect("read null site result");
+        assert_eq!(u64::from_le_bytes(actual), 0);
+
+        let site = 0x1234_5678_9abc_def0;
+        assert_eq!(browser_set_client_site(&host, base, site), S_OK);
+        assert_eq!(browser_get_client_site(&host, base, output), S_OK);
+        host.read(output, &mut actual)
+            .expect("read assigned site result");
+        assert_eq!(u64::from_le_bytes(actual), site);
+        assert_eq!(browser_get_client_site(&host, base, 0), E_POINTER);
+
+        unsafe { host.release(base, 0x1000) }.expect("release guest memory");
+    }
 }

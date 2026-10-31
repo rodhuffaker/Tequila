@@ -124,6 +124,19 @@ pub(super) fn extra<H: Host>(state: &State<'_, H>, hwnd: u64) -> (u32, u32) {
 
 // ---- drawing ------------------------------------------------------------------------------
 
+/// Whether composition will add scroll bars outside the client bitmap. Used
+/// by the complete-frame fast path before it reuses the client's hash.
+pub(super) fn has_present_overlay<H: Host>(state: &State<'_, H>, top: u64) -> bool {
+    let ws = state.windows.lock().expect("windows mutex");
+    std::iter::once(top).chain(ws.descendants(top)).any(|hwnd| {
+        ws.window(hwnd).is_some_and(|window| {
+            window.style & (metrics::WS_VSCROLL | metrics::WS_HSCROLL) != 0
+                && ws.is_visible(hwnd)
+                && ws.client_rect(hwnd).is_some()
+        })
+    })
+}
+
 /// Draws on the frame being presented.
 struct FrameCanvas<'a> {
     bitmap: std::cell::RefCell<&'a mut Bitmap>,
@@ -474,6 +487,7 @@ fn client_changed<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<(), u64> {
     }
     super::paint::invalidate(state, hwnd);
     place::send_size(state, hwnd)?;
+    super::paint::invalidate_presentation(state, top);
     super::paint::present(state, top);
     Ok(())
 }
@@ -483,6 +497,7 @@ fn client_changed<H: Host>(state: &State<'_, H>, hwnd: u64) -> Result<(), u64> {
 pub(super) fn refresh<H: Host>(state: &State<'_, H>, hwnd: u64) {
     let top = state.windows.lock().expect("windows mutex").top_level(hwnd);
     if let Some(top) = top {
+        super::paint::invalidate_presentation(state, top);
         super::paint::present(state, top);
     }
 }
@@ -526,6 +541,7 @@ pub(super) fn update<H: Host>(
         client_changed(state, hwnd)
     } else {
         if let Some(top) = top {
+            super::paint::invalidate_presentation(state, top);
             super::paint::present(state, top);
         }
         Ok(())

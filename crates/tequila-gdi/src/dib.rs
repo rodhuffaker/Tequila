@@ -286,7 +286,7 @@ fn decode_32bpp_line(pixels: &mut [u32], bytes: &[u8]) {
 }
 
 #[inline(always)]
-fn normalize_32bpp_pixels(pixels: &mut [u32]) {
+pub(crate) fn normalize_32bpp_pixels(pixels: &mut [u32]) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::sync::OnceLock;

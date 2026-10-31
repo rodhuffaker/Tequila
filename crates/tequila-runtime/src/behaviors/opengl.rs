@@ -512,6 +512,7 @@ fn swap_buffers<H: Host>(state: &ProcessState<'_, H>, hdc: u64) -> bool {
         return false;
     };
     surface.bitmap = Bitmap::from_pixels(width, height, pixels);
+    surface.mark_dirty();
     drop(surfaces);
     super::paint::present(state, top);
     true

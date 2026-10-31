@@ -277,6 +277,35 @@ impl Bitmap {
         (self.width, self.height, self.pixels)
     }
 
+    /// Mutable BGRA bytes for a 32-bit DIB read directly into this bitmap.
+    /// The caller must only use this for a little-endian 32-bit pixel buffer.
+    pub fn pixels_as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: u32 has no padding and the vector is initialized; the
+        // returned byte slice covers exactly the same storage.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.pixels.as_mut_ptr().cast::<u8>(),
+                self.pixels.len() * std::mem::size_of::<u32>(),
+            )
+        }
+    }
+
+    /// Applies the 32-bit BI_RGB DIB rules to raw words already read into
+    /// this bitmap: the reserved high byte is opaque and bottom-up DIB rows
+    /// are reversed in place.
+    pub fn normalize_32bpp_dib_in_place(&mut self, top_down: bool) {
+        crate::dib::normalize_32bpp_pixels(&mut self.pixels);
+        if !top_down {
+            let width = self.width as usize;
+            for y in 0..(self.height as usize / 2) {
+                let other = self.height as usize - 1 - y;
+                let (upper, lower) = self.pixels.split_at_mut(other * width);
+                upper[y * width..(y + 1) * width].swap_with_slice(&mut lower[..width]);
+            }
+        }
+        self.opaque = true;
+    }
+
     /// A 64-bit FNV-1a hash of the size and every pixel: equal bitmaps,
     /// equal hashes, on every host. What traces and comparisons record in
     /// place of a whole frame.

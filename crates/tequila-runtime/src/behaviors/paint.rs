@@ -194,6 +194,22 @@ pub(crate) struct TopSurface {
     pub(crate) id: SurfaceId,
     pub(crate) bitmap: Bitmap,
     pub(super) last_presented_hash: Option<u64>,
+    /// A complete DIB frame can prove that the next presentation is a repeat.
+    pub(super) skip_next_present: bool,
+    /// Hash computed while handling a complete DIB copy, before EndPaint.
+    pub(super) presentation_hash_hint: Option<u64>,
+    /// Visibility requested by the guest, held back until a complete frame
+    /// is available so a new host window never flashes its empty buffer.
+    pub(super) requested_visible: bool,
+    pub(super) host_visible: bool,
+}
+
+impl TopSurface {
+    pub(super) fn mark_dirty(&mut self) {
+        self.last_presented_hash = None;
+        self.skip_next_present = false;
+        self.presentation_hash_hint = None;
+    }
 }
 
 /// A device context: where drawing through it lands, and where it may.
@@ -359,9 +375,9 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             .get(&owner_hwnd)
             .map(|surface| surface.id);
     }
-    // Seed the host's cached frame before exposing a new window. That gives
-    // dialogs and restored surfaces their real class background immediately,
-    // while the guest's first full paint is still underway.
+    // Keep the host surface hidden until the guest has painted its first
+    // complete frame. This avoids presenting an extra class-background-only
+    // frame before the actual window contents are ready.
     spec.visible = false;
     let Ok(id) = state.display.create_surface(&spec) else {
         return; // no surface: the window works, nothing shows
@@ -379,6 +395,10 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             id,
             bitmap: Bitmap::new(size.0, size.1, background),
             last_presented_hash: None,
+            skip_next_present: false,
+            presentation_hash_hint: None,
+            requested_visible: visible,
+            host_visible: false,
         },
     );
     let region = state
@@ -395,10 +415,6 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
         });
     if let Some(region) = region {
         let _ = state.display.set_surface_region(id, Some(region));
-    }
-    present(state, hwnd);
-    if visible {
-        set_surface_visible(state, hwnd, true);
     }
 }
 
@@ -439,14 +455,23 @@ pub(super) fn set_surface_title<H: Host>(state: &State<'_, H>, hwnd: u64, title:
 }
 
 pub(super) fn set_surface_visible<H: Host>(state: &State<'_, H>, hwnd: u64, visible: bool) {
-    let id = state
-        .surfaces
-        .lock()
-        .expect("surfaces mutex")
-        .get(&hwnd)
-        .map(|s| s.id);
-    if let Some(id) = id {
-        let _ = state.display.set_visible(id, visible);
+    let change = {
+        let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
+        let Some(surface) = surfaces.get_mut(&hwnd) else {
+            return;
+        };
+        surface.requested_visible = visible;
+        let host_visible =
+            visible && (surface.host_visible || surface.last_presented_hash.is_some());
+        if surface.host_visible == host_visible {
+            None
+        } else {
+            surface.host_visible = host_visible;
+            Some((surface.id, host_visible))
+        }
+    };
+    if let Some((id, host_visible)) = change {
+        let _ = state.display.set_visible(id, host_visible);
     }
 }
 
@@ -495,7 +520,7 @@ pub(super) fn resize_surface<H: Host>(
             return;
         };
         s.bitmap.resize(width, height, background);
-        s.last_presented_hash = None;
+        s.mark_dirty();
         s.id
     };
     if !from_host {
@@ -504,6 +529,19 @@ pub(super) fn resize_surface<H: Host>(
         let _ = state
             .display
             .resize_surface(id, width + bars_w, height + bar as u32 + bars_h);
+    }
+}
+
+/// Invalidates presentation state when an overlay or input-driven frame
+/// change requests a redraw without mutating the client bitmap directly.
+pub(super) fn invalidate_presentation<H: Host>(state: &State<'_, H>, hwnd: u64) {
+    if let Some(surface) = state
+        .surfaces
+        .lock()
+        .expect("surfaces mutex")
+        .get_mut(&hwnd)
+    {
+        surface.mark_dirty();
     }
 }
 
@@ -561,12 +599,24 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
     let timing = super::state::render_timing_enabled();
     let total_started = timing.then(Instant::now);
     let stage_started = timing.then(Instant::now);
-    let (id, bitmap) = {
-        let surfaces = state.surfaces.lock().expect("surfaces mutex");
-        let Some(s) = surfaces.get(&top) else {
+    let (id, bitmap, hash_hint) = {
+        let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
+        let Some(s) = surfaces.get_mut(&top) else {
             return;
         };
-        (s.id, s.bitmap.clone())
+        if s.skip_next_present {
+            s.skip_next_present = false;
+            s.presentation_hash_hint = None;
+            if timing {
+                static SKIPPED: AtomicUsize = AtomicUsize::new(0);
+                if SKIPPED.fetch_add(1, Ordering::Relaxed) < 12 {
+                    eprintln!("RENDER-PRESENT-SKIP hwnd={top:#x} unchanged-full-dib");
+                }
+            }
+            return;
+        }
+        let hash_hint = s.presentation_hash_hint.take();
+        (s.id, s.bitmap.clone(), hash_hint)
     };
     let clone_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     let stage_started = timing.then(Instant::now);
@@ -576,7 +626,7 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
     let bitmap = super::menu_ui::compose(state, top, bitmap);
     let menu_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     let stage_started = timing.then(Instant::now);
-    let hash = bitmap.presentation_hash();
+    let hash = hash_hint.unwrap_or_else(|| bitmap.presentation_hash());
     let hash_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     // Pointer motion and other input events can request a present without
     // changing any pixels. Avoid resubmitting an identical frame: some
@@ -626,8 +676,22 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
         }
     }
     if presented {
-        if let Some(surface) = state.surfaces.lock().expect("surfaces mutex").get_mut(&top) {
-            surface.last_presented_hash = Some(hash);
+        let show_surface = {
+            let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
+            if let Some(surface) = surfaces.get_mut(&top) {
+                surface.last_presented_hash = Some(hash);
+                if surface.requested_visible && !surface.host_visible {
+                    surface.host_visible = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if show_surface {
+            let _ = state.display.set_visible(id, true);
         }
         if super::state::render_timing_enabled() {
             static FIRST_PRESENTED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
@@ -893,6 +957,7 @@ pub(super) fn draw<H: Host>(state: &State<'_, H>, dc: &Dc, f: impl FnOnce(&mut B
     let mut surfaces = state.surfaces.lock().expect("surfaces mutex");
     if let Some(s) = surfaces.get_mut(&dc.top) {
         run(&mut s.bitmap);
+        s.mark_dirty();
     }
 }
 
@@ -2871,6 +2936,160 @@ pub(super) fn register<'h, H: Host + Sync>(
                 // What is copied from, read first (it may be what is written to).
                 let timing = super::state::render_timing_enabled();
                 let blit_started = timing.then(Instant::now);
+                // A compatible memory DC has its own bitmap, so a window
+                // BitBlt can read it directly while drawing into the window
+                // surface. The snapshot fallback below copies the whole
+                // source bitmap on every call; for full-screen buffers that
+                // is a redundant 30 MB copy before the actual blit. DIBs are
+                // excluded because guest writes to their backing memory must
+                // first be synchronized into the cached bitmap. Try-locking
+                // both stores avoids introducing a cross-store lock-order
+                // deadlock; contention simply uses the established path.
+                if bitblt && rop.uses_source() && !dest.memory && !dest.has_region {
+                    if let Some(src_dc) = dc_of(&s, call.u64(5)) {
+                        if src_dc.memory && src_dc.bitmap != DEFAULT_BITMAP {
+                            // RootsMagic's GDI full-frame copy uses a
+                            // top-level 32-bit DIB as its memory-DC source.
+                            // Decode that DIB straight into the destination
+                            // surface instead of allocating and normalizing a
+                            // temporary 30 MB Bitmap, then copying it again.
+                            // Restrict this to a full, un-clipped SRCCOPY so
+                            // every other DIB operation keeps the established
+                            // general path below.
+                            if rop == Rop::SrcCopy {
+                                let dib = s
+                                    .gdi
+                                    .try_lock()
+                                    .ok()
+                                    .and_then(|gdi| gdi.dibs.get(&src_dc.bitmap).cloned());
+                                if let Some(dib) = dib {
+                                    let source_x = call.u64(6) as i32 + src_dc.origin.0;
+                                    let source_y = call.u64(7) as i32 + src_dc.origin.1;
+                                    let left = x + dest.origin.0;
+                                    let top = y + dest.origin.1;
+                                    let width = dib.info.width;
+                                    let height = dib.info.height;
+                                    let full_dib_copy = dib.info.bits == 32
+                                        && dib.info.compression == 0
+                                        && dib.info.stride() == width as usize * 4
+                                        && source_x == 0
+                                        && source_y == 0
+                                        && left == 0
+                                        && top == 0
+                                        && w == width as i32
+                                        && h == height as i32
+                                        && dest.clip.left == 0
+                                        && dest.clip.top == 0
+                                        && dest.clip.right == width as i32
+                                        && dest.clip.bottom == height as i32;
+                                    if full_dib_copy {
+                                        let no_overlays = !super::winbars::has_present_overlay(
+                                            &s, dest.top,
+                                        ) && !super::menu_ui::has_present_overlay(&s, dest.top);
+                                        if let Ok(mut surfaces) = s.surfaces.try_lock() {
+                                            if let Some(surface) = surfaces.get_mut(&dest.top) {
+                                                if surface.bitmap.width() == width
+                                                    && surface.bitmap.height() == height
+                                                {
+                                                    let raw = surface
+                                                        .bitmap
+                                                        .pixels_as_bytes_mut();
+                                                    if super::window::read_bytes_into(
+                                                        &s,
+                                                        dib.pointer,
+                                                        raw,
+                                                    ) {
+                                                        surface.bitmap
+                                                            .normalize_32bpp_dib_in_place(
+                                                                dib.info.top_down,
+                                                            );
+                                                        let hash_hint = no_overlays
+                                                            .then(|| {
+                                                                surface.bitmap.presentation_hash()
+                                                            });
+                                                        let unchanged = hash_hint.is_some_and(
+                                                            |hash| {
+                                                                surface.last_presented_hash
+                                                                    == Some(hash)
+                                                            },
+                                                        );
+                                                        if unchanged {
+                                                            surface.skip_next_present = true;
+                                                            surface.presentation_hash_hint = None;
+                                                        } else {
+                                                            surface.mark_dirty();
+                                                            surface.presentation_hash_hint =
+                                                                hash_hint;
+                                                        }
+                                                        if let Some(started) = blit_started {
+                                                            let elapsed_us =
+                                                                started.elapsed().as_micros();
+                                                            if elapsed_us >= 2_000 {
+                                                                eprintln!(
+                                                                    "RENDER-BITBLT-DIB-DIRECT size={}x{} elapsed_us={elapsed_us} unchanged={unchanged}",
+                                                                    w, h,
+                                                                );
+                                                            }
+                                                        }
+                                                        return call.set_return_u64(1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let direct_blit = if let Ok(gdi) = s.gdi.try_lock() {
+                                if gdi.dibs.contains_key(&src_dc.bitmap) {
+                                    false
+                                } else if let (Some(source), Ok(mut surfaces)) = (
+                                    gdi.bitmaps.get(&src_dc.bitmap),
+                                    s.surfaces.try_lock(),
+                                ) {
+                                    if let Some(surface) = surfaces.get_mut(&dest.top) {
+                                        let target = Rect::new(x, y, x + w, y + h)
+                                            .offset(dest.origin.0, dest.origin.1);
+                                        let from = (
+                                            call.u64(6) as i32 + src_dc.origin.0,
+                                            call.u64(7) as i32 + src_dc.origin.1,
+                                        );
+                                        let pattern = brush_color(&s, dest.brush)
+                                            .flatten()
+                                            .map_or(0, pixel_of);
+                                        surface.bitmap.blit(
+                                            &target,
+                                            &dest.clip,
+                                            source,
+                                            from,
+                                            rop,
+                                            pattern,
+                                        );
+                                        surface.mark_dirty();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if direct_blit {
+                                if let Some(started) = blit_started {
+                                    let total_us = started.elapsed().as_micros();
+                                    if total_us >= 2_000 {
+                                        eprintln!(
+                                            "RENDER-BITBLT-DIRECT size={}x{} elapsed_us={total_us}",
+                                            w, h
+                                        );
+                                    }
+                                }
+                                return call.set_return_u64(1);
+                            }
+                        }
+                    }
+                }
                 let source = if bitblt && rop.uses_source() {
                     let Some(src_dc) = dc_of(&s, call.u64(5)) else {
                         return fail(&s, call, 0, ERROR_INVALID_HANDLE);
@@ -2879,12 +3098,13 @@ pub(super) fn register<'h, H: Host + Sync>(
                         call.u64(6) as i32 + src_dc.origin.0,
                         call.u64(7) as i32 + src_dc.origin.1,
                     );
-                    snapshot(&s, &src_dc).map(|b| (b, (sx, sy), src_dc.hwnd))
+                    snapshot(&s, &src_dc)
+                        .map(|b| (b, (sx, sy), src_dc.hwnd, src_dc.memory, src_dc.bitmap))
                 } else {
-                    Some((Bitmap::new(1, 1, 0), (0, 0), 0))
+                    Some((Bitmap::new(1, 1, 0), (0, 0), 0, false, 0))
                 };
                 let snapshot_us = blit_started.map_or(0, |started| started.elapsed().as_micros());
-                let Some((source, from, source_hwnd)) = source else {
+                let Some((source, from, source_hwnd, source_memory, source_bitmap)) = source else {
                     return call.set_return_u64(1); // drawing from nothing: nothing is drawn
                 };
                 static RM12_BITBLT_SAMPLES: AtomicUsize = AtomicUsize::new(0);
@@ -2959,12 +3179,15 @@ pub(super) fn register<'h, H: Host + Sync>(
                     let total_us = started.elapsed().as_micros();
                     if total_us >= 2_000 {
                         eprintln!(
-                            "RENDER-BITBLT size={}x{} src={}x{} snapshot_us={snapshot_us} draw_us={}",
+                            "RENDER-BITBLT size={}x{} src={}x{} snapshot_us={snapshot_us} draw_us={} src_hwnd={source_hwnd:#x} dst_hwnd={:#x} src_memory={source_memory} src_bitmap={source_bitmap:#x} dst_memory={} dst_region={}",
                             w,
                             h,
                             source.width(),
                             source.height(),
-                            total_us.saturating_sub(snapshot_us)
+                            total_us.saturating_sub(snapshot_us),
+                            dest.hwnd,
+                            dest.memory,
+                            dest.has_region
                         );
                     }
                 }

@@ -242,8 +242,11 @@ pub(super) fn on_trap<H: Host + Sync>(
             // be caught.
             if std::env::var_os("TEQUILA_PROBE_RET").is_some() {
                 let mut out = probe.out.lock().expect("probe output mutex");
-                let targets: Vec<String> =
-                    return_bp.targets.iter().map(|t| format!("{t:#x}")).collect();
+                let targets: Vec<String> = return_bp
+                    .targets
+                    .iter()
+                    .map(|t| format!("{t:#x}"))
+                    .collect();
                 let _ = writeln!(
                     out,
                     "RET site={address:#x} rax={:#x} for=[{}]",

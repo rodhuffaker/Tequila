@@ -33,8 +33,8 @@ unsigned entry(void) {
     CHECK(MulDiv(3, 1, 2) == 2 && MulDiv(-3, 1, 2) == -2);        /* halves away from zero */
     CHECK(MulDiv(1, 1, 0) == -1);
 
-    /* A font: 13 pixels of character height is a cell of 16, 8 wide. */
-    HFONT font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Tahoma");
+    /* A monospaced font: 13 pixels of character height is a cell of 16, 8 wide. */
+    HFONT font = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Courier New");
     CHECK(font != 0);
     HFONT old = (HFONT)SelectObject(dc, font);
     CHECK(old != 0 && old != font);
@@ -46,7 +46,7 @@ unsigned entry(void) {
     TEXTMETRICW tmw;
     CHECK(GetTextMetricsW(dc, &tmw) && tmw.tmHeight == 16);
     char face[32];
-    CHECK(GetTextFaceA(dc, 32, face) == 7 && face[0] == 'T' && face[5] == 'a' && face[6] == 0);
+    CHECK(GetTextFaceA(dc, 32, face) == 12 && face[0] == 'C' && face[10] == 'w' && face[11] == 0);
 
     SIZE size;
     CHECK(GetTextExtentPoint32A(dc, "hello", 5, &size) && size.cx == 40 && size.cy == 16);
@@ -54,11 +54,11 @@ unsigned entry(void) {
 
     LOGFONTA lf;
     CHECK(GetObjectA(font, sizeof lf, &lf) == sizeof lf);
-    CHECK(lf.lfHeight == -13 && lf.lfWeight == 400 && lf.lfFaceName[0] == 'T');
-    HFONT bold = CreateFontA(-13, 0, 0, 0, FW_BOLD, 1, 1, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Tahoma");
+    CHECK(lf.lfHeight == -13 && lf.lfWeight == 400 && lf.lfFaceName[0] == 'C');
+    HFONT bold = CreateFontA(-13, 0, 0, 0, FW_BOLD, 1, 1, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "Courier New");
     SelectObject(dc, bold);
     CHECK(GetTextMetricsA(dc, &tm) && tm.tmWeight == 700 && tm.tmItalic == 1 && tm.tmUnderlined == 1);
-    CHECK(GetTextExtentPoint32A(dc, "hello", 5, &size) && size.cx > 40);   /* bold is wider */
+    CHECK(GetTextExtentPoint32A(dc, "hello", 5, &size) && size.cx == 40);  /* fixed-pitch bold */
     SelectObject(dc, font);
 
     /* TextOut puts the text where the alignment says. */

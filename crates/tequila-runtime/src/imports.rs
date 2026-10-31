@@ -547,7 +547,8 @@ fn resolved_entry<'a>(
         // TEQUILA_IMPORT_TRACE). Logs every call's symbol, args and return so a
         // Tequila stream can be diffed against a Wine +relay stream to find an
         // API whose return value flips an in-guest (FMX) rendering decision.
-        if *IMPORT_TRACE_ENABLED.get_or_init(|| std::env::var_os("TEQUILA_IMPORT_TRACE").is_some()) {
+        if *IMPORT_TRACE_ENABLED.get_or_init(|| std::env::var_os("TEQUILA_IMPORT_TRACE").is_some())
+        {
             let args = (0..arity)
                 .map(|index| format!("{:#x}", call.u64(index)))
                 .collect::<Vec<_>>()

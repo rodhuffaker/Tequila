@@ -412,6 +412,7 @@ pub(super) fn host_event<H: Host>(
             };
             post_resolved(state, to_post, pending, time);
             if redraw {
+                super::paint::invalidate_presentation(state, top);
                 super::paint::present(state, top);
             }
         }
@@ -464,6 +465,7 @@ pub(super) fn host_event<H: Host>(
             };
             post_resolved(state, to_post, pending, time);
             if redraw {
+                super::paint::invalidate_presentation(state, top);
                 super::paint::present(state, top);
             }
         }

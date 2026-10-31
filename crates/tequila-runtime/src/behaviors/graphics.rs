@@ -4559,7 +4559,7 @@ fn d3d9_clear<H: Host + Sync>(
         if let Some(surface) = surfaces.get_mut(&hwnd) {
             let bounds = surface.bitmap.bounds();
             surface.bitmap.fill(&bounds, &bounds, color);
-            surface.last_presented_hash = None;
+            surface.mark_dirty();
         }
     }
 }
@@ -5425,7 +5425,7 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
     } else if let Ok(mut surfaces) = state.surfaces.lock() {
         if let Some(surface) = surfaces.get_mut(&hwnd) {
             surface.bitmap = target_bitmap;
-            surface.last_presented_hash = None;
+            surface.mark_dirty();
         }
     }
 }
@@ -5889,7 +5889,7 @@ fn d3d9_present_backbuffer<H: Host + Sync>(
     if let Ok(mut surfaces) = state.surfaces.lock() {
         if let Some(surface) = surfaces.get_mut(&hwnd) {
             surface.bitmap = tequila_gdi::Bitmap::from_pixels(info.width, info.height, pixels);
-            surface.last_presented_hash = None;
+            surface.mark_dirty();
         }
     }
 }
@@ -6560,7 +6560,11 @@ fn initialize_objects<'h, H: Host + Sync>(
                 return;
             };
             if let Some(&object) = formats.get(&key) {
-                if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+                if state
+                    .host
+                    .write(output, &(object as u64).to_le_bytes())
+                    .is_ok()
+                {
                     call.set_return_u64(0);
                 } else {
                     call.set_return_u64(0x8007_0057);
@@ -6586,14 +6590,14 @@ fn initialize_objects<'h, H: Host + Sync>(
                 .host
                 .write(object, &((base + RESOURCE_VTABLE) as u64).to_le_bytes());
             let _ = state.host.write(object + 8, &size.to_le_bytes());
-            let _ = state
-                .host
-                .write(object + 12, &weight.to_le_bytes());
-            let _ = state
-                .host
-                .write(object + 16, &style.to_le_bytes());
+            let _ = state.host.write(object + 12, &weight.to_le_bytes());
+            let _ = state.host.write(object + 16, &style.to_le_bytes());
             let _ = state.host.write(object + 20, &stretch.to_le_bytes());
-            if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+            if state
+                .host
+                .write(output, &(object as u64).to_le_bytes())
+                .is_ok()
+            {
                 formats.insert(key, object);
                 call.set_return_u64(0);
             } else {
@@ -6862,7 +6866,7 @@ fn initialize_objects<'h, H: Host + Sync>(
                 if let Some(surface) = surfaces.get_mut(&hwnd) {
                     let bounds = surface.bitmap.bounds();
                     surface.bitmap.fill(&bounds, &bounds, pixel);
-                    surface.last_presented_hash = None;
+                    surface.mark_dirty();
                 }
             }
         }
@@ -6898,7 +6902,7 @@ fn initialize_objects<'h, H: Host + Sync>(
                 if let Some(surface) = surfaces.get_mut(&hwnd) {
                     let bounds = surface.bitmap.bounds();
                     surface.bitmap.fill(&rect, &bounds, color);
-                    surface.last_presented_hash = None;
+                    surface.mark_dirty();
                 }
             }
         }
@@ -8712,7 +8716,11 @@ fn text_layout_entry<'h, H: Host + Sync>(
                 return;
             };
             if let Some(&object) = layouts.get(&key) {
-                if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+                if state
+                    .host
+                    .write(output, &(object as u64).to_le_bytes())
+                    .is_ok()
+                {
                     call.set_return_u64(0);
                 } else {
                     call.set_return_u64(0x8007_0057);
@@ -8738,7 +8746,11 @@ fn text_layout_entry<'h, H: Host + Sync>(
                 .host
                 .write(object + 24, &(length as u32).to_le_bytes());
             let _ = state.host.write(object + 32, &bytes);
-            if state.host.write(output, &(object as u64).to_le_bytes()).is_ok() {
+            if state
+                .host
+                .write(output, &(object as u64).to_le_bytes())
+                .is_ok()
+            {
                 layouts.insert(key, object);
                 call.set_return_u64(0);
             } else {
@@ -9179,7 +9191,7 @@ fn render_text<'h, H: Host + Sync>(
                 }
                 y = y.saturating_add(font.height);
             }
-            surface.last_presented_hash = None;
+            surface.mark_dirty();
         }
     }
     if let Some(started) = timing_started {
@@ -9412,7 +9424,7 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
                     .text_in(&font, glyph_x, glyph_y, &character, &clip, color, None);
             }
         }
-        surface.last_presented_hash = None;
+        surface.mark_dirty();
     }
 }
 
@@ -9718,7 +9730,7 @@ fn d2d_draw_bitmap<H: Host + Sync>(state: &ProcessState<'_, H>, call: &mut Impor
             surface.bitmap.blend_pixel(x, y, &clip, pixel);
         }
     }
-    surface.last_presented_hash = None;
+    surface.mark_dirty();
 }
 
 fn bitmap_pixel(bitmap: &D2dBitmap, x: i32, y: i32) -> u32 {
