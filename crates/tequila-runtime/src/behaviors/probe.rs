@@ -224,6 +224,317 @@ pub(super) fn on_trap<H: Host + Sync>(
     // `rip` is just past the `int3`; the breakpoint was at the byte before it.
     let address = frame.rip.wrapping_sub(1);
 
+    if address == 0x1800_13C40 && std::env::var_os("TEQUILA_PROBE_SKIA_FONT_STYLE").is_some() {
+        static FONT_STYLE_LOGS: AtomicU64 = AtomicU64::new(0);
+        if FONT_STYLE_LOGS.fetch_add(1, Ordering::Relaxed) < probe.max {
+            let object = frame.gpr[1];
+            let requested = read_bytes(s, frame.gpr[2], 12);
+            let existing_color = read_bytes(s, object.wrapping_add(0x5c), 4)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("text style color")))
+                .unwrap_or(0);
+            let caller = read_bytes(s, frame.gpr[4], 8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("return address")))
+                .unwrap_or(0);
+            if let Some(requested) = requested {
+                let weight = u32::from_le_bytes(requested[0..4].try_into().expect("weight"));
+                let width = u32::from_le_bytes(requested[4..8].try_into().expect("width"));
+                let slant = u32::from_le_bytes(requested[8..12].try_into().expect("slant"));
+                if (weight, width, slant) != (400, 5, 0)
+                    || FONT_STYLE_LOGS.load(Ordering::Relaxed) <= 24
+                {
+                    let mut out = probe.out.lock().expect("probe output mutex");
+                    let _ = writeln!(out, "SKIA_TEXT_FONT_STYLE object={object:#x} weight={weight} width={width} slant={slant} existing_color={existing_color:#010x} caller={caller:#x}");
+                    let _ = out.flush();
+                }
+            }
+        }
+    }
+
+    // Temporary FMX text-control probe. FUN_140907170 clips to the control's
+    // own bounds at +0x44..+0x50; recording those values ties a Skia paint hit
+    // to the control geometry that FMX supplied.
+    if address == 0x1409_07170 && std::env::var_os("TEQUILA_PROBE_FMX_TEXT_CONTROL").is_some() {
+        static FMX_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
+        if FMX_TEXT_LOGS.fetch_add(1, Ordering::Relaxed) < probe.max {
+            let object = frame.gpr[1]; // Windows x64 `this` (RCX)
+            let bounds = read_bytes(s, object.wrapping_add(0x44), 16);
+            let caller = read_bytes(s, frame.gpr[4], 8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("return address")))
+                .unwrap_or(0);
+            if let Some(bounds) = bounds {
+                let f = |i: usize| f32::from_le_bytes(bounds[i..i + 4].try_into().expect("f32"));
+                let (width, height, x, y) = (f(0), f(4), f(8), f(12));
+                let mut out = probe.out.lock().expect("probe output mutex");
+                let _ = writeln!(
+                    out,
+                    "FMX_TEXT_CONTROL object={object:#x} bounds=({width},{height},{x},{y}) caller={caller:#x}"
+                );
+                let _ = out.flush();
+            }
+        }
+    }
+
+    // Temporary FMX text-dispatch probe. The wrapper at 0x1409073f0 gates
+    // the text painter at 0x140907170 through FUN_140011250 and context+0x18.
+    if std::env::var_os("TEQUILA_PROBE_FMX_PAINT_GATE").is_some()
+        && matches!(address, 0x1409_073F0 | 0x1409_07421 | 0x1409_07170)
+    {
+        static FMX_GATE_LOGS: AtomicU64 = AtomicU64::new(0);
+        if FMX_GATE_LOGS.fetch_add(1, Ordering::Relaxed) < probe.max {
+            let (phase, control, context, predicate) = match address {
+                0x1409_073F0 => ("dispatch", frame.gpr[1], frame.gpr[2], "pending".to_owned()),
+                0x1409_07421 => {
+                    let control = read_bytes(s, frame.gpr[5].wrapping_add(0x70), 8)
+                        .map(|b| u64::from_le_bytes(b.try_into().expect("saved this")))
+                        .unwrap_or(0);
+                    let context = read_bytes(s, frame.gpr[5].wrapping_add(0x78), 8)
+                        .map(|b| u64::from_le_bytes(b.try_into().expect("saved context")))
+                        .unwrap_or(0);
+                    ("gate", control, context, format!("{}", frame.gpr[0] & 0xff))
+                }
+                _ => ("paint", frame.gpr[1], frame.gpr[2], "passed".to_owned()),
+            };
+            let bounds = read_bytes(s, control.wrapping_add(0x44), 16);
+            let rect = bounds
+                .map(|b| {
+                    (0..4)
+                        .map(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("f32")))
+                        .map(|value| format!("{value}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let context_state = read_bytes(s, context.wrapping_add(0x18), 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("context state")).to_string())
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let paragraph_state = if address == 0x1409_07170 {
+                read_bytes(s, control.wrapping_add(0x98), 8)
+                    .map(|b| u64::from_le_bytes(b.try_into().expect("paragraph collection")))
+                    .map(|collection| {
+                        if collection == 0 {
+                            return "collection=null".to_owned();
+                        }
+                        let count = read_bytes(s, collection.wrapping_sub(8), 8)
+                            .map(|b| i64::from_le_bytes(b.try_into().expect("paragraph count")))
+                            .unwrap_or(-1);
+                        let entries = (0..count.clamp(0, 4))
+                            .map(|index| {
+                                let slot = collection.wrapping_add(0x20 + index as u64 * 48);
+                                let paragraph = read_bytes(s, slot, 8)
+                                    .map(|b| {
+                                        u64::from_le_bytes(b.try_into().expect("paragraph pointer"))
+                                    })
+                                    .unwrap_or(0);
+                                let vtable = read_bytes(s, paragraph, 8)
+                                    .map(|b| {
+                                        u64::from_le_bytes(b.try_into().expect("paragraph vtable"))
+                                    })
+                                    .unwrap_or(0);
+                                format!("{paragraph:#x}/vtable={vtable:#x}")
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("collection={collection:#x} count={count} paragraphs=[{entries}]")
+                    })
+                    .unwrap_or_else(|| "collection-unreadable".to_owned())
+            } else {
+                String::new()
+            };
+            let text_fields = if address == 0x1409_07170 {
+                (0..0x200u64)
+                    .step_by(8)
+                    .filter_map(|offset| {
+                        let pointer = read_bytes(s, control.wrapping_add(offset), 8)
+                            .map(|b| u64::from_le_bytes(b.try_into().expect("field pointer")))?;
+                        if pointer < 0x10000 {
+                            return None;
+                        }
+                        let length = read_bytes(s, pointer.wrapping_sub(4), 4)
+                            .map(|b| u32::from_le_bytes(b.try_into().expect("string length")))?;
+                        if length == 0 || length > 256 || length % 2 != 0 {
+                            return None;
+                        }
+                        let bytes = read_bytes(s, pointer, length as usize)?;
+                        let words = bytes
+                            .chunks_exact(2)
+                            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                            .collect::<Vec<_>>();
+                        let value = String::from_utf16_lossy(&words);
+                        (value.chars().any(char::is_alphabetic)
+                            && value.chars().all(|c| !c.is_control()))
+                        .then(|| format!("{offset:#x}={value:?}"))
+                    })
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                String::new()
+            };
+            let caller = read_bytes(s, frame.gpr[4], 8)
+                .map(|b| format!("{:#x}", u64::from_le_bytes(b.try_into().expect("return"))))
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let mut out = probe.out.lock().expect("probe output mutex");
+            let _ = writeln!(
+                out,
+                "FMX_PAINT phase={phase} control={control:#x} context={context:#x} predicate={predicate} context18={context_state} bounds=[{rect}] strings=[{text_fields}] {paragraph_state} caller={caller}"
+            );
+            let _ = out.flush();
+        }
+    }
+
+    // Temporary lower-level text-layout draw probe. The FMX paragraph adapter
+    // reaches the indirect renderer call at 0x1408c7457 after resolving its
+    // layout object and canvas target; logging here ties layout identity and
+    // placement to the menu control's painter entry.
+    if address == 0x1408_c7457 && std::env::var_os("TEQUILA_PROBE_LAYOUT_DRAW").is_some() {
+        static LAYOUT_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
+        if LAYOUT_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < probe.max {
+            let paragraph = frame.gpr[1]; // RCX at the Skia paragraph paint call.
+            let metrics = read_bytes(s, paragraph.wrapping_add(0x238), 8)
+                .map(|b| {
+                    let height = f32::from_le_bytes(b[..4].try_into().expect("paragraph height"));
+                    let width = f32::from_le_bytes(b[4..].try_into().expect("paragraph max width"));
+                    format!("{width}x{height}")
+                })
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let call_target = read_bytes(s, frame.gpr[3], 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("renderer target")))
+                .unwrap_or(0);
+            let vtable = read_bytes(s, paragraph, 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("paragraph vtable")))
+                .unwrap_or(0);
+            let paint_impl = read_bytes(s, vtable.wrapping_add(0x18), 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("paragraph paint impl")))
+                .unwrap_or(0);
+            let line_run_count = read_bytes(s, paragraph.wrapping_add(0x3c8), 4)
+                .map(|b| i32::from_le_bytes(b.try_into().expect("line run count")))
+                .unwrap_or(-1);
+            let line_run = read_bytes(s, paragraph.wrapping_add(0x3c0), 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("line run array")))
+                .unwrap_or(0);
+            let fragments = read_bytes(s, line_run.wrapping_add(0xe0), 16)
+                .map(|b| {
+                    let begin = u64::from_le_bytes(b[..8].try_into().expect("fragment begin"));
+                    let end = u64::from_le_bytes(b[8..].try_into().expect("fragment end"));
+                    format!("{begin:#x}..{end:#x}/{}", end.saturating_sub(begin))
+                })
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let canvas = frame.gpr[2];
+            let canvas_vtable = read_bytes(s, canvas, 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("canvas vtable")))
+                .unwrap_or(0);
+            let canvas_draw_impl = read_bytes(s, canvas_vtable.wrapping_add(8), 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("canvas draw impl")))
+                .unwrap_or(0);
+            let x = f32::from_le_bytes(frame.xmm[2].to_le_bytes()[..4].try_into().expect("x"));
+            let y = f32::from_le_bytes(frame.xmm[3].to_le_bytes()[..4].try_into().expect("y"));
+            let mut out = probe.out.lock().expect("probe output mutex");
+            let _ = writeln!(
+                out,
+                "LAYOUT_DRAW paragraph={paragraph:#x} vtable={vtable:#x} paint_impl={paint_impl:#x} line_runs={line_run_count} line_run={line_run:#x} fragment_range={fragments} canvas={canvas:#x} canvas_vtable={canvas_vtable:#x} canvas_draw_impl={canvas_draw_impl:#x} target={call_target:#x} position=({x},{y}) metrics={metrics}",
+            );
+            let _ = out.flush();
+        }
+    }
+
+    if address == 0x1807_53760 && std::env::var_os("TEQUILA_PROBE_TEXT_RUN").is_some() {
+        static TEXT_RUN_LOGS: AtomicU64 = AtomicU64::new(0);
+        if TEXT_RUN_LOGS.fetch_add(1, Ordering::Relaxed) < probe.max {
+            let run = frame.gpr[1];
+            let field = |offset: u64, size: usize| {
+                read_bytes(s, run.wrapping_add(offset), size)
+                    .map(|b| b.iter().rev().fold(0u64, |n, byte| (n << 8) | u64::from(*byte)))
+                    .unwrap_or(0)
+            };
+            let value_ptr = field(0x70, 8);
+            let value = read_bytes(s, value_ptr, 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("run value")))
+                .unwrap_or(0);
+            let paragraph = field(0, 8);
+            let font_count = read_bytes(s, paragraph.wrapping_add(0x2e8), 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("paragraph font count")))
+                .unwrap_or(u32::MAX);
+            let glyph_begin = field(0x48, 8);
+            let glyph_end = field(0x50, 8);
+            let x = f32::from_bits(frame.xmm[2] as u32);
+            let y = f32::from_bits(frame.xmm[3] as u32);
+            let mut out = probe.out.lock().expect("probe output mutex");
+            let _ = writeln!(
+                out,
+                "TEXT_RUN run={run:#x} paragraph={paragraph:#x} range={:#x}..{:#x} style={:#x} glyphs={glyph_begin:#x}..{glyph_end:#x} glyph_ptr={value_ptr:#x} glyph_value={value:#x} font_count={font_count} cached={} x={x} y={y} caller={:#x}",
+                field(8, 8),
+                field(0x10, 8),
+                field(0x78, 4),
+                field(0xdd, 1) != 0,
+                read_bytes(s, frame.gpr[4], 8)
+                    .map(|b| u64::from_le_bytes(b.try_into().expect("return address")))
+                    .unwrap_or(0),
+            );
+            let _ = out.flush();
+        }
+    }
+
+    if address == 0x1807_53AF0 && std::env::var_os("TEQUILA_PROBE_TEXT_STYLE").is_some() {
+        static TEXT_STYLE_LOGS: AtomicU64 = AtomicU64::new(0);
+        if TEXT_STYLE_LOGS.fetch_add(1, Ordering::Relaxed) < probe.max {
+            let style = frame.gpr[8];
+            let glyph_run = frame.gpr[9];
+            let glyph_data = read_bytes(s, glyph_run, 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("glyph data pointer")))
+                .unwrap_or(0);
+            let glyph_count = read_bytes(s, glyph_run.wrapping_add(16), 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("glyph count")))
+                .unwrap_or(0);
+            let glyph_sequence = read_bytes(s, glyph_data.wrapping_add(0x88), 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("glyph sequence pointer")))
+                .unwrap_or(0);
+            let glyph_index = read_bytes(s, glyph_run.wrapping_add(8), 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("glyph index")))
+                .unwrap_or(0);
+            let bounds = read_bytes(s, glyph_run.wrapping_add(0x1c), 16)
+                .map(|b| {
+                    let f = |offset| {
+                        f32::from_le_bytes(b[offset..offset + 4].try_into().expect("glyph bound"))
+                    };
+                    format!("{},{},{},{}", f(0), f(4), f(8), f(12))
+                })
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let glyph_ids_ptr = read_bytes(s, glyph_sequence.wrapping_add(0x80), 8)
+                .map(|b| u64::from_le_bytes(b.try_into().expect("glyph IDs pointer")))
+                .unwrap_or(0)
+                .wrapping_add(u64::from(glyph_index) * 2);
+            let glyph_ids = read_bytes(s, glyph_ids_ptr, glyph_count.min(16) as usize * 2)
+                .map(|b| {
+                    b.chunks_exact(2)
+                        .map(|g| format!("{:04x}", u16::from_le_bytes([g[0], g[1]])))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_else(|| "unreadable".to_owned());
+            let flags = read_bytes(s, style.wrapping_add(0xc0), 1)
+                .map(|b| b[0])
+                .unwrap_or(0xff);
+            let font_style = read_bytes(s, style.wrapping_add(0x14), 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("font style")))
+                .unwrap_or(0);
+            let text_color = read_bytes(s, style.wrapping_add(0x5c), 4)
+                .map(|b| u32::from_le_bytes(b.try_into().expect("style color")))
+                .unwrap_or(0);
+            let mode = read_bytes(s, style.wrapping_add(0x118), 1)
+                .map(|b| b[0])
+                .unwrap_or(0xff);
+            let mut out = probe.out.lock().expect("probe output mutex");
+            let _ = writeln!(
+                out,
+                "TEXT_STYLE style={style:#x} flags={flags:#x} font_style={font_style:#010x} text_color={text_color:#010x} mode={mode:#x} glyph_run={glyph_run:#x} glyph_data={glyph_data:#x} glyph_sequence={glyph_sequence:#x} glyph_index={glyph_index} glyph_ids_ptr={glyph_ids_ptr:#x} glyph_count={glyph_count} glyph_ids=[{glyph_ids}] bounds=[{bounds}] caller={:#x}",
+                read_bytes(s, frame.gpr[4], 8)
+                    .map(|b| u64::from_le_bytes(b.try_into().expect("return address")))
+                    .unwrap_or(0),
+            );
+            let _ = out.flush();
+        }
+    }
+
     // A temporary return-site trap means the target has finished executing its
     // first instruction (and the rest of its body). Restore the caller's byte,
     // re-arm target entries, then resume at the return site itself.
@@ -297,12 +608,22 @@ pub(super) fn on_trap<H: Host + Sync>(
             })
         })
         .or_else(|| rect.and_then(|pointer| rect_height(s, pointer)));
-    let should_log = match probe.height_max {
-        Some(max) => {
-            height.is_some_and(|height| height <= max)
-                || probe.hits.load(Ordering::Relaxed) < probe.keep_ordinary
+    let should_log = if address == 0x1409_07170
+        && std::env::var_os("TEQUILA_PROBE_FMX_TEXT_CONTROL").is_some()
+        || matches!(address, 0x1409_073F0 | 0x1409_07421 | 0x1409_07170)
+            && std::env::var_os("TEQUILA_PROBE_FMX_PAINT_GATE").is_some()
+        || address == 0x1408_C7457 && std::env::var_os("TEQUILA_PROBE_LAYOUT_DRAW").is_some()
+        || address == 0x1800_13C40 && std::env::var_os("TEQUILA_PROBE_SKIA_FONT_STYLE").is_some()
+    {
+        false
+    } else {
+        match probe.height_max {
+            Some(max) => {
+                height.is_some_and(|height| height <= max)
+                    || probe.hits.load(Ordering::Relaxed) < probe.keep_ordinary
+            }
+            None => true,
         }
-        None => true,
     };
     if should_log {
         let hit = probe.hits.fetch_add(1, Ordering::Relaxed);
@@ -326,10 +647,13 @@ pub(super) fn on_trap<H: Host + Sync>(
     // entry has certainly run. The runtime's context-resume trampoline does not
     // restore EFLAGS, which prevents using the x86 trap flag for single-step.
     if probe.hits.load(Ordering::Relaxed) < probe.max {
-        let return_address = probe.rearm_at.or_else(|| {
-            read_bytes(s, frame.gpr[4], 8)
-                .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
-        });
+        let return_address = (address == 0x1409_07421)
+            .then_some(0x1409_07425)
+            .or(probe.rearm_at)
+            .or_else(|| {
+                read_bytes(s, frame.gpr[4], 8)
+                    .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+            });
         if let Some(return_address) = return_address {
             if return_address != address {
                 let mut returns = probe

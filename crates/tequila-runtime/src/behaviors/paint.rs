@@ -12,7 +12,7 @@
 //! is how a trace records what was on screen.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -1405,7 +1405,8 @@ pub(super) fn register<'h, H: Host + Sync>(
         3,
         move |call| {
             let (hwnd, rect_ptr, erase) = (call.u64(0), call.u64(1), call.u64(2) as u32 != 0);
-            let rect = if rect_ptr == 0 {
+            let force_full = std::env::var_os("TEQUILA_FORCE_FULL_INVALIDATE").is_some();
+            let rect = if rect_ptr == 0 || force_full {
                 None
             } else {
                 match read_rect(&s, rect_ptr) {
@@ -1413,6 +1414,16 @@ pub(super) fn register<'h, H: Host + Sync>(
                     None => return fail(&s, call, 0, ERROR_NOACCESS),
                 }
             };
+            if force_full && rect_ptr != 0 {
+                static FORCED_FULL_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+                let count = FORCED_FULL_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+                if count < 64 {
+                    eprintln!(
+                        "FORCE-FULL-INVALIDATE hwnd={hwnd:#x} erase={erase} count={}",
+                        count + 1
+                    );
+                }
+            }
             let done = s.message_signal.signal(|| {
                 let mut ws = s.windows.lock().expect("windows mutex");
                 if hwnd == 0 {
@@ -1808,7 +1819,18 @@ pub(super) fn register<'h, H: Host + Sync>(
         "GetSysColor",
         1,
         |call| {
-            call.set_return_u64(u64::from(sys_color(call.u64(0) as u32).unwrap_or(0)));
+            let index = call.u64(0) as u32;
+            let color = sys_color(index).unwrap_or(0);
+            if matches!(index, super::controls::COLOR_HIGHLIGHT | super::controls::COLOR_HIGHLIGHTTEXT)
+                && std::env::var_os("TEQUILA_SYS_COLOR_TRACE").is_some()
+            {
+                static SYS_COLOR_TRACES: AtomicU64 = AtomicU64::new(0);
+                let sample = SYS_COLOR_TRACES.fetch_add(1, Ordering::Relaxed);
+                if sample < 256 {
+                    eprintln!("SYS-COLOR index={index} colorref={color:#08x} sample={sample}");
+                }
+            }
+            call.set_return_u64(u64::from(color));
         },
     );
     registry.register(
