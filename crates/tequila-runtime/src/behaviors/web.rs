@@ -14,7 +14,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -57,6 +57,18 @@ pub(super) fn request(
     body: &[u8],
 ) -> Result<Response, String> {
     let traced = std::env::var_os("TEQUILA_HTTP_TRACE").is_some();
+    let timed = std::env::var_os("TEQUILA_HTTP_TIMING").is_some();
+    let host = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let started = timed.then(Instant::now);
     if traced {
         eprintln!(
             "HTTP-REQUEST method={method} url={url:?} headers={headers:?} body_len={}",
@@ -64,6 +76,16 @@ pub(super) fn request(
         );
     }
     let outcome = request_inner(method, url, headers, body);
+    if let Some(started) = started {
+        let result = outcome
+            .as_ref()
+            .map(|response| response.status.to_string())
+            .unwrap_or_else(|_| "error".to_owned());
+        eprintln!(
+            "HTTP-TIMING method={method} host={host} elapsed_ms={} result={result}",
+            started.elapsed().as_millis()
+        );
+    }
     if traced {
         match &outcome {
             Ok(r) => eprintln!(

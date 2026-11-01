@@ -615,6 +615,13 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             }
             return;
         }
+        // `mark_dirty` clears the last hash whenever guest drawing, a DIB
+        // copy, or an overlay changes the frame. If it is still present,
+        // this paint completion has no pixels to submit; skip the full-size
+        // bitmap clone, overlay composition, and hash before doing any work.
+        if s.last_presented_hash.is_some() && s.presentation_hash_hint.is_none() {
+            return;
+        }
         let hash_hint = s.presentation_hash_hint.take();
         (s.id, s.bitmap.clone(), hash_hint)
     };

@@ -27,7 +27,21 @@ const MAX_FORWARDER_DEPTH: usize = 32;
 #[derive(Default)]
 struct PaintProfile {
     hwnd: u64,
-    calls: HashMap<(String, String), (u64, u128, u128)>,
+    calls: HashMap<(u64, u64), Vec<PaintProfileCall>>,
+}
+
+struct PaintProfileCall {
+    behavior: String,
+    symbol: String,
+    count: u64,
+    total_us: u128,
+    max_us: u128,
+}
+
+fn paint_profile_key(value: &str) -> u64 {
+    value.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 thread_local! {
@@ -91,15 +105,18 @@ impl Drop for PaintProfileGuard {
         let profile = PAINT_PROFILE.with(|profile| profile.borrow_mut().take());
         PAINT_PROFILE_ACTIVE.with(|active| active.set(false));
         let Some(profile) = profile else { return };
-        let mut calls: Vec<_> = profile.calls.into_iter().collect();
-        calls.sort_by_key(|(_, (_, total, _))| std::cmp::Reverse(*total));
+        let mut calls: Vec<_> = profile.calls.into_values().flatten().collect();
+        calls.sort_by_key(|entry| std::cmp::Reverse(entry.total_us));
         eprintln!(
             "RENDER-PROFILE hwnd={:#x} imports={}",
             profile.hwnd,
-            calls.iter().map(|(_, (count, _, _))| count).sum::<u64>()
+            calls.iter().map(|entry| entry.count).sum::<u64>()
         );
-        for ((behavior, symbol), (count, total_us, max_us)) in calls.into_iter().take(12) {
-            eprintln!("RENDER-PROFILE behavior={behavior} symbol={symbol} calls={count} total_us={total_us} max_us={max_us}");
+        for entry in calls.into_iter().take(12) {
+            eprintln!(
+                "RENDER-PROFILE behavior={} symbol={} calls={} total_us={} max_us={}",
+                entry.behavior, entry.symbol, entry.count, entry.total_us, entry.max_us
+            );
         }
     }
 }
@@ -539,10 +556,18 @@ fn resolved_entry<'a>(
         // underneath (handles created, objects destroyed) can name it as
         // its parent; the call event itself is recorded once it is done.
         let call_id = recorder.map(|r| r.next_event_id());
-        let outer_call = guest_thread::call_event();
-        guest_thread::set_call_event(call_id);
+        // The call-event TLS is only consumed by trace recording (to attach
+        // work started by this import to its event). Avoid touching it on
+        // ordinary runs, where `recorder` is absent and no event can use it.
+        let outer_call = recorder.map(|_| {
+            let outer = guest_thread::call_event();
+            guest_thread::set_call_event(call_id);
+            outer
+        });
         adapter(call);
-        guest_thread::set_call_event(outer_call);
+        if let Some(outer_call) = outer_call {
+            guest_thread::set_call_event(outer_call);
+        }
         // General per-import trace for API-divergence diffing (set
         // TEQUILA_IMPORT_TRACE). Logs every call's symbol, args and return so a
         // Tequila stream can be diffed against a Wine +relay stream to find an
@@ -588,14 +613,31 @@ fn resolved_entry<'a>(
         if paint_profile_active {
             PAINT_PROFILE.with(|profile| {
                 if let Some(profile) = profile.borrow_mut().as_mut() {
-                    let entry = profile
+                    let entries = profile
                         .calls
-                        .entry((behavior.to_owned(), symbol.clone()))
+                        .entry((paint_profile_key(behavior), paint_profile_key(&symbol)))
                         .or_default();
-                    entry.0 += 1;
+                    let entry = if let Some(entry) = entries
+                        .iter_mut()
+                        .find(|entry| entry.behavior == behavior && entry.symbol == symbol)
+                    {
+                        entry
+                    } else {
+                        entries.push(PaintProfileCall {
+                            behavior: behavior.to_owned(),
+                            symbol: symbol.clone(),
+                            count: 0,
+                            total_us: 0,
+                            max_us: 0,
+                        });
+                        entries
+                            .last_mut()
+                            .expect("just inserted paint profile entry")
+                    };
+                    entry.count += 1;
                     let elapsed_us = elapsed.unwrap_or_default().as_micros();
-                    entry.1 += elapsed_us;
-                    entry.2 = entry.2.max(elapsed_us);
+                    entry.total_us += elapsed_us;
+                    entry.max_us = entry.max_us.max(elapsed_us);
                 }
             });
         }

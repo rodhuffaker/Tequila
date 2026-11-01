@@ -302,7 +302,7 @@ fn unlock_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, exte
 /// written back. Not exhaustive, but it catches a null, wild or
 /// too-short buffer before any file position moves.
 fn probe_writable<H: Host>(state: &ProcessState<'_, H>, addr: usize, len: usize) -> bool {
-    state.host.probe_writable(addr, len).is_ok()
+    state.space.try_probe_writable(addr, len) || state.host.probe_writable(addr, len).is_ok()
 }
 
 fn probe_readable<H: Host>(state: &ProcessState<'_, H>, addr: usize, len: usize) -> bool {
@@ -981,8 +981,9 @@ fn create_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall, text
                 write: writes,
                 ..mode
             };
+            let display = path.to_windows();
             match state.host.open(&resolution.host, mode) {
-                Ok(f) => (f, path.to_windows(), exists),
+                Ok(f) => (f, display, exists),
                 Err(e) => {
                     return bad(call, error_of_file(e.kind, ERROR_FILE_NOT_FOUND));
                 }
@@ -1056,8 +1057,15 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
             if !file.seekable() {
                 return Err(ERROR_INVALID_FUNCTION);
             }
-            file.seek(offset as i64, SeekMethod::Begin)
-                .map_err(|_| ERROR_INVALID_PARAMETER)?;
+            if offset > i64::MAX as u64 {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            // A zero-byte positioned read still moves the synchronous file
+            // pointer to its requested offset.
+            if count == 0 {
+                file.seek(offset as i64, SeekMethod::Begin)
+                    .map_err(|_| ERROR_INVALID_PARAMETER)?;
+            }
         }
         let total = READ_BUFFER.with(|scratch| {
             let mut chunk = scratch.borrow_mut();
@@ -1065,13 +1073,22 @@ fn read_file<H: Host>(state: &ProcessState<'_, H>, call: &mut ImportCall) {
             let mut total = 0;
             while total < count {
                 let want = (count - total).min(chunk.len());
-                let got = file
-                    .read(&mut chunk[..want])
-                    .map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
+                let read = if let Some(offset) = offset {
+                    let read_offset = offset
+                        .checked_add(total as u64)
+                        .ok_or(ERROR_INVALID_PARAMETER)?;
+                    file.read_at_and_advance(read_offset, &mut chunk[..want])
+                } else {
+                    file.read(&mut chunk[..want])
+                };
+                let got = read.map_err(|e| error_of_file(e.kind, ERROR_GEN_FAILURE))?;
                 if got == 0 {
                     break; // end of file: success with fewer bytes (or none)
                 }
-                if state.host.write(buffer + total, &chunk[..got]).is_err() {
+                let destination = buffer + total;
+                if !state.space.try_write(destination, &chunk[..got])
+                    && state.host.write(destination, &chunk[..got]).is_err()
+                {
                     return Err(ERROR_NOACCESS);
                 }
                 total += got;

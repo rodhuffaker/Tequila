@@ -5,6 +5,7 @@
 //! Font selection prefers installed outline faces and falls back to the
 //! built-in bitmap face only when no usable outline font is available.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -31,6 +32,17 @@ pub const MATH_MULDIV: &str = "MATH.MULDIV";
 const GDI32: &[&str] = &["gdi32.dll"];
 static GDI_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
 static GDI_MEMORY_TEXT_LOGS: AtomicU64 = AtomicU64::new(0);
+
+type FontKey = (String, bool, bool);
+const LOCAL_FONT_CACHE_LIMIT: usize = 64;
+
+thread_local! {
+    /// Most text work repeatedly resolves the same few fonts on one guest
+    /// thread. Keep a small front cache so those hits do not contend on the
+    /// process-wide cache mutex while other UI threads measure or paint.
+    static LOCAL_FONT_DATA: RefCell<HashMap<FontKey, Option<Arc<[u8]>>>> =
+        RefCell::new(HashMap::new());
+}
 
 fn gdi_text_trace_enabled<H: Host>(state: &State<'_, H>) -> bool {
     std::env::var_os("TEQUILA_GDI_TEXT_TRACE").is_some_and(|value| {
@@ -214,15 +226,25 @@ fn text_metrics_bytes(font: &Font, wide: bool) -> Vec<u8> {
 }
 
 pub(super) fn font_data(font: &Font) -> Option<Arc<[u8]>> {
-    type FontKey = (String, bool, bool);
     static CACHE: OnceLock<Mutex<HashMap<FontKey, Option<Arc<[u8]>>>>> = OnceLock::new();
     let key = (
         font.face.to_ascii_lowercase(),
         font.weight >= 600,
         font.italic,
     );
+    if let Some(cached) = LOCAL_FONT_DATA.with(|local| local.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let local_key = key.clone();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(cached) = cache.lock().ok()?.get(&key).cloned() {
+        LOCAL_FONT_DATA.with(|local| {
+            let mut local = local.borrow_mut();
+            if local.len() >= LOCAL_FONT_CACHE_LIMIT {
+                local.clear();
+            }
+            local.insert(local_key, cached.clone());
+        });
         return cached;
     }
     let loaded = load_font_data(font).map(Arc::<[u8]>::from);
@@ -230,6 +252,13 @@ pub(super) fn font_data(font: &Font) -> Option<Arc<[u8]>> {
         let mut cache = cache.lock().ok()?;
         cache.entry(key).or_insert(loaded).clone()
     };
+    LOCAL_FONT_DATA.with(|local| {
+        let mut local = local.borrow_mut();
+        if local.len() >= LOCAL_FONT_CACHE_LIMIT {
+            local.clear();
+        }
+        local.insert(local_key, cached.clone());
+    });
     cached
 }
 

@@ -190,11 +190,14 @@ impl Bitmap {
         let old_opaque = self.opaque;
         let mut next = Bitmap::new(width, height, fill);
         let keep = self.bounds().intersect(&next.bounds());
-        for y in keep.top..keep.bottom {
-            for x in keep.left..keep.right {
-                next.pixels[y as usize * width as usize + x as usize] =
-                    self.pixels[y as usize * self.width as usize + x as usize];
-            }
+        let copy_width = keep.width() as usize;
+        let old_width = self.width as usize;
+        let new_width = width as usize;
+        for y in keep.top as usize..keep.bottom as usize {
+            let old_start = y * old_width + keep.left as usize;
+            let new_start = y * new_width + keep.left as usize;
+            next.pixels[new_start..new_start + copy_width]
+                .copy_from_slice(&self.pixels[old_start..old_start + copy_width]);
         }
         *self = next;
         let fill_opaque = fill >> 24 == 0xff;

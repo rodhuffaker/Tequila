@@ -657,28 +657,27 @@ const IID_ID3D11_SAMPLER_STATE: [u8; 16] = [
 ];
 
 fn d3d11_trace_enabled<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
-    std::env::var_os("TEQUILA_GRAPHICS_TRACE").is_some()
-        || state
-            .env_get("TEQUILA_GRAPHICS_TRACE")
-            .is_some_and(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "" | "0" | "false" | "off"
-                )
-            })
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_GRAPHICS_TRACE").is_some()
+            || state
+                .env_get("TEQUILA_GRAPHICS_TRACE")
+                .is_some_and(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off"
+                    )
+                })
+    })
 }
 
-/// Cached form of [`d3d11_trace_enabled`] for the DirectWrite/Direct2D
-/// diagnostic traces below. The trace environment is fixed at process
-/// start, so it is read once; this matters because some of these traces sit
-/// on hot paths (`GetGlyphIndices` is called tens of thousands of times for
-/// a single screen), where `d3d11_trace_enabled`'s per-call `env_get` mutex
-/// lock and allocation would be pure overhead on every normal run. Without
-/// this gate these traces printed unconditionally, flooding stderr on every
-/// launch (~20k lines just to open RootsMagic's main window).
+/// Shared gate for D3D11, DirectWrite, and Direct2D diagnostic traces. The
+/// trace environment is fixed at process start and read once; several call
+/// sites are hot paths (`GetGlyphIndices` runs tens of thousands of times
+/// for one screen), where repeated environment-map locking and allocation
+/// would add overhead to every normal run.
 fn graphics_trace<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| d3d11_trace_enabled(state))
+    d3d11_trace_enabled(state)
 }
 
 /// Focused trace for the RootsMagic Edit Person glyph pipeline. This is
@@ -3971,7 +3970,7 @@ fn d3d9_device_method<H: Host + Sync>(
     // Capture the shader programs supplied by FireMonkey before creating the
     // guest COM stand-in. This bounded dump lets us recognize the glyph
     // alpha shader rather than guessing at its texture/alpha behavior.
-    if matches!(index, 91 | 106) {
+    if graphics_trace(state) && matches!(index, 91 | 106) {
         let bytecode = call.u64(1) as usize;
         let mut tokens = Vec::new();
         if bytecode != 0 {
@@ -4038,7 +4037,9 @@ fn d3d9_device_method<H: Host + Sync>(
                 render.transforms[slot].copy_from_slice(&values);
                 render.transform_set[slot] = true;
             }
-            eprintln!("D3D9-TRANSFORM type={transform_type} matrix={values:?}");
+            if graphics_trace(state) {
+                eprintln!("D3D9-TRANSFORM type={transform_type} matrix={values:?}");
+            }
         }
         call.set_return_u64(0);
         return;
@@ -4054,9 +4055,11 @@ fn d3d9_device_method<H: Host + Sync>(
                     constants[start + index] = [value[0], value[1], value[2], value[3]];
                 }
             }
-            static VS_CONSTANT_LOGS: AtomicU64 = AtomicU64::new(0);
-            if VS_CONSTANT_LOGS.fetch_add(1, Ordering::Relaxed) < 48 {
-                eprintln!("D3D9-VS-CONSTANTS start={start} count={count} values={values:?}");
+            if graphics_trace(state) {
+                static VS_CONSTANT_LOGS: AtomicU64 = AtomicU64::new(0);
+                if VS_CONSTANT_LOGS.fetch_add(1, Ordering::Relaxed) < 48 {
+                    eprintln!("D3D9-VS-CONSTANTS start={start} count={count} values={values:?}");
+                }
             }
         }
         call.set_return_u64(0);
@@ -4115,43 +4118,49 @@ fn d3d9_device_method<H: Host + Sync>(
         return;
     }
     if matches!(index, 57 | 67 | 69) {
-        static FIXED_STATE_CALLS: AtomicU64 = AtomicU64::new(0);
-        let sample = FIXED_STATE_CALLS.fetch_add(1, Ordering::Relaxed);
-        if sample < 160 {
-            eprintln!(
-                "D3D9-FIXED-STATE sample={sample} method={index} state={} value={:#x}",
-                call.u64(1),
-                call.u64(2)
-            );
+        if graphics_trace(state) {
+            static FIXED_STATE_CALLS: AtomicU64 = AtomicU64::new(0);
+            let sample = FIXED_STATE_CALLS.fetch_add(1, Ordering::Relaxed);
+            if sample < 160 {
+                eprintln!(
+                    "D3D9-FIXED-STATE sample={sample} method={index} state={} value={:#x}",
+                    call.u64(1),
+                    call.u64(2)
+                );
+            }
         }
     }
     if matches!(index, 81 | 82) {
-        static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
-        let sample = DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
-        if sample < 128 {
-            eprintln!(
-                "D3D9-DIP sample={sample} args={:x?}",
-                (0..8)
-                    .map(|argument| call.u64(argument))
-                    .collect::<Vec<_>>()
-            );
+        if graphics_trace(state) {
+            static DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
+            let sample = DRAW_CALLS.fetch_add(1, Ordering::Relaxed);
+            if sample < 128 {
+                eprintln!(
+                    "D3D9-DIP sample={sample} args={:x?}",
+                    (0..8)
+                        .map(|argument| call.u64(argument))
+                        .collect::<Vec<_>>()
+                );
+            }
         }
     }
     if index == 32 || index == 37 {
-        static TARGET_CALLS: AtomicU64 = AtomicU64::new(0);
-        let sample = TARGET_CALLS.fetch_add(1, Ordering::Relaxed);
-        if sample < 160 {
-            let resource = state
-                .d3d9_resources
-                .lock()
-                .ok()
-                .and_then(|resources| resources.get(&(call.u64(2) as usize)).copied());
-            eprintln!(
-                "D3D9-TARGET-CALL sample={sample} method={index} slot={} object={:#x} size={:?}",
-                call.u64(1),
-                call.u64(2),
-                resource.map(|r| (r.kind as u8, r.width, r.height, r.format))
-            );
+        if graphics_trace(state) {
+            static TARGET_CALLS: AtomicU64 = AtomicU64::new(0);
+            let sample = TARGET_CALLS.fetch_add(1, Ordering::Relaxed);
+            if sample < 160 {
+                let resource = state
+                    .d3d9_resources
+                    .lock()
+                    .ok()
+                    .and_then(|resources| resources.get(&(call.u64(2) as usize)).copied());
+                eprintln!(
+                    "D3D9-TARGET-CALL sample={sample} method={index} slot={} object={:#x} size={:?}",
+                    call.u64(1),
+                    call.u64(2),
+                    resource.map(|r| (r.kind as u8, r.width, r.height, r.format))
+                );
+            }
         }
     }
     let output = match index {
@@ -4265,13 +4274,15 @@ fn d3d9_device_method<H: Host + Sync>(
                 call.set_return_u64(0x8876_086c); // D3DERR_INVALIDCALL
                 return;
             }
-            static UP_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
-            let sample = UP_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
-            if sample < 32 {
-                eprintln!(
-                    "D3D9-UP-DRAW sample={sample} method={index} indexed={indexed} vertices={:#x} stride={} indices={:?} primitives={}",
-                    data.vertices, data.stride, data.indices, data.primitive_count
-                );
+            if graphics_trace(state) {
+                static UP_DRAW_LOGS: AtomicU64 = AtomicU64::new(0);
+                let sample = UP_DRAW_LOGS.fetch_add(1, Ordering::Relaxed);
+                if sample < 32 {
+                    eprintln!(
+                        "D3D9-UP-DRAW sample={sample} method={index} indexed={indexed} vertices={:#x} stride={} indices={:?} primitives={}",
+                        data.vertices, data.stride, data.indices, data.primitive_count
+                    );
+                }
             }
             d3d9_draw_primitives_with_up(state, device, call, indexed, Some(data));
             return;
@@ -4396,11 +4407,13 @@ fn d3d9_device_method<H: Host + Sync>(
                 d3d9_store_vertex_declaration(state, resource, call.u64(1) as usize);
             } else if index == 106 {
                 let alpha_mask = d3d9_is_glyph_alpha_pixel_shader(state, call.u64(1) as usize);
-                static SHADER_CLASS_LOGS: AtomicU64 = AtomicU64::new(0);
-                if SHADER_CLASS_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
-                    eprintln!(
-                        "D3D9-SHADER-CLASS object={resource:#x} alpha_mask_glyph={alpha_mask}"
-                    );
+                if graphics_trace(state) {
+                    static SHADER_CLASS_LOGS: AtomicU64 = AtomicU64::new(0);
+                    if SHADER_CLASS_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+                        eprintln!(
+                            "D3D9-SHADER-CLASS object={resource:#x} alpha_mask_glyph={alpha_mask}"
+                        );
+                    }
                 }
                 if let Ok(mut resources) = state.d3d9_resources.lock() {
                     if let Some(resource) = resources.get_mut(&resource) {
@@ -4547,7 +4560,7 @@ fn d3d9_target_hwnd<H: Host + Sync>(state: &ProcessState<'_, H>, hwnd: u64) -> O
                 windows.window_rect(hwnd)?,
             ))
         });
-        if TARGET_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
+        if graphics_trace(state) && TARGET_LOGS.fetch_add(1, Ordering::Relaxed) < 32 {
             eprintln!("D3D9-TARGET hwnd={hwnd:#x} target={target:#x} geometry={geom:?}");
         }
         Some(target)
@@ -7604,28 +7617,27 @@ fn initialize_objects<'h, H: Host + Sync>(
         // env var.
         static GLYPH_INDEX_MISS_LOGS: AtomicU64 = AtomicU64::new(0);
         static GLYPH_INDEX_CALL_LOGS: AtomicU64 = AtomicU64::new(0);
-        let call_sample = GLYPH_INDEX_CALL_LOGS.fetch_add(1, Ordering::Relaxed);
-        if graphics_trace(&state)
-            && misses > 0
-            && GLYPH_INDEX_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 500
-        {
-            let chars: String = codepoints
-                .iter()
-                .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
-                .collect();
-            eprintln!(
-                "DWRITE-GLYPH-INDEX-MISS misses={misses}/{count} codepoints={codepoints:04x?} chars={chars:?}"
-            );
-        } else if graphics_trace(&state) && call_sample < 50_000 {
-            // Capped sample of every call (not just misses) so a run can
-            // confirm whether GetGlyphIndices is even reached for a given
-            // screen at all, not only characterize failures. Gated behind
-            // TEQUILA_GRAPHICS_TRACE so it stays silent on normal runs.
-            let chars: String = codepoints
-                .iter()
-                .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
-                .collect();
-            eprintln!("DWRITE-GLYPH-INDEX-CALL sample={call_sample} count={count} chars={chars:?}");
+        if graphics_trace(&state) {
+            let call_sample = GLYPH_INDEX_CALL_LOGS.fetch_add(1, Ordering::Relaxed);
+            if misses > 0 && GLYPH_INDEX_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
+                let chars: String = codepoints
+                    .iter()
+                    .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
+                    .collect();
+                eprintln!(
+                    "DWRITE-GLYPH-INDEX-MISS misses={misses}/{count} codepoints={codepoints:04x?} chars={chars:?}"
+                );
+            } else if call_sample < 50_000 {
+                // Capped sample of every call (not just misses) so a run can
+                // confirm whether GetGlyphIndices is reached for a given screen.
+                let chars: String = codepoints
+                    .iter()
+                    .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
+                    .collect();
+                eprintln!(
+                    "DWRITE-GLYPH-INDEX-CALL sample={call_sample} count={count} chars={chars:?}"
+                );
+            }
         }
         if state.host.write(glyphs_ptr, &glyphs).is_err() {
             call.set_return_u64(0x8007_0057);
@@ -8232,16 +8244,18 @@ fn initialize_objects<'h, H: Host + Sync>(
             None
         };
         let pixels_per_dip = matrix.map_or(1.0, |m| m[0]);
-        let sample = DWRITE_SCALE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed);
-        if graphics_trace(&state) && (sample < 24 || sample % 64 == 0) {
-            eprintln!(
-                "DWRITE-SCALE glyph-analysis sample={sample} em_dip={:?} matrix={matrix:?} baseline=({:?},{:?}) system_dpi={} ret={:#x}",
-                glyph_run.em_size,
-                call.f32(7),
-                call.f32(8),
-                state.display.dpi(),
-                call.return_address(),
-            );
+        if graphics_trace(&state) {
+            let sample = DWRITE_SCALE_ANALYSIS_LOGS.fetch_add(1, Ordering::Relaxed);
+            if sample < 24 || sample % 64 == 0 {
+                eprintln!(
+                    "DWRITE-SCALE glyph-analysis sample={sample} em_dip={:?} matrix={matrix:?} baseline=({:?},{:?}) system_dpi={} ret={:#x}",
+                    glyph_run.em_size,
+                    call.f32(7),
+                    call.f32(8),
+                    state.display.dpi(),
+                    call.return_address(),
+                );
+            }
         }
         if rm12_glyph_trace(&state) && glyph_run.em_size <= 18.0 {
             static SMALL_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -8475,52 +8489,54 @@ fn initialize_objects<'h, H: Host + Sync>(
         // raised so a live capture can see where *its* glyph masks land,
         // not just whatever rasterized first.
         static ALPHA_DEST_LOGS: AtomicU64 = AtomicU64::new(0);
-        let small_dest_sample = Some(ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed));
-        if graphics_trace(&state) && small_dest_sample.is_some_and(|sample| sample < 50_000) {
-            let destination = state.d3d9_resources.lock().ok().and_then(|resources| {
-                resources.iter().find_map(|(object, resource)| {
-                    let start = resource.backing;
-                    let end = start.saturating_add(resource.backing_size);
-                    // `then_some` evaluates its argument eagerly even when
-                    // the condition is false, so `texture_ptr - start`
-                    // underflowed (and panicked, in an overflow-checked
-                    // build) on every non-matching entry whose backing
-                    // range starts above `texture_ptr` -- `then(|| ...)`
-                    // only evaluates the closure once the condition holds.
-                    (texture_ptr >= start && texture_ptr < end).then(|| {
-                        (
-                            *object,
-                            resource.width,
-                            resource.height,
-                            resource.format,
-                            texture_ptr - start,
-                            resource.pitch,
-                        )
+        if graphics_trace(&state) {
+            let small_dest_sample = ALPHA_DEST_LOGS.fetch_add(1, Ordering::Relaxed);
+            if small_dest_sample < 50_000 {
+                let destination = state.d3d9_resources.lock().ok().and_then(|resources| {
+                    resources.iter().find_map(|(object, resource)| {
+                        let start = resource.backing;
+                        let end = start.saturating_add(resource.backing_size);
+                        // `then_some` evaluates its argument eagerly even when
+                        // the condition is false, so `texture_ptr - start`
+                        // underflowed (and panicked, in an overflow-checked
+                        // build) on every non-matching entry whose backing
+                        // range starts above `texture_ptr` -- `then(|| ...)`
+                        // only evaluates the closure once the condition holds.
+                        (texture_ptr >= start && texture_ptr < end).then(|| {
+                            (
+                                *object,
+                                resource.width,
+                                resource.height,
+                                resource.format,
+                                texture_ptr - start,
+                                resource.pitch,
+                            )
+                        })
                     })
-                })
-            });
-            let destination_d3d11 = state.d3d11_resources.lock().ok().and_then(|resources| {
-                resources.iter().find_map(|(object, resource)| {
-                    let start = resource.backing;
-                    let end = start.saturating_add(resource.backing_size);
-                    (texture_ptr >= start && texture_ptr < end).then(|| {
-                        (
-                            *object,
-                            resource.kind,
-                            resource.width,
-                            resource.height,
-                            resource.format,
-                            texture_ptr - start,
-                            resource.pitch,
-                        )
+                });
+                let destination_d3d11 = state.d3d11_resources.lock().ok().and_then(|resources| {
+                    resources.iter().find_map(|(object, resource)| {
+                        let start = resource.backing;
+                        let end = start.saturating_add(resource.backing_size);
+                        (texture_ptr >= start && texture_ptr < end).then(|| {
+                            (
+                                *object,
+                                resource.kind,
+                                resource.width,
+                                resource.height,
+                                resource.format,
+                                texture_ptr - start,
+                                resource.pitch,
+                            )
+                        })
                     })
-                })
-            });
-            eprintln!(
-                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} em={:?} bounds={bounds:?} small_sample={small_dest_sample:?} d3d9={destination:?} d3d11={destination_d3d11:?}",
+                });
+                eprintln!(
+                "DWRITE-ALPHA-DEST type={texture_type} data={texture_ptr:#x} len={} em={:?} bounds={bounds:?} small_sample={small_dest_sample} d3d9={destination:?} d3d11={destination_d3d11:?}",
                 bytes.len(),
                 analysis.glyph_run.em_size
             );
+            }
         }
         let sample = DWRITE_TEXTURE_DATA_LOGS.fetch_add(1, Ordering::Relaxed);
         if graphics_trace(&state) && (sample < 8 || sample % 256 == 0) {
@@ -9231,16 +9247,27 @@ fn sfnt_table_range(font: &[u8], tag: [u8; 4]) -> Option<(usize, usize)> {
 }
 
 fn glyph_char(glyph: u16) -> char {
-    let Some(face) = host_font() else {
-        return '?';
-    };
-    // RootsMagic's DirectWrite font face is backed by the host face exposed
-    // below. Reverse the common BMP ranges to turn its glyph IDs back into
-    // the characters the software alpha-texture rasterizer can draw.
-    (0x20u32..=0x024f)
-        .chain(0x2000..=0x206f)
-        .filter_map(char::from_u32)
-        .find(|ch| face.glyph_index(*ch).map(|id| id.0) == Some(glyph))
+    static GLYPH_CHARS: std::sync::OnceLock<HashMap<u16, char>> = std::sync::OnceLock::new();
+    GLYPH_CHARS
+        .get_or_init(|| {
+            let mut glyph_chars = HashMap::new();
+            if let Some(face) = host_font() {
+                // RootsMagic's DirectWrite face is backed by this host font.
+                // Build the reverse cmap once instead of rescanning hundreds
+                // of codepoints for every glyph the software rasterizer draws.
+                for ch in (0x20u32..=0x024f)
+                    .chain(0x2000..=0x206f)
+                    .filter_map(char::from_u32)
+                {
+                    if let Some(glyph) = face.glyph_index(ch) {
+                        glyph_chars.entry(glyph.0).or_insert(ch);
+                    }
+                }
+            }
+            glyph_chars
+        })
+        .get(&glyph)
+        .copied()
         .unwrap_or('?')
 }
 

@@ -39,11 +39,12 @@ pub struct File {
 
 impl File {
     pub fn new(host: Box<dyn HostFile>, append: bool, name: impl Into<String>) -> Self {
+        let name = name.into();
         Self {
             host,
             position: Mutex::new(0),
             append,
-            name: name.into(),
+            name,
         }
     }
 
@@ -77,6 +78,20 @@ impl File {
     /// Reads from an explicit offset without changing the shared file cursor.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FileError> {
         self.host.read(offset, buf)
+    }
+
+    /// Reads at an explicit offset and advances the shared cursor to the end
+    /// of that read as synchronous `ReadFile` does when given an OVERLAPPED
+    /// offset. Holding the position lock for both steps keeps concurrent
+    /// reads from racing between a separate seek and read.
+    pub fn read_at_and_advance(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FileError> {
+        let mut position = self.position.lock().expect("file position mutex");
+        *position = offset;
+        let n = self.host.read(offset, buf)?;
+        if self.host.seekable() {
+            *position = offset.saturating_add(n as u64);
+        }
+        Ok(n)
     }
 
     /// Writes at the position (or at the end, for an append file) and

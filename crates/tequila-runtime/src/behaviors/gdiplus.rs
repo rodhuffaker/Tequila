@@ -29,16 +29,20 @@ const PATH: u64 = 0x5445_5155_494c_5054;
 const PATH_CAPACITY: usize = 64 * 1024;
 
 fn trace_enabled<H: Host>(state: &ProcessState<'_, H>) -> bool {
-    let enabled = |value: &str| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "off"
-        )
-    };
-    std::env::var_os("TEQUILA_GDIPLUS_TRACE").is_some_and(|value| enabled(&value.to_string_lossy()))
-        || state
-            .env_get("TEQUILA_GDIPLUS_TRACE")
-            .is_some_and(|value| enabled(&value))
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = |value: &str| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off"
+            )
+        };
+        std::env::var_os("TEQUILA_GDIPLUS_TRACE")
+            .is_some_and(|value| enabled(&value.to_string_lossy()))
+            || state
+                .env_get("TEQUILA_GDIPLUS_TRACE")
+                .is_some_and(|value| enabled(&value))
+    })
 }
 
 pub(super) fn register<'h, H: Host + Sync>(

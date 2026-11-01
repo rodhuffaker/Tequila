@@ -427,6 +427,35 @@ impl<'h, H: HostMemory> VirtualSpace<'h, H> {
         true
     }
 
+    /// Checks whether `addr..addr + len` is fully committed and writable
+    /// according to this space's bookkeeping. Returns `false` for ranges
+    /// owned by another mapper so callers can use their safe host fallback.
+    pub fn try_probe_writable(&self, addr: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let allocations = self.inner.read().expect("space lock");
+        allocations
+            .range(..=addr)
+            .next_back()
+            .map(|(_, allocation)| allocation)
+            .filter(|allocation| end <= allocation.end())
+            .is_some_and(|allocation| {
+                allocation.fully_covered(
+                    addr,
+                    end,
+                    Protection {
+                        read: false,
+                        write: true,
+                        execute: false,
+                    },
+                )
+            })
+    }
+
     /// Copies `data` to `addr` directly, with no syscall, under the same
     /// conditions and locking as [`VirtualSpace::try_read`], but
     /// requiring write permission instead of read.
