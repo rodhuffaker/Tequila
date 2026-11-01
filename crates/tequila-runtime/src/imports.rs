@@ -50,8 +50,22 @@ thread_local! {
     static INPUT_MESSAGE_IMPORTS: Cell<Option<u16>> = const { Cell::new(None) };
 }
 
-static RENDER_TIMING_ENABLED: OnceLock<bool> = OnceLock::new();
-static IMPORT_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct ImportDiagnostics {
+    render_timing: bool,
+    import_trace: bool,
+    input_trace: bool,
+}
+
+static IMPORT_DIAGNOSTICS: OnceLock<ImportDiagnostics> = OnceLock::new();
+
+fn import_diagnostics() -> &'static ImportDiagnostics {
+    IMPORT_DIAGNOSTICS.get_or_init(|| ImportDiagnostics {
+        render_timing: std::env::var_os("TEQUILA_RENDER_TIMING").is_some(),
+        import_trace: std::env::var_os("TEQUILA_IMPORT_TRACE").is_some(),
+        input_trace: std::env::var_os("TEQUILA_INPUT_TRACE").is_some(),
+    })
+}
 
 /// Marks one guest mouse message so imports made by its handler are visible
 /// in a narrowly scoped diagnostic run.
@@ -546,12 +560,16 @@ fn resolved_entry<'a>(
             call.request_exit(u64::from(code));
             return;
         }
-        let render_timing = *RENDER_TIMING_ENABLED
-            .get_or_init(|| std::env::var_os("TEQUILA_RENDER_TIMING").is_some());
-        let paint_profile_active = PAINT_PROFILE_ACTIVE.with(Cell::get);
+        let diagnostics = import_diagnostics();
+        let render_timing = diagnostics.render_timing;
+        // Paint profiling can only be active when render timing is enabled,
+        // so avoid a TLS read on every import in ordinary runs.
+        let paint_profile_active = render_timing && PAINT_PROFILE_ACTIVE.with(Cell::get);
         let started =
             (recorder.is_some() || render_timing || paint_profile_active).then(Instant::now);
-        trace_input_import(&symbol, behavior, call, arity);
+        if diagnostics.input_trace {
+            trace_input_import(&symbol, behavior, call, arity);
+        }
         // The call's event id is taken before it runs so what happens
         // underneath (handles created, objects destroyed) can name it as
         // its parent; the call event itself is recorded once it is done.
@@ -572,8 +590,7 @@ fn resolved_entry<'a>(
         // TEQUILA_IMPORT_TRACE). Logs every call's symbol, args and return so a
         // Tequila stream can be diffed against a Wine +relay stream to find an
         // API whose return value flips an in-guest (FMX) rendering decision.
-        if *IMPORT_TRACE_ENABLED.get_or_init(|| std::env::var_os("TEQUILA_IMPORT_TRACE").is_some())
-        {
+        if diagnostics.import_trace {
             let args = (0..arity)
                 .map(|index| format!("{:#x}", call.u64(index)))
                 .collect::<Vec<_>>()

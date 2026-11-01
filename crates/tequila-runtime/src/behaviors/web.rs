@@ -9,11 +9,11 @@
 //! auth flow was validated against.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,260 @@ pub(super) struct Response {
 }
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+const TILE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const TILE_CACHE_MAX_ENTRIES: usize = 512;
+
+struct CachedTile {
+    response: Response,
+    fresh_until: Instant,
+    stale_until: Instant,
+    revalidate_after: Instant,
+    last_used: u64,
+    size: usize,
+}
+
+#[derive(Default)]
+struct TileCache {
+    entries: HashMap<String, CachedTile>,
+    revalidating: HashSet<String>,
+    bytes: usize,
+    sequence: u64,
+}
+
+struct TileLookup {
+    response: Response,
+    stale: bool,
+    should_revalidate: bool,
+}
+
+fn tile_cache() -> &'static Mutex<TileCache> {
+    static CACHE: OnceLock<Mutex<TileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TileCache::default()))
+}
+
+fn tile_lifetime(response: &Response) -> Result<(Duration, Duration), &'static str> {
+    if response.status != 200 {
+        return Err("status");
+    }
+    if response
+        .headers
+        .get("vary")
+        .is_some_and(|vary| vary.trim() == "*")
+    {
+        return Err("vary-star");
+    }
+    let directives = response
+        .headers
+        .get("cache-control")
+        .ok_or("missing-cache-control")?;
+    let mut max_age = None;
+    let mut stale_while_revalidate = 0;
+    for directive in directives.split(',').map(str::trim) {
+        if directive.eq_ignore_ascii_case("no-store")
+            || directive.eq_ignore_ascii_case("no-cache")
+            || directive.eq_ignore_ascii_case("private")
+        {
+            return Err("cache-control-forbids-cache");
+        }
+        if let Some((name, value)) = directive.split_once('=') {
+            let seconds = value.trim().trim_matches('"').parse::<u64>().ok();
+            if name.trim().eq_ignore_ascii_case("max-age") {
+                max_age = seconds;
+            } else if name.trim().eq_ignore_ascii_case("stale-while-revalidate") {
+                stale_while_revalidate = seconds.unwrap_or(0);
+            }
+        }
+    }
+    let max_age = max_age.ok_or("missing-max-age")?;
+    let age = response
+        .headers
+        .get("age")
+        .and_then(|age| age.parse::<u64>().ok())
+        .unwrap_or(0);
+    let fresh_for = Duration::from_secs(max_age.saturating_sub(age));
+    let stale_for = Duration::from_secs(
+        max_age
+            .saturating_add(stale_while_revalidate)
+            .saturating_sub(age),
+    );
+    if stale_for.is_zero() {
+        return Err("expired");
+    }
+    Ok((fresh_for, stale_for))
+}
+
+fn cached_tile(url: &str) -> Option<TileLookup> {
+    let mut cache = tile_cache().lock().ok()?;
+    let now = Instant::now();
+    if cache
+        .entries
+        .get(url)
+        .is_some_and(|entry| entry.stale_until > now)
+    {
+        cache.sequence = cache.sequence.wrapping_add(1);
+        let sequence = cache.sequence;
+        let stale = cache
+            .entries
+            .get(url)
+            .is_some_and(|entry| entry.fresh_until <= now);
+        let should_revalidate = stale
+            && !cache.revalidating.contains(url)
+            && cache
+                .entries
+                .get(url)
+                .is_some_and(|entry| entry.revalidate_after <= now);
+        if should_revalidate {
+            cache.revalidating.insert(url.to_owned());
+        }
+        let entry = cache.entries.get_mut(url).expect("tile cache entry exists");
+        entry.last_used = sequence;
+        if should_revalidate {
+            entry.revalidate_after = now + Duration::from_secs(60);
+        }
+        return Some(TileLookup {
+            response: entry.response.clone(),
+            stale,
+            should_revalidate,
+        });
+    }
+    if let Some(expired) = cache.entries.remove(url) {
+        cache.bytes = cache.bytes.saturating_sub(expired.size);
+    }
+    None
+}
+
+fn cache_tile(key: &str, response: &Response) -> Result<(), &'static str> {
+    let (fresh_for, stale_for) = tile_lifetime(response)?;
+    let size = response.body.len();
+    if size == 0 {
+        return Err("empty-body");
+    }
+    if size > TILE_CACHE_MAX_BYTES {
+        return Err("oversized");
+    }
+    let mut cache = tile_cache().lock().map_err(|_| "cache-poisoned")?;
+    if let Some(old) = cache.entries.remove(key) {
+        cache.bytes = cache.bytes.saturating_sub(old.size);
+    }
+    while cache.entries.len() >= TILE_CACHE_MAX_ENTRIES
+        || cache.bytes.saturating_add(size) > TILE_CACHE_MAX_BYTES
+    {
+        let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        if let Some(old) = cache.entries.remove(&oldest) {
+            cache.bytes = cache.bytes.saturating_sub(old.size);
+        }
+    }
+    cache.sequence = cache.sequence.wrapping_add(1);
+    let last_used = cache.sequence;
+    let now = Instant::now();
+    cache.bytes += size;
+    cache.entries.insert(
+        key.to_owned(),
+        CachedTile {
+            response: response.clone(),
+            fresh_until: now + fresh_for,
+            stale_until: now + stale_for,
+            revalidate_after: now,
+            last_used,
+            size,
+        },
+    );
+    Ok(())
+}
+
+fn finish_tile_revalidation(key: &str) {
+    if let Ok(mut cache) = tile_cache().lock() {
+        cache.revalidating.remove(key);
+    }
+}
+
+fn merge_not_modified(mut cached: Response, validation: &Response) -> Response {
+    for (name, value) in &validation.headers {
+        cached.headers.insert(name.clone(), value.clone());
+    }
+    if !validation.headers.contains_key("age") {
+        cached.headers.remove("age");
+    }
+    cached.status = 200;
+    let mut headers: Vec<_> = cached.headers.iter().collect();
+    headers.sort_by(|left, right| left.0.cmp(right.0));
+    cached.raw_headers = format!(
+        "HTTP/1.1 200 OK\r\n{}",
+        headers
+            .into_iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    );
+    cached
+}
+
+fn revalidate_tile(key: String, url: String, headers: Vec<String>, cached: Response) {
+    let mut validation_headers = headers;
+    if let Some(etag) = cached.headers.get("etag") {
+        validation_headers.push(format!("If-None-Match: {etag}"));
+    } else if let Some(last_modified) = cached.headers.get("last-modified") {
+        validation_headers.push(format!("If-Modified-Since: {last_modified}"));
+    }
+    let result = request_inner("GET", &url, &validation_headers, &[]);
+    if let Ok(response) = result {
+        if response.status == 304 {
+            let refreshed = merge_not_modified(cached, &response);
+            let _ = cache_tile(&key, &refreshed);
+        } else if response.status == 200 {
+            let _ = cache_tile(&key, &response);
+        }
+    }
+    finish_tile_revalidation(&key);
+}
+
+fn start_tile_revalidation(key: String, url: String, headers: Vec<String>, cached: Response) {
+    let error_key = key.clone();
+    if std::thread::Builder::new()
+        .name("tequila-tile-refresh".into())
+        .spawn(move || revalidate_tile(key.clone(), url, headers, cached))
+        .is_err()
+    {
+        finish_tile_revalidation(&error_key);
+    }
+}
+
+fn tile_cache_key(url: &str, headers: &[String]) -> String {
+    let mut key = String::with_capacity(url.len() + headers.iter().map(String::len).sum::<usize>());
+    key.push_str(url);
+    key.push('\0');
+    for header in headers {
+        key.push_str(header);
+        key.push('\0');
+    }
+    key
+}
+
+fn request_bypasses_cache(headers: &[String]) -> bool {
+    headers.iter().any(|header| {
+        let Some((name, value)) = header.split_once(':') else {
+            return false;
+        };
+        (name.trim().eq_ignore_ascii_case("cache-control")
+            && value.split(',').any(|directive| {
+                let directive = directive.trim();
+                directive.eq_ignore_ascii_case("no-cache")
+                    || directive.eq_ignore_ascii_case("no-store")
+            }))
+            || name.trim().eq_ignore_ascii_case("pragma")
+                && value.trim().eq_ignore_ascii_case("no-cache")
+            || name.trim().eq_ignore_ascii_case("authorization")
+            || name.trim().eq_ignore_ascii_case("cookie")
+    })
+}
 
 fn reason(status: u32) -> &'static str {
     match status {
@@ -68,6 +322,9 @@ pub(super) fn request(
         .split(':')
         .next()
         .unwrap_or("");
+    let url_key = url.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
     let started = timed.then(Instant::now);
     if traced {
         eprintln!(
@@ -75,14 +332,84 @@ pub(super) fn request(
             body.len()
         );
     }
-    let outcome = request_inner(method, url, headers, body);
+    let tile_cacheable = method.eq_ignore_ascii_case("GET")
+        && host.eq_ignore_ascii_case("tile.openstreetmap.org")
+        && url.starts_with("https://")
+        && body.is_empty()
+        && !request_bypasses_cache(headers);
+    let tile_key = tile_cacheable.then(|| tile_cache_key(url, headers));
+    let cached = tile_key.as_deref().and_then(cached_tile);
+    let cache_hit = cached.is_some();
+    let mut cache_state = if !tile_cacheable {
+        "bypass"
+    } else if cached.as_ref().is_some_and(|entry| entry.stale) {
+        "stale-hit"
+    } else if cache_hit {
+        "hit"
+    } else {
+        "miss"
+    };
+    let outcome = match cached {
+        Some(entry) => {
+            if entry.should_revalidate {
+                start_tile_revalidation(
+                    tile_key.clone().expect("cache entry has a key"),
+                    url.to_owned(),
+                    headers.to_vec(),
+                    entry.response.clone(),
+                );
+            }
+            Ok(entry.response)
+        }
+        None => request_inner(method, url, headers, body),
+    };
+    if let Some(tile_key) = tile_key.as_deref().filter(|_| !cache_hit) {
+        if let Ok(response) = &outcome {
+            cache_state = cache_tile(tile_key, response)
+                .map(|()| "stored")
+                .unwrap_or_else(|reason| match reason {
+                    "cache-control-forbids-cache" => "cache-control-forbids-cache",
+                    "missing-cache-control" => "missing-cache-control",
+                    "missing-max-age" => "missing-max-age",
+                    "vary-star" => "vary-star",
+                    "expired" => "expired",
+                    "empty-body" => "empty-body",
+                    "oversized" => "oversized",
+                    "cache-poisoned" => "cache-poisoned",
+                    _ => "uncacheable",
+                });
+        }
+    }
     if let Some(started) = started {
         let result = outcome
             .as_ref()
             .map(|response| response.status.to_string())
             .unwrap_or_else(|_| "error".to_owned());
+        let cache_control = outcome
+            .as_ref()
+            .ok()
+            .and_then(|response| response.headers.get("cache-control"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let vary = outcome
+            .as_ref()
+            .ok()
+            .and_then(|response| response.headers.get("vary"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let age = outcome
+            .as_ref()
+            .ok()
+            .and_then(|response| response.headers.get("age"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let body_len = outcome
+            .as_ref()
+            .ok()
+            .map(|response| response.body.len())
+            .unwrap_or(0);
         eprintln!(
-            "HTTP-TIMING method={method} host={host} elapsed_ms={} result={result}",
+            "HTTP-TIMING method={method} host={host} url_key={url_key:016x} elapsed_ms={} result={result} cache={cache_state} cache_control={cache_control:?} age={age:?} body_len={body_len} vary={vary:?}",
             started.elapsed().as_millis()
         );
     }
