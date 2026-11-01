@@ -257,4 +257,11 @@ pub trait DisplayHost: Send + Sync {
             },
         )
     }
+
+    /// Returns a frame allocation that the display no longer needs, when one
+    /// is available. Renderers can refill it to avoid allocating a full-size
+    /// pixel buffer for every frame.
+    fn take_recycled_pixels(&self, _len: usize) -> Option<Vec<u32>> {
+        None
+    }
 }

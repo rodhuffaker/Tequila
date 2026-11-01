@@ -623,7 +623,12 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             return;
         }
         let hash_hint = s.presentation_hash_hint.take();
-        (s.id, s.bitmap.clone(), hash_hint)
+        let pixel_count = s.bitmap.width() as usize * s.bitmap.height() as usize;
+        let bitmap = state.display.take_recycled_pixels(pixel_count).map_or_else(
+            || s.bitmap.clone(),
+            |pixels| s.bitmap.clone_into_pixels(pixels),
+        );
+        (s.id, bitmap, hash_hint)
     };
     let clone_us = stage_started.map_or(0, |started| started.elapsed().as_micros());
     let stage_started = timing.then(Instant::now);
@@ -664,7 +669,7 @@ pub(super) fn present<H: Host>(state: &State<'_, H>, top: u64) {
             .ok()
             .is_some_and(|mut windows| {
                 let count = windows.entry(top).or_default();
-                let report = *count == 0 || (total_us >= 20_000 && *count < 20);
+                let report = *count < 8 || (total_us >= 20_000 && *count < 20);
                 if report {
                     *count += 1;
                 }
@@ -1828,8 +1833,10 @@ pub(super) fn register<'h, H: Host + Sync>(
         |call| {
             let index = call.u64(0) as u32;
             let color = sys_color(index).unwrap_or(0);
-            if matches!(index, super::controls::COLOR_HIGHLIGHT | super::controls::COLOR_HIGHLIGHTTEXT)
-                && std::env::var_os("TEQUILA_SYS_COLOR_TRACE").is_some()
+            if matches!(
+                index,
+                super::controls::COLOR_HIGHLIGHT | super::controls::COLOR_HIGHLIGHTTEXT
+            ) && std::env::var_os("TEQUILA_SYS_COLOR_TRACE").is_some()
             {
                 static SYS_COLOR_TRACES: AtomicU64 = AtomicU64::new(0);
                 let sample = SYS_COLOR_TRACES.fetch_add(1, Ordering::Relaxed);
@@ -3023,19 +3030,29 @@ pub(super) fn register<'h, H: Host + Sync>(
                                                     let raw = surface
                                                         .bitmap
                                                         .pixels_as_bytes_mut();
-                                                    if super::window::read_bytes_into(
+                                                    let read_started = timing.then(Instant::now);
+                                                    let read_ok = super::window::read_bytes_into(
                                                         &s,
                                                         dib.pointer,
                                                         raw,
-                                                    ) {
+                                                    );
+                                                    let read_us = read_started
+                                                        .map(|started| started.elapsed().as_micros());
+                                                    if read_ok {
+                                                        let normalize_started = timing.then(Instant::now);
                                                         surface.bitmap
                                                             .normalize_32bpp_dib_in_place(
                                                                 dib.info.top_down,
                                                             );
+                                                        let normalize_us = normalize_started
+                                                            .map(|started| started.elapsed().as_micros());
+                                                        let hash_started = timing.then(Instant::now);
                                                         let hash_hint = no_overlays
                                                             .then(|| {
                                                                 surface.bitmap.presentation_hash()
                                                             });
+                                                        let hash_us = hash_started
+                                                            .map(|started| started.elapsed().as_micros());
                                                         let unchanged = hash_hint.is_some_and(
                                                             |hash| {
                                                                 surface.last_presented_hash
@@ -3057,6 +3074,14 @@ pub(super) fn register<'h, H: Host + Sync>(
                                                                 eprintln!(
                                                                     "RENDER-BITBLT-DIB-DIRECT size={}x{} elapsed_us={elapsed_us} unchanged={unchanged}",
                                                                     w, h,
+                                                                );
+                                                                eprintln!(
+                                                                    "RENDER-DIB-STAGES size={}x{} read_us={} normalize_us={} hash_us={} total_us={elapsed_us}",
+                                                                    w,
+                                                                    h,
+                                                                    read_us.unwrap_or_default(),
+                                                                    normalize_us.unwrap_or_default(),
+                                                                    hash_us.unwrap_or_default(),
                                                                 );
                                                             }
                                                         }

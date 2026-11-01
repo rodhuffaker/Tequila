@@ -280,6 +280,19 @@ impl Bitmap {
         (self.width, self.height, self.pixels)
     }
 
+    /// Copies this bitmap into a reusable pixel allocation and returns a
+    /// presentation copy with the same dimensions and opacity state.
+    pub fn clone_into_pixels(&self, mut pixels: Vec<u32>) -> Self {
+        pixels.resize(self.pixels.len(), 0);
+        pixels.copy_from_slice(&self.pixels);
+        Self {
+            width: self.width,
+            height: self.height,
+            pixels,
+            opaque: self.opaque,
+        }
+    }
+
     /// Mutable BGRA bytes for a 32-bit DIB read directly into this bitmap.
     /// The caller must only use this for a little-endian 32-bit pixel buffer.
     pub fn pixels_as_bytes_mut(&mut self) -> &mut [u8] {

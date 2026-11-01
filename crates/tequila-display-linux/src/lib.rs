@@ -129,6 +129,7 @@ pub struct LinuxDisplay {
     dpi: u32,
     next: AtomicU64,
     handler: Arc<Mutex<Option<EventHandler>>>,
+    recycled_pixels: Arc<Mutex<Vec<Vec<u32>>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -138,11 +139,13 @@ impl LinuxDisplay {
     /// connect to.
     pub fn new() -> Result<Self, DisplayError> {
         let handler: Arc<Mutex<Option<EventHandler>>> = Arc::default();
+        let recycled_pixels: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
         let (ready_tx, ready_rx) = mpsc::channel();
         let for_loop = handler.clone();
+        let recycled_for_loop = recycled_pixels.clone();
         let thread = std::thread::Builder::new()
             .name("tequila-display".into())
-            .spawn(move || run_loop(ready_tx, for_loop))
+            .spawn(move || run_loop(ready_tx, for_loop, recycled_for_loop))
             .map_err(|e| DisplayError::Host(e.to_string()))?;
         let (proxy, screen, dpi) = ready_rx
             .recv()
@@ -153,6 +156,7 @@ impl LinuxDisplay {
             dpi,
             next: AtomicU64::new(0),
             handler,
+            recycled_pixels,
             thread: Mutex::new(Some(thread)),
         })
     }
@@ -250,13 +254,23 @@ impl DisplayHost for LinuxDisplay {
         }
         self.send(Command::Present(id.0, width, height, pixels))
     }
+
+    fn take_recycled_pixels(&self, len: usize) -> Option<Vec<u32>> {
+        let mut buffers = self.recycled_pixels.lock().expect("recycled pixel mutex");
+        let index = buffers.iter().position(|pixels| pixels.len() == len)?;
+        Some(buffers.swap_remove(index))
+    }
 }
 
 type Ready = mpsc::Sender<Result<(EventLoopProxy<Command>, (u32, u32), u32), DisplayError>>;
 
 /// The event-loop thread: builds the loop, reports back, and runs until
 /// told to shut down.
-fn run_loop(ready: Ready, handler: Arc<Mutex<Option<EventHandler>>>) {
+fn run_loop(
+    ready: Ready,
+    handler: Arc<Mutex<Option<EventHandler>>>,
+    recycled_pixels: Arc<Mutex<Vec<Vec<u32>>>>,
+) {
     let event_loop = match EventLoop::<Command>::with_user_event()
         .with_any_thread(true)
         .build()
@@ -273,6 +287,7 @@ fn run_loop(ready: Ready, handler: Arc<Mutex<Option<EventHandler>>>) {
         windows: HashMap::new(),
         ids: HashMap::new(),
         handler,
+        recycled_pixels,
     };
     let _ = event_loop.run_app(&mut app);
 }
@@ -625,6 +640,7 @@ struct App {
     windows: HashMap<u64, Surface>,
     ids: HashMap<WindowId, u64>,
     handler: Arc<Mutex<Option<EventHandler>>>,
+    recycled_pixels: Arc<Mutex<Vec<Vec<u32>>>>,
 }
 
 impl App {
@@ -894,6 +910,15 @@ impl ApplicationHandler<Command> for App {
             }
             Command::Present(id, w, h, pixels) => {
                 if let Some(s) = self.windows.get_mut(&id) {
+                    if let Some((old_w, old_h, old_pixels)) = s.frame.take() {
+                        if old_w == w && old_h == h {
+                            let mut buffers =
+                                self.recycled_pixels.lock().expect("recycled pixel mutex");
+                            if buffers.len() < 2 {
+                                buffers.push(old_pixels);
+                            }
+                        }
+                    }
                     s.frame = Some((w, h, pixels));
                     s.window.request_redraw();
                 }
