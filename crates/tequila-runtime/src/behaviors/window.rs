@@ -149,6 +149,82 @@ impl From<GuestExit> for SendError {
 
 type State<'h, H> = ProcessState<'h, H>;
 
+fn trace_switch<H: Host>(state: &State<'_, H>, name: &str) -> bool {
+    std::env::var_os(name).is_some()
+        || state.env_get(name).is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "0" | "false" | "off"
+            )
+        })
+}
+
+pub(super) fn window_trace_enabled<H: Host>(state: &State<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| trace_switch(state, "TEQUILA_WINDOW_TRACE"))
+}
+
+pub(super) fn trace_visibility_api<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    api: &str,
+    action: &str,
+    caller: u64,
+) {
+    if !window_trace_enabled(state) {
+        return;
+    }
+    let class = state
+        .windows
+        .lock()
+        .ok()
+        .and_then(|windows| {
+            windows.window(hwnd).map(|window| {
+                windows
+                    .class(&ClassKey::Atom(window.class_atom))
+                    .map(|class| class.name.as_str())
+                    .unwrap_or("<unknown>")
+                    .to_owned()
+            })
+        });
+    if class.as_deref() == Some("FMTEditPersonForm") {
+        eprintln!(
+            "WINDOW-VISIBILITY-API api={api} hwnd={hwnd:#x} class={class:?} action={action} caller={caller:#x}"
+        );
+    }
+}
+
+pub(super) fn trace_placement_api<H: Host>(
+    state: &State<'_, H>,
+    hwnd: u64,
+    current: tequila_gdi::Rect,
+    request: (i32, i32, i32, i32),
+    flags: u32,
+    caller: u64,
+) {
+    if !window_trace_enabled(state) {
+        return;
+    }
+    let class = state
+        .windows
+        .lock()
+        .ok()
+        .and_then(|windows| {
+            windows.window(hwnd).map(|window| {
+                windows
+                    .class(&ClassKey::Atom(window.class_atom))
+                    .map(|class| class.name.as_str())
+                    .unwrap_or("<unknown>")
+                    .to_owned()
+            })
+        });
+    if class.as_deref() == Some("FMTCustomPopupForm") {
+        eprintln!(
+            "WINDOW-PLACE-API api=SetWindowPos hwnd={hwnd:#x} class={class:?} current={current:?} request={request:?} flags={flags:#x} caller={caller:#x}"
+        );
+    }
+}
+
 pub(super) fn fail<H: Host>(state: &State<'_, H>, call: &mut ImportCall, result: u64, code: u32) {
     state.set_last_error(code);
     call.set_return_u64(result);
@@ -387,7 +463,7 @@ fn deliver<H: Host>(
     }) else {
         return Ok(0);
     };
-    if message == WM_COMMAND && super::state::input_trace_enabled() {
+    if message == WM_COMMAND && super::state::input_trace_enabled(state) {
         let control = lparam;
         let (window_desc, control_desc) = {
             let ws = state.windows.lock().expect("windows mutex");
@@ -398,8 +474,8 @@ fn deliver<H: Host>(
                         .map(|class| class.name.as_str())
                         .unwrap_or("<unknown>");
                     format!(
-                        "{handle:#x} class={class:?} text={:?} id={:#x}",
-                        w.text, w.id
+                        "{handle:#x} class={class:?} style={:#x} id={:#x}",
+                        w.style, w.id
                     )
                 })
             };
@@ -1029,6 +1105,32 @@ pub(super) fn create_window_with<H: Host>(
         }
         Err(e) => return Err(CreateError::Code(error_code(e))),
     };
+    if window_trace_enabled(state) {
+        let details = state
+            .windows
+            .lock()
+            .ok()
+            .and_then(|windows| {
+                windows.window(hwnd).map(|window| {
+                    let class = windows
+                        .class(&ClassKey::Atom(window.class_atom))
+                        .map(|class| class.name.as_str())
+                        .unwrap_or("<unknown>")
+                        .to_owned();
+                    (class, window.style, window.owner, window.parent, window.rect)
+                })
+            });
+        if let Some((class, style, owner, parent, rect)) = details {
+            if matches!(
+                class.as_str(),
+                "FMTEditPersonForm" | "FMTapiMessageDialog" | "FMTCustomPopupForm"
+            ) {
+                eprintln!(
+                    "WINDOW-CREATE hwnd={hwnd:#x} class={class:?} style={style:#x} owner={owner:#x} parent={parent:#x} rect={rect:?}"
+                );
+            }
+        }
+    }
     // Visible top-level windows get host surfaces immediately. Hidden
     // utility windows acquire one if they are later shown or resized.
     let top_level = state
@@ -1206,6 +1308,30 @@ pub(super) fn show<H: Host>(state: &State<'_, H>, hwnd: u64, visible: bool) -> O
             );
         }
     }
+    if window_trace_enabled(state) {
+        let (class, style, owner, rect) = state
+            .windows
+            .lock()
+            .ok()
+            .and_then(|windows| {
+                windows.window(hwnd).map(|window| {
+                    let class = windows
+                        .class(&ClassKey::Atom(window.class_atom))
+                        .map(|class| class.name.as_str())
+                        .unwrap_or("<unknown>")
+                        .to_owned();
+                    (class, window.style, window.owner, window.rect)
+                })
+            })
+            .unwrap_or_default();
+        let has_surface = state
+            .surfaces
+            .lock()
+            .is_ok_and(|surfaces| surfaces.contains_key(&hwnd));
+        eprintln!(
+            "WINDOW-SHOW hwnd={hwnd:#x} class={class:?} visible={visible} was_visible={was_visible} top_level={top_level} style={style:#x} owner={owner:#x} rect={rect:?} has_surface={has_surface}"
+        );
+    }
     Some(was_visible)
 }
 
@@ -1362,8 +1488,11 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
         lparam,
         ..
     } = *m;
-    if (message == WM_COMMAND || message == input::WM_LBUTTONDOWN || message == input::WM_LBUTTONUP)
-        && super::state::input_trace_enabled()
+    if (message == WM_COMMAND
+        || message == input::WM_LBUTTONDOWN
+        || message == input::WM_LBUTTONUP
+        || message == input::WM_LBUTTONDBLCLK)
+        && super::state::input_trace_enabled(state)
     {
         let description = {
             let ws = state.windows.lock().expect("windows mutex");
@@ -1372,7 +1501,10 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
                     .class(&ClassKey::Atom(window.class_atom))
                     .map(|class| class.name.as_str())
                     .unwrap_or("<unknown>");
-                format!("class={class:?} text={:?}", window.text)
+                format!(
+                    "class={class:?} style={:#x} id={:#x}",
+                    window.style, window.id
+                )
             })
         };
         if message == WM_COMMAND {
@@ -1412,7 +1544,7 @@ pub(super) fn dispatch<H: Host>(state: &State<'_, H>, m: &Message) -> Result<u64
     } else {
         None
     };
-    let input_trace = (super::state::input_trace_enabled()
+    let input_trace = (super::state::input_trace_enabled(state)
         && matches!(message, input::WM_LBUTTONDOWN | input::WM_LBUTTONUP))
     .then(crate::imports::InputMessageImportTrace::start);
     let result = call_proc(state, proc, hwnd, message, wparam, lparam)?;
@@ -2192,6 +2324,13 @@ pub(super) fn register<'h, H: Host + Sync>(
         2,
         move |call| {
             let (hwnd, command) = (call.u64(0), call.u64(1) as u32);
+            trace_visibility_api(
+                &s,
+                hwnd,
+                "ShowWindow",
+                if command == SW_HIDE { "hide" } else { "show" },
+                call.return_address(),
+            );
             let Some(was_visible) = show(&s, hwnd, command != SW_HIDE) else {
                 return fail(&s, call, 0, ERROR_INVALID_WINDOW_HANDLE);
             };
@@ -2245,7 +2384,7 @@ pub(super) fn register<'h, H: Host + Sync>(
                 std::mem::replace(&mut window.parent, new_parent),
             );
             drop(windows);
-            if std::env::var_os("TEQUILA_WINDOW_TRACE").is_some() {
+            if window_trace_enabled(&s) {
                 eprintln!(
                     "WINDOW-SET-PARENT hwnd={hwnd:#x} new_parent={new_parent:#x} old_parent={old_parent:#x} style={style:#x}"
                 );

@@ -54,7 +54,7 @@ thread_local! {
 struct ImportDiagnostics {
     render_timing: bool,
     import_trace: bool,
-    input_trace: bool,
+    input_import_trace: bool,
 }
 
 static IMPORT_DIAGNOSTICS: OnceLock<ImportDiagnostics> = OnceLock::new();
@@ -63,7 +63,7 @@ fn import_diagnostics() -> &'static ImportDiagnostics {
     IMPORT_DIAGNOSTICS.get_or_init(|| ImportDiagnostics {
         render_timing: std::env::var_os("TEQUILA_RENDER_TIMING").is_some(),
         import_trace: std::env::var_os("TEQUILA_IMPORT_TRACE").is_some(),
-        input_trace: std::env::var_os("TEQUILA_INPUT_TRACE").is_some(),
+        input_import_trace: std::env::var_os("TEQUILA_INPUT_IMPORT_TRACE").is_some(),
     })
 }
 
@@ -567,7 +567,7 @@ fn resolved_entry<'a>(
         let paint_profile_active = render_timing && PAINT_PROFILE_ACTIVE.with(Cell::get);
         let started =
             (recorder.is_some() || render_timing || paint_profile_active).then(Instant::now);
-        if diagnostics.input_trace {
+        if diagnostics.input_import_trace {
             trace_input_import(&symbol, behavior, call, arity);
         }
         // The call's event id is taken before it runs so what happens

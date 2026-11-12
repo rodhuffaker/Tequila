@@ -60,6 +60,19 @@ fn gdi_text_trace_enabled<H: Host>(state: &State<'_, H>) -> bool {
         })
 }
 
+fn text_profile_enabled<H: Host>(state: &State<'_, H>) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_TEXT_PROFILE").is_some()
+            || state.env_get("TEQUILA_TEXT_PROFILE").is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off"
+                )
+            })
+    })
+}
+
 fn trace_gdi_text<H: Host>(
     state: &State<'_, H>,
     renderer: &str,
@@ -86,6 +99,47 @@ fn trace_gdi_text<H: Host>(
         || title_lower.contains("place")
         || title_lower.trim() == "rootsmagic";
     let enabled = gdi_text_trace_enabled(state);
+    if text_profile_enabled(state) {
+        let control_title = state
+            .windows
+            .lock()
+            .ok()
+            .and_then(|windows| {
+                windows
+                    .window(dc.hwnd)
+                    .map(|window| window.text.to_ascii_lowercase())
+            })
+            .unwrap_or_default();
+        let target = title_lower.contains("edit person")
+            || title_lower.contains("familysearch")
+            || title_lower.contains("family search")
+            || title_lower.contains("search")
+            || control_title.contains("edit person")
+            || control_title.contains("familysearch")
+            || control_title.contains("family search")
+            || control_title.contains("search");
+        if target {
+            static PROFILE_COUNTS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+            let sample = PROFILE_COUNTS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .ok()
+                .map(|mut counts| {
+                    let count = counts.entry(dc.top).or_default();
+                    let sample = *count;
+                    *count += 1;
+                    sample
+                });
+            if sample.is_some_and(|sample| sample < 32) {
+                eprintln!(
+                    "GDI-TEXT-PROFILE hwnd={:#x} top={:#x} renderer={renderer} chars={} pos=({x},{y}) clip={clip:?}",
+                    dc.hwnd,
+                    dc.top,
+                    text.chars().count(),
+                );
+            }
+        }
+    }
     if enabled {
         let line = || {
             format!(

@@ -228,15 +228,203 @@ pub(super) fn register<'h, H: Host + Sync>(
         );
     }
 
-    // No host or guest clipboard contents are exposed to the process yet.
-    // Report that the requested format is unavailable instead of stopping
-    // applications that probe the clipboard during startup.
+    let s = state.clone();
     registry.register(
         "CLIPBOARD.FORMAT.QUERY",
         Evidence::Documented,
         &["user32.dll"],
         "IsClipboardFormatAvailable",
         1,
-        |call| call.set_return_u64(0),
+        move |call| {
+            let available = s
+                .clipboard
+                .lock()
+                .expect("clipboard mutex")
+                .data
+                .contains_key(&(call.u64(0) as u32));
+            call.set_return_u64(u64::from(available));
+        },
     );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.OPEN",
+        Evidence::Documented,
+        &["user32.dll"],
+        "OpenClipboard",
+        1,
+        move |call| {
+            let thread = crate::guest_thread::current_id();
+            let mut clipboard = s.clipboard.lock().expect("clipboard mutex");
+            match clipboard.open_thread {
+                None => {
+                    clipboard.open_thread = Some(thread);
+                    clipboard.open_count = 1;
+                    clipboard.open_window = call.u64(0);
+                    call.set_return_u64(1);
+                }
+                Some(owner) if owner == thread => {
+                    clipboard.open_count = clipboard.open_count.saturating_add(1);
+                    call.set_return_u64(1);
+                }
+                Some(_) => call.set_return_u64(0),
+            }
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.CLOSE",
+        Evidence::Documented,
+        &["user32.dll"],
+        "CloseClipboard",
+        0,
+        move |call| {
+            let thread = crate::guest_thread::current_id();
+            let mut clipboard = s.clipboard.lock().expect("clipboard mutex");
+            if clipboard.open_thread != Some(thread) || clipboard.open_count == 0 {
+                return call.set_return_u64(0);
+            }
+            clipboard.open_count -= 1;
+            if clipboard.open_count == 0 {
+                clipboard.open_thread = None;
+                clipboard.open_window = 0;
+            }
+            call.set_return_u64(1);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.EMPTY",
+        Evidence::Documented,
+        &["user32.dll"],
+        "EmptyClipboard",
+        0,
+        move |call| {
+            let thread = crate::guest_thread::current_id();
+            let mut clipboard = s.clipboard.lock().expect("clipboard mutex");
+            if clipboard.open_thread != Some(thread) {
+                return call.set_return_u64(0);
+            }
+            clipboard.data.clear();
+            clipboard.owner = clipboard.open_window;
+            call.set_return_u64(1);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.DATA.GET",
+        Evidence::Documented,
+        &["user32.dll"],
+        "GetClipboardData",
+        1,
+        move |call| {
+            let thread = crate::guest_thread::current_id();
+            let clipboard = s.clipboard.lock().expect("clipboard mutex");
+            let handle = (clipboard.open_thread == Some(thread))
+                .then(|| {
+                    clipboard
+                        .data
+                        .get(&(call.u64(0) as u32))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            call.set_return_u64(handle);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.DATA.SET",
+        Evidence::Documented,
+        &["user32.dll"],
+        "SetClipboardData",
+        2,
+        move |call| {
+            let thread = crate::guest_thread::current_id();
+            let format = call.u64(0) as u32;
+            let handle = call.u64(1);
+            let mut clipboard = s.clipboard.lock().expect("clipboard mutex");
+            if clipboard.open_thread != Some(thread) || handle == 0 {
+                return call.set_return_u64(0);
+            }
+            // The stored value is a guest-owned handle (e.g. GlobalAlloc). By
+            // design the guest keeps ownership of its own heap, so replacing an
+            // existing format here does not free the prior handle; neither does
+            // EmptyClipboard. Nothing host-side needs reclaiming.
+            clipboard.data.insert(format, handle);
+            call.set_return_u64(handle);
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.FORMAT.ENUM",
+        Evidence::Documented,
+        &["user32.dll"],
+        "EnumClipboardFormats",
+        1,
+        move |call| {
+            let thread = crate::guest_thread::current_id();
+            let previous = call.u64(0) as u32;
+            let clipboard = s.clipboard.lock().expect("clipboard mutex");
+            let next = (clipboard.open_thread == Some(thread))
+                .then(|| {
+                    clipboard
+                        .data
+                        .range((previous.saturating_add(1))..)
+                        .next()
+                        .map(|(&format, _)| format)
+                })
+                .flatten()
+                .unwrap_or(0);
+            call.set_return_u64(u64::from(next));
+        },
+    );
+
+    let s = state.clone();
+    registry.register(
+        "CLIPBOARD.FORMAT.COUNT",
+        Evidence::Documented,
+        &["user32.dll"],
+        "CountClipboardFormats",
+        0,
+        // Unlike Get/Set/Enum, CountClipboardFormats does not require the
+        // clipboard to be open (same as IsClipboardFormatAvailable), so it is
+        // not gated on the calling thread owning it.
+        move |call| {
+            let clipboard = s.clipboard.lock().expect("clipboard mutex");
+            call.set_return_u64(clipboard.data.len() as u64);
+        },
+    );
+
+    for (name, open_window) in [
+        ("GetClipboardOwner", false),
+        ("GetOpenClipboardWindow", true),
+    ] {
+        let s = state.clone();
+        registry.register(
+            if open_window {
+                "CLIPBOARD.OPEN.WINDOW"
+            } else {
+                "CLIPBOARD.OWNER"
+            },
+            Evidence::Documented,
+            &["user32.dll"],
+            name,
+            0,
+            move |call| {
+                let clipboard = s.clipboard.lock().expect("clipboard mutex");
+                let hwnd = if open_window {
+                    clipboard.open_window
+                } else {
+                    clipboard.owner
+                };
+                call.set_return_u64(hwnd);
+            },
+        );
+    }
 }

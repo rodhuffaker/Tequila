@@ -11,6 +11,19 @@ pub const MENU_DRAW: &str = "MENU.DRAW";
 const BAR: i32 = 19;
 const ROW: i32 = 22;
 const MAX_VISIBLE_ROWS: usize = 8;
+
+fn trace_enabled<H: Host>(s: &ProcessState<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_MENU_TRACE").is_some()
+            || s.env_get("TEQUILA_MENU_TRACE").is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off"
+                )
+            })
+    })
+}
 #[derive(Default, Clone)]
 pub(crate) struct Interaction {
     point: (i32, i32),
@@ -325,6 +338,7 @@ pub(super) fn track<H: Host>(
     if s.menus.lock().expect("menus mutex").get(menu).is_none() {
         return false;
     }
+    let requested_point = (x, y);
     let origin = s
         .windows
         .lock()
@@ -390,6 +404,12 @@ pub(super) fn track<H: Host>(
         selected: first(&s.menus.lock().expect("menus mutex"), menu),
         scroll: 0,
     }];
+    if trace_enabled(s) {
+        eprintln!(
+            "MENU-TRACK hwnd={hwnd:#x} menu={menu:#x} flags={flags:#x} requested=({},{}) client_origin=({},{}) popup_origin=({x},{y}) size=({width},{height})",
+            requested_point.0, requested_point.1, origin.0, origin.1
+        );
+    }
     true
 }
 
@@ -669,6 +689,24 @@ pub(super) fn host_event<H: Host>(
     event: &DisplayEvent,
 ) -> Result<bool, u64> {
     let root = attached(s, hwnd);
+    let trace = trace_enabled(s);
+    if trace
+        && matches!(
+            event,
+            DisplayEvent::PointerButton { .. } | DisplayEvent::Key { .. }
+        )
+    {
+        let description = match event {
+            DisplayEvent::PointerButton { button, pressed } => {
+                format!("button {button:?} pressed={pressed}")
+            }
+            DisplayEvent::Key { key, pressed, .. } => {
+                format!("key {key:?} pressed={pressed}")
+            }
+            _ => unreachable!("filtered menu event"),
+        };
+        eprintln!("MENU-EVENT hwnd={hwnd:#x} root={root:#x} {description}");
+    }
     if root == 0 {
         return Ok(false);
     }
@@ -738,6 +776,24 @@ pub(super) fn host_event<H: Host>(
                 let cells = layout(&menus, root, ui, width);
                 let hit = cells.iter().rev().find(|c| inside(&c.rect, ui.point));
                 let handled = hit.is_some() || !ui.levels.is_empty();
+                if trace {
+                    let target = hit.map(|cell| {
+                        (
+                            cell.depth,
+                            cell.index,
+                            enabled(&cell.item),
+                            cell.item.command,
+                            cell.item.submenu.is_some(),
+                        )
+                    });
+                    eprintln!(
+                        "MENU-CLICK hwnd={hwnd:#x} popup={} point=({},{}) levels={} hit={target:?} handled={handled}",
+                        ui.popup,
+                        ui.point.0,
+                        ui.point.1,
+                        ui.levels.len(),
+                    );
+                }
                 if let Some(cell) = hit {
                     if enabled(&cell.item) {
                         if ui.levels.is_empty() {
@@ -877,11 +933,17 @@ pub(super) fn host_event<H: Host>(
     if let Some(command) = selected_command {
         let allowed = {
             let menus = s.menus.lock().expect("menus mutex");
-            menus
+            let item = menus
                 .locate(root, command, false)
-                .and_then(|(h, i)| menus.get(h)?.get(i))
-                .is_some_and(enabled)
+                .and_then(|(h, i)| menus.get(h)?.get(i));
+            item.is_some_and(enabled)
         };
+        if trace {
+            eprintln!(
+                "MENU-COMMAND hwnd={hwnd:#x} root={root:#x} id={command:#x} allowed={allowed} attached={:#x}",
+                attached(s, hwnd),
+            );
+        }
         if attached(s, hwnd) == root && allowed {
             super::window::send_notice(s, hwnd, 0x111, u64::from(command & 0xffff), 0)?;
         }

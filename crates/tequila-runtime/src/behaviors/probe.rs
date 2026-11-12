@@ -443,7 +443,11 @@ pub(super) fn on_trap<H: Host + Sync>(
             let run = frame.gpr[1];
             let field = |offset: u64, size: usize| {
                 read_bytes(s, run.wrapping_add(offset), size)
-                    .map(|b| b.iter().rev().fold(0u64, |n, byte| (n << 8) | u64::from(*byte)))
+                    .map(|b| {
+                        b.iter()
+                            .rev()
+                            .fold(0u64, |n, byte| (n << 8) | u64::from(*byte))
+                    })
                     .unwrap_or(0)
             };
             let value_ptr = field(0x70, 8);

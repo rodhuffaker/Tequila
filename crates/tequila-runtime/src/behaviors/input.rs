@@ -52,7 +52,7 @@ const WM_SYSCHAR: u32 = 0x0106;
 pub(super) const WM_MOUSEMOVE: u32 = 0x0200;
 pub(super) const WM_LBUTTONDOWN: u32 = 0x0201;
 pub(super) const WM_LBUTTONUP: u32 = 0x0202;
-const WM_LBUTTONDBLCLK: u32 = 0x0203;
+pub(super) const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_RBUTTONDBLCLK: u32 = 0x0206;
 const WM_MBUTTONDOWN: u32 = 0x0207;
@@ -539,7 +539,7 @@ fn post_mouse<H: Host>(
         ws.window_at(top, cx, cy)
     };
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK)
-        && super::state::input_trace_enabled()
+        && super::state::input_trace_enabled(state)
     {
         let window = ws.window(target);
         let class = window
@@ -547,8 +547,7 @@ fn post_mouse<H: Host>(
             .map(|class| class.name.as_str())
             .unwrap_or("<unknown>");
         eprintln!(
-            "INPUT-CLICK top={top:#x} target={target:#x} class={class:?} text={:?} id={:#x} point=({cx},{cy}) capture={:#x} enabled={}",
-            window.map(|w| w.text.as_str()).unwrap_or(""),
+            "INPUT-CLICK top={top:#x} target={target:#x} class={class:?} id={:#x} point=({cx},{cy}) capture={:#x} enabled={}",
             window.map(|w| w.id).unwrap_or(0),
             ws.input.capture,
             ws.is_enabled(target),

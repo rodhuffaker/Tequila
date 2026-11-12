@@ -31,6 +31,13 @@ fn shell_execute<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall, wide: boo
         read_ansi(s.host, file_ptr, 4096).unwrap_or_default()
     };
     let target = file.trim();
+    let shell_trace = std::env::var_os("TEQUILA_SHELL_TRACE").is_some();
+    let scheme = target.split_once(':').map_or("none", |(scheme, _)| scheme);
+    let host = ["https://", "http://"]
+        .iter()
+        .find_map(|prefix| target.strip_prefix(prefix))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+        .unwrap_or("none");
     if s.env_get("TEQUILA_WINSOCK_TRACE").is_some()
         || std::env::var_os("TEQUILA_WINSOCK_TRACE").is_some()
     {
@@ -43,13 +50,42 @@ fn shell_execute<H: Host>(s: &ProcessState<'_, H>, c: &mut ImportCall, wide: boo
     .any(|scheme| {
         target.len() >= scheme.len() && target[..scheme.len()].eq_ignore_ascii_case(scheme)
     });
+    if shell_trace {
+        eprintln!("SHELL-EXECUTE scheme={scheme} host={host} is_url={is_url}");
+    }
     if is_url {
-        let _ = Command::new("xdg-open")
+        match Command::new("xdg-open")
             .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            Ok(mut child) => {
+                if shell_trace {
+                    eprintln!("SHELL-EXECUTE-RESULT host={host} spawn=ok");
+                }
+                // `xdg-open` is a short-lived dispatcher. It may fail after
+                // spawning (for example, when the desktop has no handler for
+                // the URL scheme), so report that failure instead of silently
+                // claiming the URL was opened.
+                std::thread::spawn(move || {
+                    if let Ok(status) = child.wait() {
+                        if !status.success() {
+                            eprintln!("tequila: xdg-open exited with {status}");
+                        }
+                    }
+                });
+            }
+            Err(error) => {
+                eprintln!("tequila: could not start xdg-open: {error}");
+                if shell_trace {
+                    eprintln!("SHELL-EXECUTE-RESULT host={host} spawn=error");
+                }
+                c.set_return_u64(31); // ShellExecute failure: no association
+                return;
+            }
+        }
     }
     // Whether or not we launched anything, report success (> 32) so the guest
     // continues its flow (e.g. begins waiting on its redirect listener).

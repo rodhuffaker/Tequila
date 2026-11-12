@@ -389,7 +389,25 @@ impl WindowSystem {
         let point = Rect::new(x, y, x + 1, y + 1);
         let mut here = top;
         'down: loop {
-            for child in self.children(here) {
+            // Popups such as menus are top-level windows owned by `here`,
+            // not child windows. They still sit above their owner for mouse
+            // hit-testing, so prefer a visible owned window at this point
+            // before descending into the owner's child controls.
+            // `order` is stored oldest first. Windows puts newly created
+            // owned popups above older ones, so hit-test in reverse creation
+            // order when several visible popups overlap.
+            for owned in self.owned_by(here).into_iter().rev() {
+                if self.is_visible(owned)
+                    && !self.window(owned).is_some_and(|w| w.hit_transparent)
+                    && self.window_rect(owned).is_some_and(|r| r.contains(&point))
+                {
+                    here = owned;
+                    continue 'down;
+                }
+            }
+            // Later-created siblings are above earlier siblings in the
+            // modeled Z-order. Prefer the topmost one when controls overlap.
+            for child in self.children(here).into_iter().rev() {
                 if self.is_visible(child)
                     && !self.window(child).is_some_and(|w| w.hit_transparent)
                     && self.window_rect(child).is_some_and(|r| r.contains(&point))

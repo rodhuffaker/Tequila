@@ -302,6 +302,40 @@ pub(super) fn register<'h, H: Host + Sync>(
             },
         );
     }
+    // BOOL GetSystemTimes(LPFILETIME idle, LPFILETIME kernel, LPFILETIME user):
+    // cumulative-since-boot times in 100ns units; any pointer may be NULL.
+    // Callers (FamilySearch's background sync among them) sample it twice and
+    // divide the deltas to estimate CPU load, so the only hard requirements are
+    // that each value advances monotonically and that kernel (which on Windows
+    // includes idle) stays >= idle. Values derived from the wall clock satisfy
+    // both; exact ratios are not observable beyond a plausible, non-degenerate
+    // load. Returns nonzero on success.
+    {
+        let s = state.clone();
+        registry.register(
+            TIME_GET,
+            Evidence::Inferred,
+            DLLS,
+            "GetSystemTimes",
+            3,
+            move |call| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let ticks = (now.as_secs() + 11_644_473_600) * 10_000_000
+                    + u64::from(now.subsec_nanos() / 100);
+                // kernel includes idle; keep user + busy-kernel non-degenerate.
+                for (index, value) in [ticks / 2, ticks, ticks / 4].into_iter().enumerate() {
+                    let ptr = call.u64(index) as usize;
+                    if ptr != 0 && s.host.write(ptr, &value.to_le_bytes()).is_err() {
+                        s.set_last_error(ERROR_NOACCESS);
+                        return call.set_return_u64(0);
+                    }
+                }
+                call.set_return_u64(1);
+            },
+        );
+    }
     for function in [
         "SystemTimeToTzSpecificLocalTime",
         "TzSpecificLocalTimeToSystemTime",

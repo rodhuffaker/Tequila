@@ -48,9 +48,17 @@ pub(crate) fn render_timing_enabled() -> bool {
 /// `WINDOW-COMMAND`) used to trace control routing. These fire on every
 /// mouse click and every `WM_COMMAND`, so without a gate they flood stderr
 /// during ordinary interactive use; off unless `TEQUILA_INPUT_TRACE` is set.
-pub(crate) fn input_trace_enabled() -> bool {
+pub(crate) fn input_trace_enabled<H: Host>(state: &ProcessState<'_, H>) -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TEQUILA_INPUT_TRACE").is_some())
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_INPUT_TRACE").is_some()
+            || state.env_get("TEQUILA_INPUT_TRACE").is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off"
+                )
+            })
+    })
 }
 
 /// Milliseconds since the first render timing marker in this host process.
@@ -391,6 +399,7 @@ pub(crate) struct ProcessState<'h, H: Host> {
     pub(crate) imm_contexts: Mutex<HashMap<u64, u64>>,
     pub(crate) global_atoms: Mutex<GlobalAtoms>,
     pub(crate) clipboard_formats: Mutex<ClipboardFormats>,
+    pub(crate) clipboard: Mutex<Clipboard>,
     pub(crate) file_mappings: Mutex<HashMap<u64, usize>>,
     pub(crate) mapped_views: Mutex<HashMap<usize, (usize, usize)>>,
     /// The stub address of each implemented system symbol, by (DLL, function).
@@ -529,6 +538,15 @@ pub(crate) struct ClipboardFormats {
     pub(crate) by_name: HashMap<String, u16>,
     pub(crate) by_format: HashMap<u16, String>,
     pub(crate) next: u16,
+}
+
+#[derive(Default)]
+pub(crate) struct Clipboard {
+    pub(crate) open_thread: Option<u32>,
+    pub(crate) open_count: u32,
+    pub(crate) open_window: u64,
+    pub(crate) owner: u64,
+    pub(crate) data: std::collections::BTreeMap<u32, u64>,
 }
 
 #[derive(Default)]
@@ -695,6 +713,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
                 by_format: HashMap::new(),
                 next: 0xC000,
             }),
+            clipboard: Mutex::new(Clipboard::default()),
             file_mappings: Mutex::new(HashMap::new()),
             mapped_views: Mutex::new(HashMap::new()),
             symbols: Mutex::new(std::collections::HashMap::new()),

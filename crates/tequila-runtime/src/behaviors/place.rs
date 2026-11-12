@@ -374,10 +374,18 @@ pub(super) fn register<'h, H: Host + Sync>(
                 .lock()
                 .expect("windows mutex")
                 .window(hwnd)
-                .map(|w| w.rect)
+                .map(|window| window.rect)
             else {
                 return fail(&s, call, ERROR_INVALID_WINDOW_HANDLE);
             };
+            super::window::trace_placement_api(
+                &s,
+                hwnd,
+                current,
+                (x, y, cx, cy),
+                flags,
+                call.return_address(),
+            );
             let (left, top) = if flags & SWP_NOMOVE != 0 {
                 (current.left, current.top)
             } else {
@@ -397,6 +405,17 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return call.request_exit(code);
             }
             if flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW) != 0 {
+                super::window::trace_visibility_api(
+                    &s,
+                    hwnd,
+                    "SetWindowPos",
+                    if flags & SWP_SHOWWINDOW != 0 {
+                        "show"
+                    } else {
+                        "hide"
+                    },
+                    call.return_address(),
+                );
                 super::window::show(&s, hwnd, flags & SWP_SHOWWINDOW != 0);
             }
             call.set_return_u64(1);

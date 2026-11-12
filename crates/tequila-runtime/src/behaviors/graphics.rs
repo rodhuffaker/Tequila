@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tequila_abi::{ImportCall, ImportEntry};
 use tequila_host::{Host, Protection};
@@ -669,6 +669,28 @@ fn d3d11_trace_enabled<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
                     )
                 })
     })
+}
+
+/// Focused, content-free diagnostics for FireMonkey's D3D11 composite path.
+/// Unlike `TEQUILA_GRAPHICS_TRACE`, this never dumps resource bytes or text.
+fn d3d11_fmx_trace_enabled<H: Host + Sync>(state: &ProcessState<'_, H>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_D3D11_FMX_TRACE").is_some()
+            || state
+                .env_get("TEQUILA_D3D11_FMX_TRACE")
+                .is_some_and(|value| {
+                    !matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "" | "0" | "false" | "off"
+                    )
+                })
+    })
+}
+
+fn d3d11_fmx_trace_sample() -> bool {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    SAMPLES.fetch_add(1, Ordering::Relaxed) < 128
 }
 
 /// Shared gate for D3D11, DirectWrite, and Direct2D diagnostic traces. The
@@ -1638,6 +1660,17 @@ fn d3d11_rasterize_fmx_text<H: Host + Sync>(
                 );
             }
         }
+        if d3d11_fmx_trace_enabled(state) && d3d11_fmx_trace_sample() {
+            eprintln!(
+                "D3D11-FMX-SKIP topology={} indices={index_count} vs_kind={} vs_bytes={} ps_kind={} ps_bytes={} layout_bytes={}",
+                bindings.topology,
+                vertex_shader.kind,
+                vertex_shader.bytecode.len(),
+                pixel_shader.kind,
+                pixel_shader.bytecode.len(),
+                input_layout.desc.len(),
+            );
+        }
         return;
     }
     let pixel_shader_kind = pixel_shader_kind.unwrap();
@@ -1956,7 +1989,9 @@ fn d3d11_rasterize_fmx_text<H: Host + Sync>(
                 && sampler.desc.len() >= 4
                 && u32::from_le_bytes(sampler.desc[..4].try_into().unwrap()) & 0x14 != 0
         });
-    if d3d11_trace_enabled(state) {
+    if d3d11_trace_enabled(state)
+        || (d3d11_fmx_trace_enabled(state) && d3d11_fmx_trace_sample())
+    {
         eprintln!(
             "D3D11-FMX-PIPELINE layout={:#x} pos=({position_slot},{position_offset},{position_format}) uv=({uv_slot},{uv_offset}) stride={position_stride} index_format={index_format} target={}x{} fmt={} texture={}x{} fmt={} viewport={viewport:?} vs_cb={matrix:?} ps_cb={ps_color:?} blend={blend_enable}:{src_blend}/{dst_blend}:{src_blend_alpha}/{dst_blend_alpha} linear={linear}",
             bindings.input_layout,
@@ -2291,7 +2326,9 @@ fn d3d11_rasterize_fmx_text<H: Host + Sync>(
             target_ppm,
         );
     }
-    if d3d11_trace_enabled(state) {
+    if d3d11_trace_enabled(state)
+        || (d3d11_fmx_trace_enabled(state) && d3d11_fmx_trace_sample())
+    {
         eprintln!(
             "D3D11-FMX-DRAW triangles={triangle_count} shaded_samples={shaded_samples} index_count={index_count} target={target_ptr:#x}"
         );
@@ -3929,17 +3966,14 @@ fn trace_dwrite_draw<H: Host + Sync>(
             | "Ancestry"
     );
     let hwnd = target_hwnd(state, target).unwrap_or_default();
-    let title = state
-        .windows
-        .lock()
-        .ok()
-        .and_then(|windows| windows.window(hwnd).map(|window| window.text.clone()))
-        .unwrap_or_default();
     if enabled
         && (!sidebar_only || sidebar_label)
         && DWRITE_RENDER_LOGS.fetch_add(1, Ordering::Relaxed) < 4096
     {
-        eprintln!("DWRITE-DRAW renderer={renderer} target={target:#x} hwnd={hwnd:#x} title={title:?} {details} text={text:?}");
+        eprintln!(
+            "DWRITE-DRAW renderer={renderer} target={target:#x} hwnd={hwnd:#x} {details} chars={}",
+            text.chars().count()
+        );
     }
 }
 
@@ -5078,6 +5112,21 @@ fn d3d9_draw_primitives_with_up<H: Host + Sync>(
     // this fallback narrow: the same render pass also draws 64x64 icons.
     let fixed_function_glyph_atlas =
         glyph_alpha_mask_seen && texture.is_some_and(|info| info.width <= 16 && info.height <= 64);
+    if pixel_shader_alpha_mask || fixed_function_glyph_atlas {
+        let (x, y, width, height) = viewport.unwrap_or((0, 0, 0, 0));
+        trace_text_profile(
+            state,
+            "D3D9Glyph",
+            hwnd as usize,
+            primitive_count as usize,
+            tequila_gdi::Rect::new(
+                x,
+                y,
+                x.saturating_add(width as i32),
+                y.saturating_add(height as i32),
+            ),
+        );
+    }
     let texture_bytes = texture.and_then(|info| {
         let mut bytes = vec![0u8; info.backing_size];
         state.host.read(info.backing, &mut bytes).ok()?;
@@ -7620,23 +7669,11 @@ fn initialize_objects<'h, H: Host + Sync>(
         if graphics_trace(&state) {
             let call_sample = GLYPH_INDEX_CALL_LOGS.fetch_add(1, Ordering::Relaxed);
             if misses > 0 && GLYPH_INDEX_MISS_LOGS.fetch_add(1, Ordering::Relaxed) < 500 {
-                let chars: String = codepoints
-                    .iter()
-                    .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
-                    .collect();
-                eprintln!(
-                    "DWRITE-GLYPH-INDEX-MISS misses={misses}/{count} codepoints={codepoints:04x?} chars={chars:?}"
-                );
+                eprintln!("DWRITE-GLYPH-INDEX-MISS misses={misses}/{count}");
             } else if call_sample < 50_000 {
                 // Capped sample of every call (not just misses) so a run can
                 // confirm whether GetGlyphIndices is reached for a given screen.
-                let chars: String = codepoints
-                    .iter()
-                    .map(|&cp| char::from_u32(cp).unwrap_or('\u{fffd}'))
-                    .collect();
-                eprintln!(
-                    "DWRITE-GLYPH-INDEX-CALL sample={call_sample} count={count} chars={chars:?}"
-                );
+                eprintln!("DWRITE-GLYPH-INDEX-CALL sample={call_sample} count={count}");
             }
         }
         if state.host.write(glyphs_ptr, &glyphs).is_err() {
@@ -8959,7 +8996,8 @@ fn write_text_layout_metrics<'h, H: Host + Sync>(
             || METRICS_LOGS.fetch_add(1, Ordering::Relaxed) < 64)
     {
         eprintln!(
-            "DWRITE-LAYOUT-METRICS markup={markup} layout={layout:#x} output={output:#x} format={format:#x} size={size} text={text:?} max=({layout_width},{layout_height}) result=({width},{height}) lines={line_count}"
+            "DWRITE-LAYOUT-METRICS markup={markup} layout={layout:#x} output={output:#x} format={format:#x} size={size} chars={} max=({layout_width},{layout_height}) result=({width},{height}) lines={line_count}",
+            text.chars().count()
         );
     }
     let mut metrics = [0u8; 36];
@@ -9388,6 +9426,45 @@ fn render_glyph_run_alpha(
     Some(alpha)
 }
 
+/// Counts draw calls without logging their text. Popup contents can include
+/// private genealogy names, so diagnostics record only geometry and counts.
+fn trace_text_profile<H: Host + Sync>(
+    state: &ProcessState<'_, H>,
+    renderer: &str,
+    target: usize,
+    count: usize,
+    rect: tequila_gdi::Rect,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("TEQUILA_TEXT_PROFILE").is_some()
+            || state.env_get("TEQUILA_TEXT_PROFILE").is_some_and(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "" | "0" | "false" | "off"
+                )
+            })
+    }) {
+        return;
+    }
+    static LOGS: std::sync::OnceLock<Mutex<HashMap<usize, usize>>> = std::sync::OnceLock::new();
+    let sample = LOGS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .map(|mut counts| {
+            let count = counts.entry(target).or_default();
+            let sample = *count;
+            *count += 1;
+            sample
+        });
+    if sample.is_some_and(|sample| sample < 64) {
+        eprintln!(
+            "TEXT-PROFILE renderer={renderer} target={target:#x} count={count} rect={rect:?}"
+        );
+    }
+}
+
 fn render_text<'h, H: Host + Sync>(
     state: &ProcessState<'h, H>,
     target: usize,
@@ -9490,6 +9567,7 @@ fn draw_dwrite_text<'h, H: Host + Sync>(
         v[2].ceil() as i32,
         v[3].ceil() as i32,
     );
+    trace_text_profile(state, "DrawText", target, text.chars().count(), rect);
     trace_dwrite_draw(
         state,
         "DrawText",
@@ -9534,6 +9612,7 @@ fn draw_dwrite_layout<'h, H: Host + Sync>(
             .collect::<Vec<_>>(),
     );
     let rect = tequila_gdi::Rect::new(x, y, x.saturating_add(width), y.saturating_add(height));
+    trace_text_profile(state, "DrawTextLayout", target, text.chars().count(), rect);
     trace_dwrite_draw(
         state,
         "DrawTextLayout",
@@ -9583,6 +9662,18 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     }
     let baseline_x = f32::from_bits(baseline as u32) * scale;
     let baseline_y = f32::from_bits((baseline >> 32) as u32) * scale;
+    trace_text_profile(
+        state,
+        "DrawGlyphRun",
+        target,
+        count,
+        tequila_gdi::Rect::new(
+            baseline_x.floor() as i32,
+            baseline_y.floor() as i32,
+            baseline_x.ceil() as i32,
+            baseline_y.ceil() as i32,
+        ),
+    );
     trace_dwrite_draw(
         state,
         "DrawGlyphRun",
@@ -9625,7 +9716,7 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
         ) {
             let hwnd = target_hwnd(state, target).unwrap_or_default();
             eprintln!(
-                "DWRITE-SIDEBAR hwnd={hwnd:#x} text={text:?} baseline=({:?},{:?}) em={em_size:?} color={:#010x}",
+                "DWRITE-SIDEBAR hwnd={hwnd:#x} baseline=({:?},{:?}) em={em_size:?} color={:#010x}",
                 f32::from_bits(baseline as u32) * scale,
                 f32::from_bits((baseline >> 32) as u32) * scale,
                 read_brush_color(state, brush).unwrap_or(0xff00_0000)
