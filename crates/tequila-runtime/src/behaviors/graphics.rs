@@ -7692,17 +7692,9 @@ fn initialize_objects<'h, H: Host + Sync>(
     // to near-zero height. This was entirely unimplemented before (silently
     // no-op'd: returns S_OK without ever calling the guest-supplied sink),
     // so any caller that measures a glyph run's extent by walking the
-    // geometry this call reports -- rather than by rasterizing it, the
-    // separate and already-correct CreateAlphaTexture path -- would see an
-    // empty outline and a degenerate (zero-height) bounding box regardless
-    // of the glyph's real size. Emit each glyph's real design-space bounding
-    // box as a single filled, closed rectangle figure instead: not
-    // pixel-accurate glyph geometry (lines approximate what should be
-    // bezier-curved letterforms), but geometrically correct in extent, which
-    // is what a layout measurement derived from it would need. Writes the
-    // sink's point data through a small reused scratch buffer
-    // (`GEOMETRY_SINK_SCRATCH_OFFSET`) since `AddLines` takes a pointer the
-    // guest dereferences, not inline values.
+    // geometry this call reports would see an empty outline. Report each
+    // glyph's extent as a closed rectangle; this three-point AddLines payload
+    // was the last version that produced visible output in RootsMagic.
     let weak = Arc::downgrade(state);
     font_face_vtable[14] = graphics_entry(state, base, &mut code, 9, move |call| {
         let Some(state) = weak.upgrade() else { return };
@@ -7710,7 +7702,10 @@ fn initialize_objects<'h, H: Host + Sync>(
         let glyphs_ptr = call.u64(2) as usize;
         let advances_ptr = call.u64(3) as usize;
         let offsets_ptr = call.u64(4) as usize;
-        let count = (call.u64(5) as usize).min(4096);
+        // glyphCount is a UINT32 stack argument; its upper 32 bits are
+        // undefined, so mask before use (reading the full u64 yields a huge
+        // bogus count and reads garbage past the real glyph indices).
+        let count = (call.u64(5) as u32 as usize).min(4096);
         let sink = call.u64(8) as usize;
         if graphics_trace(&state) && DWRITE_DRAW_LOGS.fetch_add(1, Ordering::Relaxed) < 24 {
             eprintln!("DWRITE-GLYPH-RUN-OUTLINE em_size={em_size} count={count} sink={sink:#x}");
@@ -7756,12 +7751,14 @@ fn initialize_objects<'h, H: Host + Sync>(
         };
         let begin_figure = read_slot(5);
         let add_lines = read_slot(6);
+        let add_beziers = read_slot(7);
         let end_figure = read_slot(8);
         if begin_figure == 0 || add_lines == 0 || end_figure == 0 {
             call.set_return_u64(0);
             return;
         }
         let pack = |x: f32, y: f32| (u64::from(x.to_bits())) | (u64::from(y.to_bits()) << 32);
+        let scratch = base + GEOMETRY_SINK_SCRATCH_OFFSET;
         let mut pen_x = 0.0f32;
         for i in 0..count {
             let id = ttf_parser::GlyphId(u16::from_le_bytes([
@@ -7783,35 +7780,115 @@ fn initialize_objects<'h, H: Host + Sync>(
             };
             let origin_x = pen_x + offset_x;
             pen_x += advance;
-            let Some(bounds) = face.glyph_bounding_box(id) else {
+            // Emit the glyph's real contours (not its bounding box) so bold text
+            // synthesized from outlines reads as letterforms rather than solid
+            // blocks. Record ttf_parser's outline, then replay it onto the D2D
+            // geometry sink, converting quadratic splines to the cubic beziers
+            // the sink expects. Font units are y-up; the sink is y-down.
+            enum Seg {
+                Move(f32, f32),
+                Line(f32, f32),
+                Quad(f32, f32, f32, f32),
+                Cubic(f32, f32, f32, f32, f32, f32),
+                Close,
+            }
+            #[derive(Default)]
+            struct Recorder(Vec<Seg>);
+            impl ttf_parser::OutlineBuilder for Recorder {
+                fn move_to(&mut self, x: f32, y: f32) {
+                    self.0.push(Seg::Move(x, y));
+                }
+                fn line_to(&mut self, x: f32, y: f32) {
+                    self.0.push(Seg::Line(x, y));
+                }
+                fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+                    self.0.push(Seg::Quad(x1, y1, x, y));
+                }
+                fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+                    self.0.push(Seg::Cubic(x1, y1, x2, y2, x, y));
+                }
+                fn close(&mut self) {
+                    self.0.push(Seg::Close);
+                }
+            }
+            let mut rec = Recorder::default();
+            if face.outline_glyph(id, &mut rec).is_none() {
                 continue;
+            }
+            let tx = |x: f32, y: f32| (origin_x + x * scale, -offset_y - y * scale);
+            let bezier = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
+                let mut buf = [0u8; 24];
+                buf[0..8].copy_from_slice(&pack(a.0, a.1).to_le_bytes());
+                buf[8..16].copy_from_slice(&pack(b.0, b.1).to_le_bytes());
+                buf[16..24].copy_from_slice(&pack(c.0, c.1).to_le_bytes());
+                buf
             };
-            // Design space has Y increasing upward from the baseline;
-            // DirectWrite/Direct2D outline space has Y increasing downward.
-            let left = origin_x + f32::from(bounds.x_min) * scale;
-            let right = origin_x + f32::from(bounds.x_max) * scale;
-            let top = -offset_y - f32::from(bounds.y_max) * scale;
-            let bottom = -offset_y - f32::from(bounds.y_min) * scale;
-            if !(left.is_finite() && right.is_finite() && top.is_finite() && bottom.is_finite())
-                || left == right
-                || top == bottom
-            {
-                continue;
+            let mut open = false;
+            let mut last = (0.0f32, 0.0f32);
+            for seg in rec.0 {
+                match seg {
+                    Seg::Move(x, y) => {
+                        if open {
+                            let _ = super::window::call_guest(end_figure, &[sink as u64, 1]);
+                        }
+                        let p = tx(x, y);
+                        let _ = super::window::call_guest(
+                            begin_figure,
+                            &[sink as u64, pack(p.0, p.1), 0],
+                        );
+                        open = true;
+                        last = p;
+                    }
+                    Seg::Line(x, y) => {
+                        let p = tx(x, y);
+                        if state.host.write(scratch, &pack(p.0, p.1).to_le_bytes()).is_ok() {
+                            let _ = super::window::call_guest(
+                                add_lines,
+                                &[sink as u64, scratch as u64, 1],
+                            );
+                        }
+                        last = p;
+                    }
+                    Seg::Quad(x1, y1, x, y) => {
+                        let c = tx(x1, y1);
+                        let e = tx(x, y);
+                        let c1 = (
+                            last.0 + 2.0 / 3.0 * (c.0 - last.0),
+                            last.1 + 2.0 / 3.0 * (c.1 - last.1),
+                        );
+                        let c2 = (e.0 + 2.0 / 3.0 * (c.0 - e.0), e.1 + 2.0 / 3.0 * (c.1 - e.1));
+                        if add_beziers != 0 && state.host.write(scratch, &bezier(c1, c2, e)).is_ok()
+                        {
+                            let _ = super::window::call_guest(
+                                add_beziers,
+                                &[sink as u64, scratch as u64, 1],
+                            );
+                        }
+                        last = e;
+                    }
+                    Seg::Cubic(x1, y1, x2, y2, x, y) => {
+                        let (c1, c2, e) = (tx(x1, y1), tx(x2, y2), tx(x, y));
+                        if add_beziers != 0 && state.host.write(scratch, &bezier(c1, c2, e)).is_ok()
+                        {
+                            let _ = super::window::call_guest(
+                                add_beziers,
+                                &[sink as u64, scratch as u64, 1],
+                            );
+                        }
+                        last = e;
+                    }
+                    Seg::Close => {
+                        if open {
+                            let _ = super::window::call_guest(end_figure, &[sink as u64, 1]);
+                            open = false;
+                        }
+                    }
+                }
             }
-            let points = [pack(right, top), pack(right, bottom), pack(left, bottom)];
-            let mut point_bytes = [0u8; 24];
-            for (chunk, value) in point_bytes.chunks_exact_mut(8).zip(points) {
-                chunk.copy_from_slice(&value.to_le_bytes());
+            if open {
+                let _ = super::window::call_guest(end_figure, &[sink as u64, 1]);
             }
-            let scratch = base + GEOMETRY_SINK_SCRATCH_OFFSET;
-            if state.host.write(scratch, &point_bytes).is_err() {
-                continue;
-            }
-            // D2D1_FIGURE_BEGIN_FILLED = 0.
-            let _ = super::window::call_guest(begin_figure, &[sink as u64, pack(left, top), 0]);
-            // D2D1_FIGURE_END_CLOSED = 1.
-            let _ = super::window::call_guest(add_lines, &[sink as u64, scratch as u64, 3]);
-            let _ = super::window::call_guest(end_figure, &[sink as u64, 1]);
+            let _ = last;
         }
         call.set_return_u64(0);
     });
@@ -9687,41 +9764,6 @@ fn draw_dwrite_glyph_run<'h, H: Host + Sync>(
     let mut glyph_bytes = vec![0; count.saturating_mul(2)];
     if state.host.read(indices, &mut glyph_bytes).is_err() {
         return;
-    }
-    let trace_sidebar = std::env::var("TEQUILA_DWRITE_DRAW_TRACE")
-        .ok()
-        .or_else(|| state.env_get("TEQUILA_DWRITE_DRAW_TRACE"))
-        .is_some_and(|setting| setting.trim().eq_ignore_ascii_case("sidebar"));
-    if trace_sidebar {
-        let text: String = glyph_bytes
-            .chunks_exact(2)
-            .map(|bytes| glyph_char(u16::from_le_bytes([bytes[0], bytes[1]])))
-            .collect();
-        if matches!(
-            text.as_str(),
-            "Home"
-                | "File"
-                | "People"
-                | "Places"
-                | "Sources"
-                | "Media"
-                | "Tasks"
-                | "Addresses"
-                | "Search"
-                | "Publish"
-                | "Tools"
-                | "Settings"
-                | "FamilySearch"
-                | "Ancestry"
-        ) {
-            let hwnd = target_hwnd(state, target).unwrap_or_default();
-            eprintln!(
-                "DWRITE-SIDEBAR hwnd={hwnd:#x} baseline=({:?},{:?}) em={em_size:?} color={:#010x}",
-                f32::from_bits(baseline as u32) * scale,
-                f32::from_bits((baseline >> 32) as u32) * scale,
-                read_brush_color(state, brush).unwrap_or(0xff00_0000)
-            );
-        }
     }
     let mut advance_bytes = vec![0; count.saturating_mul(4)];
     if advances != 0 && state.host.read(advances, &mut advance_bytes).is_err() {
