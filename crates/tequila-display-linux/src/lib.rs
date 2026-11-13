@@ -940,6 +940,19 @@ impl ApplicationHandler<Command> for App {
             WindowEvent::RedrawRequested => self.redraw(id),
             WindowEvent::CloseRequested => self.report(id, DisplayEvent::CloseRequested),
             WindowEvent::Resized(size) => {
+                // A maximize or tiled resize by the window manager changes the
+                // window's position as well as its size, but X11/winit may not
+                // emit a separate `Moved`. Report the current position first so
+                // the guest's window origin tracks the host before the size
+                // change is applied; without it, popups the guest places in
+                // screen coordinates land offset by the stale origin.
+                if let Some(at) = self
+                    .windows
+                    .get(&id)
+                    .and_then(|s| s.window.inner_position().ok())
+                {
+                    self.report(id, DisplayEvent::Moved { x: at.x, y: at.y });
+                }
                 self.report(
                     id,
                     DisplayEvent::Resized {

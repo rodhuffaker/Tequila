@@ -207,12 +207,19 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64>
                         continue; // an echo of a size the program set
                     }
                     let inset = metrics::insets(w.style, w.ex_style, ws.dpi());
-                    Rect::new(
+                    let new = Rect::new(
                         w.rect.left,
                         w.rect.top,
                         w.rect.left + inset.left + (width as i32 - bars_w) + inset.right,
                         w.rect.top + inset.top + (height as i32 - bars_h) + inset.bottom,
-                    )
+                    );
+                    if super::window::window_trace_enabled(state) {
+                        eprintln!(
+                            "HOST-RESIZE hwnd={hwnd:#x} host=({width},{height}) old={:?} new={new:?}",
+                            w.rect
+                        );
+                    }
+                    new
                 };
                 let _ = place(state, hwnd, rect, true);
             }
@@ -226,7 +233,14 @@ pub(super) fn pump_host_events<H: Host>(state: &State<'_, H>) -> Result<(), u64>
                     if origin == (x, y) {
                         continue;
                     }
-                    w.rect.offset(x - origin.0, y - origin.1)
+                    let new = w.rect.offset(x - origin.0, y - origin.1);
+                    if super::window::window_trace_enabled(state) {
+                        eprintln!(
+                            "HOST-MOVE hwnd={hwnd:#x} host=({x},{y}) client_origin={origin:?} old={:?} new={new:?}",
+                            w.rect
+                        );
+                    }
+                    new
                 };
                 let _ = place(state, hwnd, rect, true);
             }
