@@ -46,6 +46,11 @@ pub struct SurfaceSpec {
     pub decorations: bool,
     /// Whether transparent pixels in presented frames reveal the desktop.
     pub transparent: bool,
+    /// Whether the host may give this surface the input focus when it maps.
+    /// False for a window the guest shows without activating it (e.g. a
+    /// `WS_EX_NOACTIVATE` combo-box dropdown or menu): taking the host focus
+    /// would make the owner form lose activation and tear the popup down.
+    pub active: bool,
 }
 
 /// A frame to present: `height` rows of `width` pixels, each 4 bytes in

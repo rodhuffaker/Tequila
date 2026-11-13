@@ -42,7 +42,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use winit::platform::x11::EventLoopBuilderExtX11;
+use winit::platform::x11::{EventLoopBuilderExtX11, WindowAttributesExtX11};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 use x11rb::connection::Connection as X11Connection;
@@ -310,6 +310,13 @@ struct Surface {
     /// change this fast, so a key event within [`FOCUS_KEY_GUARD`] of the
     /// last focus change is dropped rather than delivered to the guest.
     last_focus_change: Option<std::time::Instant>,
+    /// Whether each mouse button (left, right, middle) is currently held, so
+    /// a duplicate press/release from the host can be dropped. X11 delivers a
+    /// second `ButtonRelease` for a click that maps a popup under the cursor
+    /// (the implicit press-grab window plus the new popup both report it), and
+    /// a button cannot change to a state it is already in, so an event that
+    /// does not flip the tracked state is a host artifact, not a real click.
+    buttons_down: [bool; 3],
 }
 
 struct X11Surface {
@@ -661,6 +668,16 @@ impl App {
             // layered surfaces during desktop composition. Keep the RGB
             // frame opaque and apply its outline with X Shape instead.
             .with_transparent(false)
+            // A popup the guest shows without activating it (WS_EX_NOACTIVATE)
+            // must not take the host focus, or the owner form deactivates and
+            // the popup is torn down before it can be used. `with_active` alone
+            // does not stop the X11 window manager from focusing the mapped
+            // window, so such a popup is also made override-redirect: like a
+            // native menu/tooltip it bypasses the WM entirely, so it is never
+            // focused, decorated or repositioned. Tequila already places and
+            // stacks these surfaces itself.
+            .with_active(spec.active)
+            .with_override_redirect(!spec.active)
             .with_visible(spec.visible);
         let Ok(window) = event_loop.create_window(attributes) else {
             return; // no window: this surface's commands will find nothing
@@ -758,6 +775,7 @@ impl App {
                 x11,
                 region: None,
                 last_focus_change: None,
+                buttons_down: [false; 3],
             },
         );
     }
@@ -999,13 +1017,24 @@ impl ApplicationHandler<Command> for App {
                 );
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                let button = match button {
-                    MouseButton::Left => PointerButton::Left,
-                    MouseButton::Right => PointerButton::Right,
-                    MouseButton::Middle => PointerButton::Middle,
+                let (button, slot) = match button {
+                    MouseButton::Left => (PointerButton::Left, 0),
+                    MouseButton::Right => (PointerButton::Right, 1),
+                    MouseButton::Middle => (PointerButton::Middle, 2),
                     _ => return,
                 };
                 let pressed = state == ElementState::Pressed;
+                // Drop a host event that does not change the button's state: a
+                // real click always flips it, so a repeat (e.g. X11's duplicate
+                // ButtonRelease when a popup maps under the cursor) is spurious
+                // and, delivered to the guest, reads as an extra click that
+                // dismisses the popup the first release just opened.
+                if let Some(s) = self.windows.get_mut(&id) {
+                    if s.buttons_down[slot] == pressed {
+                        return;
+                    }
+                    s.buttons_down[slot] = pressed;
+                }
                 self.report(id, DisplayEvent::PointerButton { button, pressed });
             }
             WindowEvent::MouseWheel { delta, .. } => {

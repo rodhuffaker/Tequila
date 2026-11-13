@@ -363,7 +363,14 @@ pub(super) fn create_surface<H: Host>(state: &State<'_, H>, hwnd: u64) {
             visible: w.style & metrics::WS_VISIBLE != 0,
             decorations: w.ex_style & 0x0008_0000 == 0, // WS_EX_LAYERED
             transparent: w.ex_style & 0x0008_0000 != 0,
+            active: w.ex_style & 0x0800_0000 == 0, // WS_EX_NOACTIVATE
         };
+        if super::window::window_trace_enabled(state) {
+            eprintln!(
+                "SURFACE-SPEC hwnd={hwnd:#x} style={:#x} ex_style={:#x} active={}",
+                w.style, w.ex_style, spec.active
+            );
+        }
         let visible = spec.visible;
         (spec, size, visible, w.owner)
     };

@@ -329,9 +329,15 @@ pub(super) fn host_event<H: Host>(
     let time = state.tick_count() as u32;
     match event {
         DisplayEvent::Focus { focused: true } => {
+            if std::env::var_os("TEQUILA_CAPTURE_TRACE").is_some() {
+                eprintln!("HOST-FOCUS top={top:#x} focused=true");
+            }
             let _ = activate(state, top);
         }
         DisplayEvent::Focus { focused: false } => {
+            if std::env::var_os("TEQUILA_CAPTURE_TRACE").is_some() {
+                eprintln!("HOST-FOCUS top={top:#x} focused=false");
+            }
             let _ = deactivate(state, top);
         }
         DisplayEvent::Key {
@@ -417,6 +423,9 @@ pub(super) fn host_event<H: Host>(
             }
         }
         DisplayEvent::PointerButton { button, pressed } => {
+            if std::env::var_os("TEQUILA_CAPTURE_TRACE").is_some() {
+                eprintln!("HOST-BUTTON button={button:?} pressed={pressed} top={top:#x}");
+            }
             let (vk, down, up, double_click) = match button {
                 PointerButton::Left => (VK_LBUTTON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK),
                 PointerButton::Right => {
@@ -847,6 +856,9 @@ pub(super) fn register<'h, H: Host + Sync>(
         1,
         move |call| {
             let hwnd = call.u64(0);
+            if std::env::var_os("TEQUILA_CAPTURE_TRACE").is_some() {
+                eprintln!("SET-CAPTURE hwnd={hwnd:#x} caller={:#x}", call.return_address());
+            }
             let old = std::mem::replace(
                 &mut s.windows.lock().expect("windows mutex").input.capture,
                 hwnd,
@@ -871,6 +883,9 @@ pub(super) fn register<'h, H: Host + Sync>(
                 &mut s.windows.lock().expect("windows mutex").input.capture,
                 0,
             );
+            if std::env::var_os("TEQUILA_CAPTURE_TRACE").is_some() {
+                eprintln!("RELEASE-CAPTURE old={old:#x} caller={:#x}", call.return_address());
+            }
             if old != 0 {
                 if let Err(code) = tell(&s, old, WM_CAPTURECHANGED, 0, 0) {
                     return call.request_exit(code);
@@ -887,7 +902,11 @@ pub(super) fn register<'h, H: Host + Sync>(
         "GetCapture",
         0,
         move |call| {
-            call.set_return_u64(s.windows.lock().expect("windows mutex").input.capture);
+            let capture = s.windows.lock().expect("windows mutex").input.capture;
+            if std::env::var_os("TEQUILA_CAPTURE_TRACE").is_some() {
+                eprintln!("GET-CAPTURE -> {capture:#x} caller={:#x}", call.return_address());
+            }
+            call.set_return_u64(capture);
         },
     );
 

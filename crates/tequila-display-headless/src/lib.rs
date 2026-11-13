@@ -249,6 +249,7 @@ mod tests {
             visible: false,
             decorations: true,
             transparent: false,
+            active: true,
         }
     }
 
