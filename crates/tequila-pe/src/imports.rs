@@ -4,8 +4,10 @@ use crate::reader::{read_cstr, read_u16, read_u64};
 use crate::sections::SectionTable;
 
 const IMPORT_DESCRIPTOR_SIZE: usize = 20;
-const THUNK_SIZE: usize = 8; // PE32+ thunks are 64-bit.
-const ORDINAL_FLAG: u64 = 0x8000_0000_0000_0000;
+const THUNK_SIZE64: usize = 8;
+const THUNK_SIZE32: usize = 4;
+const ORDINAL_FLAG64: u64 = 0x8000_0000_0000_0000;
+const ORDINAL_FLAG32: u64 = 0x8000_0000;
 /// Defends against a corrupt or hostile import table producing an
 /// unbounded thunk chain.
 const MAX_FUNCTIONS_PER_MODULE: usize = 16_384;
@@ -72,8 +74,14 @@ fn read_thunk_chain(
     sections: &SectionTable,
     thunk_table_rva: u32,
     iat_rva: u32,
+    thunk_size: usize,
     budget: &mut ImportBudget,
 ) -> Result<Vec<ImportedFunction>, PeError> {
+    let ordinal_flag = if thunk_size == 8 {
+        ORDINAL_FLAG64
+    } else {
+        ORDINAL_FLAG32
+    };
     let mut functions = Vec::new();
     let mut i = 0usize;
     loop {
@@ -83,22 +91,26 @@ fn read_thunk_chain(
             ));
         }
         let thunk_rva = thunk_table_rva
-            .checked_add((i * THUNK_SIZE) as u32)
+            .checked_add((i * thunk_size) as u32)
             .ok_or(PeError::Malformed("import thunk RVA overflow"))?;
         let thunk_offset = rva_to_offset(sections, thunk_rva, "import thunk entry")?;
-        let thunk = read_u64(data, thunk_offset as usize, "import thunk value")?;
+        let thunk: u64 = if thunk_size == 8 {
+            read_u64(data, thunk_offset as usize, "import thunk value")?
+        } else {
+            crate::reader::read_u32(data, thunk_offset as usize, "import thunk value")? as u64
+        };
         if thunk == 0 {
             break;
         }
         budget.add_function()?;
 
         let iat_rva = iat_rva
-            .checked_add((i * THUNK_SIZE) as u32)
+            .checked_add((i * thunk_size) as u32)
             .ok_or(PeError::Malformed(
                 "import address table extends past 4 GiB",
             ))?;
 
-        if thunk & ORDINAL_FLAG != 0 {
+        if thunk & ordinal_flag != 0 {
             functions.push(ImportedFunction {
                 name: None,
                 ordinal: Some((thunk & 0xffff) as u16),
@@ -123,10 +135,29 @@ fn read_thunk_chain(
     Ok(functions)
 }
 
+/// PE32+'s import table: 8-byte thunks.
 pub fn parse_imports(
     data: &[u8],
     sections: &SectionTable,
     dir: DataDirectory,
+) -> Result<Vec<ImportedModule>, PeError> {
+    parse_imports_sized(data, sections, dir, THUNK_SIZE64)
+}
+
+/// PE32's import table: 4-byte thunks, otherwise identical in shape.
+pub fn parse_imports32(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+) -> Result<Vec<ImportedModule>, PeError> {
+    parse_imports_sized(data, sections, dir, THUNK_SIZE32)
+}
+
+fn parse_imports_sized(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+    thunk_size: usize,
 ) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
     let mut i = 0usize;
@@ -175,8 +206,14 @@ pub fn parse_imports(
         } else {
             first_thunk
         };
-        let functions =
-            read_thunk_chain(data, sections, thunk_table_rva, first_thunk, &mut budget)?;
+        let functions = read_thunk_chain(
+            data,
+            sections,
+            thunk_table_rva,
+            first_thunk,
+            thunk_size,
+            &mut budget,
+        )?;
 
         modules.push(ImportedModule {
             name,
@@ -197,10 +234,29 @@ const DELAY_DESCRIPTOR_SIZE: usize = 32;
 /// binds those slots up front makes the delay a no-op, which is what
 /// Tequila does. Only the RVA form (attribute bit 0, what every modern
 /// linker writes) is understood.
+/// PE32+'s delay-load import table: 8-byte thunks.
 pub fn parse_delay_imports(
     data: &[u8],
     sections: &SectionTable,
     dir: DataDirectory,
+) -> Result<Vec<ImportedModule>, PeError> {
+    parse_delay_imports_sized(data, sections, dir, THUNK_SIZE64)
+}
+
+/// PE32's delay-load import table: 4-byte thunks.
+pub fn parse_delay_imports32(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+) -> Result<Vec<ImportedModule>, PeError> {
+    parse_delay_imports_sized(data, sections, dir, THUNK_SIZE32)
+}
+
+fn parse_delay_imports_sized(
+    data: &[u8],
+    sections: &SectionTable,
+    dir: DataDirectory,
+    thunk_size: usize,
 ) -> Result<Vec<ImportedModule>, PeError> {
     let mut modules = Vec::new();
     let mut budget = ImportBudget::default();
@@ -238,7 +294,8 @@ pub fn parse_delay_imports(
         let name_offset = rva_to_offset(sections, name_rva, "delay import module name")?;
         let name = read_cstr(data, name_offset as usize, "delay import module name")?;
         budget.add_name(&name)?;
-        let functions = read_thunk_chain(data, sections, int_rva, iat_rva, &mut budget)?;
+        let functions =
+            read_thunk_chain(data, sections, int_rva, iat_rva, thunk_size, &mut budget)?;
         modules.push(ImportedModule {
             name,
             iat_rva,

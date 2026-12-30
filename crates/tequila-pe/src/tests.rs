@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use crate::{
-    DataDirectory, DataDirectoryIndex, Machine, PeError, PeImage, RelocationType, ResourceId,
-    ResourceNode, PE32_PLUS_MAGIC,
+    DataDirectory, DataDirectoryIndex, Machine, PeError, PeImage, PeImage32, RelocationType,
+    ResourceId, ResourceNode, PE32_PLUS_MAGIC,
 };
 
 struct Writer {
@@ -856,6 +856,112 @@ fn import_parsing_survives_truncation_and_corruption_everywhere() {
                 corrupted[at] = value;
                 if let Ok(image) = PeImage::parse(&corrupted) {
                     let _ = image.imports();
+                }
+            }
+        }
+    }
+}
+
+/// [`PeImage32`] against real, MinGW-linked PE32 (32-bit) images, built the
+/// same way as the PE32+ fixtures above but with `i686-w64-mingw32-gcc`
+/// instead of `x86_64-w64-mingw32-gcc` — see `tests/pe32/`. Unlike the
+/// PE32+ fixtures, these are not rebuilt by `tools/build-pe-fixtures.sh`
+/// (which is wired to the 64-bit toolchain only); see `tests/pe32/README.md`.
+mod pe32 {
+    use super::*;
+    use crate::PE32_MAGIC;
+
+    #[test]
+    fn parses_a_real_32_bit_image_and_rejects_it_as_pe32_plus() {
+        let exe = include_bytes!("../../../tests/pe32/entry_const32.exe");
+
+        let image32 = PeImage32::parse(exe).expect("real PE32 fixture should parse as PE32");
+        assert_eq!(image32.optional_header.magic, PE32_MAGIC);
+
+        // The PE32+-only parser must refuse this image rather than
+        // misread its differently-laid-out optional header.
+        assert!(matches!(
+            PeImage::parse(exe),
+            Err(PeError::UnsupportedOptionalHeaderMagic(magic)) if magic == PE32_MAGIC
+        ));
+    }
+
+    #[test]
+    fn rejects_a_real_64_bit_image_as_pe32() {
+        let exe = include_bytes!("../../../tests/pe/entry_const.exe");
+        assert!(matches!(
+            PeImage32::parse(exe),
+            Err(PeError::UnsupportedOptionalHeaderMagic(magic)) if magic == PE32_PLUS_MAGIC
+        ));
+    }
+
+    #[test]
+    fn section_table_and_entry_point_agree_with_a_real_32_bit_image() {
+        let exe = include_bytes!("../../../tests/pe32/entry_const32.exe");
+        let image32 = PeImage32::parse(exe).unwrap();
+
+        assert!(!image32.sections.0.is_empty());
+        let entry_rva = image32.optional_header.address_of_entry_point;
+        assert!(
+            image32.sections.rva_to_offset(entry_rva).is_some(),
+            "entry point must land inside a real section"
+        );
+        // BaseOfData only exists in PE32 (the field PE32+ has no
+        // equivalent of); this freestanding fixture has no writable .data
+        // section at all, so it is legitimately 0 here, not a section RVA.
+        assert_eq!(image32.optional_header.base_of_data, 0);
+    }
+
+    /// The 32-bit import parser (4-byte thunks) must agree with binutils'
+    /// `objdump -p` on a real MinGW-linked PE32 image, same as the PE32+
+    /// check above.
+    #[test]
+    fn imports_agree_with_objdump_on_a_real_32_bit_executable() {
+        let exe = include_bytes!("../../../tests/pe32/entry_imports32.exe");
+        let oracle = include_str!("../../../tests/pe32/entry_imports32.imports");
+
+        let image32 = PeImage32::parse(exe).unwrap();
+        let modules = image32.imports().expect("imports should parse");
+
+        let mut ours = String::new();
+        for module in &modules {
+            ours.push_str(&format!("{} iat={:#010x}\n", module.name, module.iat_rva));
+            for f in &module.functions {
+                ours.push_str(&format!(
+                    "  {} hint={}\n",
+                    f.name.as_deref().expect("all fixture imports are by name"),
+                    f.hint.expect("by-name imports have hints")
+                ));
+            }
+        }
+        assert_eq!(ours, oracle);
+
+        // Each function's slot follows from its module's IAT, 4 bytes
+        // apart (not 8, as PE32+'s thunks are).
+        for module in &modules {
+            for (i, f) in module.functions.iter().enumerate() {
+                assert_eq!(f.iat_rva, module.iat_rva + 4 * i as u32);
+            }
+        }
+    }
+
+    /// Same hardening property `import_parsing_survives_truncation_and_corruption_everywhere`
+    /// checks for PE32+: a hostile 32-bit import table must error, never
+    /// panic or hang.
+    #[test]
+    fn import_parsing_survives_truncation_and_corruption_on_a_real_32_bit_image() {
+        let data = include_bytes!("../../../tests/pe32/entry_imports32.exe").to_vec();
+        for len in 0..data.len() {
+            if let Ok(image32) = PeImage32::parse(&data[..len]) {
+                let _ = image32.imports();
+            }
+        }
+        for at in 0..data.len() {
+            for value in [0x00u8, 0xff, 0x80] {
+                let mut corrupted = data.clone();
+                corrupted[at] = value;
+                if let Ok(image32) = PeImage32::parse(&corrupted) {
+                    let _ = image32.imports();
                 }
             }
         }

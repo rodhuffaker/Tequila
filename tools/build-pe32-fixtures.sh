@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Rebuilds tests/pe32/*.exe from tests/pe32/*.c with MinGW-w64's 32-bit
+# toolchain (i686-w64-mingw32-gcc), the PE32 counterpart of
+# tools/build-pe-fixtures.sh. Kept as a separate script, not a case in
+# that one, because that script is hard-wired to the 64-bit compiler and
+# its per-fixture extra-library table; these two fixtures don't need it.
+#
+# --no-insert-timestamp keeps rebuilds byte-identical when nothing
+# changed, same reasoning as the PE32+ script.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cc="${CC:-i686-w64-mingw32-gcc}"
+
+for src in "$root"/tests/pe32/entry_*.c; do
+    name="$(basename "$src" .c)"
+    extra=()
+    case "$name" in
+        entry_imports32) extra=(-lkernel32) ;;
+    esac
+    "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \
+        -fno-stack-protector -Wall -Wextra \
+        -Wl,-e,_entry -Wl,--subsystem,console -Wl,--dynamicbase \
+        -Wl,--stack,0x40000 -Wl,--file-alignment,0x200 -Wl,--no-insert-timestamp \
+        "$src" "${extra[@]}" -o "$root/tests/pe32/$name.exe"
+    # Independent record of the import table, from binutils rather than
+    # from Tequila. objdump -p's 32-bit function-listing line is laid out
+    # with runs of spaces, not the tabs the PE32+ script's awk expects
+    # (observed on this binutils; that script's regex may simply be stale
+    # against a newer one), so this uses its own pattern and converts the
+    # hex hint it reports to the decimal form the PE32+ oracle files use.
+    "${cc%gcc}objdump" -p "$root/tests/pe32/$name.exe" | awk '
+        /^ [0-9a-f]+\t[0-9a-f]+ [0-9a-f]+ [0-9a-f]+ [0-9a-f]+ [0-9a-f]+$/ { thunk = $6 }
+        /^\tDLL Name: /                                       { print $3, "iat=0x" thunk }
+        /^\t[0-9a-f]+  <none>  [0-9a-f]+  [A-Za-z_]/           { printf "  %s hint=%d\n", $4, strtonum("0x" $3) }
+    ' > "$root/tests/pe32/$name.imports"
+    echo "built tests/pe32/$name.exe ($(wc -c < "$root/tests/pe32/$name.exe") bytes)"
+done

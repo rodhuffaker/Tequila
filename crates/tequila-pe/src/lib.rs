@@ -23,9 +23,12 @@ pub use dos::{DosHeader, MZ_MAGIC};
 pub use error::PeError;
 pub use exceptions::RuntimeFunction;
 pub use exports::ExportedFunction;
-pub use image::PeImage;
+pub use image::{PeImage, PeImage32};
 pub use imports::{ImportedFunction, ImportedModule};
-pub use optional::{DataDirectory, DataDirectoryIndex, OptionalHeader64, PE32_PLUS_MAGIC};
+pub use optional::{
+    DataDirectory, DataDirectoryIndex, OptionalHeader32, OptionalHeader64, PE32_MAGIC,
+    PE32_PLUS_MAGIC,
+};
 pub use relocations::{Relocation, RelocationType};
 pub use resources::{
     ResourceDataEntry, ResourceDirectory, ResourceEntry, ResourceId, ResourceNode,

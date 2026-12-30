@@ -1,0 +1,18 @@
+# pe32 fixtures
+
+PE32 (32-bit) counterparts of a couple of `tests/pe/` fixtures, for
+`tequila-pe`'s PE32 parser (`PeImage32`) — the groundwork `tequila-abi32`
+needs a real loader before it means anything beyond its own tests. Built
+by MinGW-w64's 32-bit toolchain (`i686-w64-mingw32-gcc`), the independent
+counterpart to the `x86_64-w64-mingw32-gcc` toolchain `tests/pe/` uses.
+Sources are the `.c` files; the `.exe` files are committed so tests need
+no cross compiler, and are rebuilt with `tools/build-pe32-fixtures.sh`.
+
+PE32's 32-bit cdecl entry symbol is name-mangled with a leading
+underscore (`_entry`, not `entry` as PE32+ uses) — the one real build
+difference from the `tests/pe/` fixtures beyond the compiler itself.
+
+| fixture | what it checks |
+| --- | --- |
+| `entry_const32` | the smallest useful PE32 image: headers and section table parse, the entry point lands in a real section |
+| `entry_imports32` | a real 4-byte-thunk import table; the parser must agree with `objdump -p` |
