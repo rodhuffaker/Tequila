@@ -1180,3 +1180,52 @@ project's own corpus can't exercise it. Adding 32-bit PE support to
 clear this is a large, separate undertaking with exactly one data point
 behind it so far — not attempted here; flagging it for a real decision
 rather than deciding it alone.
+
+## `tequila install --adopt`: a workaround for the 32-bit-installer gap, and a real probe that 32-bit execution is mechanically possible
+
+Decided against the two heavier options (dropping 32-bit, or committing
+to full PE32 support right away) in favor of a lighter path first:
+`tequila install --adopt <existing-app-dir> [--name NAME] [--dest
+"Program Files\App Name"]` copies an *already-installed* application's
+files — from a real Wine prefix, a manual install, anything — into a
+fresh Tequila-owned application directory, without needing to run its
+(often 32-bit) installer at all. Verified against the real thing:
+adopted `~/.wine/drive_c/Program Files (x86)/RootsMagic 12` as a new
+Tequila app, then ran the adopted `RootsMagic.exe` via `tequila run
+--app` — it launched and ran cleanly for the full headless test window.
+`--dest` is checked against path traversal (`..`, absolute paths)
+before anything is copied. Six new tests in `tests/install.rs` cover
+the copy, a custom `--dest`, traversal refusal, a missing source
+directory, installer+adopt both given (refused), and the full
+adopt-then-run-app round trip. `cargo test --workspace`: 507 passed (up
+from 501), no regressions.
+
+Separately, since the 32-bit question clearly wasn't going away,
+probed the real open question directly instead of guessing: can a
+64-bit Tequila process actually execute genuine 32-bit (`PE32`) machine
+code natively, the way real Windows's own WoW64 does (switching the
+CPU into 32-bit compatibility mode via a far jump, not emulating
+instructions), without `modify_ldt` or any special privilege? Built a
+small, throwaway C harness (not part of the repo) that does exactly
+that: a far return into Linux's existing, always-present `0x23`
+(32-bit code segment) selector, real 32-bit machine code execution,
+then a far jump back to `0x33` (64-bit). **It works** on this machine,
+confirmed by a marker value round-tripping correctly. The one wrinkle:
+DS/ES must be explicitly set to a flat selector (`0x2b`) before
+entering 32-bit code and restored to null before resuming normal
+64-bit glibc code, or the return path faults. This retires the biggest
+unknown in whether Tequila could ever support 32-bit applications
+without becoming a CPU emulator or recreating WOW64's architecture (the
+development plan's constitution rejects WOW64 as an architecture, but
+only marks 32-bit support itself "out of scope *initially*" — revisit,
+not forbidden). Not yet started as real Tequila code: this was a
+feasibility probe only, kept out of the repository. If pursued, the
+concrete pieces are a `tequila-abi`-style crate wrapping this verified
+transition, a PE32 parser in `tequila-pe` (the 32-bit-only relocation
+types it needs are already implemented in `tequila-loader`, just
+unreachable since PE32 is rejected at parse time today), low-4GB guest
+memory placement, and — the largest piece — a parallel stdcall/4-byte
+calling-convention adapter layer for Win32, which the constitution's
+"behavioral metadata, not separate environments" principle argues for
+sharing against the existing 64-bit `behaviors/*.rs` logic rather than
+duplicating wholesale.
