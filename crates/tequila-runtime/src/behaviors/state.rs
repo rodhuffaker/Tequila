@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle, Thread as OsThread};
 use std::time::{Duration, Instant};
@@ -148,6 +148,19 @@ pub(crate) struct MessageSignal {
     lock: Mutex<()>,
     changed: Condvar,
     shutdown: AtomicBool,
+    // How many threads are inside `self.changed.wait`/`wait_timeout` right
+    // now. A live futex profile found `notify_all` the dominant source of
+    // futex calls in the whole process (~13000 calls in one run) despite
+    // genuine parks being rare (~850 in the same run) -- `notify_all`
+    // issues a real FUTEX_WAKE even with nobody to wake. Incremented only
+    // while this signal's own lock is held, immediately before releasing it
+    // to park, and decremented only after re-acquiring it on wake: any
+    // thread `signal` could possibly need to wake has already incremented
+    // this before it could have released the lock for `signal` to acquire,
+    // so reading it after `signal` drops its own guard cannot see a stale
+    // zero while a real waiter is parked -- just skips the syscall when
+    // nobody could have missed it.
+    waiters: AtomicUsize,
 }
 
 impl MessageSignal {
@@ -156,16 +169,19 @@ impl MessageSignal {
             lock: Mutex::new(()),
             changed: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            waiters: AtomicUsize::new(0),
         }
     }
 
     /// Runs `change` under this signal's own lock, then wakes every thread
-    /// waiting on it.
+    /// waiting on it, if any are.
     pub(crate) fn signal<R>(&self, change: impl FnOnce() -> R) -> R {
         let guard = self.lock.lock().expect("message signal mutex");
         let result = change();
         drop(guard);
-        self.changed.notify_all();
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            self.changed.notify_all();
+        }
         result
     }
 
@@ -186,16 +202,25 @@ impl MessageSignal {
                 return WaitOutcome::Signaled(0);
             }
             guard = match deadline {
-                None => self.changed.wait(guard).expect("message signal mutex"),
+                None => {
+                    self.waiters.fetch_add(1, Ordering::SeqCst);
+                    let guard = self.changed.wait(guard).expect("message signal mutex");
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    guard
+                }
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
                         return WaitOutcome::Timeout;
                     }
-                    self.changed
+                    self.waiters.fetch_add(1, Ordering::SeqCst);
+                    let guard = self
+                        .changed
                         .wait_timeout(guard, deadline - now)
                         .expect("message signal mutex")
-                        .0
+                        .0;
+                    self.waiters.fetch_sub(1, Ordering::SeqCst);
+                    guard
                 }
             };
         }

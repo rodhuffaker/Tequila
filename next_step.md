@@ -276,6 +276,74 @@ call-count counter behind an env-gated diagnostic, the same style this
 project already uses elsewhere, rather than trusting `addr2line` against
 an optimized binary again.
 
+**Did exactly that, confirmed a real fix, and corrected the whole
+investigation's methodology.** Added a temporary per-address diagnostic
+(`eprintln!` of `&message_signal.lock`/`&message_signal.changed`'s raw
+pointers under an env var, reverted before committing) and matched it
+against a raw `grep -oP 'futex\(\K0x[0-9a-f]+' | sort | uniq -c` count
+from `strace -f`, no symbol resolution at all so no `addr2line`
+ambiguity is possible: **one single address accounted for ~62% of every
+futex call in the process** (9730 of 15567 in one run), and it is
+exactly `MessageSignal::changed`'s Condvar. A second temporary
+diagnostic (per-call counters for `signal()`, and for `wait_until()`'s
+"resolved without parking" / "actually parked" / "woke up but condition
+still false" cases) found the real shape: ~13000 `signal()` calls in one
+run, but only ~850 genuine parks and essentially no "woken for nothing"
+cases. **Not a thundering herd of wastefully-woken waiters (there are
+almost never any waiters) — `Condvar::notify_all()` was issuing a real
+`FUTEX_WAKE` syscall on nearly every `signal()` call regardless of
+whether anyone was waiting at all.**
+
+Considered and rejected splitting `MessageSignal` by subsystem first
+(window/paint/input/dialog/thread/place each got their own signal,
+mirroring the critical-section/SRW per-object fast path): `wait_until`'s
+other caller, `wait_with_timers` (backs `GetMessage`/`WaitMessage`), has
+a condition that is *supposed* to be woken by input, paint, timers, and
+more all at once by design — real Windows `GetMessage` semantics are
+genuinely a confluence of everything. Splitting that naively risks a
+hung message loop, a correctness bug far worse than slow polling, for
+uncertain benefit. Not attempted.
+
+**Fixed instead**: gave `MessageSignal` a `waiters: AtomicUsize`,
+incremented only while its own lock is held, immediately before
+releasing it to park, decremented only after re-acquiring it on wake;
+`signal()` now checks it and skips `notify_all()` entirely when nobody
+is parked. Safety argument: any thread `signal()` could possibly need to
+wake has already incremented this counter before it could have released
+the lock for `signal()` to acquire in the first place (mutex exclusion
+already enforces that ordering), so reading the counter after dropping
+the guard can never see a stale zero while a real waiter is parked —
+it only skips the syscall in cases where skipping provably cannot drop
+a wakeup. `cargo test -p tequila-runtime --lib`, `-p tequila-cli --test
+run`, and `cargo test --workspace` (3 full repeats, watching for any new
+flakiness from touching core synchronization) all pass identically to
+baseline (same pre-existing, unrelated 2 `tequila-window` hit-testing
+failures each time).
+
+Re-profiled: futex call count dropped from ~15000-15500 to ~4566-5718
+across two runs (roughly a 65-70% reduction, consistent both times) --
+confirms the fix works exactly as intended. **But `strace -c`'s "% time"
+figure this whole investigation anchored on (the original "84% of
+syscall time is futex") barely moved (~84-86%).** That is the
+investigation's real methodology lesson, not another wrong-hypothesis
+entry: `strace -c`'s time accounting for a *blocking* syscall includes
+every moment a thread spends genuinely, harmlessly idle inside it, not
+just real CPU/contention overhead. An idle `GetMessage`-waiting thread
+in a GUI app is supposed to spend nearly all its life blocked in
+exactly this kind of call -- that is correct behavior, not a bug, and
+it will dominate a "% time in futex" number regardless of whether
+anything is actually wrong. The 84% figure that kicked off this entire
+performance thread was most likely never evidence of a real problem by
+itself; the call-count reduction just measured is the legitimate,
+verified result, and a wrong a metric is likely why mimalloc and the
+allocation fixes looked like they "didn't help" by the same yardstick
+even where they were real (allocation count, like this fix's call
+count, is a sound metric; aggregate blocking-syscall time share, for a
+mostly-idle multi-threaded GUI app, is not). Future perf work on this
+process should measure call counts, CPU time (`perf` if available, or
+`/usr/bin/time`'s user+sys split), or actual wall-clock latency on a
+specific user-visible action -- not `strace -c`'s time percentage.
+
 ---
 
 Linux has an embedded GTK3 picker with all filters visible in one dialog,
