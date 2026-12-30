@@ -103,6 +103,18 @@ extern "C" {
 // temporarily borrowed as a safe stack for the Rust call below — stack
 // memory below it is exactly as available as it would be had this
 // thread never entered 32-bit mode at all.
+//
+// tequila_gate_dispatch's three out-pointers (the scratch slots at
+// [rsp+8]/[rsp+16]/[rsp+24] below) carry one of two different things,
+// told apart by whether the [rsp+24] slot comes back zero (a value
+// resume32_addr never legitimately is — see gate.rs's own doc on
+// tequila_gate_dispatch for the full reasoning): nonzero means *resume*
+// (the slots hold the guest's EIP/ESP and resume32_addr itself, as
+// before); zero means *exit* (the other two slots hold the low/high
+// halves of a 64-bit address to jump straight to, already in 64-bit
+// mode — the outermost tequila_call32's own exit continuation — with
+// R11D, not EAX, holding the exit code it expects, exactly as it
+// expects from a guest's own near `ret` reaching it for real).
 global_asm!(
     ".text",
     ".globl tequila_gate_glue",
@@ -127,9 +139,13 @@ global_asm!(
     "mov esi, dword ptr [rsp]",
     "call tequila_gate_dispatch",
     "mov r11d, eax",
+    "mov r9d, dword ptr [rsp + 24]",
+    "test r9d, r9d",
+    "jz 3f",
+    // ---- resume path: ordinary return, as before ----
     "mov ecx, dword ptr [rsp + 8]",
     "mov edx, dword ptr [rsp + 16]",
-    "mov eax, dword ptr [rsp + 24]",
+    "mov eax, r9d",
     "add rsp, 32",
     "pop rsi",
     "pop rdi",
@@ -155,6 +171,31 @@ global_asm!(
     "mov ds, r11w",
     "mov es, r11w",
     "retfq",
+    "3:",
+    // ---- exit path: abandon the guest, jump straight to the outermost
+    // call32's own exit continuation (already 64-bit code, so a plain
+    // jmp, no mode switch) ----
+    "mov eax, dword ptr [rsp + 8]",
+    "mov edx, dword ptr [rsp + 16]",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov rcx, rax",
+    "add rsp, 32",
+    "pop rsi",
+    "pop rdi",
+    "pop rbp",
+    "pop rbx",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    // label `2:` in tequila_call32 (the jump target in rcx) expects the
+    // exit code in EAX, the same way it expects a guest's real near
+    // `ret` result there — EAX was repurposed above to help assemble
+    // that very address, so it is restored from R11D (untouched since
+    // right after the call into Rust, and not among the registers the
+    // pops above just restored) only now, right before the jump.
+    "mov eax, r11d",
+    "jmp rcx",
     ".cfi_endproc",
 );
 

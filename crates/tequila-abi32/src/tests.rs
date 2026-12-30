@@ -128,7 +128,7 @@ mod gate {
     use crate::call32;
     use crate::gate::test_guest_page;
     use crate::trampoline::test_support::Cleanup;
-    use crate::Gate;
+    use crate::{Gate, GateOutcome};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
@@ -173,7 +173,7 @@ mod gate {
     #[test]
     fn guest_code_calls_a_gate_and_resumes_with_its_result() {
         let _cleanup = Cleanup::new();
-        let gate = Gate::new(1, Box::new(|args: &[u32]| args[0] * 2));
+        let gate = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Return(args[0] * 2)));
         let result = call_gate(&gate, &[21], 100);
         assert_eq!(result, 21 * 2 + 100, "guest must resume after the call");
     }
@@ -183,7 +183,7 @@ mod gate {
         let _cleanup = Cleanup::new();
         // sub(a, b) = a - b, to catch an argument-order swap a
         // commutative operation like the test above couldn't.
-        let gate = Gate::new(2, Box::new(|args: &[u32]| args[0].wrapping_sub(args[1])));
+        let gate = Gate::new(2, Box::new(|args: &[u32]| GateOutcome::Return(args[0].wrapping_sub(args[1]))));
         let result = call_gate(&gate, &[50, 8], 0);
         assert_eq!(result, 42);
     }
@@ -191,7 +191,7 @@ mod gate {
     #[test]
     fn gate_with_no_arguments_still_resumes_correctly() {
         let _cleanup = Cleanup::new();
-        let gate = Gate::new(0, Box::new(|_args: &[u32]| 7));
+        let gate = Gate::new(0, Box::new(|_args: &[u32]| GateOutcome::Return(7)));
         let result = call_gate(&gate, &[], 1000);
         assert_eq!(result, 1007);
     }
@@ -203,8 +203,8 @@ mod gate {
         // tequila_gate_dispatch must route each call to *its own*
         // handler, proven with two gates whose handlers compute
         // different things from the same input.
-        let doubling = Gate::new(1, Box::new(|args: &[u32]| args[0] * 2));
-        let squaring = Gate::new(1, Box::new(|args: &[u32]| args[0] * args[0]));
+        let doubling = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Return(args[0] * 2)));
+        let squaring = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Return(args[0] * args[0])));
 
         let page = test_guest_page();
         let slot_a = page + 3072;
@@ -251,7 +251,7 @@ mod gate {
         // leaked a byte of stack growth, hundreds of calls in one guest
         // run (not just a few, as the other tests use) would corrupt
         // something or crash well before this returns.
-        let counter = Gate::new(1, Box::new(|args: &[u32]| args[0].wrapping_add(1)));
+        let counter = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Return(args[0].wrapping_add(1))));
         let page = test_guest_page();
         let iat_slot = page + 3072;
         // Safety: `iat_slot` is inside the fresh page `page` points at.
@@ -303,7 +303,7 @@ mod gate {
         // cdecl both) guarantees a callee preserves. Caught by a stress
         // test that happened to use ESI as a loop counter; this pins
         // down all four explicitly, one register at a time.
-        let noop = Gate::new(0, Box::new(|_args: &[u32]| 0));
+        let noop = Gate::new(0, Box::new(|_args: &[u32]| GateOutcome::Return(0)));
         let page = test_guest_page();
         let iat_slot = page + 3072;
         // Safety: `iat_slot` is inside the fresh page `page` points at.
@@ -368,7 +368,7 @@ mod gate {
         let calls_clone = calls.clone();
         let gate = Gate::new(1, Box::new(move |args: &[u32]| {
             calls_clone.fetch_add(1, Ordering::SeqCst);
-            args[0] + 1
+            GateOutcome::Return(args[0] + 1)
         }));
 
         for expected_calls in 1..=3 {
@@ -376,6 +376,65 @@ mod gate {
             assert_eq!(result, 42);
             assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         }
+    }
+
+    #[test]
+    fn gate_exit_abandons_the_guest_and_returns_directly() {
+        let _cleanup = Cleanup::new();
+        let gate = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Exit(args[0])));
+        // `call_gate` always builds `add eax, bonus; ret` after the
+        // call: a real Exit must skip that entirely (and the guest's
+        // `ret` that would otherwise follow it) rather than merely
+        // return a value the guest never asked for - a huge bonus here
+        // would show up in the result if Exit silently resumed anyway.
+        let result = call_gate(&gate, &[99], 123_456);
+        assert_eq!(result, 99, "Exit must abandon the guest, not resume it");
+    }
+
+    #[test]
+    fn gate_exit_after_an_earlier_ordinary_gate_call_still_abandons_the_guest() {
+        let _cleanup = Cleanup::new();
+        // An Exit reached only after a *different*, already-resumed
+        // gate call earlier in the same run - proving Exit's unwind
+        // isn't somehow only correct for the very first gate a run
+        // makes.
+        let doubling = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Return(args[0] * 2)));
+        let exiting = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Exit(args[0])));
+
+        let page = test_guest_page();
+        let slot_a = page + 3072;
+        let slot_b = page + 3080;
+        // Safety: both slots are inside the fresh page `page` points at.
+        unsafe {
+            (slot_a as *mut u32).write(doubling.entry());
+            (slot_b as *mut u32).write(exiting.entry());
+        }
+
+        // push 5; call [slot_a] (-> 10, resumes normally); push 7;
+        // call [slot_b] (-> Exit(7), must never resume); add eax, 1000;
+        // ret - the add and ret must never execute.
+        let mut bytes = vec![0x68];
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.push(0xFF);
+        bytes.push(0x15);
+        bytes.extend_from_slice(&slot_a.to_le_bytes());
+        bytes.push(0x68); // push 7
+        bytes.extend_from_slice(&7u32.to_le_bytes());
+        bytes.push(0xFF);
+        bytes.push(0x15);
+        bytes.extend_from_slice(&slot_b.to_le_bytes());
+        bytes.push(0x05); // add eax, 1000
+        bytes.extend_from_slice(&1000u32.to_le_bytes());
+        bytes.push(0xC3);
+
+        // Safety: as in `call_gate`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as in `call_gate`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(result, 7, "the second gate's Exit must still abandon the guest");
     }
 }
 

@@ -45,7 +45,7 @@ mod asm;
 mod gate;
 mod trampoline;
 
-pub use gate::Gate;
+pub use gate::{Gate, GateOutcome};
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,
 };

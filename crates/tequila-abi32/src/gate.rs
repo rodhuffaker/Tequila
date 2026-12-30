@@ -27,13 +27,21 @@
 //! call into Rust (an ordinary 64-bit function is free to clobber them;
 //! only the *invariant* that they survive a 32-bit excursion holds, and
 //! this is a 64-bit function call, so there is no such protection here),
-//! calls [`tequila_gate_dispatch`], and then resumes 32-bit execution —
-//! not by writing a far-return frame into guest memory (which could
-//! overlap memory the guest's caller still actively uses, for a stdcall
-//! callee with few enough arguments), but by far-returning to
-//! [`crate::trampoline::resume32_addr`] with the real target `ESP`/`EIP`
-//! passed through `EAX`/`ECX`, which that tiny stub moves into place
-//! itself once safely back in 32-bit mode.
+//! calls [`tequila_gate_dispatch`], and then does one of two things
+//! with the handler's [`GateOutcome`]:
+//! - **Return**: resumes 32-bit execution — not by writing a far-return
+//!   frame into guest memory (which could overlap memory the guest's
+//!   caller still actively uses, for a stdcall callee with few enough
+//!   arguments), but by far-returning to
+//!   [`crate::trampoline::resume32_addr`] with the real target
+//!   `ESP`/`EIP` passed through `EAX`/`ECX`, which that tiny stub moves
+//!   into place itself once safely back in 32-bit mode.
+//! - **Exit**: abandons the guest and jumps — a plain 64-bit `jmp`,
+//!   no mode switch, since the glue never left 64-bit mode — straight
+//!   to the outermost [`crate::call32`]'s own exit continuation, the
+//!   same place it would land had the guest's own code reached it by
+//!   an ordinary near `ret`. What a real import like `ExitProcess`
+//!   means.
 
 use std::sync::Mutex;
 
@@ -46,9 +54,22 @@ use crate::trampoline::{PROT_EXEC, PROT_READ, PROT_WRITE};
 /// it calls once it has switched to a safe stack. See `asm.rs`.
 use crate::asm::tequila_gate_glue;
 
-/// A gate's handler: receives its stdcall arguments and returns the
-/// value the guest should see in `EAX`.
-type GateHandler = Box<dyn Fn(&[u32]) -> u32 + Send + Sync>;
+/// What a [`Gate`]'s handler asks to happen once it returns.
+pub enum GateOutcome {
+    /// Resume 32-bit execution with this value in `EAX`, exactly as if
+    /// a real stdcall function had returned it.
+    Return(u32),
+    /// Abandon the guest entirely: the outermost [`crate::call32`] this
+    /// gate was reached from returns `code` directly, without running
+    /// any more 32-bit code at all — what a real import like
+    /// `ExitProcess` means, and which an ordinary `Return` cannot
+    /// express (it always resumes the guest).
+    Exit(u32),
+}
+
+/// A gate's handler: receives its stdcall arguments and decides what
+/// happens next.
+type GateHandler = Box<dyn Fn(&[u32]) -> GateOutcome + Send + Sync>;
 
 /// One registered gate: what [`tequila_gate_dispatch`] looks up by id,
 /// and what a guest excursion needs to call `handler`.
@@ -80,7 +101,8 @@ impl Gate {
     /// `cdecl` vararg import, which does, is a separate, not yet
     /// supported case). `handler` receives those arguments, in the order
     /// the guest pushed them (`args[0]` is the first declared
-    /// parameter), and returns the value the guest should see in `EAX`.
+    /// parameter), and returns a [`GateOutcome`] saying what happens
+    /// next.
     pub fn new(n_args: u32, handler: GateHandler) -> Self {
         let gate_id = {
             let mut gates = GATES.lock().unwrap_or_else(|p| p.into_inner());
@@ -136,11 +158,26 @@ impl Gate {
 /// arguments directly out of guest memory at `guest_esp` (valid: Tequila
 /// runs guest code natively, so a guest address *is* a host address),
 /// calls its handler, and reports back, through the three out-pointers,
-/// what the assembly needs to resume 32-bit execution: the guest's own
-/// return address, the stdcall-adjusted `ESP`, and
-/// [`resume32_addr`] (fetched here rather than hard-coded in `asm.rs`,
-/// so the assembly need not reference it directly). Returns the
-/// handler's result, which the glue leaves in `EAX` for the guest.
+/// what the assembly needs to do next. Returns the value the glue
+/// leaves in `EAX`/`R11D` — a guest-visible result for [`GateOutcome::Return`],
+/// or an exit code for [`GateOutcome::Exit`].
+///
+/// The three out-pointers carry one of two different things, which
+/// `asm.rs`'s glue distinguishes by whether `out_resume32` comes back
+/// zero (a value [`resume32_addr`] never legitimately is):
+/// - **Resume** (`out_resume32` nonzero): the guest's own return
+///   address, the stdcall-adjusted `ESP`, and [`resume32_addr`] itself
+///   (fetched here rather than hard-coded in `asm.rs`, so the assembly
+///   need not reference it directly) — what resuming 32-bit execution
+///   needs.
+/// - **Exit** (`out_resume32` zero): the low/high halves of the
+///   outermost `call32`'s own resume-slot *contents* — a 64-bit address
+///   already in 64-bit code, reachable with a plain `jmp`, no mode
+///   switch needed — in `out_eip32`/`out_esp32` instead. Reading that
+///   slot's contents (rather than its address, [`crate::trampoline::resume_slot_addr`]
+///   itself) is only valid because a gate is reachable only from a
+///   guest running under an active `call32`, which always holds a
+///   fresh, valid value there.
 ///
 /// # Safety
 /// `guest_esp` must be a valid, readable guest address with at least
@@ -170,16 +207,33 @@ unsafe extern "C" fn tequila_gate_dispatch(
         })
         .collect();
 
-    let result = (entry.handler)(&args);
-    let new_esp32 = guest_esp.wrapping_add(4).wrapping_add((n_args * 4) as u32);
+    let outcome = (entry.handler)(&args);
+    drop(gates); // nothing below touches GATES; no reason to hold the lock
 
-    // Safety: forwarded from this function's own contract.
-    unsafe {
-        out_eip32.write(return_addr);
-        out_esp32.write(new_esp32);
-        out_resume32.write(resume32_addr());
+    match outcome {
+        GateOutcome::Return(result) => {
+            let new_esp32 = guest_esp.wrapping_add(4).wrapping_add((n_args * 4) as u32);
+            // Safety: forwarded from this function's own contract.
+            unsafe {
+                out_eip32.write(return_addr);
+                out_esp32.write(new_esp32);
+                out_resume32.write(resume32_addr());
+            }
+            result
+        }
+        GateOutcome::Exit(code) => {
+            // Safety: see this function's own doc — valid while a gate
+            // is being dispatched at all.
+            let label2 = unsafe { *(crate::trampoline::resume_slot_addr() as *const u64) };
+            // Safety: forwarded from this function's own contract.
+            unsafe {
+                out_eip32.write(label2 as u32);
+                out_esp32.write((label2 >> 32) as u32);
+                out_resume32.write(0);
+            }
+            code
+        }
     }
-    result
 }
 
 /// A fresh, low (`MAP_32BIT`) read/write/exec page: test-only helper so

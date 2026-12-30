@@ -17,21 +17,23 @@
 //! Imports are bound through [`tequila_abi32::Gate`] (`load_and_run`
 //! itself binds none, same as before; [`load_and_run_with_imports`]
 //! takes an [`Imports`] table the caller fills in by hand) — the guest's
-//! own `call [iat_slot]` runs a real Rust closure and resumes with its
-//! return value, exactly as if a real DLL export had been called. An
-//! import with no bound handler is a load error, not a silent garbage
-//! IAT slot. What real Win32 import semantics still don't exist here:
-//! nothing makes an import like `ExitProcess` actually *stop* the guest
-//! rather than ordinarily return to its caller (`Gate` always resumes
-//! 32-bit execution) — that needs its own mechanism, not yet built.
+//! own `call [iat_slot]` runs a real Rust closure, which decides via
+//! [`tequila_abi32::GateOutcome`] whether the guest resumes with a
+//! return value (`Imports::bind`, the ordinary case) or is abandoned
+//! entirely (`Imports::bind_with_outcome`, for the rare import like
+//! `ExitProcess` that really does stop the guest rather than return to
+//! its caller) — either way, `load_and_run_with_imports` itself still
+//! just returns whatever ends up in `EAX`, exactly as a real process's
+//! own exit code and its `main`'s return value are indistinguishable
+//! from outside it. An import with no bound handler is a load error,
+//! not a silent garbage IAT slot.
 //!
 //! What a real loader has that this one deliberately does not, yet:
-//! the rest of real import semantics just named, TLS, exceptions,
-//! resources, and per-section memory protection (everything stays
-//! read/write/execute rather than locked down to each section's real
-//! characteristics). This loads one image, runs its entry point to
-//! completion on the calling thread, and hands back whatever it left in
-//! `EAX`.
+//! TLS, exceptions, resources, and per-section memory protection
+//! (everything stays read/write/execute rather than locked down to
+//! each section's real characteristics). This loads one image, runs
+//! its entry point to completion on the calling thread, and hands back
+//! whatever it left in `EAX`.
 //!
 //! **Running genuinely malformed guest code can crash the host process,
 //! not just return an `Err`.** Header-level validation (bad magic,
@@ -52,12 +54,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tequila_abi32::{mmap32bit_at, munmap32, Gate, PROT_EXEC, PROT_READ, PROT_WRITE};
+use tequila_abi32::{mmap32bit_at, munmap32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE};
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
 /// One Rust function bound to a module+name pair, callable any number of
 /// times, by any number of loaded images sharing this table.
-type ImportHandler = Arc<dyn Fn(&[u32]) -> u32 + Send + Sync>;
+type ImportHandler = Arc<dyn Fn(&[u32]) -> GateOutcome + Send + Sync>;
 
 /// A set of real Win32 imports to bind, by (module, function name), each
 /// to a Rust closure: what [`load_and_run_with_imports`] resolves a
@@ -79,13 +81,31 @@ impl Imports {
 
     /// Binds `module`::`function` to `handler`, which will be called with
     /// exactly `arity` stdcall `u32` arguments (see [`Gate::new`]) every
-    /// time any image loaded through this table calls it.
+    /// time any image loaded through this table calls it, and whose
+    /// return value the guest sees in `EAX` once it resumes — the
+    /// ordinary case real Win32 functions overwhelmingly are.
     pub fn bind(
         &mut self,
         module: &str,
         function: &str,
         arity: u32,
         handler: impl Fn(&[u32]) -> u32 + Send + Sync + 'static,
+    ) {
+        self.bind_with_outcome(module, function, arity, move |args| {
+            GateOutcome::Return(handler(args))
+        });
+    }
+
+    /// As [`Imports::bind`], but for the rare import that does not
+    /// simply return — `ExitProcess` and its kin, which stop the guest
+    /// entirely rather than hand control back to whoever called them.
+    /// `handler` decides per call, via [`GateOutcome`].
+    pub fn bind_with_outcome(
+        &mut self,
+        module: &str,
+        function: &str,
+        arity: u32,
+        handler: impl Fn(&[u32]) -> GateOutcome + Send + Sync + 'static,
     ) {
         self.table.insert(
             (module.to_ascii_lowercase(), function.to_ascii_lowercase()),
@@ -390,11 +410,11 @@ mod tests {
     fn binds_a_real_import_to_a_rust_closure_and_resumes_correctly() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         // entry_imports32.exe's `entry()` is `ExitProcess(3); return 0;`
-        // — a real IAT slot, really called with a real argument, with
-        // the guest expected to resume and reach its own `return 0`
-        // afterward (this loader has no notion yet of ExitProcess
-        // actually stopping the guest — see the module doc — so this
-        // only exercises that the *call* and *resume* are real).
+        // — a real IAT slot, really called with a real argument. Bound
+        // here with the ordinary `bind` (always `Return`s), deliberately
+        // *not* real `ExitProcess` semantics, to exercise that the call
+        // and resume themselves are real, in contrast with the next
+        // test, which binds the same import with its real semantics.
         let exe = include_bytes!("../../../tests/pe32/entry_imports32.exe");
         let seen_code = Arc::new(Mutex::new(None));
         let seen_code_clone = seen_code.clone();
@@ -409,6 +429,29 @@ mod tests {
             .expect("fixture should load and run");
         assert_eq!(result, 0, "entry() should reach its own `return 0`");
         assert_eq!(*seen_code.lock().unwrap(), Some(3));
+    }
+
+    #[test]
+    fn exitprocess_bound_with_its_real_outcome_actually_stops_the_guest() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // Same fixture, same import, same real argument (3) - but bound
+        // with `bind_with_outcome` and `GateOutcome::Exit`, real
+        // ExitProcess semantics: `entry()`'s own `return 0;` must never
+        // run at all, and the result the host sees is the exit code,
+        // not 0.
+        let exe = include_bytes!("../../../tests/pe32/entry_imports32.exe");
+        let mut imports = Imports::new();
+        imports.bind_with_outcome("KERNEL32.dll", "ExitProcess", 1, |args: &[u32]| {
+            GateOutcome::Exit(args[0])
+        });
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 3,
+            "ExitProcess's real code should reach the host directly, not entry()'s own `return 0`"
+        );
     }
 
     #[test]

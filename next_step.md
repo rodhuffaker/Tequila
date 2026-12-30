@@ -1570,3 +1570,56 @@ reach after allocation.
 repeatedly in debug and release, serial and parallel. `cargo test
 --workspace`: 529 passed (up from 527). `cargo clippy --workspace`: no
 new warnings.
+
+## `GateOutcome::Exit`: making `ExitProcess` actually stop the guest
+
+The thing the previous piece named as not done: `Gate`'s handler now
+returns a `GateOutcome` — `Return(u32)` (unchanged behavior) or
+`Exit(u32)`, which abandons the guest entirely rather than resuming it,
+and makes the *outermost* `call32` this gate was reached from return
+`code` directly. `tequila-loader32`'s `Imports::bind` still takes a
+plain `Fn(&[u32]) -> u32` for the common case (always `Return`); a new
+`Imports::bind_with_outcome` is for the rare import, like
+`ExitProcess`, that really does mean "stop," not "return."
+
+Mechanism, once the earlier pieces already in place made it
+surprisingly small: `tequila_call32`'s own exit continuation (label
+`2:` in `asm.rs`) is reached, on an ordinary guest return, by a plain
+64-bit `jmp` through the trampoline's resume slot — not a `retfq`, so
+it doesn't care how it got there, only that `EAX` holds the result and
+`R8`/`R9`/`R10` still hold the host's own `RSP`/`DS`/`ES` (exactly the
+invariant the gate glue already maintains for an ordinary resume). So
+`Exit` only has to read the resume slot's own *contents* — the address
+of that label, a fixed code address, always valid while any gate is
+reachable at all, since that's only possible from inside an active
+`call32` — and jump there directly instead of far-returning into
+32-bit mode: no mode switch, no new trampoline page, nothing from
+`trampoline.rs` had to change at all. The three existing out-pointers
+between `tequila_gate_dispatch` and the glue carry either meaning
+(resume target, or the exit address's two halves), told apart by
+whether the resume-address slot comes back zero — a value
+`resume32_addr()` never legitimately is.
+
+Proven two ways: `tequila-abi32` gets two new tests — one gate that
+exits (the guest's own code after the call, including its final `ret`,
+must never run, checked with a deliberately huge "bonus" the guest
+would add if it incorrectly resumed) and one where an *earlier*,
+ordinarily-resumed gate call in the same run doesn't disturb a later
+`Exit`. `tequila-loader32` gets `entry_imports32.exe`'s `ExitProcess`
+bound both ways side by side: with `bind`, `entry()`'s own `return 0`
+still runs (demonstrating the contrast, not a regression); with
+`bind_with_outcome` and `Exit`, the host sees the real exit code `3`
+directly, and `return 0` never executes at all — real `ExitProcess`
+semantics, for the first time.
+
+13 tests in `tequila-abi32` (up from 11), 7 in `tequila-loader32` (up
+from 6), confirmed passing repeatedly in debug and release, serial and
+parallel — including the release-mode-only R12-R15 hazard class of bug
+the last piece found, specifically rechecked here since this change
+touches the same hand-written glue. `cargo test --workspace`: 532
+passed (up from 529). `cargo clippy --workspace`: no new warnings.
+
+Not done: only `ExitProcess` is exercised; `ExitThread`,
+`TerminateProcess`, `abort`, and the general "a handler decides whether
+a 32-bit excursion resumes or not" case are all the same mechanism now
+available, just not yet called by anything.
