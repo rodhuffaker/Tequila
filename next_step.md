@@ -1229,3 +1229,69 @@ calling-convention adapter layer for Win32, which the constitution's
 "behavioral metadata, not separate environments" principle argues for
 sharing against the existing 64-bit `behaviors/*.rs` logic rather than
 duplicating wholesale.
+
+## `tequila-abi32`: the CPU-mode transition, as real, tested code (not a throwaway probe)
+
+Turned the feasibility probe above into a permanent crate,
+`crates/tequila-abi32`, the first concrete piece of the 32-bit scoping
+plan. One public function, `call32(eip, esp32) -> u32`: switches the
+current thread into real 32-bit (compatibility) CPU mode, starts guest
+code at `eip` with `esp32` as its stack, and returns once that code
+reaches an internal exit point by an ordinary near `ret` — the same
+mechanism real 64-bit Windows's own WoW64 uses (`wow64cpu.dll`'s
+"Heaven's Gate" far-jump trick), not an emulator and not `modify_ldt`.
+
+Design notes worth keeping in mind for whoever builds on this next:
+- **Two-hop exit trampoline** (`trampoline.rs`): a far jump executed
+  *while in 32-bit mode* can only encode a 32-bit target offset, so
+  there's no way to jump directly from 32-bit code back to an arbitrary
+  (possibly-high) 64-bit Rust address. One `MAP_32BIT` page holds two
+  hand-written instructions: a direct far jump (low → low, valid in
+  32-bit mode) into a second instruction that, now back in 64-bit mode,
+  does an ordinary 64-bit indirect jump through a memory slot — which
+  *can* reach anywhere. The slot is overwritten with the real resume
+  address fresh on every call.
+- **`r8`-`r15` are the only registers safe to carry state across a
+  32-bit excursion.** 32-bit (compatibility-mode) code cannot address or
+  even encode `r8`-`r15` at all — no REX prefix exists in that mode — so
+  they're guaranteed to survive untouched no matter what the guest does
+  to `eax`/`ebx`/`ecx`/`edx`/`esi`/`edi`/`ebp`/`esp`. The original design
+  tried to save the real host `RSP` and `DS`/`ES` on the stack via `rbp`;
+  that's unsound, because 32-bit code is free to clobber `EBP` (every
+  32-bit calling convention uses it as its own frame pointer) — and
+  since writing a 32-bit sub-register zero-extends into the full 64-bit
+  register even in compatibility mode, a guest's `mov ebp, ...` silently
+  destroys the saved host `RBP` too. Switched to `r8`/`r9`/`r10`
+  (caller-saved, so nothing to restore for the Rust caller either) once
+  this was understood, before it was ever relied on.
+- **One real, flagged limitation, not silently left as a bug**: the
+  trampoline page is shared process-wide with a single resume slot, so
+  two threads calling `call32` at once would race on it. `call32`
+  serializes every call with a process-wide mutex rather than ship that
+  race — correct, but means only one 32-bit call runs at a time
+  regardless of guest thread count. A trampoline page per host thread
+  would remove that ceiling; not done here, since nothing yet calls this
+  from more than one thread.
+- GAS's Intel-syntax mode (which is what `std::arch::global_asm!` uses
+  by default, confirmed by checking: no `.intel_syntax` directive exists
+  anywhere in `tequila-abi`'s own `asm.rs` either, so Rust's own default
+  must already be Intel) wants the mnemonic `retfq` for a 64-bit-operand
+  far return, not `lretq` (which is what works in AT&T-syntax GCC inline
+  asm, used in the throwaway C probe this crate replaces) — confirmed by
+  hand with `as`/`objdump` before trusting it in committed code.
+
+Four tests in `tequila-abi32/src/tests.rs` exercise real, hand-assembled
+32-bit machine code: a constant return, a real memory write through a
+32-bit absolute address, a counted loop with a backward conditional
+branch (proving sustained execution, not just straight-line code), and
+— the regression test for the one real bug found during the original
+probe — several calls interleaved with ordinary `Vec`/`format!` work, to
+catch `DS`/`ES` restoration breaking again. All four pass under debug
+and release builds, serially and under the default parallel test
+runner. `cargo test --workspace`: 511 passed (up from 507), no
+regressions. `cargo clippy -p tequila-abi32`: clean.
+
+Not done yet, deliberately: nothing calls this from `tequila-runtime`
+or `tequila-loader` — it is exactly what it says, the transition alone,
+waiting on a PE32 loader and a 32-bit calling-convention layer to be
+useful for anything beyond its own tests.

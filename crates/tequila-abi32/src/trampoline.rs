@@ -1,0 +1,128 @@
+//! The low-memory exit trampoline every [`crate::call32`] uses to get back
+//! from 32-bit (compatibility) mode to 64-bit mode.
+//!
+//! A far jump or far return executed *while the CPU is in 32-bit mode* can
+//! only encode a 32-bit target offset — that is a hardware property of
+//! compatibility mode, not a choice Tequila makes, so there is no way to
+//! far-jump directly from 32-bit code to an arbitrary (possibly far above
+//! 4 GiB) 64-bit address. The standard way around it, the same one real
+//! Windows's own WoW64 (`wow64cpu.dll`) uses, is two hops: far-jump from
+//! 32-bit mode to a *low* address that is still reachable with a 32-bit
+//! offset, which reloads CS to a 64-bit segment; once there, the CPU is
+//! back in full 64-bit mode (operand/address sizes included) and an
+//! ordinary 64-bit indirect jump through a memory pointer can reach
+//! anywhere, including the real, possibly-high resume address.
+//!
+//! This module owns that low, two-instruction stub: one allocation (via
+//! `MAP_32BIT`, which guarantees the whole mapping lands under 4 GiB),
+//! written once and reused by every call.
+use std::sync::OnceLock;
+
+pub(crate) const PROT_READ: i32 = 0x1;
+pub(crate) const PROT_WRITE: i32 = 0x2;
+pub(crate) const PROT_EXEC: i32 = 0x4;
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_32BIT: i32 = 0x40;
+
+extern "C" {
+    fn mmap(
+        addr: *mut core::ffi::c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut core::ffi::c_void;
+}
+
+/// An anonymous mapping of `len` bytes, guaranteed entirely under 4 GiB
+/// (`MAP_32BIT`), for 32-bit-addressable guest code or stack. Used by the
+/// trampoline page itself, and reused by this crate's own tests to build
+/// guest code/stack to call into — real Tequila guest memory allocation
+/// (once a PE32 loader exists) belongs in `tequila-loader`/`tequila-host`,
+/// not here.
+pub(crate) fn mmap32bit(len: usize, prot: i32) -> usize {
+    // Safety: a fixed-size anonymous, non-file-backed mapping; the
+    // returned pointer is checked against failure below before use.
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            prot,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
+            -1,
+            0,
+        )
+    };
+    assert!(
+        !ptr.is_null() && ptr as isize != -1,
+        "mmap(MAP_32BIT) failed"
+    );
+    let base = ptr as usize;
+    assert!(base + len <= 0xFFFF_FFFF, "MAP_32BIT mapping was not under 4 GiB");
+    base
+}
+
+/// Byte offset, within the trampoline page, of the 32-bit entry point: the
+/// address [`crate::call32`] leaves on the guest stack as the "return
+/// address" 32-bit code reaches with an ordinary near `ret`.
+const EXIT32_OFFSET: u32 = 0;
+/// Byte offset of the 64-bit continuation the far jump at `EXIT32_OFFSET`
+/// lands at.
+const LABEL64_OFFSET: u32 = 7;
+/// Byte offset of the 8-byte resume-address slot: written fresh before
+/// every call with the real (possibly high) 64-bit address to jump to.
+/// Naturally 8-byte aligned (`LABEL64_OFFSET + 6 = 13`, rounded up).
+const RESUME_SLOT_OFFSET: u32 = 16;
+const PAGE_LEN: usize = 4096;
+
+/// The trampoline page's base address, guaranteed under 4 GiB by
+/// `MAP_32BIT`. Built once per process and reused forever: its two
+/// instructions never change, only the resume-slot value does, per call.
+pub(crate) fn page_base() -> u32 {
+    static PAGE: OnceLock<usize> = OnceLock::new();
+    *PAGE.get_or_init(|| {
+        let base = mmap32bit(PAGE_LEN, PROT_READ | PROT_WRITE | PROT_EXEC);
+
+        let mut code = [0u8; PAGE_LEN];
+        // EA <imm32 target offset> <imm16 selector>: direct far jump to
+        // 0x33:LABEL64_OFFSET (an absolute operand, not relative, so it
+        // must be computed with the real base address now, not at a fixed
+        // page offset).
+        let label64_addr = (base as u32).wrapping_add(LABEL64_OFFSET);
+        code[0] = 0xEA;
+        code[1..5].copy_from_slice(&label64_addr.to_le_bytes());
+        code[5..7].copy_from_slice(&0x0033u16.to_le_bytes());
+
+        // FF 25 <rel32>: jmp qword ptr [rip + rel32], indirect through the
+        // resume slot. rel32 is relative to the address of the *next*
+        // instruction, i.e. right after this 6-byte encoding.
+        let next_insn = LABEL64_OFFSET + 6;
+        let rel32 = (RESUME_SLOT_OFFSET as i64 - next_insn as i64) as i32;
+        let l64 = LABEL64_OFFSET as usize;
+        code[l64] = 0xFF;
+        code[l64 + 1] = 0x25;
+        code[l64 + 2..l64 + 6].copy_from_slice(&rel32.to_le_bytes());
+
+        // Safety: `base` is this mapping's own address, `PAGE_LEN` bytes
+        // long, mapped read/write/exec; `code` is fully initialized.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), base as *mut u8, PAGE_LEN);
+        }
+        base
+    }) as u32
+}
+
+/// The address 32-bit code should find as its "return address" to leave
+/// via the trampoline (what [`crate::call32`] writes onto the guest
+/// stack).
+pub(crate) fn exit32_addr() -> u32 {
+    page_base() + EXIT32_OFFSET
+}
+
+/// The address of the resume-slot: an 8-byte pointer, written fresh by
+/// every call, that the trampoline's 64-bit half jumps through.
+pub(crate) fn resume_slot_addr() -> u64 {
+    (page_base() + RESUME_SLOT_OFFSET) as u64
+}
