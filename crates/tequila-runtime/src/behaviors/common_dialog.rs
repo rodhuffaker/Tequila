@@ -89,7 +89,15 @@ mod tests {
     #[test]
     fn filter_input_is_bounded_and_rejects_unreadable_or_incomplete_pairs() {
         let host = LinuxHost::new();
-        let base = host.reserve(4096, None).unwrap();
+        // Reserve a second page and leave it at `reserve`'s default
+        // PROT_NONE so the "final terminator lands in an unmapped page"
+        // case below is guaranteed by this test's own mapping, not by
+        // chance: a bare one-page reservation left its neighbor's
+        // mapped-ness up to whatever the kernel happened to place
+        // next, and other tests' own concurrent `reserve` calls (no
+        // guard page of their own either) land page-adjacent to this
+        // one often enough in practice to flake this assertion.
+        let base = host.reserve(8192, None).unwrap();
         host.protect(base, 4096, Protection::READ_WRITE).unwrap();
         host.write(base + 4096 - 7, b"Text\0*\0").unwrap();
         // The final list terminator would be in an unmapped page.
@@ -98,7 +106,7 @@ mod tests {
         assert!(read_filters(&host, base, false).is_err());
         assert_eq!(read_filters(&host, 0, true).unwrap(), []);
         unsafe {
-            host.release(base, 4096).unwrap();
+            host.release(base, 8192).unwrap();
         }
     }
 

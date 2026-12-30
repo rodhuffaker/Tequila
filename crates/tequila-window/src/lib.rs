@@ -405,9 +405,11 @@ impl WindowSystem {
                     continue 'down;
                 }
             }
-            // Later-created siblings are above earlier siblings in the
-            // modeled Z-order. Prefer the topmost one when controls overlap.
-            for child in self.children(here).into_iter().rev() {
+            // Earlier-created siblings are above later-created ones in the
+            // modeled Z-order (`children` already returns them topmost
+            // first; unlike `owned_by` above, this list must not be
+            // reversed). Prefer the topmost one when controls overlap.
+            for child in self.children(here) {
                 if self.is_visible(child)
                     && !self.window(child).is_some_and(|w| w.hit_transparent)
                     && self.window_rect(child).is_some_and(|r| r.contains(&point))

@@ -414,3 +414,66 @@ Person investigation, not a new bug). Given that and the fixed-extension
 evidence already in hand, implementing the DOS_STAR/QM/DOT legacy
 quirk isn't worth it without concrete evidence it's ever exercised --
 recorded here so a future session doesn't have to re-derive this.
+
+## Two of the "pre-existing flaky" tests this file used to list are fixed; one was never actually flaky
+
+Picked up the flaky-test backlog this file had been carrying. Found a
+new one along the way (`common_dialog::tests::filter_input_is_bounded_
+and_rejects_unreadable_or_incomplete_pairs`, seen failing in a full
+`cargo test --workspace` run) and traced it to a real, reproducible
+cause: the test reserves one page via `host.reserve(4096, None)` and
+assumes the page right after it is unmapped, to make an out-of-bounds
+read fail as expected. That assumption only holds by luck -- a small
+standalone repro (64 threads, each doing an unhinted anonymous
+`mmap(NULL, 4096, ...)`, no Tequila code involved) landed 54 of 64
+page-adjacent, confirming this is the Linux kernel's ordinary placement
+behavior under concurrent allocation, not a rare coincidence. Any other
+test in the same binary calling `reserve(_, None)` concurrently
+(Rust's test harness runs `#[test]`s in parallel by default) can end up
+owning that "unmapped" neighbor page, making the OOB read spuriously
+succeed. Fixed by having the test reserve two pages and leave the
+second at `reserve`'s own default `PROT_NONE`, so the neighbor it
+depends on being unmapped is its own, not whatever the kernel happened
+to place next to it.
+
+Of the three tests this file previously named flaky,
+`a_guest_using_files_directories_and_devices_passes_its_own_checks` is
+unrelated to the above (real filesystem I/O against a fixture
+directory, not `reserve`) and wasn't investigated further this round.
+But the other two named here as a pair,
+`lines_rectangles_pixels_and_text_land_where_windows_puts_them` and
+`invalidating_a_parent_reaches_its_children_unless_it_clips_them`,
+turned out to not be the real story: the two tests actually seen
+failing together in every one of several `cargo test --workspace` runs
+this session were a *different* pair,
+`tequila-window`'s own `hit_testing_finds_the_deepest_visible_topmost_
+window` and `hit_testing_passes_through_a_transparent_window_to_the_
+one_beneath` -- and unlike the `common_dialog` case, these failed
+**100% of the time even run completely alone** (`cargo test -p
+tequila-window --lib hit_testing_finds_the_deepest_visible_topmost_
+window`, nothing else in the process). Not flaky at all: a real,
+deterministic bug, previously misdiagnosed as a timing-sensitive flake
+because it had only ever been seen inside noisy full-workspace runs.
+
+The bug: `BEHAVIOR_LEDGER.md` documents the actually-researched Windows
+behavior plainly -- "Z-order among children is creation order, first on
+top: Windows puts a new child at the bottom" -- and `children()`'s own
+doc comment agrees (it returns topmost-first, which is oldest-first).
+But `window_at()`'s child hit-test loop called
+`self.children(here).into_iter().rev()`, which turns that into
+newest-first -- backwards. It looks like a straight copy-paste from the
+`owned_by` loop just above it in the same function, where `.rev()` is
+*correct* (owned popups, unlike children, really are newest-on-top, per
+the ledger's separate "top-level windows go newest first" -- a
+different rule for a different relationship, and the two loops needed
+opposite treatment but got identical code). Fixed by dropping the
+`.rev()` from the children loop and correcting its comment, which had
+also asserted the backwards rule as fact.
+
+Both fixes verified with 5 consecutive clean `cargo test --workspace`
+runs (previously: the `common_dialog` failure was intermittent under
+full-suite parallelism, and the two hit-testing failures were
+constant). `a_guest_using_files_directories_and_devices_passes_its_own_
+checks` remains open and is now the only originally-listed item still
+unexplained; the other two originally-listed names apparently never
+matched what was actually failing.
