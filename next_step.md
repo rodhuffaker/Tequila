@@ -855,3 +855,81 @@ finding: it would mean the bad pointer originates somewhere this
 session hasn't found a way to observe at all (consistent with that
 document's own standing Skia/OpenGL hypothesis for RootsMagic 12's real
 compositing path).
+
+## Checked the OpenGL and D3D11-FMX legs of that "standing blind spot" directly — narrower than it looked, and a correction to the framing above
+
+Before chasing a live crash capture (which needs the user's own hands on
+a real desktop, not something this session can force), spent a little
+more time on the "what actually renders the pedigree canvas/photo"
+question, since both legs were cheap to check directly against the real
+tree.
+
+**OpenGL: definitively not involved at all.** `TEQUILA_OPENGL_TRACE=1`
+on a cold pedigree-with-photo load produces **zero** lines — no context
+creation, no `wglGetProcAddress`, nothing. Worth noting while in there:
+`wglGetProcAddress` (`opengl.rs`) always returns a null proc to the
+guest regardless of whether the real `glXGetProcAddressARB` lookup
+succeeds (the real result is only logged, never returned) — a real gap
+if this app or a future one ever does try hardware-accelerated OpenGL,
+but moot here since RootsMagic 12 (a Windows FireMonkey build) never
+calls into `opengl32.dll` at all. FireMonkey's OpenGL backend is a
+macOS/Linux-target thing; on Windows it defaults to Direct3D, so this
+was the expected outcome once stated plainly, not a surprise.
+
+**D3D11 FMX path: real, but tiny.** `TEQUILA_D3D11_FMX_TRACE=1` on the
+same cold load shows exactly 3 real draws, each a 6×27-pixel target, two
+triangles/6 indices apiece — consistent with simple icon-sized UI chrome
+elements, not pedigree boxes or the photo. Checked one more thing this
+session hadn't: whether `D3D11-MAP` (gated by the broader
+`TEQUILA_GRAPHICS_TRACE`) ever shows a big enough buffer to be a
+pre-rendered full-frame upload masquerading as something else. It does
+map one 3,669,960-byte `Buffer` three times — big enough to look
+suspicious at first — but it's a vertex buffer, and the only real draws
+against it use just 6 indices each; this is FireMonkey allocating a
+generously-sized reusable vertex-buffer pool up front, not a hidden
+large draw. Nothing in the D3D11 FMX path carries real content.
+
+**Correction to how this was framed above**: `docs/
+ROOTSMAGIC12_EDIT_PERSON_RENDERING.md` is not actually silent on this —
+it's a much deeper investigation (into a related but distinct symptom,
+the Facts-grid squashed-text bug) that already used live GDB breakpoint
+probing on Skia's own entry points (`sk4d_paragraph_layout` and others)
+successfully, and confirmed Skia genuinely is involved and measures
+content correctly. So "Skia renders this, untraceable by Tequila" isn't
+an open hypothesis — it's an already-demonstrated fact from that
+investigation, reached by *dynamic* breakpoint probing, not static
+analysis. What that document's own final "Verification and current
+conclusion" section says is still untried, specifically, is **static
+disassembly of RootsMagic.exe's own paint/compositing routine in Ghidra
+or `objdump`** — never attempted across its entire investigation
+history, because no Ghidra install was available. Checked again this
+session: still no Ghidra on this machine (`objdump` is available,
+project precedent exists for using it directly — see that document's
+own access-violation-site work). Standing up Ghidra, or continuing with
+raw `objdump`, is a real, substantial, open-ended reverse-engineering
+task, not something to start casually; flagging it as the honest state
+rather than attempting it speculatively this session.
+
+**The live crash capture itself** still needs the user's own hands on a
+real desktop session — this session can't force RootsMagic's
+intermittent crash to happen on demand (confirmed again, extensively,
+earlier in this file). Ready-to-paste command for next time, using
+every diagnostic switch this project has built across both
+investigations at once:
+
+```
+TEQUILA_GRAPHICS_TRACE=1 TEQUILA_RM12_GLYPH_TRACE=1 TEQUILA_GDI_TEXT_TRACE=1 \
+TEQUILA_DWRITE_DRAW_TRACE=1 TEQUILA_GDIPLUS_TRACE=1 TEQUILA_DWRITE_ALPHA_TRACE=1 \
+TEQUILA_RM12_BITMAP_TRACE=1 TEQUILA_D3D9_TEXTURE_TRACE=1 TEQUILA_D3D11_FMX_TRACE=1 \
+TEQUILA_OPENGL_TRACE=1 \
+tequila run --display linux --trace-file /tmp/edit-person-crash.jsonl \
+  "/home/rodney/.wine/drive_c/Program Files (x86)/RootsMagic 12/RootsMagic.exe" \
+  2>/tmp/edit-person-crash.log
+```
+
+Use `--trace-file` here deliberately (unlike this session's own headless
+work, which avoided it to protect `/tmp`'s tmpfs quota during many
+automated runs) — a single live interactive session run once, watched
+for the crash, is the case it's actually meant for. If it crashes, the
+last handful of lines in both files immediately before the crash message
+are the thing to bring back.
