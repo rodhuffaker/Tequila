@@ -1098,3 +1098,53 @@ live retest since*. A future session (or the user, casually) trying
 Edit Person on a few more distinct people with `--trace` running would
 either firm up "looks fixed" or finally produce the live sample this
 file has wanted all along.
+
+## Started development-plan Phase 18 (Application Installation Model): `tequila install`, a first scoped slice
+
+`TEQUILA_DEVELOPMENT_PLAN_v0.1.md`'s Phase 18 describes `tequila install
+Setup.exe` recording an application's files, registry state, COM
+registrations and virtual path mappings into Tequila's own logical model,
+deduplicated/content-addressed where practical. That's a large, multi-part
+feature; implemented a first real, useful, honestly-scoped slice rather
+than all of it at once, consistent with the plan's own "do not hand the
+complete roadmap to an agent" philosophy.
+
+**What's new**: `tequila install <Setup.exe> [--name NAME] [--display
+headless|linux] [--timeout-ms MS]` (`crates/tequila-cli/src/install.rs`)
+creates a fresh, Tequila-owned application directory — `$XDG_DATA_HOME/
+tequila/apps/<name>/` (or `$HOME/.local/share/...`) — with its own minimal
+`drive_c` skeleton (`Program Files`, `Windows/System32`, `ProgramData`,
+`users/<host-username>/...`, etc.), **independent of any pre-existing
+Wine prefix** for the first time (`run.rs`'s `default_c_drive` only ever
+*finds* one; this *creates* one). Writes a small plain-text manifest
+(name, installer path, creation time) as the "compatibility metadata"
+leaf of the plan's conceptual model. Then runs the installer inside that
+directory via the existing `run::run` machinery (`install.rs` builds a
+`--drive C=...` argument list and calls it directly — no duplication of
+`run.rs`'s own parsing or execution logic at all).
+
+Also added `tequila run --app NAME <path>`: expands to `--drive
+C=<apps_root>/NAME/drive_c` before `run.rs` ever sees the arguments
+(`install::expand_app_flag`, applied once in `main.rs`), so launching
+whatever an install produced doesn't need the long `--drive` path typed
+by hand. Five new end-to-end tests
+(`crates/tequila-cli/tests/install.rs`, following the existing
+`tests/run.rs` pattern of spawning the real binary against a real
+MinGW-built fixture) cover: manifest content and skeleton creation, exit
+code propagation, name derivation from the installer's filename, refusing
+a missing installer, and the full install-then-`--app`-run round trip.
+`cargo test --workspace`: 501 passed (up from 496), 1 ignored, no
+regressions.
+
+**What this deliberately does not cover, stated plainly rather than
+glossed over**: `tequila-registry` has no persistence at all today — every
+`tequila run` (install included) starts a fresh, in-memory registry and
+discards it on exit. So an installer's HKLM/HKCU writes, file
+associations, and COM registrations are lost the moment it exits, exactly
+as they already were for a plain `tequila run`; this slice only makes the
+*files* durable and named. Giving the registry a durable, per-application
+backing store (and content-addressing shared components, and COM
+registration tracking) is the much larger remainder of Phase 18, not
+attempted here. The manifest format is also deliberately plain `key=value`
+text, not the plan's richer structured model — `tequila-cli` has no
+serialization dependency today and this didn't need one yet.
