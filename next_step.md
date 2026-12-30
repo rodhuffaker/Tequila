@@ -796,3 +796,62 @@ specifically watching `graphics_text_layout_count` (or just counting
 `CreateTextLayout`/`CreateTextFormat` failure HRESULTs) to confirm
 whether 1024 is reachable in practice and, if so, whether it causes a
 crash or only degraded text.
+
+## Directly tested TEXT_LAYOUT_CAPACITY exhaustion (artificially lowered) — confirmed no crash, ruling this theory out too
+
+Rather than trying to script dozens of fragile real navigations to reach
+1024 (the pedigree double-click re-center technique works, but the
+known intermittent click-routing bug aborted the scripted chain after
+only 2-3 cycles every time it was tried, each attempt costing minutes),
+temporarily set `TEXT_LAYOUT_CAPACITY` to `50` (not committed) to force
+real exhaustion within just 2 cycles, using the already-reliable
+navigate + Edit-menu + Edit-Person + close chain from the section above
+against two different real ancestors (a person and their father).
+
+**Result: no crash.** The run reached `graphics_text_layout_count = 139`
+— about 90 calls *past* the artificial 50-entry cap, meaning
+`CreateTextLayout` returned `E_OUTOFMEMORY` roughly 90 times during this
+one short run — and the final frame shows a completely normal,
+fully-legible pedigree view, correctly re-centered on the second
+person's father, no missing or corrupted text, no crash dialog, no
+panic in the process's own output. `cargo test --workspace` unaffected
+(496/1, baseline) after reverting the capacity change.
+
+**This directly confirms `b0300ac`'s `write_null_interface` hardening
+on `text_layout_entry` actually works as intended for this exact
+exhaustion path** — not just "plausibly sufficient" as the entry above
+guessed, but empirically forced to fail ~90 times in a row with no ill
+effect. **Revises the conclusion above**: `TEXT_LAYOUT_CAPACITY`
+exhaustion, despite being a structurally identical match for the
+disassembled crash and a real, reachable condition in ordinary extended
+use, is now a *ruled-out* cause for the live crash, not just an
+unconfirmed-but-plausible one — the same way the D2D bitmap theory was
+ruled out above, but by direct testing rather than by finding the path
+is unused. `TEXT_FORMAT_CAPACITY` (256, keyed only by size/weight/style/
+stretch — a far smaller, human-bounded key space than full text content,
+so far less likely to ever exhaust from real data regardless) was not
+separately tested the same way; the risk profile is different enough
+that it wasn't judged worth the same artificial-cap experiment this
+session.
+
+**Where this leaves the investigation**: both of this session's two
+best, independently-derived candidate mechanisms for the Edit Person
+access-violation crash (D2D bitmap leak, TextLayout pool exhaustion) are
+now eliminated — one because the code path is never actually exercised,
+the other because it's exercised and already safely hardened. The
+crash's own disassembly (see the original 2026-12-29 entries above) is
+still the most solid ground truth available: a Delphi `_IntfClear`-style
+helper faulting on a bad interface pointer, reached through one of
+Tequila's own DirectWrite trampolines. Given how much of this session
+went into confirming negatives, the most promising remaining approach is
+no longer "audit more `graphics.rs` call sites by inspection" (two
+plausible-by-inspection theories in a row didn't survive contact with
+either tracing or direct testing) — it's getting a fresh live crash
+sample with `docs/ROOTSMAGIC12_EDIT_PERSON_RENDERING.md`'s full
+combined-trace env vars enabled *at the same time* as the crash, to see
+which specific traced call, if any, immediately precedes it. If no
+traced call precedes it either, that itself would be a significant
+finding: it would mean the bad pointer originates somewhere this
+session hasn't found a way to observe at all (consistent with that
+document's own standing Skia/OpenGL hypothesis for RootsMagic 12's real
+compositing path).
