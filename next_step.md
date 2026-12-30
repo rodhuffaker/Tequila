@@ -724,3 +724,75 @@ it still happens, the bitmap leak was real and worth fixing regardless
 but wasn't the (or the only) cause of this specific crash, and the
 disassembly's own next step (an isolated single open-and-crash `--trace`
 run) is still the right next move.
+
+## A much better-supported exhaustion theory, found via `docs/ROOTSMAGIC12_EDIT_PERSON_RENDERING.md`'s own memory trail: `TEXT_LAYOUT_CAPACITY` (1024, monotonic, already partially hardened)
+
+Following the correction above, `[[rootsmagic-editperson-collapse]]`
+(this project's memory of the *already-resolved* Edit Person squashed-
+text bug, commit `8276316`) describes the **exact same bug shape** this
+whole crash investigation has been chasing, already confirmed real once
+in this codebase: `CreateTextFormat`/`CreateTextLayout` used to allocate
+a fresh pool slot per call with no reuse, exhausting a small fixed pool
+under ordinary repaint volume and returning `E_OUTOFMEMORY` down a path
+that (in that bug's case) produced a corrupted `{0,0,0,1}` rect, not a
+crash. The fix was interning by key (so identical formats/layouts are
+reused) with enlarged caps — `TEXT_FORMAT_CAPACITY = 256`,
+`TEXT_LAYOUT_CAPACITY = 1024` — **not** unlimited, and **not** evictable:
+`graphics_text_layout_count` (`text_layout_entry` in `graphics.rs`) only
+ever `fetch_add`s, exactly like the D2D bitmap counter this session
+already found and fixed. Once 1024 distinct `(format, text, max_width,
+max_height, ...)` keys have *ever* been created in the process's life,
+every later genuinely-new one permanently fails.
+
+**This is the better-evidenced theory**, because unlike `CreateBitmap`,
+`CreateTextLayout` is confirmed, heavily, actually called: this session's
+own combined-trace runs showed real `DWRITE-GLYPH-ANALYSIS`/
+`DWRITE-GLYPH-INDEX-CALL` activity in the thousands. Direct measurement
+(temporary `eprintln!` on the cache-miss branch, reverted, never
+committed) found a cold pedigree-view load followed by one Edit Person
+open consumes roughly 20–30 distinct layout-cache entries for one person
+(22 for the root person, 32 for a busier record with two recorded
+parent-sets) — **all consumed by the Edit Person dialog's own chrome and
+field values** (confirmed separately: the *main pedigree canvas* itself,
+including its person boxes and the large photo panel, produces zero
+`CreateTextLayout` calls of its own, matching `docs/
+ROOTSMAGIC12_EDIT_PERSON_RENDERING.md`'s independent conclusion that the
+pedigree's complex custom-drawn content never touches any Tequila-traced
+drawing API at all, and is composited inside the guest binary itself,
+likely via Skia or OpenGL). At roughly 10-30 new entries per distinct
+person whose Edit Person view is opened, 1024 would be exhausted after
+somewhere in the range of 35–100 *different* people's Edit Person views
+in one continuous session — an entirely ordinary amount of browsing over
+a real, extended genealogy session, not an edge case.
+
+**This path is already partially hardened**: `text_layout_entry` already
+calls `write_null_interface` on its output before any other work (part
+of `b0300ac`, committed before this session), so if this is indeed what
+the disassembled crash's "DirectWrite trampoline" was, it may already be
+fixed as an unintended side effect of that commit — neither that
+session nor this one originally connected `b0300ac`'s hardening to this
+specific exhaustion path. **Not fixed**: unlike the D2D bitmap counter,
+nothing reclaims text layouts whose text is no longer displayed, so once
+a long real session crosses 1024 distinct values, every *new* distinct
+string's layout permanently fails from then on — degraded (missing/
+stale text for new content) rather than crashing, assuming `b0300ac`'s
+hardening is sufficient, but still a real, user-visible regression worth
+fixing properly (a `D3d9Resource`/this session's `D2dBitmap`-style real
+refcount + lazy reclaim) in its own right, separate from whether it
+explains this particular crash.
+
+**Next step here**: rather than more isolated single-process headless
+probes (which can never accumulate past a handful of distinct people),
+a future session should drive many *genuinely distinct* people through
+Edit Person in one continuous process — this session found that
+double-clicking a pedigree ancestor box re-centers the whole pedigree on
+that person without any database edit (`--click X,Y,2` on a father/
+mother box slot), which is a reusable, repeatable way to walk up or
+across a large real tree's distinct records purely through scripted
+clicks, no per-process DB setup needed — combined with the Edit-menu
+open/close chain already established, and `docs/
+ROOTSMAGIC12_EDIT_PERSON_RENDERING.md`'s full combined-trace env vars,
+specifically watching `graphics_text_layout_count` (or just counting
+`CreateTextLayout`/`CreateTextFormat` failure HRESULTs) to confirm
+whether 1024 is reachable in practice and, if so, whether it causes a
+crash or only degraded text.
