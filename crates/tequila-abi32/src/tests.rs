@@ -4,7 +4,9 @@
 //! coverage rather than a one-off throwaway experiment.
 
 use crate::call32;
-use crate::trampoline::{mmap32bit, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::trampoline::test_support::Cleanup;
+use crate::trampoline::test_support::tracked_mmap32bit as mmap32bit;
+use crate::trampoline::{PROT_EXEC, PROT_READ, PROT_WRITE};
 
 /// A fresh, low (`MAP_32BIT`), read/write/exec page holding `bytes` at its
 /// start, returned as the guest-visible (32-bit) address to enter at.
@@ -30,6 +32,7 @@ fn guest_stack() -> u32 {
 
 #[test]
 fn returns_a_constant_from_real_32_bit_code() {
+    let _cleanup = Cleanup::new();
     // mov eax, 0xCAFEBABE ; ret
     let mut bytes = vec![0xB8];
     bytes.extend_from_slice(&0xCAFEBABEu32.to_le_bytes());
@@ -46,6 +49,7 @@ fn returns_a_constant_from_real_32_bit_code() {
 
 #[test]
 fn writes_to_real_memory_through_a_32_bit_absolute_address() {
+    let _cleanup = Cleanup::new();
     let marker = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
 
     // mov eax, 0x12345678 ; mov [marker], eax ; mov eax, 1 ; ret
@@ -71,6 +75,7 @@ fn writes_to_real_memory_through_a_32_bit_absolute_address() {
 
 #[test]
 fn runs_a_counted_loop_with_a_backward_branch() {
+    let _cleanup = Cleanup::new();
     // xor eax, eax ; mov ecx, 10
     // 1: add eax, ecx ; dec ecx ; jnz 1b
     // ret
@@ -96,6 +101,7 @@ fn runs_a_counted_loop_with_a_backward_branch() {
 
 #[test]
 fn ds_es_are_restored_so_ordinary_rust_code_keeps_working_after() {
+    let _cleanup = Cleanup::new();
     // The real bug this guards against: during this crate's feasibility
     // probe, leaving DS/ES at the 32-bit flat selector after returning
     // crashed glibc's own code on the very next call (printf, in that
@@ -116,3 +122,260 @@ fn ds_es_are_restored_so_ordinary_rust_code_keeps_working_after() {
         assert!(text.contains("iteration"), "ordinary Rust code broke after call32");
     }
 }
+
+mod gate {
+    use super::guest_stack;
+    use crate::call32;
+    use crate::gate::test_guest_page;
+    use crate::trampoline::test_support::Cleanup;
+    use crate::Gate;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    /// Builds guest code that calls `gate` (through an absolute IAT-style
+    /// slot, like a real import) with `args` pushed stdcall-style
+    /// (right-to-left, so `args[0]` ends up as the callee's first
+    /// parameter), then does `add eax, bonus` before returning — proving
+    /// the guest genuinely resumed execution after the call, not just
+    /// that some value happened to land in `eax`.
+    fn call_gate(gate: &Gate, args: &[u32], bonus: u32) -> u32 {
+        let page = test_guest_page();
+        let iat_slot = page + 3072; // well past any code or data this writes.
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(gate.entry());
+        }
+
+        let mut bytes = Vec::new();
+        for &arg in args.iter().rev() {
+            bytes.push(0x68); // push imm32
+            bytes.extend_from_slice(&arg.to_le_bytes());
+        }
+        bytes.push(0xFF); // call dword ptr [iat_slot]
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.push(0x05); // add eax, bonus
+        bytes.extend_from_slice(&bonus.to_le_bytes());
+        bytes.push(0xC3); // ret
+
+        // Safety: `page` is a fresh mapping at least 4096 bytes long, and
+        // `bytes` plus the IAT slot fit well within it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+
+        let esp = guest_stack();
+        // Safety: `page` holds valid 32-bit code reaching a near `ret`;
+        // `esp` is a fresh, valid stack.
+        unsafe { call32(page, esp) }
+    }
+
+    #[test]
+    fn guest_code_calls_a_gate_and_resumes_with_its_result() {
+        let _cleanup = Cleanup::new();
+        let gate = Gate::new(1, Box::new(|args: &[u32]| args[0] * 2));
+        let result = call_gate(&gate, &[21], 100);
+        assert_eq!(result, 21 * 2 + 100, "guest must resume after the call");
+    }
+
+    #[test]
+    fn gate_handler_receives_arguments_in_declared_order() {
+        let _cleanup = Cleanup::new();
+        // sub(a, b) = a - b, to catch an argument-order swap a
+        // commutative operation like the test above couldn't.
+        let gate = Gate::new(2, Box::new(|args: &[u32]| args[0].wrapping_sub(args[1])));
+        let result = call_gate(&gate, &[50, 8], 0);
+        assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn gate_with_no_arguments_still_resumes_correctly() {
+        let _cleanup = Cleanup::new();
+        let gate = Gate::new(0, Box::new(|_args: &[u32]| 7));
+        let result = call_gate(&gate, &[], 1000);
+        assert_eq!(result, 1007);
+    }
+
+    #[test]
+    fn two_distinct_gates_in_one_guest_run_each_reach_their_own_handler() {
+        let _cleanup = Cleanup::new();
+        // Not just "a gate works" - the per-gate id dispatch in
+        // tequila_gate_dispatch must route each call to *its own*
+        // handler, proven with two gates whose handlers compute
+        // different things from the same input.
+        let doubling = Gate::new(1, Box::new(|args: &[u32]| args[0] * 2));
+        let squaring = Gate::new(1, Box::new(|args: &[u32]| args[0] * args[0]));
+
+        let page = test_guest_page();
+        let slot_a = page + 3072;
+        let slot_b = page + 3080;
+        // Safety: both slots are inside the fresh page `page` points at.
+        unsafe {
+            (slot_a as *mut u32).write(doubling.entry());
+            (slot_b as *mut u32).write(squaring.entry());
+        }
+
+        // push 5; call [slot_a] (-> 10); push eax; push 6; call [slot_b]
+        // (-> 36); pop ecx (10); add eax, ecx (46); ret
+        let mut bytes = vec![0x68];
+        bytes.extend_from_slice(&5u32.to_le_bytes());
+        bytes.push(0xFF);
+        bytes.push(0x15);
+        bytes.extend_from_slice(&slot_a.to_le_bytes());
+        bytes.push(0x50); // push eax
+        bytes.push(0x68); // push 6
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.push(0xFF);
+        bytes.push(0x15);
+        bytes.extend_from_slice(&slot_b.to_le_bytes());
+        bytes.push(0x59); // pop ecx
+        bytes.extend_from_slice(&[0x01, 0xC8]); // add eax, ecx
+        bytes.push(0xC3);
+
+        // Safety: as in `call_gate`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as in `call_gate`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(result, 10 + 36);
+    }
+
+    #[test]
+    fn many_sequential_gate_calls_in_one_guest_run_do_not_drift() {
+        let _cleanup = Cleanup::new();
+        // Each gate call borrows the host stack (rsp <- r8), pushes
+        // three registers, calls into Rust, pops them back, and resumes
+        // 32-bit mode - if that push/pop or the Rust call itself ever
+        // leaked a byte of stack growth, hundreds of calls in one guest
+        // run (not just a few, as the other tests use) would corrupt
+        // something or crash well before this returns.
+        let counter = Gate::new(1, Box::new(|args: &[u32]| args[0].wrapping_add(1)));
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(counter.entry());
+        }
+
+        // mov ebx, 0 ; 1: push ebx ; call [iat_slot] ; pop ecx ; mov ebx,
+        // eax ; inc ecx (unused, just extra guest-side work per
+        // iteration) ; dec esi ; jnz 1b ; mov eax, ebx ; ret
+        const ITERATIONS: u32 = 500;
+        let mut bytes = vec![0xBB]; // mov ebx, 0
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.push(0xBE); // mov esi, ITERATIONS
+        bytes.extend_from_slice(&ITERATIONS.to_le_bytes());
+        let loop_start = bytes.len();
+        bytes.push(0x53); // push ebx
+        bytes.push(0xFF); // call dword ptr [iat_slot]
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.extend_from_slice(&[0x89, 0xC3]); // mov ebx, eax
+        bytes.push(0x4E); // dec esi
+        let jnz_at = bytes.len();
+        bytes.extend_from_slice(&[0x0F, 0x85, 0, 0, 0, 0]); // jnz rel32 loop_start
+        let after_jnz = bytes.len();
+        let rel32 = (loop_start as isize - after_jnz as isize) as i32;
+        bytes[jnz_at + 2..jnz_at + 6].copy_from_slice(&rel32.to_le_bytes());
+        bytes.extend_from_slice(&[0x89, 0xD8]); // mov eax, ebx
+        bytes.push(0xC3);
+
+        // Safety: as in `call_gate`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as in `call_gate`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(result, ITERATIONS);
+    }
+
+    #[test]
+    fn gate_call_preserves_ebx_ebp_edi_esi_like_a_real_stdcall_callee() {
+        let _cleanup = Cleanup::new();
+        // The real bug this guards against: the glue code used EDI/ESI
+        // as its own argument registers for the Rust call, and EBX as
+        // scratch, without saving the guest's values first - silently
+        // destroying whatever a guest had stored there, exactly the
+        // registers every real x86 calling convention (stdcall and
+        // cdecl both) guarantees a callee preserves. Caught by a stress
+        // test that happened to use ESI as a loop counter; this pins
+        // down all four explicitly, one register at a time.
+        let noop = Gate::new(0, Box::new(|_args: &[u32]| 0));
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(noop.entry());
+        }
+
+        for (load_opcode, marker) in [
+            (0xBBu8, 0x1111_1111u32), // mov ebx, marker
+            (0xBD, 0x2222_2222),      // mov ebp, marker
+            (0xBF, 0x3333_3333),      // mov edi, marker
+            (0xBE, 0x4444_4444),      // mov esi, marker
+        ] {
+            // <load> marker ; call [iat_slot] ; <compare-opcode varies
+            // below, assembled the same way for all four registers via
+            // their respective CMP r32,imm32 encodings> ; jz ok ; mov
+            // eax, 0 ; ret ; ok: mov eax, 1 ; ret
+            let cmp_opcode = match load_opcode {
+                0xBB => [0x81, 0xFB], // cmp ebx, imm32
+                0xBD => [0x81, 0xFD], // cmp ebp, imm32
+                0xBF => [0x81, 0xFF], // cmp edi, imm32
+                0xBE => [0x81, 0xFE], // cmp esi, imm32
+                _ => unreachable!(),
+            };
+            let mut bytes = vec![load_opcode];
+            bytes.extend_from_slice(&marker.to_le_bytes());
+            bytes.push(0xFF); // call dword ptr [iat_slot]
+            bytes.push(0x15);
+            bytes.extend_from_slice(&iat_slot.to_le_bytes());
+            bytes.extend_from_slice(&cmp_opcode);
+            bytes.extend_from_slice(&marker.to_le_bytes());
+            bytes.extend_from_slice(&[0x74, 0x06]); // jz +6 (skip "mov eax,0; ret")
+            bytes.push(0xB8); // mov eax, 0
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.push(0xC3); // ret
+            bytes.push(0xB8); // mov eax, 1
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.push(0xC3); // ret
+
+            // Safety: as in `call_gate`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+            }
+            let esp = guest_stack();
+            // Safety: as in `call_gate`.
+            let result = unsafe { call32(page, esp) };
+            assert_eq!(
+                result, 1,
+                "register loaded by opcode {load_opcode:#x} did not survive the gate call"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_handler_runs_on_the_host_thread_and_can_touch_rust_state() {
+        let _cleanup = Cleanup::new();
+        // The handler is ordinary Rust running on the real host thread
+        // (via the borrowed host stack in tequila_gate_glue), not some
+        // sandboxed callback - closing over and mutating real state
+        // works exactly as it would from any other call site.
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_clone = calls.clone();
+        let gate = Gate::new(1, Box::new(move |args: &[u32]| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            args[0] + 1
+        }));
+
+        for expected_calls in 1..=3 {
+            let result = call_gate(&gate, &[41], 0);
+            assert_eq!(result, 42);
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
+    }
+}
+

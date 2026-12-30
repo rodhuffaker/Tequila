@@ -42,8 +42,10 @@
 compile_error!("tequila-abi32 supports x86-64 hosts only");
 
 mod asm;
+mod gate;
 mod trampoline;
 
+pub use gate::Gate;
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,
 };

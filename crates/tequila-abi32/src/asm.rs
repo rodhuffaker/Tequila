@@ -63,3 +63,101 @@ global_asm!(
 extern "C" {
     pub(crate) fn tequila_call32(resume_slot: u64, exit32: u32, eip: u32, esp32: u32) -> u32;
 }
+
+// tequila_gate_glue: the shared landing point every Gate's per-gate
+// stub jumps to (see gate.rs's module doc for the full mechanism).
+//
+// On entry: r11d = this call's gate id, rsp = the guest's own ESP
+// (zero-extended; a far jump changes only CS:RIP, never RSP) at the
+// moment of its `call [iat_slot]`, so [rsp] is the guest's stdcall
+// return address and [rsp+4..] its arguments. r8/r9/r10 still hold the
+// outermost call32's saved host RSP/DS/ES (untouched — 32-bit code
+// cannot address r8-r15 at all), and must still hold them, unperturbed,
+// when this returns to 32-bit mode: the guest may make more gate calls,
+// or finally reach the outermost call32's own exit, before this thread
+// ever restores them for real.
+//
+// EBX/EBP/EDI/ESI (the low 32 bits of RBX/RBP/RDI/RSI) are *guest*
+// registers at this point — real 32-bit calling conventions guarantee a
+// callee preserves them, so this does too, saving each around the part
+// that needs it as scratch (RDI/RSI for the Rust call's own arguments)
+// and restoring all four before resuming 32-bit mode, exactly as any
+// real stdcall function would.
+//
+// R12-R15 are *not* touched at all, deliberately, even though nothing
+// here is entered via an ordinary `call` the compiler could see: a
+// first version used them as free scratch, reasoning (wrongly) that
+// since nothing calls this function in the usual sense, their SysV
+// callee-saved status didn't apply. It does, once "the function"
+// actually meant is tequila_call32 itself — Rust code at the outer
+// `call32()` call site trusts the ABI's promise that r12-r15 survive
+// that whole call, gate dispatch or not, and in a release build the
+// optimizer really does keep live values there across it (a debug
+// build happens not to, so this only ever broke optimized builds, and
+// only when a guest import called one of these gates). Every value
+// that must survive the call into Rust below is threaded through
+// EAX/ECX/EDX/R11 and a few bytes of the host stack instead.
+//
+// r8's value is also the *host's own real stack pointer* (it was
+// `rsp` right when the outermost tequila_call32 began), so it is
+// temporarily borrowed as a safe stack for the Rust call below — stack
+// memory below it is exactly as available as it would be had this
+// thread never entered 32-bit mode at all.
+global_asm!(
+    ".text",
+    ".globl tequila_gate_glue",
+    ".type tequila_gate_glue,@function",
+    "tequila_gate_glue:",
+    ".cfi_startproc",
+    "mov rax, rsp",
+    "mov rsp, r8",
+    "push r8",
+    "push r9",
+    "push r10",
+    "push rbx",
+    "push rbp",
+    "push rdi",
+    "push rsi",
+    "sub rsp, 32",
+    "mov qword ptr [rsp], rax",
+    "lea rdx, [rsp + 8]",
+    "lea rcx, [rsp + 16]",
+    "lea r8, [rsp + 24]",
+    "mov edi, r11d",
+    "mov esi, dword ptr [rsp]",
+    "call tequila_gate_dispatch",
+    "mov r11d, eax",
+    "mov ecx, dword ptr [rsp + 8]",
+    "mov edx, dword ptr [rsp + 16]",
+    "mov eax, dword ptr [rsp + 24]",
+    "add rsp, 32",
+    "pop rsi",
+    "pop rdi",
+    "pop rbp",
+    "pop rbx",
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    // Resume 32-bit execution via trampoline::resume32_addr (still in
+    // eax at this point): far-return there with the real target
+    // ESP/EIP already in EDX/ECX (not EAX, which the guest expects to
+    // hold the real stdcall result, now saved in r11d — resume32_addr
+    // leaves EAX alone, only EDX/ECX are its own inputs), rather than
+    // writing a far-return frame into guest memory (see trampoline.rs's
+    // doc on resume32_addr for why).
+    "sub rsp, 16",
+    "mov dword ptr [rsp], eax",
+    "mov dword ptr [rsp + 4], 0",
+    "mov dword ptr [rsp + 8], 0x23",
+    "mov dword ptr [rsp + 12], 0",
+    "mov eax, r11d",
+    "mov r11w, 0x2b",
+    "mov ds, r11w",
+    "mov es, r11w",
+    "retfq",
+    ".cfi_endproc",
+);
+
+extern "C" {
+    pub(crate) fn tequila_gate_glue();
+}

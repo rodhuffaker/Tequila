@@ -1421,3 +1421,96 @@ import binding, TLS, exceptions, resources, per-section protection
 (everything stays RWX today), and the 32-bit stdcall calling-convention
 layer that would make imports meaningful even if resolved. Those remain
 the real remaining work.
+
+## `Gate`: the dual of `call32` — 32-bit guest code calling back into Rust
+
+`call32` lets 64-bit host code run 32-bit guest code. Binding a real
+Win32 import needs the opposite direction too: 32-bit guest code
+calling an ordinary stdcall `call` through a function-pointer slot
+(exactly like calling a real DLL export), running arbitrary 64-bit Rust
+in response, and resuming 32-bit execution with a real return value —
+without the guest ever knowing it wasn't a real function. `Gate`
+(`tequila-abi32/src/gate.rs`) is that primitive: `Gate::new(n_args,
+handler)` registers a `Box<dyn Fn(&[u32]) -> u32 + Send + Sync>` and
+returns a `u32` entry address; writing that address into a guest-visible
+function-pointer slot (an IAT entry, for instance) makes calling it run
+`handler` with the guest's own stdcall arguments and see its return
+value in `EAX`, as if a real function had returned.
+
+Mechanism: each `Gate` gets its own two-hop stub page (reusing
+`build_two_hop_stub()`, extracted from the code `call32`'s own
+singleton trampoline already used) whose resume slot points at a tiny
+per-gate landing pad (`mov r11d, gate_id` then an absolute jump to a
+single shared `tequila_gate_glue` function, since a relative jump
+can't reliably reach it from an arbitrary low page). The far jump
+leaves `RSP` as the guest's own `ESP` and `R8` holding the *host's*
+real `RSP` from when the outermost `call32` began — reusable as a safe
+stack for calling real Rust. The glue switches to it, calls
+`tequila_gate_dispatch` (reads the guest's stdcall arguments straight
+out of guest memory — no translation needed, guest and host share one
+address space — looks up the registered closure, calls it, computes
+the popped `ESP`), and resumes 32-bit mode not by writing a far-return
+frame into *guest* memory (which could overlap memory the guest's own
+caller is still using) but by far-returning to a single shared
+`resume32_addr()` stub with the real target `EIP`/`ESP` passed through
+registers instead.
+
+Two real bugs found by writing adversarial tests, not by inspection,
+both in the hand-written `global_asm!` glue:
+
+- **EAX/ESP conflation.** The first `resume32_addr` stub (`mov esp,
+  eax; jmp ecx`) used `EAX` to carry the new `ESP`, but the glue had
+  just loaded the real stdcall *result* into `EAX` for the guest to
+  see — the stub's own `mov` destroyed it before the guest ever ran
+  again. Every gate call "worked" but returned garbage that, in hex,
+  was obviously a stray address. Fixed by moving the new-`ESP` payload
+  to `EDX`, leaving `EAX` solely for the result.
+- **Callee-saved registers not preserved — twice over.** Real x86
+  stdcall/cdecl guarantees a callee preserves `EBX`/`EBP`/`EDI`/`ESI`;
+  the glue used `EDI`/`ESI` as Rust-call argument registers and `EBX`
+  as scratch without saving the guest's originals first, silently
+  corrupting them. A 5-register-wide smoke test didn't happen to touch
+  those registers and passed; a new 500-iteration stress test using
+  `ESI` as a loop counter hung forever. Fixed by push/pop-ing all four
+  around the part that needs scratch, and adding a register-by-register
+  regression test pinning each one down individually. The *second*
+  instance of the same class of bug was subtler and release-mode-only:
+  a first fix used `R12`-`R15` as free scratch inside the glue,
+  reasoning that since nothing calls this function through an ordinary
+  `call` the compiler could see, SysV's callee-saved rules for those
+  registers didn't apply. They do — once "the function" actually meant
+  is `tequila_call32` itself, which Rust *does* call ordinarily at the
+  outer `call32()` site, and whose ABI contract promises `R12`-`R15`
+  survive the whole call, gate dispatch or not. A debug build never
+  keeps a live value in them across that call, so this was invisible
+  there; a release build's optimizer does, and a guest import calling a
+  gate corrupted whatever was live, reliably segfaulting a later test
+  only in `--release`. Fixed by routing every value that must survive
+  the Rust call through `EAX`/`ECX`/`EDX`/`R11` and a few bytes of the
+  borrowed host stack instead, touching `R12`-`R15` nowhere at all.
+
+A third, unrelated thing surfaced by the same release-mode testing
+pass, not a `Gate` bug: this machine's available `MAP_32BIT` address
+space is small and layout-sensitive enough (observed directly — a few
+dozen kilobytes in some release builds, over a gigabyte in others, on
+the same machine) that 11 tests' worth of never-freed 4 KiB pages were
+occasionally enough to exhaust it (`cargo test`'s default harness runs
+every test in one process, so leaks really do accumulate across them).
+Fixed with a `#[cfg(test)]`-only `Cleanup` guard (`trampoline.rs`) that
+frees everything a test allocated once it's declared and the test
+ends — not a production concern, since real Tequila usage wouldn't
+allocate anywhere near this volume of throwaway low pages.
+
+7 new tests in `tequila-abi32` (argument order, zero arguments,
+multiple distinct gates in one run, 500 sequential calls without
+drift, explicit callee-saved-register preservation, and real Rust
+closure state mutation via `Arc<AtomicU32>` across the round trip), all
+11 of that crate's tests confirmed passing repeatedly in both debug and
+release, serial and parallel. `cargo test --workspace`: 527 passed (up
+from 520). `cargo clippy --workspace`: no new warnings.
+
+Not done: `Gate` itself has no caller yet — wiring it into
+`tequila-loader32` (or a future import-binding layer) so a real Win32
+import like `ExitProcess` or `GetVersion` can be bound to actual
+Tequila behavior is the whole motivation for building it, and is the
+next piece.
