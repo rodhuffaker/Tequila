@@ -23,3 +23,4 @@ difference from the `tests/pe/` fixtures beyond the compiler itself.
 | `entry_lasterror32` | `tequila-loader32`'s first *stateful* import pair, `SetLastError`/`GetLastError`, sharing one real value across two IAT slots |
 | `entry_writefile32` | `tequila-loader32`'s `GetStdHandle`/`WriteFile` binding, delivering a real message to the real OS stdout via `write(2)` |
 | `entry_gettickcount32` | `tequila-loader32`'s `GetTickCount` binding, checked against a real wall-clock sandwich bound rather than an exact value |
+| `entry_tls32` | `tequila-loader32`'s TLS/TEB wiring, against a real native PE32 TLS directory — hand-assembled, not compiled (see its own `.s` source's comment for why), via `i686-w64-mingw32-ld`'s real `_tls_used` convention |

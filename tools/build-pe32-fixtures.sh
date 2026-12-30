@@ -11,6 +11,24 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cc="${CC:-i686-w64-mingw32-gcc}"
+as="${AS:-i686-w64-mingw32-as}"
+ld="${LD:-i686-w64-mingw32-ld}"
+
+# entry_tls32.s is hand-assembled, not compiled: this toolchain's C
+# compiler cannot produce a real native TLS directory at all (see that
+# file's own comment for the throwaway probes that confirmed it), so
+# this assembles and links it directly, the real i686-w64-mingw32-ld
+# backend's own `_tls_used`-symbol convention doing the real work.
+for src in "$root"/tests/pe32/entry_*.s; do
+    name="$(basename "$src" .s)"
+    obj="$(mktemp -t "$name-XXXXXX.o")"
+    "$as" "$src" -o "$obj"
+    "$ld" -e _entry --subsystem console --dynamicbase \
+        --file-alignment 0x200 --no-insert-timestamp \
+        "$obj" -o "$root/tests/pe32/$name.exe"
+    rm -f "$obj"
+    echo "built tests/pe32/$name.exe ($(wc -c < "$root/tests/pe32/$name.exe") bytes)"
+done
 
 for src in "$root"/tests/pe32/entry_*.c; do
     name="$(basename "$src" .c)"

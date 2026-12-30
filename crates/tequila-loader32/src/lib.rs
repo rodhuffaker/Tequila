@@ -51,10 +51,17 @@
 //! exiting ones; every other real Win32 function still has to be
 //! bound by hand, by whoever builds the `Imports` table.
 //!
-//! What a real loader has that this one deliberately does not, yet:
-//! TLS, exceptions, and resources. This loads one image, runs its
-//! entry point to completion on the calling thread, and hands back
-//! whatever it left in `EAX`.
+//! TLS is now wired ([`build_tls_teb`]): an image with a TLS directory
+//! gets a real, honest-subset TEB, with `FS` pointing at it for the
+//! guest's entire run (via [`tequila_abi32::call32_with_fs32`] instead
+//! of plain `call32`), a per-image TLS data block templated from the
+//! image's own raw data, and the one-entry "TLS pointer array" real
+//! Windows's own indirection uses, proven against a real
+//! linker-produced TLS directory (see `tests/pe32/entry_tls32.s`).
+//! TLS callbacks are not invoked; what a real loader has that this one
+//! deliberately does not, still: exceptions and resources. This loads
+//! one image, runs its entry point to completion on the calling
+//! thread, and hands back whatever it left in `EAX`.
 //!
 //! **Running genuinely malformed guest code can crash the host process,
 //! not just return an `Err`.** Header-level validation (bad magic,
@@ -76,7 +83,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tequila_abi32::{
-    mmap32bit_at, mprotect32, munmap32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
+    call32_with_fs32, fsgsbase_available, mmap32bit_at, mprotect32, munmap32, Gate, GateOutcome,
+    PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
@@ -351,6 +359,14 @@ pub enum LoadError {
     /// the same rather than leave the guest's IAT slot pointing at
     /// whatever the file happened to put there.
     UnresolvedImport { module: String, function: String },
+    /// The image declares a TLS directory, but this host's CPU/kernel
+    /// cannot run [`tequila_abi32::call32_with_fs32`] at all
+    /// (`fsgsbase_available()` is `false`) — present on every x86-64
+    /// Linux kernel since 5.9 on hardware from Ivy Bridge on, so this
+    /// is a real environment gap, not something any image does wrong.
+    /// Refusing to load is the honest choice here, not running the
+    /// image anyway with `FS` pointing at nothing it expects.
+    TlsRequiresFsgsbase,
 }
 
 impl From<PeError> for LoadError {
@@ -367,6 +383,10 @@ impl std::fmt::Display for LoadError {
             LoadError::UnresolvedImport { module, function } => {
                 write!(f, "unresolved import: {module}::{function}")
             }
+            LoadError::TlsRequiresFsgsbase => write!(
+                f,
+                "image declares a TLS directory, but this host's CPU/kernel cannot provide a real FS segment for it"
+            ),
         }
     }
 }
@@ -503,35 +523,187 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
 
     bind_imports(&image, mem, imports)?;
 
+    // Allocated before TLS setup (which needs real stack bounds for the
+    // TEB's StackBase/StackLimit) and before section protections lock
+    // in (harmless either way: this is a separate mapping from the
+    // image's own).
+    let stack_base = mmap32bit_at(0, DEFAULT_STACK_SIZE, PROT_READ | PROT_WRITE);
+    let _stack_mapping = Mapping32::new(stack_base, DEFAULT_STACK_SIZE);
+    let esp32 = (stack_base + DEFAULT_STACK_SIZE) as u32;
+
+    // `_tls_mappings` must outlive the call below if present, same
+    // reasoning as `_image_mapping`/`_stack_mapping`; `teb` is `Some`
+    // only when `tls_teb` built one, i.e. only when `image` actually
+    // declares a TLS directory.
+    let tls_teb = build_tls_teb(&image, mem, base, delta, stack_base, esp32)?;
+    let (_tls_mappings, teb) = match tls_teb {
+        Some((teb_mapping, data_mapping, teb_addr)) => {
+            (Some((teb_mapping, data_mapping)), Some(teb_addr))
+        }
+        None => (None, None),
+    };
+
     // Lock each section down to its own real declared protection only
-    // now: both the section-data copy above and import binding just
-    // above need every section writable (and, for .text, executable
-    // too, since this loader has no separate write-then-finalize step)
+    // now: the section-data copy, import binding, and TLS setup above
+    // all need every section writable (and, for .text, executable too,
+    // since this loader has no separate write-then-finalize step)
     // regardless of what it will really need once the guest actually
     // runs.
     apply_section_protections(&image, base, mem.len(), opt.size_of_headers as usize)?;
 
-    let stack_base = mmap32bit_at(0, DEFAULT_STACK_SIZE, PROT_READ | PROT_WRITE);
-    let _stack_mapping = Mapping32::new(stack_base, DEFAULT_STACK_SIZE);
-    let esp32 = (stack_base + DEFAULT_STACK_SIZE) as u32;
     let eip = base as u32 + opt.address_of_entry_point;
 
     // Safety: `eip` is inside the image just mapped above, with execute
     // permission; every address from `esp32 - 20` through `esp32`
     // (exclusive) is inside the freshly mapped, writable guest stack.
-    let result = unsafe { tequila_abi32::call32(eip, esp32) };
+    // When `teb` is `Some`, it is a fresh, valid mapping `build_tls_teb`
+    // just built, and `fsgsbase_available()` was already confirmed
+    // there before using it.
+    let result = match teb {
+        Some(teb_addr) => unsafe { call32_with_fs32(eip, esp32, teb_addr) },
+        None => unsafe { tequila_abi32::call32(eip, esp32) },
+    };
 
     // This loader supports exactly one image per call and nothing it ran
     // can still reference this memory once call32 has returned (no
-    // guest threads, no callbacks into it), so both mappings are freed
-    // here — `_image_mapping`/`_stack_mapping` dropping at the end of
-    // this function — rather than leaked: a caller loading more than
-    // one image in the same process (as every test in this crate does)
-    // would otherwise exhaust low, under-4-GiB address space, or
-    // collide with the next image's own preferred-base hint, after only
-    // a few loads.
+    // guest threads, no callbacks into it), so every mapping is freed
+    // here — `_image_mapping`/`_stack_mapping`/`_tls_mappings` dropping
+    // at the end of this function — rather than leaked: a caller
+    // loading more than one image in the same process (as every test in
+    // this crate does) would otherwise exhaust low, under-4-GiB address
+    // space, or collide with the next image's own preferred-base hint,
+    // after only a few loads.
 
     Ok(result)
+}
+
+/// Builds this loader's own honest-subset TEB, and — only if `image`
+/// declares a TLS directory — the per-image TLS data block and the
+/// one-entry "TLS pointer array" real Windows's own
+/// `fs:[0x2C]`-based indirection uses, via `fs:[0x2C]` ->
+/// one-entry array -> `array[_tls_index]` (`_tls_index` is always `0`
+/// here: this loader only ever runs one module) -> the module's own
+/// TLS data block. Proven against a real linker-produced TLS
+/// directory, not a synthetic one — see `tests/pe32/entry_tls32.s`'s
+/// own comment for why that fixture is hand-assembled rather than
+/// compiled.
+///
+/// Returns `None` for an image with no TLS directory at all;
+/// [`load_and_run_with_imports`] runs such an image through plain
+/// [`tequila_abi32::call32`] in that case, since nothing needs `FS` to
+/// be anything in particular. Returns
+/// [`LoadError::TlsRequiresFsgsbase`] rather than a TEB for an image
+/// that *does* declare one, on a host that cannot provide a real `FS`
+/// segment at all — never silently running such an image without one.
+///
+/// What this builds is a genuinely honest *subset* of a real TEB, not
+/// a full one: `ExceptionList` (`0xFFFFFFFF` — no SEH chain, since this
+/// loader has none yet), `StackBase`/`StackLimit` (the real bounds of
+/// the guest stack `load_and_run_with_imports` itself allocated),
+/// `Self`, and `ThreadLocalStoragePointer` are filled in because they
+/// are cheap and correct to fill in; most other real TEB fields (the
+/// PEB pointer, `LastErrorValue` — note this is a *different* storage
+/// from `Imports::bind_standard_last_error`'s `GetLastError`/
+/// `SetLastError`, so compiled code that reads `fs:[0x34]` directly
+/// rather than calling the API would not see the same value — fiber
+/// data, and more) are simply left zero, the same honest-gap
+/// discipline as everywhere else in this loader.
+/// `AddressOfCallBacks`, when an image declares one, is read but never
+/// invoked: TLS callbacks are not supported yet.
+fn build_tls_teb(
+    image: &PeImage32,
+    mem: &mut [u8],
+    base: usize,
+    delta: i64,
+    stack_base: usize,
+    stack_top: u32,
+) -> Result<Option<(Mapping32, Mapping32, u32)>, LoadError> {
+    const TEB_EXCEPTION_LIST_OFFSET: usize = 0x00;
+    const TEB_STACK_BASE_OFFSET: usize = 0x04;
+    const TEB_STACK_LIMIT_OFFSET: usize = 0x08;
+    const TEB_SELF_OFFSET: usize = 0x18;
+    const TEB_TLS_POINTER_OFFSET: usize = 0x2C;
+    // One page is ample for the TEB (only touched up to 0x2C above) and
+    // the one-entry TLS pointer array, which this puts well clear of
+    // every TEB field this loader fills in.
+    const TEB_PAGE_SIZE: usize = PAGE_SIZE;
+    const TLS_ARRAY_OFFSET: usize = 0x100;
+
+    let Some(tls) = image.tls_directory()? else {
+        return Ok(None);
+    };
+    if !fsgsbase_available() {
+        return Err(LoadError::TlsRequiresFsgsbase);
+    }
+
+    // `tls`'s own fields are virtual addresses relative to the image's
+    // *preferred* base (they come straight from the original file
+    // bytes, not from the relocated `mem`), exactly like
+    // `opt.address_of_entry_point` elsewhere in this loader — `+ delta`
+    // is the same adjustment `eip`'s own computation makes.
+    let effective = |va: u32| -> u32 { (va as i64 + delta) as u32 };
+
+    let start = effective(tls.start_address_of_raw_data);
+    let end = effective(tls.end_address_of_raw_data);
+    if end < start {
+        return Err(LoadError::Malformed(
+            "TLS EndAddressOfRawData precedes StartAddressOfRawData",
+        ));
+    }
+    let raw_len = (end - start) as usize;
+    let total_len = raw_len
+        .checked_add(tls.size_of_zero_fill as usize)
+        .ok_or(LoadError::Malformed("TLS data size overflows"))?;
+
+    let start_rva = (start as usize)
+        .checked_sub(base)
+        .ok_or(LoadError::Malformed("TLS raw data starts outside the image"))?;
+    let template = mem
+        .get(start_rva..start_rva + raw_len)
+        .ok_or(LoadError::Malformed("TLS raw data range outside the image"))?
+        .to_vec();
+
+    let data_len = total_len.max(1).next_multiple_of(PAGE_SIZE);
+    let data_base = mmap32bit_at(0, data_len, PROT_READ | PROT_WRITE);
+    let data_mapping = Mapping32::new(data_base, data_len);
+    // Safety: `data_base` is a fresh mapping at least `data_len` bytes
+    // long, just allocated above with read/write permission.
+    let data_mem = unsafe { std::slice::from_raw_parts_mut(data_base as *mut u8, data_len) };
+    data_mem[..raw_len].copy_from_slice(&template);
+    // The zero-fill tail (`total_len - raw_len` bytes) is already
+    // zero: a fresh anonymous mapping always reads as zero.
+
+    // Writes this module's own (always `0`) TLS index into the image's
+    // own `_tls_index` memory, exactly where compiled guest code reads
+    // it from.
+    let index_addr = effective(tls.address_of_index);
+    let index_rva = (index_addr as usize)
+        .checked_sub(base)
+        .ok_or(LoadError::Malformed("TLS AddressOfIndex outside the image"))?;
+    mem.get_mut(index_rva..index_rva + 4)
+        .ok_or(LoadError::Malformed("TLS AddressOfIndex outside the image"))?
+        .copy_from_slice(&0u32.to_le_bytes());
+
+    let teb_base = mmap32bit_at(0, TEB_PAGE_SIZE, PROT_READ | PROT_WRITE);
+    let teb_mapping = Mapping32::new(teb_base, TEB_PAGE_SIZE);
+    // Safety: `teb_base` is a fresh mapping at least `TEB_PAGE_SIZE`
+    // bytes long, just allocated above with read/write permission.
+    let teb_mem = unsafe { std::slice::from_raw_parts_mut(teb_base as *mut u8, TEB_PAGE_SIZE) };
+
+    let array_addr = teb_base as u32 + TLS_ARRAY_OFFSET as u32;
+    teb_mem[TLS_ARRAY_OFFSET..TLS_ARRAY_OFFSET + 4]
+        .copy_from_slice(&(data_base as u32).to_le_bytes());
+
+    teb_mem[TEB_EXCEPTION_LIST_OFFSET..TEB_EXCEPTION_LIST_OFFSET + 4]
+        .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    teb_mem[TEB_STACK_BASE_OFFSET..TEB_STACK_BASE_OFFSET + 4].copy_from_slice(&stack_top.to_le_bytes());
+    teb_mem[TEB_STACK_LIMIT_OFFSET..TEB_STACK_LIMIT_OFFSET + 4]
+        .copy_from_slice(&(stack_base as u32).to_le_bytes());
+    teb_mem[TEB_SELF_OFFSET..TEB_SELF_OFFSET + 4].copy_from_slice(&(teb_base as u32).to_le_bytes());
+    teb_mem[TEB_TLS_POINTER_OFFSET..TEB_TLS_POINTER_OFFSET + 4]
+        .copy_from_slice(&array_addr.to_le_bytes());
+
+    Ok(Some((teb_mapping, data_mapping, teb_base as u32)))
 }
 
 /// PE32's legacy, absolute-address relocation kinds, applied directly
@@ -1042,6 +1214,48 @@ mod tests {
             "GetTickCount's result ({result}ms) should never exceed the \
              real wall-clock time this whole call took ({max_elapsed}ms)"
         );
+    }
+
+    #[test]
+    fn tls_directory_gets_a_real_teb_and_fs_wired_through() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        // entry_tls32.exe's `entry()` is the real compiled access
+        // pattern for `return ++tls_counter;` under a real
+        // `__declspec(thread)` variable: fs:[0x2C] -> this loader's
+        // one-entry TLS pointer array -> _tls_index (poisoned to
+        // 0xFFFFFFFF in the fixture itself, so a loader that forgot to
+        // write it would be caught immediately) -> the module's own
+        // TLS data block, templated from the real linker-produced TLS
+        // directory at 0x1000, incremented, and written back.
+        let exe = include_bytes!("../../../tests/pe32/entry_tls32.exe");
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 0x1001, "template value 0x1000, incremented once");
+    }
+
+    #[test]
+    fn tls_data_is_fresh_on_every_run_not_shared_across_them() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        // If the TLS data block were somehow reused or persisted
+        // across loads instead of freshly built from the template each
+        // time, the second run would see 0x1002 (the first run's
+        // write), not 0x1001 again.
+        let exe = include_bytes!("../../../tests/pe32/entry_tls32.exe");
+        for _ in 0..3 {
+            // Safety: as above.
+            let result = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+                .expect("fixture should load and run");
+            assert_eq!(result, 0x1001);
+        }
     }
 
     #[test]

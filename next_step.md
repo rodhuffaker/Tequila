@@ -2054,3 +2054,85 @@ tequila-abi32 --all-targets`: no issues.
 Not done: the loader32-level TLS directory/TEB/`_tls_index` work;
 exceptions, resources, CRT-level termination, and every other real
 Win32 import.
+
+## TLS, part two: a real TEB and a real linker-produced TLS directory
+
+The loader32-level half of TLS, finishing what part one started.
+`tequila-loader32::build_tls_teb` parses an image's TLS directory (via
+a `tequila-pe` fix below), and if present builds this loader's own
+honest-subset TEB — `ExceptionList` (`0xFFFFFFFF`, no SEH chain),
+`StackBase`/`StackLimit` (the real guest stack's own bounds), `Self`,
+and `ThreadLocalStoragePointer` (`fs:[0x2C]`) filled in because they
+are cheap and correct to; the PEB pointer, `LastErrorValue` (a
+*different* storage from `SetLastError`/`GetLastError`'s own, worth
+flagging since compiled code that reads `fs:[0x34]` directly would
+notice), and more left zero, same honest-gap discipline as everywhere
+else here — plus a per-image TLS data block (the directory's own raw
+template, copied into a fresh mapping, zero-fill appended) and the
+one-entry "TLS pointer array" real Windows's own `fs:[0x2C]`-based
+indirection always goes through, even with only one module to index.
+`_tls_index` (always `0`, since this loader never has a second module)
+is written into the image's own memory, exactly where compiled guest
+code reads it from. The guest then runs through
+`tequila_abi32::call32_with_fs32` instead of plain `call32`, with `FS`
+pointing at the new TEB for its whole run.
+
+Real work, found along the way rather than assumed: `PeImage32::
+tls_directory` was calling the PE32+ TLS parser directly -
+`IMAGE_TLS_DIRECTORY64`'s 40-byte, all-`u64` layout, not
+`IMAGE_TLS_DIRECTORY32`'s genuinely different 24-byte, all-`u32`
+layout - reading every field at the wrong offset (or outright
+rejecting a real 24-byte directory on the 40-byte size check). Fixed
+in `tequila-pe` with a real `TlsDirectory32`/`parse_tls32`, its own
+test, and a confirmed regression (rigged the old behavior back
+temporarily, watched the directory fail to parse at all, restored it).
+
+Proving the loader-level work end to end needed a real fixture with a
+real TLS directory, and that took real investigation too: this
+project's `i686-w64-mingw32-gcc` toolchain cannot produce one at all
+under the `-nostdlib`/`-ffreestanding` build every other PE32 fixture
+here uses - confirmed directly with throwaway probes before writing
+any fixture: `__declspec(thread)` is silently dropped with a compiler
+warning, and GNU `__thread` compiles but pulls in
+`__emutls_get_address`, emulated-TLS runtime support nothing here
+links against. The fix was to stop asking the C compiler for TLS at
+all and use the real mechanism CRT startup code itself relies on
+directly: a symbol named `_tls_used` pointing at a hand-written
+`IMAGE_TLS_DIRECTORY32`, which the real `i686-w64-mingw32-ld` backend
+recognizes and uses to populate the optional header's own TLS data
+directory entry - confirmed with a probe, including that the
+directory's own three address fields each get a real
+`IMAGE_REL_BASED_HIGHLOW` relocation entry in `.reloc`, so this
+loader's existing, already-proven relocation code fixes them up
+correctly with zero TLS-specific relocation handling needed.
+`tests/pe32/entry_tls32.s` is that fixture's real source (hand
+-assembled, not compiled), rebuilt through `tools/build-pe32-fixtures.sh`
+(extended to assemble+link `.s` fixtures as well as compile `.c`
+ones); `tequila-pe`'s own TLS32 parser test uses a separate,
+hand-built synthetic image instead, following the exact precedent the
+existing PE32+ TLS test already set for the same reason.
+
+Two new `tequila-loader32` tests (16, was 14): the fixture's real
+compiled access pattern for `return ++tls_counter;` under
+`__declspec(thread)` (`fs:[0x2C]` -> array -> `_tls_index` -> this
+module's own TLS block, incremented and written back) resuming with
+the real incremented value; and the same image run three times in a
+row, proving the TLS block is fresh per load rather than shared or
+persisted. The fixture poisons its own `_tls_index` to `0xFFFFFFFF`
+in its raw `.data`, so a loader that forgot to write it would be
+caught immediately (a segfault, not a quiet wrong answer) rather than
+coincidentally reading a real `0` left over from somewhere else.
+Confirmed real: corrupted the index-write to a wrong value and
+watched the fixture crash, then restored it. `tequila-pe` gained one
+new test (its TLS32 parser's own), `tequila-loader32` gained two
+(this section's own); `cargo test --workspace` passes everything,
+verified repeatedly across debug/release and serial/parallel. `cargo
+clippy`: no new warnings in any file this touched.
+
+An image that declares TLS on a host without `FSGSBASE`
+(`fsgsbase_available()` false) is `LoadError::TlsRequiresFsgsbase`,
+not a silent run with no real `FS` segment.
+
+Not done: TLS callbacks (read from the directory, never invoked);
+exceptions, resources, CRT-level termination, and every other real
+Win32 import.
