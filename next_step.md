@@ -138,6 +138,22 @@ Direct2D API call immediately precedes the bad pointer being stored —
 the broader traces this session were too noisy (mixed with everything
 else the user was testing) to pin that down conclusively.
 
+## Follow-up (2026-12-29)
+
+Added `--click-surface ID,X,Y[,N]` to the headless CLI so scripted input can
+target a non-focused popup surface. This makes RootsMagic's non-activating
+Edit menu usable in a deterministic headless run. A copied one-person demo
+tree opened the Edit Person view and stayed running for 60 seconds with no
+first-chance access violation. That is not the reported failing person or a
+populated tree, so it does not close the intermittent-crash issue.
+
+Also hardened DirectWrite interface out parameters: `CreateTextFormat`,
+`CreateTextLayout`, both `CreateGlyphRunAnalysis` overloads,
+`GetFirstMatchingFont`, and `GetFaceNames` now clear their interface outputs
+before work that can fail. This prevents a failed call from leaving an old
+stack value in an output slot. The focused run did not reproduce the crash;
+qualification against the known failing record remains the next step.
+
 ---
 
 Two performance directions are still open from before this session:

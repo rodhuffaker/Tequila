@@ -41,19 +41,28 @@ struct Options<'a> {
     /// confirming a window actually rendered visible content rather than
     /// a blank surface, without needing a desktop.
     dump_frame: Option<&'a str>,
-    /// `--click X,Y[,N]` (repeatable, headless only): injects N left clicks
-    /// (default 1; `2` = a double-click, needed to open dialogs like Edit
-    /// Person from a list or grid) at that point on the focused surface,
-    /// 3 seconds after the previous click (or startup, for the first one).
+    /// `--click X,Y[,N]` and `--click-surface ID,X,Y[,N]` (repeatable,
+    /// headless only): injects N left clicks (default 1) at that point on
+    /// the focused surface or the explicitly named surface, respectively.
+    /// A double-click can open dialogs like Edit Person. Clicks are spaced
+    /// 3 seconds apart, starting 3 seconds after startup.
     /// A coarse way to
     /// script past a screen with nothing to wait on besides a fixed delay;
     /// `tests.rs`'s headless probes wait on a window title appearing
     /// instead, when the guest gives one to wait on.
-    clicks: Vec<(i32, i32, u32)>,
+    clicks: Vec<Click>,
     /// Everything after a literal `--`: the guest's own arguments, passed
     /// through untouched. `tequila`'s own flags must come before the path;
     /// nothing after `--` is looked at.
     guest_args: Vec<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    surface: Option<u64>,
+    x: i32,
+    y: i32,
+    count: u32,
 }
 
 /// `--drive C=/some/dir`: which host directory a drive letter is.
@@ -137,28 +146,56 @@ fn parse_args(args: &[String]) -> Result<Options<'_>, String> {
                         .as_str(),
                 );
             }
-            "--click" => {
-                let spec = iter.next().ok_or("--click needs a value like X,Y")?;
+            "--click" | "--click-surface" => {
+                let option = arg.as_str();
+                let spec = iter.next().ok_or_else(|| {
+                    if option == "--click-surface" {
+                        "--click-surface needs a value like ID,X,Y".to_owned()
+                    } else {
+                        "--click needs a value like X,Y".to_owned()
+                    }
+                })?;
                 let mut parts = spec.split(',');
+                let surface = if option == "--click-surface" {
+                    Some(
+                        parts
+                            .next()
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .ok_or("bad --click-surface: expected ID,X,Y[,N]")?,
+                    )
+                } else {
+                    None
+                };
                 let x = parts
                     .next()
                     .and_then(|v| v.trim().parse::<i32>().ok())
-                    .ok_or("bad --click: expected X,Y[,N]")?;
+                    .ok_or("bad click coordinates: expected X,Y[,N]")?;
                 let y = parts
                     .next()
                     .and_then(|v| v.trim().parse::<i32>().ok())
-                    .ok_or("bad --click: expected X,Y[,N]")?;
+                    .ok_or("bad click coordinates: expected X,Y[,N]")?;
                 // Optional third field: number of clicks (2 = double-click).
                 let count = parts
                     .next()
                     .and_then(|v| v.trim().parse::<u32>().ok())
                     .unwrap_or(1)
                     .max(1);
-                clicks.push((x, y, count));
+                if parts.next().is_some() {
+                    return Err("bad click: expected X,Y[,N] or ID,X,Y[,N]".into());
+                }
+                clicks.push(Click {
+                    surface,
+                    x,
+                    y,
+                    count,
+                });
             }
             "--" if path.is_some() => {
                 if dump_frame.is_some() && display == "linux" {
                     return Err("--dump-frame needs --display headless (the default)".into());
+                }
+                if !clicks.is_empty() && display == "linux" {
+                    return Err("--click and --click-surface need --display headless".into());
                 }
                 return Ok(Options {
                     trace,
@@ -336,9 +373,10 @@ fn map_wine_documents(namespace: &mut Namespace, drive_c: &Path) {
 /// `--dump-frame DIR` (headless display only) writes every live surface's
 /// last presented frame to `DIR` as a PPM on exit, so a headless run can be
 /// checked visually without a desktop.
-/// `--click X,Y` (repeatable, headless only) scripts past screens with no
-/// title or other state to wait on: each one injects a left click at that
-/// point, 3 seconds after the previous click or startup.
+/// `--click X,Y` or `--click-surface ID,X,Y` (repeatable, headless only)
+/// scripts past screens with no title or other state to wait on: each one
+/// injects a left click at that point on the focused or named surface,
+/// respectively, 3 seconds after the previous click or startup.
 /// Anything after a literal `--` is the guest's own command-line
 /// arguments: `GetCommandLineA`/`W` return `path` followed by them, quoted
 /// (see [`build_command_line`]). Exits the process itself with the guest's
@@ -422,7 +460,7 @@ pub fn run(args: &[String]) -> i32 {
         let clicks = options.clicks.clone();
         std::thread::spawn(move || {
             use tequila_host::DisplayEvent;
-            for (x, y, count) in clicks {
+            for click in clicks {
                 std::thread::sleep(std::time::Duration::from_secs(3));
                 // RootsMagic can spend several seconds initializing its
                 // graphics and font services before it creates a surface.
@@ -430,17 +468,21 @@ pub fn run(args: &[String]) -> i32 {
                 // original three-second mark.
                 let mut surface_id = None;
                 for _ in 0..60 {
-                    surface_id = headless
-                        .surfaces()
-                        .into_iter()
-                        .filter(|(_, surface)| surface.visible)
-                        .max_by_key(|(_, surface)| {
-                            (
-                                surface.focused,
-                                u64::from(surface.width) * u64::from(surface.height),
-                            )
-                        })
-                        .map(|(id, _)| id);
+                    let surfaces = headless.surfaces().into_iter().filter(|(id, surface)| {
+                        surface.visible && click.surface.is_none_or(|wanted| id.0 == wanted)
+                    });
+                    surface_id = if click.surface.is_some() {
+                        surfaces.map(|(id, _)| id).next()
+                    } else {
+                        surfaces
+                            .max_by_key(|(_, surface)| {
+                                (
+                                    surface.focused,
+                                    u64::from(surface.width) * u64::from(surface.height),
+                                )
+                            })
+                            .map(|(id, _)| id)
+                    };
                     if surface_id.is_some() {
                         break;
                     }
@@ -450,10 +492,16 @@ pub fn run(args: &[String]) -> i32 {
                     eprintln!("tequila: --click found no surface");
                     return;
                 };
-                headless.inject(id, DisplayEvent::PointerMoved { x, y });
+                headless.inject(
+                    id,
+                    DisplayEvent::PointerMoved {
+                        x: click.x,
+                        y: click.y,
+                    },
+                );
                 // `count` presses in quick succession: 2 = a double-click,
                 // which RootsMagic needs to open Edit Person from a list/grid.
-                for i in 0..count {
+                for i in 0..click.count {
                     if i > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(60));
                     }
@@ -472,7 +520,16 @@ pub fn run(args: &[String]) -> i32 {
                         },
                     );
                 }
-                eprintln!("tequila: --click injected at ({x}, {y}) x{count}");
+                eprintln!(
+                    "tequila: --click{} injected at ({}, {}) x{}",
+                    click
+                        .surface
+                        .map(|id| format!("-surface {id}"))
+                        .unwrap_or_default(),
+                    click.x,
+                    click.y,
+                    click.count
+                );
             }
         });
     }
@@ -695,7 +752,7 @@ fn dump_frames(headless: &HeadlessDisplay, dir: &str) {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--cwd HOST-DIR] [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] [--click X,Y]... <file.exe> [-- args...]"
+        "usage: tequila run [--trace] [--trace-file PATH] [--timeout-ms MILLISECONDS] [--drive LETTER=DIR]... [--cwd HOST-DIR] [--env NAME=VALUE]... [--display headless|linux] [--dump-frame DIR] [--click X,Y[,N] | --click-surface ID,X,Y[,N]]... <file.exe> [-- args...]"
     );
     EXIT_USAGE
 }

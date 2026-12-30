@@ -6643,7 +6643,11 @@ fn initialize_objects<'h, H: Host + Sync>(
             let Some(state) = weak.upgrade() else { return };
             let output = call.u64(8) as usize;
             if output == 0 {
-                call.set_return_u64(0x8007_0057);
+                call.set_return_u64(0x8000_4003); // E_POINTER
+                return;
+            }
+            if !write_null_interface(&state, output) {
+                call.set_return_u64(0x8000_4003); // E_POINTER
                 return;
             }
             let size = call.f32(6).clamp(1.0, 256.0);
@@ -6721,7 +6725,11 @@ fn initialize_objects<'h, H: Host + Sync>(
             }
             let out = call.u64(4) as usize;
             if out == 0 {
-                call.set_return_u64(0x8007_0057);
+                call.set_return_u64(0x8000_4003); // E_POINTER
+                return;
+            }
+            if !write_null_interface(&state, out) {
+                call.set_return_u64(0x8000_4003); // E_POINTER
                 return;
             }
             let object = if (weight, stretch, style) == (400, 5, 0) {
@@ -7439,6 +7447,12 @@ fn initialize_objects<'h, H: Host + Sync>(
         let names_out = call.u64(2) as usize;
         let exists_out = call.u64(3) as usize;
         if names_out == 0 || exists_out == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        if !write_null_interface(&state, names_out)
+            || state.host.write(exists_out, &0u32.to_le_bytes()).is_err()
+        {
             call.set_return_u64(0x8000_4003);
             return;
         }
@@ -8260,6 +8274,10 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8000_4003);
             return;
         }
+        if !write_null_interface(&state, output) {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
         let Some(glyph_run) = read_glyph_run(&state, call.u64(1) as usize) else {
             trace_glyph_analysis_failure(&state, "factory", 0x8007_0057, call.u64(1) as usize);
             call.set_return_u64(0x8007_0057);
@@ -8314,6 +8332,10 @@ fn initialize_objects<'h, H: Host + Sync>(
         let output = call.u64(9) as usize;
         let glyph_run_ptr = call.u64(1) as usize;
         if output == 0 {
+            call.set_return_u64(0x8000_4003);
+            return;
+        }
+        if !write_null_interface(&state, output) {
             call.set_return_u64(0x8000_4003);
             return;
         }
@@ -8931,7 +8953,11 @@ fn text_layout_entry<'h, H: Host + Sync>(
             let Some(state) = weak.upgrade() else { return };
             let output = call.u64(output_index) as usize;
             if output == 0 {
-                call.set_return_u64(0x8007_0057);
+                call.set_return_u64(0x8000_4003); // E_POINTER
+                return;
+            }
+            if !write_null_interface(&state, output) {
+                call.set_return_u64(0x8000_4003); // E_POINTER
                 return;
             }
             let text_ptr = call.u64(1) as usize;
@@ -10249,6 +10275,13 @@ fn read_brush_color<'h, H: Host + Sync>(state: &ProcessState<'h, H>, brush: usiz
     let mut bytes = [0u8; 4];
     state.host.read(brush.checked_add(8)?, &mut bytes).ok()?;
     Some(u32::from_le_bytes(bytes))
+}
+
+/// COM methods with interface out parameters leave those outputs null when
+/// they fail. Some callers retain the output slot even after a failed call,
+/// so never let its previous stack contents masquerade as an interface.
+fn write_null_interface<H: Host>(state: &ProcessState<'_, H>, output: usize) -> bool {
+    output != 0 && state.host.write(output, &0u64.to_le_bytes()).is_ok()
 }
 
 fn output_object_stub(arg_index: usize, object: usize, result: u32) -> Vec<u8> {
