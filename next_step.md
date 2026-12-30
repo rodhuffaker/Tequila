@@ -231,6 +231,51 @@ not a short list of fixable spots. Both fixes are kept (real, verified,
 harmless on their own); whether to pursue a global-allocator swap next
 is the open decision.
 
+**The malloc-arena-contention theory above is wrong — tested and
+disproved, not just undecided.** Tried the global-allocator swap the
+previous entry left open: added `mimalloc` as `tequila-cli`'s
+`#[global_allocator]` (confirmed actually linked via `nm` showing
+`mi_malloc*` symbols), full workspace tests still pass (the 2
+`tequila-window` hit-testing failures seen once are pre-existing and
+unrelated — reproduced identically with `git stash` on the unmodified
+tree too). Re-profiled the identical workload: `futex` still ~82% of
+syscall time, ~15,000 calls — statistically unchanged from before the
+swap. mimalloc's whole design point is thread-local heaps with no shared
+arena lock; if malloc contention were the real cause, this should have
+removed it almost entirely. It didn't move at all, which means the
+`strace -f -k`/`addr2line` attribution chasing `time::picture`,
+`library::Lifetimes::unreachable`, and `core::str::iter::SplitInternal`
+across three rounds was very likely misattributing addresses the whole
+time (a known hazard with heavily-monomorphized/inlined Rust code and
+identical-code-folding in release builds: `addr2line` can report the
+wrong one of several merged-identical function bodies). **Reverted the
+mimalloc change** — no proven benefit, not worth the dependency.
+`time::picture`'s and `library::Lifetimes::unreachable()`'s own fixes
+are kept regardless (both still remove real, unnecessary per-call
+allocation, verified by passing tests), but neither should be credited
+with fixing contention — they didn't, and nothing here should be read
+as still pointing at allocation.
+
+**Where this actually leaves the futex question**: the cleanly-resolved,
+high-confidence hits from earlier profiling were
+`<MessageSignal>::wait_until`/`signal` (`behaviors/state.rs`, used for
+cross-thread Windows message delivery) and
+`KernelMutex::enter_blocking`'s own genuine blocking branch — both
+correctly symbolized with exact file:line, no ambiguity, in every
+sample. The likeliest real explanation now is that RootsMagic simply
+runs several threads that legitimately block on and wake each other very
+often as part of its own normal operation (timers, cross-thread
+`SendMessage`, FireMonkey's own internal coordination) — which may not
+be a Tequila inefficiency to fix at all, just the real synchronization
+cost of accurately emulating a busy multi-threaded Windows GUI
+application. Confirming that (versus some other Tequila-side
+inefficiency still hiding behind misattributed symbols) would need a
+different measurement method than address-based `strace` attribution —
+e.g., instrumenting `MessageSignal`/`KernelMutex` directly with a
+call-count counter behind an env-gated diagnostic, the same style this
+project already uses elsewhere, rather than trusting `addr2line` against
+an optimized binary again.
+
 ---
 
 Linux has an embedded GTK3 picker with all filters visible in one dialog,
