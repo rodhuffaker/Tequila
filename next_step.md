@@ -1514,3 +1514,59 @@ Not done: `Gate` itself has no caller yet — wiring it into
 import like `ExitProcess` or `GetVersion` can be bound to actual
 Tequila behavior is the whole motivation for building it, and is the
 next piece.
+
+## Wiring `Gate` into `tequila-loader32`: real import binding
+
+`Gate` now has a caller. `tequila-loader32` gets a new `Imports` table
+(`bind(module, function, arity, handler)`) and
+`load_and_run_with_imports(data, &imports)`: after relocations, a new
+`bind_imports` walks `image.imports()` (already fully parsed by
+`tequila-pe`'s PE32 import support) and, for every function the table
+has a handler for, creates a `Gate` and writes its entry address
+straight into the image's own IAT slot (`ImportedFunction::iat_rva`,
+already resolved per-function regardless of 32- vs 64-bit thunk width).
+An import the table has no handler for — including any ordinal-only
+import, not yet supported by name resolution here — is
+`LoadError::UnresolvedImport` rather than a silently garbage IAT slot;
+real Windows refuses to load such an image too. `load_and_run` itself
+is now a thin wrapper calling this with an empty table, so an image
+that imports anything at all still fails to load exactly as before.
+
+Proven real, not just plumbed: `entry_imports32.exe` (an existing
+fixture, built from `entry_imports32.c`'s `ExitProcess(3); return 0;`)
+loads, its one `KERNEL32.dll::ExitProcess` import resolves to a `Gate`
+bound to a Rust closure, the guest's real `call [iat_slot]` instruction
+reaches that closure with the real argument (`3`, captured and
+asserted), and 32-bit execution resumes correctly afterward, reaching
+the guest's own `return 0` — `call32` returns `0`, matching the
+disassembly (`call [0x403030]` then `mov eax,0; ret`). A second test
+confirms the same image with an *empty* `Imports` table fails to load
+with `UnresolvedImport` rather than running with garbage.
+
+Not a real `ExitProcess` yet, deliberately: `Gate` always resumes
+32-bit execution with a return value, the same contract as a real
+function returning — there is no way yet to make an import actually
+*stop* the guest the way `ExitProcess` really would (unlike
+`tequila-abi`'s 64-bit import layer, which has `ImportCall::request_exit`
+precisely for this). That needs its own mechanism on top of `Gate`,
+not yet built, and is the natural next piece once more than one real
+import needs binding.
+
+Found and fixed a real, independent bug while adding the first test
+that makes `load_and_run` fail *after* already allocating the image's
+mapping (every previous error path failed before any `mmap32bit_at`
+call): nothing freed that mapping on an error exit, only on success,
+so a rejected image leaked its mapping at its own preferred base —
+silently breaking every later test or load that asked for the same
+address. Fixed with a small `Mapping32` RAII guard (frees on drop,
+success or error alike) wrapping both the image and stack mappings,
+replacing the two explicit `munmap32` calls that only ran on the
+happy path. This bug predates this change (the relocation-failure path
+had the identical gap) but was never exercised by a test until
+`UnresolvedImport` added the first error path a real fixture could
+reach after allocation.
+
+6 tests in `tequila-loader32` (up from 4), confirmed passing
+repeatedly in debug and release, serial and parallel. `cargo test
+--workspace`: 529 passed (up from 527). `cargo clippy --workspace`: no
+new warnings.

@@ -14,14 +14,24 @@
 //! `tequila-abi32` itself stands alongside `tequila-abi` rather than
 //! inside it.
 //!
+//! Imports are bound through [`tequila_abi32::Gate`] (`load_and_run`
+//! itself binds none, same as before; [`load_and_run_with_imports`]
+//! takes an [`Imports`] table the caller fills in by hand) — the guest's
+//! own `call [iat_slot]` runs a real Rust closure and resumes with its
+//! return value, exactly as if a real DLL export had been called. An
+//! import with no bound handler is a load error, not a silent garbage
+//! IAT slot. What real Win32 import semantics still don't exist here:
+//! nothing makes an import like `ExitProcess` actually *stop* the guest
+//! rather than ordinarily return to its caller (`Gate` always resumes
+//! 32-bit execution) — that needs its own mechanism, not yet built.
+//!
 //! What a real loader has that this one deliberately does not, yet:
-//! import binding (nothing resolves a 32-bit import — an image that
-//! imports anything it actually calls will run into whatever garbage the
-//! file put in its IAT slots), TLS, exceptions, resources, and
-//! per-section memory protection (everything stays read/write/execute
-//! rather than locked down to each section's real characteristics).
-//! This loads one image, runs its entry point to completion on the
-//! calling thread, and hands back whatever it left in `EAX`.
+//! the rest of real import semantics just named, TLS, exceptions,
+//! resources, and per-section memory protection (everything stays
+//! read/write/execute rather than locked down to each section's real
+//! characteristics). This loads one image, runs its entry point to
+//! completion on the calling thread, and hands back whatever it left in
+//! `EAX`.
 //!
 //! **Running genuinely malformed guest code can crash the host process,
 //! not just return an `Err`.** Header-level validation (bad magic,
@@ -39,8 +49,50 @@
 //! "exceptions: not yet" gap named above, not a new one. Only call this
 //! with trusted input, or input already sandboxed by some other means.
 
-use tequila_abi32::{mmap32bit_at, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tequila_abi32::{mmap32bit_at, munmap32, Gate, PROT_EXEC, PROT_READ, PROT_WRITE};
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
+
+/// One Rust function bound to a module+name pair, callable any number of
+/// times, by any number of loaded images sharing this table.
+type ImportHandler = Arc<dyn Fn(&[u32]) -> u32 + Send + Sync>;
+
+/// A set of real Win32 imports to bind, by (module, function name), each
+/// to a Rust closure: what [`load_and_run_with_imports`] resolves a
+/// guest's IAT slots against, through [`tequila_abi32::Gate`].
+///
+/// Matching is by name only, case-insensitively (as Windows module and
+/// export names are): an ordinal-only import, or a name this table has
+/// no entry for, is [`LoadError::UnresolvedImport`] rather than left
+/// pointing at garbage.
+#[derive(Default)]
+pub struct Imports {
+    table: HashMap<(String, String), (u32, ImportHandler)>,
+}
+
+impl Imports {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds `module`::`function` to `handler`, which will be called with
+    /// exactly `arity` stdcall `u32` arguments (see [`Gate::new`]) every
+    /// time any image loaded through this table calls it.
+    pub fn bind(
+        &mut self,
+        module: &str,
+        function: &str,
+        arity: u32,
+        handler: impl Fn(&[u32]) -> u32 + Send + Sync + 'static,
+    ) {
+        self.table.insert(
+            (module.to_ascii_lowercase(), function.to_ascii_lowercase()),
+            (arity, Arc::new(handler)),
+        );
+    }
+}
 
 /// 64 KiB: generous for a guest that does not call back into anything
 /// that needs real stack depth (nothing here supports guest imports yet,
@@ -52,6 +104,13 @@ const PAGE_SIZE: usize = 0x1000;
 pub enum LoadError {
     Pe(PeError),
     Malformed(&'static str),
+    /// The image imports `function` from `module` (or an ordinal this
+    /// loader cannot name), and the `Imports` table passed to
+    /// [`load_and_run_with_imports`] has no handler bound for it. Real
+    /// Windows would refuse to load such an image too; this loader does
+    /// the same rather than leave the guest's IAT slot pointing at
+    /// whatever the file happened to put there.
+    UnresolvedImport { module: String, function: String },
 }
 
 impl From<PeError> for LoadError {
@@ -65,15 +124,55 @@ impl std::fmt::Display for LoadError {
         match self {
             LoadError::Pe(e) => write!(f, "{e}"),
             LoadError::Malformed(reason) => write!(f, "malformed PE32 image: {reason}"),
+            LoadError::UnresolvedImport { module, function } => {
+                write!(f, "unresolved import: {module}::{function}")
+            }
         }
     }
 }
 
 impl std::error::Error for LoadError {}
 
-/// Loads `data` as a PE32 image into fresh low memory and runs its entry
-/// point to completion on the calling thread, returning whatever it left
-/// in `EAX`.
+/// Frees a `mmap32bit`-family mapping when dropped, success or error
+/// alike — see [`load_and_run_with_imports`]'s own use of it for why
+/// that matters for a function with several fallible steps in between
+/// allocating one of these and its normal exit.
+struct Mapping32 {
+    base: usize,
+    len: usize,
+}
+
+impl Mapping32 {
+    fn new(base: usize, len: usize) -> Self {
+        Self { base, len }
+    }
+}
+
+impl Drop for Mapping32 {
+    fn drop(&mut self) {
+        // Safety: `base`/`len` are this guard's own still-live mapping
+        // from `mmap32bit`/`mmap32bit_at`, and this is the only thing
+        // that frees it.
+        unsafe {
+            munmap32(self.base, self.len);
+        }
+    }
+}
+
+/// As [`load_and_run_with_imports`], with an empty [`Imports`] table: an
+/// image that imports anything at all fails to load rather than run
+/// with garbage in its IAT.
+///
+/// # Safety
+/// Same as [`load_and_run_with_imports`].
+pub unsafe fn load_and_run(data: &[u8]) -> Result<u32, LoadError> {
+    // Safety: forwarded to the caller.
+    unsafe { load_and_run_with_imports(data, &Imports::new()) }
+}
+
+/// Loads `data` as a PE32 image into fresh low memory, binds its imports
+/// against `imports`, and runs its entry point to completion on the
+/// calling thread, returning whatever it left in `EAX`.
 ///
 /// # Safety
 /// Runs arbitrary machine code from `data` directly, in real (not
@@ -82,7 +181,7 @@ impl std::error::Error for LoadError {}
 /// nothing here sandboxes it, and a structurally-valid-but-truncated or
 /// corrupted image can crash the calling process with a real hardware
 /// fault rather than return an `Err` (see this module's doc).
-pub unsafe fn load_and_run(data: &[u8]) -> Result<u32, LoadError> {
+pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Result<u32, LoadError> {
     let image = PeImage32::parse(data)?;
     let opt = &image.optional_header;
 
@@ -104,6 +203,12 @@ pub unsafe fn load_and_run(data: &[u8]) -> Result<u32, LoadError> {
         image_len,
         PROT_READ | PROT_WRITE | PROT_EXEC,
     );
+    // Freed on every exit from here on, errors included: an import this
+    // loader refuses to run (or any other failure after this point)
+    // must not leave the image's mapping — at its preferred base, the
+    // one later loads in the same process ask for too — occupied
+    // forever.
+    let _image_mapping = Mapping32::new(base, image_len);
     // Safety: `base` is a fresh anonymous mapping exactly `image_len`
     // bytes long, just allocated above with read/write permission.
     let mem = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, image_len) };
@@ -156,7 +261,10 @@ pub unsafe fn load_and_run(data: &[u8]) -> Result<u32, LoadError> {
         }
     }
 
+    bind_imports(&image, mem, imports)?;
+
     let stack_base = mmap32bit_at(0, DEFAULT_STACK_SIZE, PROT_READ | PROT_WRITE);
+    let _stack_mapping = Mapping32::new(stack_base, DEFAULT_STACK_SIZE);
     let esp32 = (stack_base + DEFAULT_STACK_SIZE) as u32;
     let eip = base as u32 + opt.address_of_entry_point;
 
@@ -167,19 +275,13 @@ pub unsafe fn load_and_run(data: &[u8]) -> Result<u32, LoadError> {
 
     // This loader supports exactly one image per call and nothing it ran
     // can still reference this memory once call32 has returned (no
-    // guest threads, no callbacks into it), so it is safe, and
-    // necessary, to free both mappings now rather than leak them: a
-    // caller loading more than one image in the same process (as every
-    // test in this crate does) would otherwise exhaust low, under-4-GiB
-    // address space, or collide with the next image's own preferred-base
-    // hint, after only a few loads.
-    // Safety: `base`/`image_len` and `stack_base`/`DEFAULT_STACK_SIZE`
-    // are exactly the still-live mappings allocated above, unused again
-    // after this point.
-    unsafe {
-        munmap32(base, image_len);
-        munmap32(stack_base, DEFAULT_STACK_SIZE);
-    }
+    // guest threads, no callbacks into it), so both mappings are freed
+    // here — `_image_mapping`/`_stack_mapping` dropping at the end of
+    // this function — rather than leaked: a caller loading more than
+    // one image in the same process (as every test in this crate does)
+    // would otherwise exhaust low, under-4-GiB address space, or
+    // collide with the next image's own preferred-base hint, after only
+    // a few loads.
 
     Ok(result)
 }
@@ -189,6 +291,50 @@ pub unsafe fn load_and_run(data: &[u8]) -> Result<u32, LoadError> {
 /// `tequila-loader`'s `HostMemory`-generic `apply_relocations`, since
 /// this loader has no `MappedRegion` to hand it — a raw slice is enough
 /// for what a relocation site actually needs.
+/// Resolves every import `image` declares against `imports`, writing
+/// each one's real entry point — a fresh [`Gate`] per function — into
+/// its IAT slot in `mem`. An import `imports` has no handler for, named
+/// or (since this loader does not yet support binding by ordinal)
+/// ordinal-only, is [`LoadError::UnresolvedImport`].
+///
+/// The `Gate`s created here are never dropped by this loader (their
+/// stub page and dispatch closure, like any `Gate`'s, live for the rest
+/// of the process — see its own doc on why): once its guest-visible
+/// entry address is written into the IAT slot the image's own code will
+/// call through, there is nothing further for this function to hold on
+/// to.
+fn bind_imports(image: &PeImage32, mem: &mut [u8], imports: &Imports) -> Result<(), LoadError> {
+    for module in image.imports()? {
+        for function in &module.functions {
+            let name = function.name.as_deref().ok_or_else(|| LoadError::UnresolvedImport {
+                module: module.name.clone(),
+                function: match function.ordinal {
+                    Some(ord) => format!("#{ord}"),
+                    None => "<unnamed>".to_string(),
+                },
+            })?;
+            let key = (module.name.to_ascii_lowercase(), name.to_ascii_lowercase());
+            let (arity, handler) = imports.table.get(&key).ok_or_else(|| {
+                LoadError::UnresolvedImport {
+                    module: module.name.clone(),
+                    function: name.to_string(),
+                }
+            })?;
+
+            let handler = handler.clone();
+            let gate = Gate::new(*arity, Box::new(move |args: &[u32]| handler(args)));
+            let entry = gate.entry();
+
+            let rva = function.iat_rva as usize;
+            let slot = mem
+                .get_mut(rva..rva + 4)
+                .ok_or(LoadError::Malformed("import address table slot out of range"))?;
+            slot.copy_from_slice(&entry.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
 fn apply_relocation(mem: &mut [u8], reloc: &Relocation, delta: i64) -> Result<(), LoadError> {
     let rva = reloc.rva as usize;
     let bad_rva = || LoadError::Malformed("relocation RVA outside the mapped image");
@@ -239,6 +385,43 @@ mod tests {
     /// resource, not of real Tequila use (one process loads one image).
     /// Serializing the tests that call `load_and_run` is the honest fix.
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn binds_a_real_import_to_a_rust_closure_and_resumes_correctly() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_imports32.exe's `entry()` is `ExitProcess(3); return 0;`
+        // — a real IAT slot, really called with a real argument, with
+        // the guest expected to resume and reach its own `return 0`
+        // afterward (this loader has no notion yet of ExitProcess
+        // actually stopping the guest — see the module doc — so this
+        // only exercises that the *call* and *resume* are real).
+        let exe = include_bytes!("../../../tests/pe32/entry_imports32.exe");
+        let seen_code = Arc::new(Mutex::new(None));
+        let seen_code_clone = seen_code.clone();
+        let mut imports = Imports::new();
+        imports.bind("KERNEL32.dll", "ExitProcess", 1, move |args: &[u32]| {
+            *seen_code_clone.lock().unwrap() = Some(args[0]);
+            0
+        });
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 0, "entry() should reach its own `return 0`");
+        assert_eq!(*seen_code.lock().unwrap(), Some(3));
+    }
+
+    #[test]
+    fn an_unbound_import_is_a_load_error_not_garbage_execution() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let exe = include_bytes!("../../../tests/pe32/entry_imports32.exe");
+        // Safety: never reaches call32 - bind_imports rejects it first.
+        let result = unsafe { load_and_run(exe) };
+        assert!(matches!(
+            result,
+            Err(LoadError::UnresolvedImport { .. })
+        ));
+    }
 
     #[test]
     fn runs_a_real_32_bit_image_and_returns_its_constant() {
