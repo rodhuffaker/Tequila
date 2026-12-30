@@ -477,3 +477,99 @@ constant). `a_guest_using_files_directories_and_devices_passes_its_own_
 checks` remains open and is now the only originally-listed item still
 unexplained; the other two originally-listed names apparently never
 matched what was actually failing.
+
+## Follow-up (2026-12-30): the Edit Person crash still doesn't reproduce headless, now against the real populated tree, including repeated open/close
+
+Picked up the "qualification against the known failing record" step the
+2026-12-29 follow-up left open. The user didn't remember which specific
+person crashes live, so this session built the best substitute: copied
+the user's real `~/Documents/Genealogy/jose_luis/Jose_Luis.rmtree`
+(31.1MB, 40,111 people, real Spanish-language genealogical data with
+heavy non-ASCII — ñ/í/é/ú, multi-word surnames, some records with two
+recorded parent-sets, photos, up to 7 media links per person) into the
+`/tmp/tequila-rm-repro` headless harness, replacing its tiny one-person
+demo copy, and pointed both `RootsMagicUser.xml`'s `LastFilename` and the
+`.rmtree`'s own `ConfigTable` (`RecID=1`, a DataRec blob holding an XML
+`<Root>` with `<RootPerson>`/`<LastPerson>`) at it so the headless app
+opens straight to a real, populated pedigree view with no clicks needed
+first.
+
+**Reusable technique worth keeping**: editing `ConfigTable.DataRec`'s
+`<RootPerson>`/`<LastPerson>` via a small Python+`sqlite3` script
+(regex-replace the digits, since the column is TEXT-affinity XML, not a
+real blob) changes which person the pedigree view opens to on launch —
+a fast way to script "open to person N" for any `.rmtree` without UI
+navigation. And RootsMagic's "Edit" menu (the one labeled `Edit` next to
+`Add`/`Tools`/`Lists` under the People header) is a genuine
+non-activating popup: opening it needs `--click` on the main window
+(`236,100`), but the dropdown itself is a *new, separate* headless
+surface that never takes focus, so reading its "Edit person" item needs
+`--click-surface` at whatever id a `--dump-frame` dump shows it as. The
+dialog it opens, once up, **is** focused/largest, so a plain `--click`
+(no explicit surface) correctly lands on its `Close` button. Surface ids
+are allocated once and never reused: across repeated open/close cycles
+in one process, the Nth menu popup and dialog get strictly increasing
+ids (menu `2,4,6,...`, dialog one higher each time: `3,5,7,...` in this
+build) — hardcode them per cycle in a scripted click chain, don't assume
+`2`/`3` again after a close.
+
+**Important caveat reconfirmed**: the pedigree double-click/menu-open
+hit-test bug (the other open item in this file) is real and genuinely
+intermittent even in this headless, deterministic-rendering backend —
+identical repeated single-click attempts on the `Edit` button opened the
+dropdown roughly 2 times in 3, nothing distinguishable about the failing
+attempts. Any scripted click chain built on exact surface-id assumptions
+is fragile against this: one early miss silently aborts every click
+after it (`run.rs`'s click-injection thread `return`s out of the whole
+loop on the first click whose target surface never appears, rather than
+skipping just that one click) — several otherwise-correct attempts in
+this session came back with only one `--click injected` line and a
+`--click found no surface` message before the rest of a long chain
+silently never ran. Retrying the whole process is the practical
+workaround; nothing here attempts to fix the `return`-aborts-everything
+behavior itself, since it may be the right behavior for a deterministic
+test probe (fail loud) even though it's inconvenient for this kind of
+exploratory chaining.
+
+**What was actually tested, successfully, with no crash**: 10 cold
+single Edit-Person opens, each a fresh process, across a deliberately
+varied set of real records picked for exactly the properties that looked
+like plausible triggers going in — the root person (439, "Jose Luis
+Muñoz"), a person with 7 media links and a photo that renders ("María
+Graciela Muñoz Cuadra"), a person with two separate recorded parent-sets
+("Francisco Ortiz de Gaete i Agurto de Escobar", 1610–1669, heavy
+accented Spanish text throughout including in place names like "Región
+Metropolitana" and "Perú"), and six more chosen for having the most
+attached facts or citations in the whole tree. Every one rendered its
+full Edit Person dialog correctly (929×635, matching the healthy
+baseline size, never the 420×104 access-violation dialog size) with
+correct non-ASCII text throughout. Then, specifically targeting the
+leading "stale/invalidated interface pointer reused across opens"
+hypothesis from the 2026-12-29 crash disassembly, ran 3 separate
+processes that each opened and closed Edit Person **three times in a
+row** on the same person inside one running process (9 total open/close
+cycles) — every cycle completed cleanly, ending back at a plain pedigree
+view with no extra surface left open and no sign of the access-violation
+dialog.
+
+**This meaningfully extends, not just repeats, the earlier negative
+result**: the 2026-12-29 entry's one-person demo tree and single 60-
+second idle hold didn't exercise real data or repeated use. This session
+used the actual 40k-person tree with the specific kinds of records
+(heavy non-ASCII, multiple media, multiple parent-sets) that looked like
+the most plausible triggers, *and* repeated open/close cycling, and
+still got no crash. That weakens — without eliminating — the pure
+"bad interface pointer from one specific earlier call" theory, since
+reuse across many cycles didn't surface it either. **Next step here**:
+headless scripted clicks and live interactive use on the user's real
+desktop clearly differ in some way this session didn't identify — real
+compositor/window-manager timing, an interaction never tried here
+(scrolling or editing a field inside Edit Person, switching one of its
+side tabs, a WebHints/FamilySearch/Ancestry background lookup in flight
+at the same time, or simply many more than 3 cycles over a longer real
+session) is the most likely remaining explanation. If a future session
+gets the user to reproduce it live again, capturing exactly what they
+did in the moments right before (not just "Edit Person sometimes
+crashes") is now the single most valuable missing piece — this session's
+negative results make broad, unstructured headless fuzzing of the same
+single-open/close pattern a low-value next step on its own.
