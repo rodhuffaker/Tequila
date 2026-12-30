@@ -1623,3 +1623,48 @@ Not done: only `ExitProcess` is exercised; `ExitThread`,
 `TerminateProcess`, `abort`, and the general "a handler decides whether
 a 32-bit excursion resumes or not" case are all the same mechanism now
 available, just not yet called by anything.
+
+## `Imports::bind_standard_exits`: `ExitThread` and `TerminateProcess` too
+
+`tequila-loader32` gets `Imports::bind_standard_exits()`, binding
+`KERNEL32.dll`'s three real, pure-OS termination imports to their real
+`GateOutcome::Exit` semantics in one call: `ExitProcess(code)`,
+`TerminateProcess(_, code)`, `ExitThread(code)`. `TerminateProcess`'s
+exit code is its *second* argument (`args[1]`), not its first — easy
+to get backwards, since every other one of these takes the code as
+its only or first argument; a dedicated fixture below exists
+specifically to catch that mistake, not just assume the same code path
+that worked for `ExitProcess` generalizes correctly.
+
+`ExitThread` really only stops the calling thread on real Windows,
+leaving the rest of the process running; this loader runs exactly one
+guest thread with nothing else to leave running, so ending it is
+indistinguishable from ending the process here — the same
+simplification `TerminateProcess`'s first argument (a process handle,
+always treated as "the current process") already makes, since there is
+no other process for it to mean.
+
+Deliberately not included: CRT-level termination (`exit`, `_exit`,
+`abort`, `quick_exit`). Real Windows binds those through the C
+runtime, which this loader does not implement at all — no CRT
+startup, no `atexit` chain — so claiming to bind them correctly here
+would overstate what actually exists; they wait for real CRT support,
+not just a few more `Gate`s.
+
+Two new fixtures, built the same way as `entry_imports32.exe`:
+`entry_exitthread32.exe` (`ExitThread(5)`) and
+`entry_terminateprocess32.exe` (`TerminateProcess(pseudo_handle, 7)`),
+each with its own real IAT slot a loader that only happened to wire up
+`ExitProcess` correctly couldn't pass by accident. One test loads all
+three fixtures through a single `bind_standard_exits()` table and
+checks each one's real exit code lands correctly — `7` from
+`TerminateProcess`'s second argument confirms the argument-position
+bug named above isn't present.
+
+8 tests in `tequila-loader32` (up from 7), confirmed passing repeatedly
+in debug and release, serial and parallel. `cargo test --workspace`:
+533 passed (up from 532). `cargo clippy --workspace`: no new warnings.
+
+Not done, same as before: CRT-level termination, and everything else
+this loader still lacks (TLS, exceptions, resources, per-section
+protection, every non-termination import).

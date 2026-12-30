@@ -112,6 +112,39 @@ impl Imports {
             (arity, Arc::new(handler)),
         );
     }
+
+    /// Binds `KERNEL32.dll`'s three real, pure-OS process/thread
+    /// termination imports to their real `GateOutcome::Exit` semantics:
+    /// `ExitProcess(code)`, `TerminateProcess(_, code)` (the exit code
+    /// is its *second* argument, not its first — the two are easy to
+    /// conflate, since every other termination import here takes the
+    /// code as its only or first argument), and `ExitThread(code)`.
+    ///
+    /// `ExitThread` really only stops the calling thread on real
+    /// Windows, leaving the rest of the process running; this loader
+    /// runs exactly one guest thread with nothing else to leave
+    /// running, so ending it is indistinguishable from ending the
+    /// process — the same simplification `TerminateProcess`'s unused
+    /// first argument (a process handle; always treated as "the
+    /// current process", since this loader has no other) already makes.
+    ///
+    /// Deliberately not included: CRT-level termination (`exit`,
+    /// `_exit`, `abort`, `quick_exit`) — real Windows binds those
+    /// through the C runtime, which this loader does not implement at
+    /// all (no CRT startup, no `atexit` chain), so claiming to bind
+    /// them correctly here would overstate what this loader actually
+    /// does.
+    pub fn bind_standard_exits(&mut self) {
+        self.bind_with_outcome("KERNEL32.dll", "ExitProcess", 1, |args| {
+            GateOutcome::Exit(args[0])
+        });
+        self.bind_with_outcome("KERNEL32.dll", "TerminateProcess", 2, |args| {
+            GateOutcome::Exit(args[1])
+        });
+        self.bind_with_outcome("KERNEL32.dll", "ExitThread", 1, |args| {
+            GateOutcome::Exit(args[0])
+        });
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -451,6 +484,34 @@ mod tests {
         assert_eq!(
             result, 3,
             "ExitProcess's real code should reach the host directly, not entry()'s own `return 0`"
+        );
+    }
+
+    #[test]
+    fn bind_standard_exits_covers_exitprocess_terminateprocess_and_exitthread() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut imports = Imports::new();
+        imports.bind_standard_exits();
+
+        let exitprocess = include_bytes!("../../../tests/pe32/entry_imports32.exe");
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exitprocess, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 3, "ExitProcess(3)");
+
+        let exitthread = include_bytes!("../../../tests/pe32/entry_exitthread32.exe");
+        // Safety: as above.
+        let result = unsafe { load_and_run_with_imports(exitthread, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 5, "ExitThread(5)");
+
+        let terminateprocess = include_bytes!("../../../tests/pe32/entry_terminateprocess32.exe");
+        // Safety: as above.
+        let result = unsafe { load_and_run_with_imports(terminateprocess, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 7,
+            "TerminateProcess's code is its *second* argument, not its first"
         );
     }
 

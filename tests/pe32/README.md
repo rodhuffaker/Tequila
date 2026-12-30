@@ -15,4 +15,6 @@ difference from the `tests/pe/` fixtures beyond the compiler itself.
 | fixture | what it checks |
 | --- | --- |
 | `entry_const32` | the smallest useful PE32 image: headers and section table parse, the entry point lands in a real section |
-| `entry_imports32` | a real 4-byte-thunk import table; the parser must agree with `objdump -p` |
+| `entry_imports32` | a real 4-byte-thunk import table; the parser must agree with `objdump -p`; `tequila-loader32`'s real `ExitProcess` binding |
+| `entry_exitthread32` | `tequila-loader32`'s `ExitThread` binding, a different IAT slot than `entry_imports32` |
+| `entry_terminateprocess32` | `tequila-loader32`'s `TerminateProcess` binding, whose exit code is its *second* argument, not its first |
