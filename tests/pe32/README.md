@@ -21,3 +21,4 @@ difference from the `tests/pe/` fixtures beyond the compiler itself.
 | `entry_getcurrentprocessid32` | `tequila-loader32`'s first *ordinary* (resuming) real import, `GetCurrentProcessId`, checked against the real OS process id |
 | `entry_getcurrentthreadid32` | `tequila-loader32`'s `GetCurrentThreadId` binding, checked against the real OS thread id (`gettid()`), a different IAT slot and value than `GetCurrentProcessId` |
 | `entry_lasterror32` | `tequila-loader32`'s first *stateful* import pair, `SetLastError`/`GetLastError`, sharing one real value across two IAT slots |
+| `entry_writefile32` | `tequila-loader32`'s `GetStdHandle`/`WriteFile` binding, delivering a real message to the real OS stdout via `write(2)` |

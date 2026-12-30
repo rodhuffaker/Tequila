@@ -1883,3 +1883,57 @@ Everything above is deliberately left alone rather than attempted
 under time pressure; the next well-scoped loader-level piece is more
 real Win32 imports, following the same pattern as every one bound so
 far.
+
+## GetStdHandle/WriteFile: a guest can finally print something real
+
+Every import bound so far only ever touched its own stack arguments.
+`GetStdHandle`/`WriteFile` (`Imports::bind_standard_console_output`)
+are the first pair that reach into the guest's own memory: legitimate
+here because this loader's guest shares this *same* process's address
+space (no separate guest memory to translate a pointer into - the
+module doc's own safety note already says so), so a 32-bit guest
+pointer in a stack argument is already a valid host pointer, usable
+directly. `GetStdHandle` hands back `1`/`2` for
+`STD_OUTPUT_HANDLE`/`STD_ERROR_HANDLE` (chosen to equal the real Unix
+fd numbers `WriteFile` then writes to - an honest implementation
+detail, not an attempt to fake a real Windows handle's own opaque
+value) and `INVALID_HANDLE_VALUE` for anything else (`STD_INPUT_HANDLE`
+included, since nothing here implements `ReadFile`). `WriteFile` reads
+`nNumberOfBytesToWrite` bytes starting at the guest's `lpBuffer`, hands
+them to a real `write(2)`, stores the real count at
+`lpNumberOfBytesWritten` when given, and resumes with `TRUE`/`FALSE`
+matching whether `write(2)` itself succeeded.
+
+Proven about as end-to-end as a test can: a new fixture,
+`entry_writefile32.exe`, calls `GetStdHandle`/`WriteFile` for real and
+returns the real byte count `WriteFile` reported back. Its test
+redirects this process's own real fd 1 to a pipe (an RAII guard
+restores it afterward, panic-unwind included - the same discipline as
+`Mapping32` elsewhere in this crate, since leaving the real test
+process's stdout pointed at a dead pipe forever is exactly the kind of
+leak that guard exists to prevent) and reads back what landed there.
+
+Getting this reliable under parallel test execution took a real fix,
+not just the first idea: libtest's own "test ... ok" per-test status
+lines are written straight to the real stdout too, outside any lock
+this test can take, so they can land in the *same* pipe - including,
+sometimes, *before* the guest's own message, which a single bounded
+`read()` could come back with exclusively, missing the real payload
+entirely. Fixed by draining the pipe in a loop to EOF (safe to do:
+nothing holds its write end open anymore by the time this reads) and
+checking the whole captured text for the guest's message, rather than
+expecting one read to return it exactly - caught by running the suite
+in a loop before trusting it (it failed intermittently several times
+in a row), confirmed fixed with 20 further parallel runs with no
+failures, then confirmed the test still catches a real break by
+temporarily truncating the real write to zero bytes and watching the
+assertion fail before restoring it.
+
+13 tests in `tequila-loader32` (was 12), all passing repeatedly across
+debug/release, serial/parallel (20 extra parallel runs beyond the
+usual sweep, given this one's own history of flakiness).
+`cargo test --workspace`: 538 passed (was 537). `cargo clippy
+--workspace`: no new warnings.
+
+Not done, same as before: TLS, exceptions, resources, CRT-level
+termination, and every other real Win32 import.

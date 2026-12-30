@@ -41,9 +41,13 @@
 //! process/thread ids, and the first *stateful* pair,
 //! `SetLastError`/`GetLastError` (`Imports::bind_standard_last_error`),
 //! sharing one real value between two IAT slots instead of each
-//! independently returning something fixed — alongside the three
-//! exiting ones; every other real Win32 function still has to be
-//! bound by hand, by whoever builds the `Imports` table.
+//! independently returning something fixed, and the first pair that
+//! touches guest memory rather than just its stack arguments,
+//! `GetStdHandle`/`WriteFile` (`Imports::bind_standard_console_output`),
+//! delivering a guest's own message to the real OS stdout/stderr
+//! through a real `write(2)` — alongside the three exiting ones;
+//! every other real Win32 function still has to be bound by hand, by
+//! whoever builds the `Imports` table.
 //!
 //! What a real loader has that this one deliberately does not, yet:
 //! TLS, exceptions, and resources. This loads one image, runs its
@@ -80,6 +84,12 @@ extern "C" {
     /// thread id, for `Imports::bind_standard_process_info`'s
     /// `GetCurrentThreadId` binding.
     fn gettid() -> i32;
+    /// The real `write(2)`, for `Imports::bind_standard_console_output`'s
+    /// `WriteFile` binding: this loader's guest shares this process's
+    /// address space (see the module doc's own safety note), so a
+    /// guest pointer is already a valid host pointer, and "deliver
+    /// these bytes to stdout" is a real syscall away, not a stub.
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
 }
 
 /// One Rust function bound to a module+name pair, callable any number of
@@ -234,6 +244,64 @@ impl Imports {
         self.bind("KERNEL32.dll", "SetLastError", 1, move |args| {
             last_error.store(args[0], std::sync::atomic::Ordering::Relaxed);
             0
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `GetStdHandle`/`WriteFile` to real console
+    /// output through the real `write(2)` syscall: the first imports
+    /// that make a guest's own memory, not just its stack arguments,
+    /// visible to the handler — legitimate here because this loader's
+    /// guest shares this *same* process's address space (no separate
+    /// guest memory to translate into), the same property
+    /// `apply_relocation`/`bind_imports` already depend on internally,
+    /// now reached from a bound import instead of only this loader's
+    /// own code.
+    ///
+    /// `GetStdHandle(STD_OUTPUT_HANDLE)`/`GetStdHandle(STD_ERROR_HANDLE)`
+    /// return this loader's own fixed handle values — `1`/`2`, chosen to
+    /// equal the real Unix fd numbers `WriteFile` then writes to, an
+    /// honest implementation detail rather than an attempt to mimic a
+    /// real Windows kernel handle's actual numeric value (opaque on real
+    /// Windows too; nothing but `WriteFile` and friends is meant to
+    /// interpret it). Any other value (`STD_INPUT_HANDLE` included, since
+    /// nothing here implements `ReadFile`) gets `INVALID_HANDLE_VALUE`.
+    ///
+    /// `WriteFile` writes `nNumberOfBytesToWrite` bytes starting at
+    /// `lpBuffer` to the handle's real fd, stores the real count written
+    /// at `lpNumberOfBytesWritten` when that pointer is non-null (real
+    /// `WriteFile` makes it optional too), ignores `lpOverlapped`
+    /// entirely (no overlapped I/O here), and resumes with `TRUE`/`FALSE`
+    /// matching whether the real `write(2)` call itself succeeded.
+    pub fn bind_standard_console_output(&mut self) {
+        const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+        const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+        const INVALID_HANDLE_VALUE: u32 = 0xFFFF_FFFF;
+
+        self.bind("KERNEL32.dll", "GetStdHandle", 1, |args| match args[0] {
+            STD_OUTPUT_HANDLE => 1,
+            STD_ERROR_HANDLE => 2,
+            _ => INVALID_HANDLE_VALUE,
+        });
+        self.bind("KERNEL32.dll", "WriteFile", 5, |args| {
+            let fd = match args[0] {
+                1 => 1i32,
+                2 => 2i32,
+                _ => return 0, // FALSE: not a handle this loader ever handed out.
+            };
+            let buffer = args[1] as usize as *const std::ffi::c_void;
+            let len = args[2] as usize;
+            // Safety: the guest and this loader share one address
+            // space; `buffer..buffer+len` is only valid, readable
+            // memory if the guest's own argument is, the same trust
+            // this whole loader already places in guest-supplied data
+            // (see the module doc's own safety note).
+            let written = unsafe { write(fd, buffer, len) };
+            if args[3] != 0 {
+                let out = args[3] as usize as *mut u32;
+                // Safety: as above - trusting the guest's own pointer.
+                unsafe { out.write(written.max(0) as u32) };
+            }
+            u32::from(written >= 0)
         });
     }
 }
@@ -935,6 +1003,109 @@ mod tests {
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
             .expect("fixture should load and run");
         assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn write_file_to_the_real_stdout_handle_delivers_real_bytes() {
+        extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+            fn dup(fd: i32) -> i32;
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+            fn close(fd: i32) -> i32;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        }
+
+        /// Redirects this process's real fd 1 to `fd` for its
+        /// lifetime, restoring the original on drop - including on a
+        /// panic unwind, so a failure partway through the guarded
+        /// call can never leave this process's real stdout pointed at
+        /// a pipe nobody is reading from again.
+        struct RedirectedStdout {
+            saved: i32,
+        }
+        impl RedirectedStdout {
+            fn onto(fd: i32) -> Self {
+                // Safety: fd 1 is this process's own real stdout; dup
+                // just clones it so it can be restored afterward.
+                let saved = unsafe { dup(1) };
+                assert!(saved >= 0, "dup(1) should succeed");
+                // Safety: both are real, valid fds.
+                assert_eq!(unsafe { dup2(fd, 1) }, 1, "dup2 onto stdout should succeed");
+                Self { saved }
+            }
+        }
+        impl Drop for RedirectedStdout {
+            fn drop(&mut self) {
+                // Safety: `self.saved` is the real fd 1 duplicated in
+                // `onto`, still open and still valid.
+                unsafe {
+                    dup2(self.saved, 1);
+                    close(self.saved);
+                }
+            }
+        }
+
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_writefile32.exe's `entry()` is
+        // `WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "Hello from
+        // PE32\n", 16, &written, 0); return written;` - real ground
+        // truth here means real bytes landing on the real OS stdout
+        // fd, so this redirects fd 1 to a pipe for the call's
+        // duration (safe to do process-wide: every other test in this
+        // file also holds TEST_SERIAL, so none can be running, or
+        // writing to stdout, concurrently) and reads them back.
+        let mut fds = [0i32; 2];
+        // Safety: a plain two-element out-array for a real pipe(2) call.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0, "pipe(2) should succeed");
+        let [read_fd, write_fd] = fds;
+
+        let result = {
+            let _redirect = RedirectedStdout::onto(write_fd);
+            // Safety: write_fd's job (standing in for fd 1) is done
+            // once `onto` above gave fd 1 its own reference to the
+            // same pipe.
+            unsafe { close(write_fd) };
+
+            let exe = include_bytes!("../../../tests/pe32/entry_writefile32.exe");
+            let mut imports = Imports::new();
+            imports.bind_standard_console_output();
+            // Safety: a known, trusted fixture built by this repo's own tools.
+            unsafe { load_and_run_with_imports(exe, &imports) }
+            // _redirect drops here, restoring the real stdout before
+            // anything below (including a panic from `expect`) runs.
+        }
+        .expect("fixture should load and run");
+
+        // Drained in a loop to EOF, not one bounded read: by now
+        // nothing in this process still holds the pipe's write end
+        // open (this test closed `write_fd` right after the dup2, and
+        // `_redirect` has already restored fd 1), so this always
+        // terminates - but a parallel run's own harness status lines
+        // ("test ... ok") can land in the pipe *before* our guest's
+        // own write does, outside any lock this test can take, and a
+        // single bounded read could come back with only those. One
+        // real write(2) call is atomic up to the pipe's own buffer
+        // size, so draining everything and checking the whole thing
+        // contains our message is reliable either way.
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            // Safety: a real fd this test just created, a real buffer
+            // of the length passed.
+            let n = unsafe { read(read_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            captured.extend_from_slice(&chunk[..n as usize]);
+        }
+        unsafe { close(read_fd) };
+        let got = String::from_utf8_lossy(&captured);
+
+        assert!(
+            got.contains("Hello from PE32\n"),
+            "expected the guest's message in captured output: {got:?}"
+        );
+        assert_eq!(result, "Hello from PE32\n".len() as u32);
     }
 
     #[test]
