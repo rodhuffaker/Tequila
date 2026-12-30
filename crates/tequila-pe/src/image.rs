@@ -8,7 +8,7 @@ use crate::optional::{DataDirectoryIndex, OptionalHeader32, OptionalHeader64};
 use crate::relocations::{self, Relocation};
 use crate::resources::{self, ResourceDirectory};
 use crate::sections::SectionTable;
-use crate::tls::{self, TlsDirectory};
+use crate::tls::{self, TlsDirectory, TlsDirectory32};
 
 /// A parsed PE32+ image. Parsing the headers and section table happens
 /// eagerly (`parse`); data-directory contents (imports, exports,
@@ -197,9 +197,13 @@ impl<'a> PeImage32<'a> {
         }
     }
 
-    pub fn tls_directory(&self) -> Result<Option<TlsDirectory>, PeError> {
+    /// [`TlsDirectory32`] - `IMAGE_TLS_DIRECTORY32`'s own, narrower
+    /// 24-byte layout, not [`TlsDirectory`]'s 40-byte PE32+ one (an
+    /// earlier version called [`tls::parse_tls`] here directly, which
+    /// read every field at the wrong offset against a real PE32 image).
+    pub fn tls_directory(&self) -> Result<Option<TlsDirectory32>, PeError> {
         match self.optional_header.data_directory(DataDirectoryIndex::Tls) {
-            Some(dir) => tls::parse_tls(self.data, &self.sections, dir).map(Some),
+            Some(dir) => tls::parse_tls32(self.data, &self.sections, dir).map(Some),
             None => Ok(None),
         }
     }

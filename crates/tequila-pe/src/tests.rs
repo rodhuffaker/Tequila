@@ -966,4 +966,178 @@ mod pe32 {
             }
         }
     }
+
+    /// As [`super::build_pe`], but for `IMAGE_OPTIONAL_HEADER32`'s own
+    /// layout (96-byte fixed part, 4-byte `ImageBase`, the PE32-only
+    /// `BaseOfData` field) — needed because the real `i686-w64-mingw32`
+    /// toolchain this crate's other PE32 fixtures come from cannot
+    /// actually produce a native TLS directory (confirmed directly: both
+    /// `__declspec(thread)` and GNU `__thread` either get silently
+    /// dropped or pull in emulated-TLS runtime support this project's
+    /// `-nostdlib` fixtures don't have), so [`parses_tls32_directory`]
+    /// below needs a hand-built image the same way the PE32+ TLS test
+    /// above already does.
+    fn build_pe32(sections: &[SectionSpec], data_directories: &HashMap<usize, DataDirectory>) -> Vec<u8> {
+        let pe_header_offset: u32 = 0x40;
+        let optional_header_size: u32 = 96 + NUM_DIRS * 8;
+        let section_table_offset = pe_header_offset + 4 + 20 + optional_header_size;
+        let headers_size_raw = section_table_offset + sections.len() as u32 * 40;
+        let size_of_headers = align_up(headers_size_raw, FILE_ALIGNMENT);
+
+        let mut section_file_infos = Vec::new();
+        let mut file_offset = size_of_headers;
+        for s in sections {
+            let raw_size = align_up(s.data.len() as u32, FILE_ALIGNMENT);
+            section_file_infos.push((file_offset, raw_size));
+            file_offset += raw_size;
+        }
+
+        let size_of_image = sections
+            .iter()
+            .map(|s| align_up(s.virtual_address + s.data.len() as u32, SECTION_ALIGNMENT))
+            .max()
+            .unwrap_or(SECTION_ALIGNMENT);
+
+        let mut w = Writer::new();
+
+        w.bytes(b"MZ");
+        while w.pos() < 0x3c {
+            w.u8(0);
+        }
+        w.u32(pe_header_offset);
+        while w.pos() < pe_header_offset {
+            w.u8(0);
+        }
+
+        w.bytes(b"PE\0\0");
+        w.u16(0x014c); // IMAGE_FILE_MACHINE_I386
+        w.u16(sections.len() as u16);
+        w.u32(0); // TimeDateStamp
+        w.u32(0); // PointerToSymbolTable
+        w.u32(0); // NumberOfSymbols
+        w.u16(optional_header_size as u16);
+        w.u16(0x0002); // IMAGE_FILE_EXECUTABLE_IMAGE
+
+        let optional_header_start = w.pos();
+        w.u16(PE32_MAGIC);
+        w.u8(0);
+        w.u8(0); // linker version
+        w.u32(0); // SizeOfCode
+        w.u32(0); // SizeOfInitializedData
+        w.u32(0); // SizeOfUninitializedData
+        let entry_rva = sections.first().map(|s| s.virtual_address).unwrap_or(0x1000);
+        w.u32(entry_rva); // AddressOfEntryPoint
+        w.u32(entry_rva); // BaseOfCode
+        w.u32(0); // BaseOfData
+        w.u32(0x0040_0000); // ImageBase
+        w.u32(SECTION_ALIGNMENT);
+        w.u32(FILE_ALIGNMENT);
+        w.u16(6);
+        w.u16(0); // OS version
+        w.u16(0);
+        w.u16(0); // image version
+        w.u16(6);
+        w.u16(0); // subsystem version
+        w.u32(0); // Win32VersionValue
+        w.u32(size_of_image);
+        w.u32(size_of_headers);
+        w.u32(0); // CheckSum
+        w.u16(3); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+        w.u16(0); // DllCharacteristics
+        w.u32(0x10_0000);
+        w.u32(0x1000); // stack reserve/commit
+        w.u32(0x10_0000);
+        w.u32(0x1000); // heap reserve/commit
+        w.u32(0); // LoaderFlags
+        w.u32(NUM_DIRS);
+        for i in 0..NUM_DIRS {
+            let dir = data_directories
+                .get(&(i as usize))
+                .copied()
+                .unwrap_or_default();
+            w.u32(dir.virtual_address);
+            w.u32(dir.size);
+        }
+        assert_eq!(w.pos() - optional_header_start, optional_header_size);
+
+        for (i, s) in sections.iter().enumerate() {
+            let mut name_bytes = [0u8; 8];
+            let raw = s.name.as_bytes();
+            let n = raw.len().min(8);
+            name_bytes[..n].copy_from_slice(&raw[..n]);
+            w.bytes(&name_bytes);
+            w.u32(s.data.len() as u32); // VirtualSize
+            w.u32(s.virtual_address);
+            w.u32(section_file_infos[i].1); // SizeOfRawData
+            w.u32(section_file_infos[i].0); // PointerToRawData
+            w.u32(0);
+            w.u32(0);
+            w.u16(0);
+            w.u16(0);
+            w.u32(s.characteristics);
+        }
+
+        while w.pos() < size_of_headers {
+            w.u8(0);
+        }
+
+        for (i, s) in sections.iter().enumerate() {
+            assert_eq!(
+                w.pos(),
+                section_file_infos[i].0,
+                "section {} landed at unexpected file offset",
+                s.name
+            );
+            w.bytes(&s.data);
+            while w.pos() < section_file_infos[i].0 + section_file_infos[i].1 {
+                w.u8(0);
+            }
+        }
+
+        w.buf
+    }
+
+    /// The 32-bit counterpart of [`super::parses_tls_directory`]:
+    /// `IMAGE_TLS_DIRECTORY32` is a genuinely different, 24-byte layout
+    /// (all `u32` fields), not [`crate::TlsDirectory`]'s 40-byte one
+    /// with narrower values plugged in — this is the regression test
+    /// for the real bug where an earlier [`PeImage32::tls_directory`]
+    /// called the PE32+ parser directly and read every field at the
+    /// wrong offset.
+    #[test]
+    fn parses_tls32_directory() {
+        let tls_rva = 0x4000u32;
+        let mut w = Writer::new();
+        w.u32(0x0040_2000);
+        w.u32(0x0040_2010);
+        w.u32(0x0040_3000);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0x30_0000);
+
+        let mut dirs = HashMap::new();
+        dirs.insert(
+            DataDirectoryIndex::Tls as usize,
+            DataDirectory {
+                virtual_address: tls_rva,
+                size: w.pos(),
+            },
+        );
+
+        let sections = [SectionSpec {
+            name: ".tls",
+            virtual_address: tls_rva,
+            data: w.buf,
+            characteristics: 0xC000_0040,
+        }];
+        let data = build_pe32(&sections, &dirs);
+        let image = PeImage32::parse(&data).expect("fixture should parse");
+
+        let tls = image
+            .tls_directory()
+            .expect("TLS directory should parse")
+            .expect("TLS directory should be present");
+        assert_eq!(tls.start_address_of_raw_data, 0x0040_2000);
+        assert_eq!(tls.address_of_index, 0x0040_3000);
+    }
 }

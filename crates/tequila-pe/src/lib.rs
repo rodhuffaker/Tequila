@@ -34,7 +34,7 @@ pub use resources::{
     ResourceDataEntry, ResourceDirectory, ResourceEntry, ResourceId, ResourceNode,
 };
 pub use sections::{SectionHeader, SectionTable};
-pub use tls::TlsDirectory;
+pub use tls::{TlsDirectory, TlsDirectory32};
 
 #[cfg(test)]
 mod tests;
