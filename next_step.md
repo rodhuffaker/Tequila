@@ -574,7 +574,75 @@ crashes") is now the single most valuable missing piece — this session's
 negative results make broad, unstructured headless fuzzing of the same
 single-open/close pattern a low-value next step on its own.
 
+## Correction (2026-12-30, later the same session): the D2D bitmap fix below is real but is NOT confirmed to explain the crash — `CreateBitmap` is never called at all for this app's actual photos
+
+Before trusting the "matches the crash" framing this section originally
+led with, direct instrumentation (temporary `eprintln!`s in
+`d2d_create_bitmap` and `d2d_draw_bitmap`, reverted before committing,
+never part of the actual fix commit `c8077ce`) across a cold pedigree
+open showing a real person's photo, a successful Edit-Person open on
+that same photo-bearing person, and a full combined-trace 3-cycle
+open/close stress run (see below) all showed **zero** calls to either
+function. RootsMagic 12 does not create its photos through
+`ID2D1RenderTarget::CreateBitmap` at all — the leak this section fixes
+is real (the code pattern is genuinely wrong, independent of whether
+anything hits it) but is very unlikely to be what the disassembled
+access-violation crash is actually about, since the array it exhausts is
+never populated through normal use.
+
+This should have been checked against `docs/
+ROOTSMAGIC12_EDIT_PERSON_RENDERING.md` *before* writing up the bitmap
+theory, not after: that document (a separate, earlier, far more thorough
+investigation into a different RootsMagic 12 Edit Person rendering bug,
+the Facts-grid squashed-text issue memory records as resolved) already
+ran an "Exhaustive rendering-path elimination" pass (2026-10-26) with
+live tracing enabled for *every* drawing-adjacent API Tequila
+implements — classic GDI text, GDI+, Direct2D's high-level text methods,
+classic GDI bitmap transfer (`BitBlt`/`StretchDIBits`/
+`SetDIBitsToDevice`), `AlphaBlend`, `UpdateLayeredWindow`, D3D9, and
+D3D11 beyond small icons — and found **zero calls** on nearly all of
+them for this app's real rendered content, with D3D11 activity present
+but limited to small icon-sized textures, never anything photo- or
+font-atlas-sized. That document's own conclusion: the actual pixel
+compositing almost certainly happens inside RootsMagic.exe's own guest
+code (very likely an embedded Skia software renderer, per existing code
+comments in `graphics.rs`), with only a final composited-frame upload
+ever touching a Windows API Tequila can observe. This session's own
+fresh instrumentation reached the identical conclusion independently for
+the photo-rendering case specifically — strong, mutually-reinforcing
+evidence, but also a direct consequence of not having read that document
+first.
+
+**Re-ran the same photo-bearing-person scenario with that document's own
+proven combined-trace invocation** (`TEQUILA_GDI_TEXT_TRACE`,
+`TEQUILA_DWRITE_DRAW_TRACE`, `TEQUILA_GDIPLUS_TRACE`,
+`TEQUILA_DWRITE_ALPHA_TRACE`, `TEQUILA_RM12_BITMAP_TRACE`,
+`TEQUILA_GRAPHICS_TRACE`, `TEQUILA_D3D9_TEXTURE_TRACE`,
+`TEQUILA_RENDER_TIMING`, all `=1` together, now confirmed to work
+headless via `--env`, not just `--display linux`) across both a cold
+pedigree open and a 3-cycle Edit-Person open/close/reselect/open stress
+run (`--click`/`--click-surface` chained, per the technique above):
+confirms real, heavy DirectWrite activity (`DWRITE-GLYPH-INDEX-CALL`,
+`DWRITE-GLYPH-ANALYSIS`, `DWRITE-ALPHA-DEST`, `DWRITE-DRAWGLYPH` — in
+the thousands over 3 cycles) and light D3D11 activity (devices,
+contexts, a handful of small textures and buffers, draw calls), but
+**no failure, error, or missing-object trace line of any kind** across
+either run — meaning none of the real, heavily-exercised DirectWrite
+creation calls (including the ones `b0300ac` already hardened) ever hit
+their own failure paths in this scripted testing, so the specific
+exhaustion/edge-case condition the crash actually needs still has not
+been reproduced or identified. **Next step here**: a future session
+should use this exact combined-trace invocation (now confirmed to work
+headless, not just on the live desktop) during an actual repro attempt,
+specifically watching for any non-success HRESULT on `CreateTextFormat`/
+`CreateTextLayout`/`CreateGlyphRunAnalysis`/`GetFirstMatchingFont`/
+`GetFaceNames` — the real, heavily-called, already-partially-hardened
+DirectWrite creation surface — rather than auditing cold, unexercised
+code paths like `CreateBitmap` by inspection alone.
+
 ## Found and fixed a real, well-evidenced match for the crash's own signature: D2D bitmaps leaked exactly like the already-fixed D3D9 resources, with no defensive output-nulling either
+
+**(Correction above, written later the same session, applies to this whole section: real fix, likely not the cause.)**
 
 Stepped back from more headless black-box fuzzing (diminishing returns per
 the section above) to a static audit of `graphics.rs` for the same bug
@@ -643,8 +711,9 @@ exhaustion.
 Verified: `cargo build -p tequila-cli` clean (no new warnings beyond the
 three pre-existing ones), `cargo test --workspace` (496 passed, 1
 ignored, same as baseline), and a live headless smoke test against the
-real `Jose_Luis.rmtree` (Edit Person on a person with a photo, which
-exercises `CreateBitmap`) still renders correctly after the change.
+real `Jose_Luis.rmtree` (Edit Person on a person with a photo) still
+renders correctly after the change — though see the correction above:
+that smoke test's photo does **not** actually exercise `CreateBitmap`.
 **Not verified**: this was found by static audit and matched against the
 already-disassembled crash signature, not by reproducing the live crash
 itself and confirming it stops — the 128-bitmap threshold is plausible
