@@ -3,6 +3,7 @@
 //!
 //! Only the invariant "en-US" formats exist; a locale argument is ignored.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use tequila_host::Host;
@@ -112,30 +113,39 @@ pub(super) fn picture(pattern: &str, t: &Civil) -> String {
         }
         let run = chars[i..].iter().take_while(|&&d| d == c).count();
         let hour12 = if t.hour % 12 == 0 { 12 } else { t.hour % 12 };
-        let text = match (c, run) {
-            ('d', 1) => t.day.to_string(),
-            ('d', 2) => format!("{:02}", t.day),
-            ('d', 3) => DAYS[usize::from(t.weekday % 7)][..3].to_string(),
-            ('d', _) => DAYS[usize::from(t.weekday % 7)].to_string(),
-            ('M', 1) => t.month.to_string(),
-            ('M', 2) => format!("{:02}", t.month),
-            ('M', 3) => MONTHS[usize::from((t.month + 11) % 12)][..3].to_string(),
-            ('M', _) => MONTHS[usize::from((t.month + 11) % 12)].to_string(),
-            ('y', 1 | 2) => format!("{:02}", t.year % 100),
-            ('y', _) => format!("{:04}", t.year),
-            ('h', 1) => hour12.to_string(),
-            ('h', _) => format!("{hour12:02}"),
-            ('H', 1) => t.hour.to_string(),
-            ('H', _) => format!("{:02}", t.hour),
-            ('m', 1) => t.minute.to_string(),
-            ('m', _) => format!("{:02}", t.minute),
-            ('s', 1) => t.second.to_string(),
-            ('s', _) => format!("{:02}", t.second),
-            ('t', 1) => (if t.hour < 12 { "A" } else { "P" }).to_string(),
-            ('t', _) => (if t.hour < 12 { "AM" } else { "PM" }).to_string(),
-            _ => c.to_string().repeat(run),
-        };
-        out.push_str(&text);
+        // Formats straight into `out` (no per-component `String`/`format!`
+        // allocation) -- this runs on every date/time RootsMagic displays,
+        // and a live capture found its old per-component allocations the
+        // single largest source of futex calls in the whole process (malloc
+        // arena contention across concurrent guest threads), ahead of
+        // critical-section/SRW emulation itself.
+        match (c, run) {
+            ('d', 1) => drop(write!(out, "{}", t.day)),
+            ('d', 2) => drop(write!(out, "{:02}", t.day)),
+            ('d', 3) => out.push_str(&DAYS[usize::from(t.weekday % 7)][..3]),
+            ('d', _) => out.push_str(DAYS[usize::from(t.weekday % 7)]),
+            ('M', 1) => drop(write!(out, "{}", t.month)),
+            ('M', 2) => drop(write!(out, "{:02}", t.month)),
+            ('M', 3) => out.push_str(&MONTHS[usize::from((t.month + 11) % 12)][..3]),
+            ('M', _) => out.push_str(MONTHS[usize::from((t.month + 11) % 12)]),
+            ('y', 1 | 2) => drop(write!(out, "{:02}", t.year % 100)),
+            ('y', _) => drop(write!(out, "{:04}", t.year)),
+            ('h', 1) => drop(write!(out, "{hour12}")),
+            ('h', _) => drop(write!(out, "{hour12:02}")),
+            ('H', 1) => drop(write!(out, "{}", t.hour)),
+            ('H', _) => drop(write!(out, "{:02}", t.hour)),
+            ('m', 1) => drop(write!(out, "{}", t.minute)),
+            ('m', _) => drop(write!(out, "{:02}", t.minute)),
+            ('s', 1) => drop(write!(out, "{}", t.second)),
+            ('s', _) => drop(write!(out, "{:02}", t.second)),
+            ('t', 1) => out.push(if t.hour < 12 { 'A' } else { 'P' }),
+            ('t', _) => out.push_str(if t.hour < 12 { "AM" } else { "PM" }),
+            _ => {
+                for _ in 0..run {
+                    out.push(c);
+                }
+            }
+        }
         i += run;
     }
     out

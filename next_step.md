@@ -166,6 +166,51 @@ pre-existing, unrelated test failures (`tequila-runtime`'s
 `invalidating_a_parent_reaches_its_children_unless_it_clips_them`)
 remain exactly as documented before, reconfirmed via `git stash`
 comparison multiple times this session — not this session's regressions.
+This later session ran all three in isolation and as a full suite
+(several repeats) and got nothing but passes except one unrelated
+`common_dialog` test that failed once under `--lib`'s default
+parallelism and passed every other time — consistent with these three
+being flaky under some specific parallel scheduling this session never
+hit, not fixed; do not take this as a contradiction without
+re-confirming under load.
+
+**Critical-section contention: re-investigated, hypothesis revised.**
+The `critsec.rs`/`get_or_create` plain-`Mutex<HashMap>` theory this note
+used to name is already fixed, and has been since commits `1ce3a37`,
+`3435017`, `20adc44` (2026-10-26, well before this file last described it
+as "still open" — that line was stale) — critical sections, SRW locks,
+condition variables, and events all already have the lock-free fast path
+those commits added. A fresh measurement against the real
+`Claudia.rmtree` (`strace -f -c` on a plain headless open, `--timeout-ms
+20000`) still shows `futex` at ~83-84% of total syscall time (consistent
+before and after the fix below), so the contention is real and large,
+just not where this file said. Rebuilding with
+`CARGO_PROFILE_RELEASE_DEBUG=true` (not a permanent Cargo.toml change,
+just an env var for a profiling build) and capturing `strace -f -k -e
+trace=futex` gave proper symbol names via `addr2line -f -C -i`. Finding:
+the single largest attributed call site (~1500 of ~15000 futex calls, one
+run) was `tequila_runtime::behaviors::time::picture`'s per-date-component
+`.to_string()`/`format!()` calls — a separate heap allocation for every
+pattern letter run, on every date RootsMagic displays, called from many
+guest threads concurrently. **Fixed**: rewrote `picture()` to format
+each component straight into the output `String` via `write!`
+(`std::fmt::Write`) instead of allocating and then copying a temporary
+one; `cargo test -p tequila-runtime --lib time::` still passes
+(2/2). Re-profiling after the fix confirms `time::picture` is gone from
+the futex attribution entirely, but a *different*, similarly-sized
+allocation-heavy call site (`library::Lifetimes::unreachable`'s
+`Vec<u64>` handling) immediately became the new top entry, at nearly the
+same magnitude, and the overall futex percentage did not meaningfully
+drop. **Conclusion: this is not one call site's bug, it is glibc's
+malloc arena lock contending across many guest threads doing frequent
+small allocations concurrently** — removing one allocator-heavy path
+just exposes the next one. `time::picture`'s fix is real and worth
+keeping regardless, but closing this out for real needs either a
+broader sweep of the hottest allocation sites (same `strace -f -k`
+method, repeated) or an architectural change (a different global
+allocator with per-thread arenas, e.g. jemalloc/mimalloc, which would
+fix this class of contention at the root instead of one call site at a
+time) — the user's call on which, not assumed here.
 
 ---
 
