@@ -36,8 +36,9 @@
 //! padding to read-only, matching real Windows.
 //!
 //! `Imports` knows a handful of ordinary (resuming) imports so far:
-//! `GetCurrentProcessId` (`Imports::bind_standard_process_info`),
-//! bound to the real host process id, and the first *stateful* pair,
+//! `GetCurrentProcessId`/`GetCurrentThreadId`
+//! (`Imports::bind_standard_process_info`), bound to the real host
+//! process/thread ids, and the first *stateful* pair,
 //! `SetLastError`/`GetLastError` (`Imports::bind_standard_last_error`),
 //! sharing one real value between two IAT slots instead of each
 //! independently returning something fixed — alongside the three
@@ -72,6 +73,14 @@ use tequila_abi32::{
     mmap32bit_at, mprotect32, munmap32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
+
+extern "C" {
+    /// glibc's own thin wrapper over the `gettid` syscall (glibc 2.30+,
+    /// available on every host this loader builds for) — the real OS
+    /// thread id, for `Imports::bind_standard_process_info`'s
+    /// `GetCurrentThreadId` binding.
+    fn gettid() -> i32;
+}
 
 /// One Rust function bound to a module+name pair, callable any number of
 /// times, by any number of loaded images sharing this table.
@@ -174,9 +183,22 @@ impl Imports {
     /// process of its own), so the two ids are simply the same number
     /// — not a simplification specific to this function, the same
     /// identity this loader's whole design already has.
+    /// Also binds `GetCurrentThreadId` to the real OS thread id
+    /// (`gettid()`, via libc — already linked into any `std` binary,
+    /// so no new dependency), the same ground-truth-over-made-up-value
+    /// discipline as `GetCurrentProcessId`. Real Windows gives every
+    /// thread its own id distinct from its process's; this loader runs
+    /// the guest on the same host thread that called it, so the two
+    /// functions read as distinct only because they ask the OS for
+    /// distinct things, not because this loader tracks them specially.
     pub fn bind_standard_process_info(&mut self) {
         self.bind("KERNEL32.dll", "GetCurrentProcessId", 0, |_args| {
             std::process::id()
+        });
+        self.bind("KERNEL32.dll", "GetCurrentThreadId", 0, |_args| {
+            // Safety: gettid() takes no arguments, returns a plain
+            // integer, and cannot fail.
+            unsafe { gettid() as u32 }
         });
     }
 
@@ -876,6 +898,26 @@ mod tests {
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
             .expect("fixture should load and run");
         assert_eq!(result, std::process::id());
+    }
+
+    #[test]
+    fn bind_standard_process_info_resumes_with_the_real_thread_id() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_getcurrentthreadid32.exe's `entry()` is `return
+        // GetCurrentThreadId();` - a different IAT slot and a
+        // different real OS value than GetCurrentProcessId, checked
+        // against gettid() read from this same test thread (the one
+        // that runs the guest, since load_and_run_with_imports is
+        // synchronous).
+        let exe = include_bytes!("../../../tests/pe32/entry_getcurrentthreadid32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_process_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        // Safety: as in the binding itself - gettid() cannot fail.
+        assert_eq!(result, unsafe { gettid() as u32 });
     }
 
     #[test]

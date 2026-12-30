@@ -1820,3 +1820,66 @@ debug/release, serial/parallel. `cargo test --workspace`: 536 passed
 
 Not done, same as before: TLS, exceptions, resources, CRT-level
 termination, and every other real Win32 import.
+
+## GetCurrentThreadId, and an honest look at what's left
+
+Added alongside `GetCurrentProcessId` in
+`Imports::bind_standard_process_info()`: `GetCurrentThreadId`, bound
+to the real OS thread id (`gettid()`, via a plain `extern "C"`
+declaration - glibc 2.30+'s own wrapper, already linked into any
+`std` binary, so no new dependency), checked in its own test against
+`gettid()` read from the same test thread. A different IAT slot and a
+different real value than `GetCurrentProcessId`, proven with its own
+fixture (`entry_getcurrentthreadid32.exe`) so a loader that only
+wired up one of the pair correctly couldn't pass by accident, and
+sanity-checked the usual way: rigged to a wrong fixed value, watched
+the assertion fail (and incidentally confirmed the test harness's own
+process id and thread id really do differ), then restored.
+
+12 tests in `tequila-loader32` (was 11), all passing repeatedly across
+debug/release, serial/parallel. `cargo test --workspace`: 537 passed
+(was 536). `cargo clippy --workspace`: no new warnings.
+
+Looked honestly at the rest of the open list before touching it
+further, rather than rushing pieces that don't fit this crate's own
+established verification discipline:
+
+- **TLS**: `tequila-pe` already parses the TLS directory
+  (`tls_directory()`, shared with the PE32+ path) - the real gap is
+  that *using* it on real Windows means a working `FS`-based TEB, and
+  this loader has no TEB and no `FS` segment setup at all. Building
+  that means a new GDT/LDT entry (or `set_thread_area`) for the
+  guest's 32-bit `FS` selector, save/restore of it around every
+  `call32` the same way `DS`/`ES` already are, and a fake TEB layout
+  - new, non-trivial `tequila-abi32`-level infrastructure, not a
+    loader-level tweak, and risky to get subtly wrong (a bad restore
+    corrupts the *host* thread's own `FS`-based TLS, which Rust's
+    runtime itself depends on). Deserves its own careful session, the
+    same way `Gate`/`GateOutcome::Exit` got one.
+- **Exceptions**: the real gap isn't SEH's call-frame semantics so
+  much as the foundation under it - today, a guest that faults
+  (an invalid memory access, an illegal instruction) crashes the
+  *host* process outright, mid-`call32`. Catching that safely while
+  the CPU is in 32-bit compatibility mode (signal delivery, `DS`/`ES`
+  restoration, where the handler itself runs) is real kernel-interaction
+  work with a wide blast radius if done carelessly - also its own
+  session, not a one-line addition.
+- **Resources**: same story as TLS - `tequila-pe` already parses
+  `.rsrc` for both PE32 and PE32+. Nothing in this loader *consumes*
+  them yet, but there is also nothing here that would (no window, no
+  GDI, no dialogs) - parsing was never the missing piece.
+- **CRT-level termination**: still blocked on there being no CRT
+  runtime at all for 32-bit guests (no startup, no `atexit` chain);
+  unchanged from every earlier note on this.
+- **Wiring into `tequila run`**: looked at `tequila-cli`'s real `run`
+  command - it drives the mature 64-bit stack end to end (window,
+  GDI, D3D9/DirectWrite, RootsMagic-specific patches). Bolting
+  `tequila-loader32` onto it directly would be deeply premature: this
+  loader has no runtime behind it at all yet, just a bare import
+  table. This needs a real design conversation about what a 32-bit
+  `tequila run` path should even look like, not a quick patch.
+
+Everything above is deliberately left alone rather than attempted
+under time pressure; the next well-scoped loader-level piece is more
+real Win32 imports, following the same pattern as every one bound so
+far.

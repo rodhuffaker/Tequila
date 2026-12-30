@@ -19,4 +19,5 @@ difference from the `tests/pe/` fixtures beyond the compiler itself.
 | `entry_exitthread32` | `tequila-loader32`'s `ExitThread` binding, a different IAT slot than `entry_imports32` |
 | `entry_terminateprocess32` | `tequila-loader32`'s `TerminateProcess` binding, whose exit code is its *second* argument, not its first |
 | `entry_getcurrentprocessid32` | `tequila-loader32`'s first *ordinary* (resuming) real import, `GetCurrentProcessId`, checked against the real OS process id |
+| `entry_getcurrentthreadid32` | `tequila-loader32`'s `GetCurrentThreadId` binding, checked against the real OS thread id (`gettid()`), a different IAT slot and value than `GetCurrentProcessId` |
 | `entry_lasterror32` | `tequila-loader32`'s first *stateful* import pair, `SetLastError`/`GetLastError`, sharing one real value across two IAT slots |
