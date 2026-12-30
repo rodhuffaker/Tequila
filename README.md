@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.png" alt="Tequila logo: a bottle labeled TEQUILA with an agave motif" width="320">
+</p>
+
 # Tequila
 
 Tequila is a Windows compatibility layer written in Rust. Its goal is to run Windows programs on Linux like Wine (Wine Is Not an Emulator), while building a stronger, more observable foundation for compatibility and application support.
