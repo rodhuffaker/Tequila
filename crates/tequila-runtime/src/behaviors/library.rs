@@ -109,6 +109,15 @@ impl Drop for LoaderGuard<'_> {
 pub(crate) struct Lifetimes {
     nodes: HashMap<u64, Lifetime>,
     init_order: Vec<u64>,
+    // `unreachable()`'s own scratch space, kept across calls instead of
+    // freshly allocated each time: `FreeLibrary` (its only caller) runs very
+    // frequently for some real applications, and a live futex profile found
+    // this pair's per-call `Vec`/`HashSet` allocation contending on malloc's
+    // arena lock across guest threads. Once warmed up to the module count,
+    // reusing these means a call with nothing actually freed (the common
+    // case) allocates nothing at all.
+    scratch_todo: Vec<u64>,
+    scratch_live: HashSet<u64>,
 }
 struct Lifetime {
     references: usize,
@@ -130,17 +139,18 @@ impl Lifetimes {
         true
     }
     fn unreachable(&mut self) -> Vec<u64> {
-        let mut live = HashSet::new();
-        let mut todo: Vec<_> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.references > 0 || n.initializing || n.unloading)
-            .map(|(&base, _)| base)
-            .collect();
-        while let Some(base) = todo.pop() {
-            if live.insert(base) {
+        self.scratch_live.clear();
+        self.scratch_todo.clear();
+        self.scratch_todo.extend(
+            self.nodes
+                .iter()
+                .filter(|(_, n)| n.references > 0 || n.initializing || n.unloading)
+                .map(|(&base, _)| base),
+        );
+        while let Some(base) = self.scratch_todo.pop() {
+            if self.scratch_live.insert(base) {
                 if let Some(node) = self.nodes.get(&base) {
-                    todo.extend(node.dependencies.iter().copied());
+                    self.scratch_todo.extend(node.dependencies.iter().copied());
                 }
             }
         }
@@ -150,7 +160,8 @@ impl Lifetimes {
             .rev()
             .copied()
             .filter(|base| {
-                !live.contains(base) && self.nodes.get(base).is_some_and(|n| !n.unloading)
+                !self.scratch_live.contains(base)
+                    && self.nodes.get(base).is_some_and(|n| !n.unloading)
             })
             .collect();
         for base in &dead {

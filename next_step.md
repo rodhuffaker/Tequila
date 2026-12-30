@@ -212,6 +212,25 @@ allocator with per-thread arenas, e.g. jemalloc/mimalloc, which would
 fix this class of contention at the root instead of one call site at a
 time) — the user's call on which, not assumed here.
 
+**Second confirmation of the same pattern.** Fixed the next attributed
+site too: `library::Lifetimes::unreachable()` (`FreeLibrary`'s only
+caller) allocated a fresh `Vec`/`HashSet` on every call; FireMonkey
+calls `FreeLibrary` often enough that this was ~1500 of ~15000 futex
+calls in one run, matching `time::picture`'s old magnitude almost
+exactly. Fixed by giving `Lifetimes` persistent `scratch_todo`/
+`scratch_live` fields, cleared and reused each call instead of freshly
+allocated (`cargo test -p tequila-runtime --lib` and the dedicated
+`free_library_releases_references_dependencies_cycles_and_tls` test
+both still pass). Re-profiling again: this site is gone too, and a
+*third* unrelated allocation-heavy site (`core::str::iter::SplitInternal`
+somewhere in string-splitting code) immediately took its place at the
+same ~1500-call magnitude. Stopping the sweep here rather than chasing a
+fourth site — two fixes in a row each fully replaced by the next
+confirms this is the systemic malloc-arena-contention conclusion above,
+not a short list of fixable spots. Both fixes are kept (real, verified,
+harmless on their own); whether to pursue a global-allocator swap next
+is the open decision.
+
 ---
 
 Linux has an embedded GTK3 picker with all filters visible in one dialog,
