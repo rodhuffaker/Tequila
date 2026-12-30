@@ -1937,3 +1937,38 @@ usual sweep, given this one's own history of flakiness).
 
 Not done, same as before: TLS, exceptions, resources, CRT-level
 termination, and every other real Win32 import.
+
+## GetTickCount: the first value that changes on its own
+
+Every import bound so far changed only when the guest itself did
+something to make it change (an exit code; `SetLastError`). `GetTickCount`
+(`Imports::bind_standard_tick_count`) is the first whose *correct*
+value changes on its own, with real wall-clock time, whether the
+guest does anything or not: bound to `std::time::Instant::now()`,
+read once as an epoch when the method is called and again on every
+`GetTickCount` call. Real Windows counts milliseconds since the
+system itself booted; this loader has no boot to count from, so it
+counts from whenever `bind_standard_tick_count()` was called instead
+- the same honest substitution `GetCurrentProcessId`/
+`GetCurrentThreadId` already make, not a simplification specific to
+time. Wraps at the same `u32` boundary real `GetTickCount` famously
+does (roughly 49.7 days); `GetTickCount64` is not bound, since no
+fixture needs it.
+
+Proven with a new fixture and a real sandwich-bound test rather than
+an exact-value check, since the correct value is inherently
+unpredictable: read `Instant::now()` as `before`, bind and run the
+guest, read `Instant::now()` as `after`, and assert the guest's
+result (in milliseconds) falls in `[0, (after - before)]` - a bound
+that must hold for any correct implementation, real wall-clock
+jitter included. Confirmed non-vacuous the usual way: rigged the
+binding to return a fixed, absurdly large value and watched the
+assertion fail with the real numbers in its message, then restored
+it.
+
+14 tests in `tequila-loader32` (was 13), all passing repeatedly
+across debug/release, serial/parallel. `cargo test --workspace`: 539
+passed (was 538). `cargo clippy --workspace`: no new warnings.
+
+Not done, same as before: TLS, exceptions, resources, CRT-level
+termination, and every other real Win32 import.

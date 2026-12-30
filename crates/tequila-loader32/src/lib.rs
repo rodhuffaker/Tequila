@@ -45,9 +45,11 @@
 //! touches guest memory rather than just its stack arguments,
 //! `GetStdHandle`/`WriteFile` (`Imports::bind_standard_console_output`),
 //! delivering a guest's own message to the real OS stdout/stderr
-//! through a real `write(2)` — alongside the three exiting ones;
-//! every other real Win32 function still has to be bound by hand, by
-//! whoever builds the `Imports` table.
+//! through a real `write(2)`, and the first import whose *correct*
+//! value changes on its own with real wall-clock time, `GetTickCount`
+//! (`Imports::bind_standard_tick_count`) — alongside the three
+//! exiting ones; every other real Win32 function still has to be
+//! bound by hand, by whoever builds the `Imports` table.
 //!
 //! What a real loader has that this one deliberately does not, yet:
 //! TLS, exceptions, and resources. This loads one image, runs its
@@ -302,6 +304,32 @@ impl Imports {
                 unsafe { out.write(written.max(0) as u32) };
             }
             u32::from(written >= 0)
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `GetTickCount` to real elapsed
+    /// milliseconds (`std::time::Instant::now()`, read once here and
+    /// again on every call) — this loader's first import whose
+    /// *correct* value changes on every call, not just one that
+    /// happens to vary (`GetLastError` only changes when a guest
+    /// itself calls `SetLastError`; this changes on its own, with
+    /// real wall-clock time, whether the guest does anything or not).
+    ///
+    /// Real Windows counts milliseconds since the system itself
+    /// booted; this loader has no "boot" to count from, so it counts
+    /// from whenever this method was called instead — the same
+    /// honest substitution `bind_standard_process_info` already makes
+    /// for `GetCurrentProcessId`/`GetCurrentThreadId` (a real OS value
+    /// standing in for a Windows-specific one that doesn't exist
+    /// here), not a simplification specific to time. Wraps to `0`
+    /// after roughly 49.7 days, matching real `GetTickCount`'s own
+    /// well-known `u32` wraparound (the reason real Windows added
+    /// `GetTickCount64` - not bound here, since nothing in this
+    /// loader's own test fixtures needs it yet).
+    pub fn bind_standard_tick_count(&mut self) {
+        let epoch = std::time::Instant::now();
+        self.bind("KERNEL32.dll", "GetTickCount", 0, move |_args| {
+            epoch.elapsed().as_millis() as u32
         });
     }
 }
@@ -986,6 +1014,34 @@ mod tests {
             .expect("fixture should load and run");
         // Safety: as in the binding itself - gettid() cannot fail.
         assert_eq!(result, unsafe { gettid() as u32 });
+    }
+
+    #[test]
+    fn bind_standard_tick_count_resumes_with_real_elapsed_time() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_gettickcount32.exe's `entry()` is `return
+        // GetTickCount();`. The exact value is inherently
+        // unpredictable (it is real elapsed time), so this checks a
+        // real sandwich bound instead of an exact value: the
+        // binding's own epoch starts no earlier than `before`, and
+        // the guest's call happens no later than `after`, so the
+        // result must land in `[0, (after - before).as_millis()]`.
+        let exe = include_bytes!("../../../tests/pe32/entry_gettickcount32.exe");
+        let before = std::time::Instant::now();
+        let mut imports = Imports::new();
+        imports.bind_standard_tick_count();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        let after = std::time::Instant::now();
+
+        let max_elapsed = after.duration_since(before).as_millis();
+        assert!(
+            u128::from(result) <= max_elapsed,
+            "GetTickCount's result ({result}ms) should never exceed the \
+             real wall-clock time this whole call took ({max_elapsed}ms)"
+        );
     }
 
     #[test]
