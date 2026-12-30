@@ -995,3 +995,58 @@ chasing, since that crash's disassembled site (`0x14001c160`, in
 release helper, not a Skia call — but it closes out, with actual
 evidence, a question this project has carried as an open hypothesis
 across two separate investigations and several months.
+
+## One more headless pass at the Edit Person crash: a real new hardening gap found and fixed, a live probe of the crash site itself came back clean
+
+With the decompile and Ghidra available, tried two more angles before
+accepting this needs a live sample.
+
+**Probed the crash site directly, live, across many calls (not just
+waiting for it to fault).** `0x14001c160` (the generic `_IntfClear`
+helper) takes a pointer-to-the-interface-variable in `rcx`, so the real
+released value is `*rcx`, which `TEQUILA_PROBE_BP`'s `rcx@=[...]` field
+already dumps. Ran it with a modest cap (80 samples) across a cold
+Edit-Person open/close: every value seen was either `0x0` (a legitimate
+empty interface, nothing to release) or a plausible-looking
+same-process heap/stack address — nothing resembling the previously
+disassembled bad values (a literal `0x38`, or a stale `base+0x100`-style
+object pointer). Consistent with every other headless attempt this
+session: whatever specific precondition produces the bad pointer doesn't
+arise in this repro. With 17,747 call sites for this generic helper
+across the binary (`grep -c 14001c160 RootsMagic_decompiled.c`),
+narrowing the culprit by static inspection alone isn't feasible without
+a dynamic signal (a real bad value at a specific site) to anchor on.
+
+**Completed the defensive-hardening sweep this project has been doing
+across sessions.** Audited every capacity-limited COM object pool in
+`graphics.rs` (the specific bug shape this whole investigation has
+chased: a monotonic counter with a hard cap, feeding an output pointer
+that isn't nulled on every failure path) rather than just the two this
+session already tested. There are exactly four: brushes (128), text
+formats (256, interned so not realistically exhaustible), text layouts
+(1024, already hardened and now directly load-tested safe), glyph
+analyses (16,384, already hardened). **Found a real, previously-missed
+gap**: `create_brush` (`ID2D1RenderTarget::CreateSolidColorBrush`,
+`target_vtable[8]`) checked `output != 0` but then had two more fallible
+steps (`read_color` and the 128-slot capacity check) before ever writing
+`output` — exactly the same unguarded-failure-path shape as the two
+bugs already fixed this session. Added `write_null_interface` right
+after the initial null check, matching the pattern used everywhere else
+now. `cargo test --workspace` unchanged (496/1).
+
+**Verified empirically before claiming anything** (the lesson from the
+D2D bitmap episode): added a temporary counter print, confirmed
+`CreateSolidColorBrush` is never called at all, cold or during an
+Edit-Person open/close cycle — same dead-path status as `CreateBitmap`.
+Reverted the diagnostic before committing the real fix. So this is a
+real, worth-keeping completion of the hardening sweep, not a new theory
+for the crash — flagged honestly as such, not oversold.
+
+**Where this leaves things**: every capacity-limited COM pool this
+project knows about is now hardened and either load-tested safe
+(layouts, bitmaps) or confirmed unused by this app (brushes, bitmaps).
+The Edit Person crash itself remains open, unreproduced headlessly
+across a genuinely large amount of effort across this and prior
+sessions, and the live capture (ready-to-paste command above) backed by
+this session's Ghidra/decompile access for a fast stack walk is the
+real next step, not more static auditing.

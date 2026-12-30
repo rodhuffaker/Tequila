@@ -7331,6 +7331,10 @@ fn initialize_objects<'h, H: Host + Sync>(
                 call.set_return_u64(0x8007_0057);
                 return;
             }
+            if !write_null_interface(&state, output) {
+                call.set_return_u64(0x8007_0057);
+                return;
+            }
             let Some(color) = read_color(&state, color_ptr) else {
                 call.set_return_u64(0x8007_0057);
                 return;
