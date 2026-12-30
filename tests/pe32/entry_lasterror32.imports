@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00003034
+  GetLastError hint=635
+  SetLastError hint=1343

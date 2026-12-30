@@ -1785,3 +1785,38 @@ debug/release, serial/parallel. `cargo test --workspace`: 535 passed
 Not done, same as before: TLS, exceptions, resources, CRT-level
 termination, and every other real Win32 import — `GetCurrentProcessId`
 is the first of many, not the last.
+
+## The first stateful import pair: SetLastError/GetLastError
+
+Every import bound so far was stateless between calls: an exit code
+is only ever used once, and `GetCurrentProcessId` never changes.
+`SetLastError`/`GetLastError` are the first pair where one import's
+whole job is to affect what a *different* import returns later.
+`Imports::bind_standard_last_error()` binds both `KERNEL32.dll`
+functions to one shared `u32` cell (an `Arc<AtomicU32>`, cloned once
+per binding, starting at `0` — real Windows's own starting value),
+so a guest's `SetLastError(x)` really does change what its own later
+`GetLastError()` call sees.
+
+The cell is scoped to the `Imports` table itself, not to any one
+loaded image: two images loaded through the *same* table would share
+it, which the new method's doc calls out explicitly rather than
+leaving implicit — call `bind_standard_last_error()` again on a fresh
+`Imports::new()` for independent state. `SetLastError` resumes with
+`0` in `EAX`; real Windows declares it `void`, so no caller ever reads
+that value, making `0` an arbitrary but harmless choice, not a claim
+about a real return value.
+
+Proven with a new fixture, `entry_lasterror32.exe`
+(`SetLastError(42); return GetLastError();`), where the fixture's
+`.imports` and disassembly confirm both real IAT slots are called in
+order with the right argument. Confirmed non-vacuous the same way as
+before: temporarily split the one shared cell into two independent
+ones, watched the assertion fail (`0`, not `42`), then restored it.
+
+11 tests in `tequila-loader32` (was 10), all passing repeatedly across
+debug/release, serial/parallel. `cargo test --workspace`: 536 passed
+(was 535). `cargo clippy --workspace`: no new warnings.
+
+Not done, same as before: TLS, exceptions, resources, CRT-level
+termination, and every other real Win32 import.

@@ -35,11 +35,14 @@
 //! characteristics, the header region and any unclaimed trailing
 //! padding to read-only, matching real Windows.
 //!
-//! `Imports` itself knows only one ordinary (resuming) import so far —
+//! `Imports` knows a handful of ordinary (resuming) imports so far:
 //! `GetCurrentProcessId` (`Imports::bind_standard_process_info`),
-//! bound to the real host process id — alongside the three exiting
-//! ones; every other real Win32 function still has to be bound by
-//! hand, by whoever builds the `Imports` table.
+//! bound to the real host process id, and the first *stateful* pair,
+//! `SetLastError`/`GetLastError` (`Imports::bind_standard_last_error`),
+//! sharing one real value between two IAT slots instead of each
+//! independently returning something fixed — alongside the three
+//! exiting ones; every other real Win32 function still has to be
+//! bound by hand, by whoever builds the `Imports` table.
 //!
 //! What a real loader has that this one deliberately does not, yet:
 //! TLS, exceptions, and resources. This loads one image, runs its
@@ -174,6 +177,41 @@ impl Imports {
     pub fn bind_standard_process_info(&mut self) {
         self.bind("KERNEL32.dll", "GetCurrentProcessId", 0, |_args| {
             std::process::id()
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `SetLastError(code)`/`GetLastError()`
+    /// pair to one shared `u32` cell, starting at `0` — real Windows's
+    /// own starting value for a thread that has never called
+    /// `SetLastError` — so a guest that calls one and then the other
+    /// gets its own value back, not two independent, disconnected
+    /// bindings that happen to share a name prefix.
+    ///
+    /// The first bound pair where one import's whole job is to affect
+    /// what a *different* import returns later: every import before
+    /// this one was stateless between calls (an exit code is only
+    /// ever used once; `GetCurrentProcessId` never changes). The cell
+    /// is scoped to this `Imports` table, not to any one loaded image
+    /// or `load_and_run_with_imports` call — sufficient for a loader
+    /// that never runs more than one guest at a time, same as real
+    /// Windows's own thread-local storage is sufficient for a thread
+    /// that never runs more than one guest at a time, but meaning two
+    /// separate images loaded through the *same* table see each
+    /// other's last-error value. Call this again on a fresh
+    /// [`Imports::new()`] for a clean cell.
+    ///
+    /// `SetLastError` returns `void` on real Windows; no caller reads
+    /// `EAX` after calling it, so this resumes with `0` there — an
+    /// arbitrary but harmless choice, not a real return value.
+    pub fn bind_standard_last_error(&mut self) {
+        let last_error = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let for_get = Arc::clone(&last_error);
+        self.bind("KERNEL32.dll", "GetLastError", 0, move |_args| {
+            for_get.load(std::sync::atomic::Ordering::Relaxed)
+        });
+        self.bind("KERNEL32.dll", "SetLastError", 1, move |args| {
+            last_error.store(args[0], std::sync::atomic::Ordering::Relaxed);
+            0
         });
     }
 }
@@ -838,6 +876,23 @@ mod tests {
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
             .expect("fixture should load and run");
         assert_eq!(result, std::process::id());
+    }
+
+    #[test]
+    fn set_last_error_and_get_last_error_share_real_state() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_lasterror32.exe's `entry()` is `SetLastError(42);
+        // return GetLastError();` - the two IAT slots must share one
+        // real value, not just each independently return something
+        // fixed, or this would come back as anything but 42.
+        let exe = include_bytes!("../../../tests/pe32/entry_lasterror32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_last_error();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 42);
     }
 
     #[test]
