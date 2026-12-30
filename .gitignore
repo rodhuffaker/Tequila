@@ -3,3 +3,4 @@
 *.pdb
 .DS_Store
 /lab/probes/bin
+/dist
