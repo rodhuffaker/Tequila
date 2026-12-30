@@ -1148,3 +1148,35 @@ registration tracking) is the much larger remainder of Phase 18, not
 attempted here. The manifest format is also deliberately plain `key=value`
 text, not the plan's richer structured model — `tequila-cli` has no
 serialization dependency today and this didn't need one yet.
+
+Deliberately did *not* add registry persistence to `tequila-registry` in
+this pass, even though it's the obvious next piece: that crate's own
+header already documents "nothing persists... whether anything needs
+that before an application demands it is unknown" as a considered
+decision, not an oversight. No application has demanded it yet (see
+below), so adding a generic persistence format speculatively would be
+exactly the kind of ahead-of-demand work the plan's own philosophy warns
+against.
+
+**Tried `tequila install` against the real RootsMagic 12 installer — blocked, and the reason is itself informative.**
+`~/rootsmagic-wine-test/RootsMagic-12-Setup.exe` is a real `110M`
+installer for the exact version this whole project validates against,
+so it was the obvious thing to point the new `install` subcommand at
+next, instead of only the synthetic console-fixture test already in
+`tests/install.rs`. `tequila inspect` refused it outright: `unsupported
+optional header magic: 0x010b (only PE32+ / 0x20b is in scope)`.
+`file` confirms why — `RootsMagic-12-Setup.exe` is `PE32 executable ...
+Intel i386` (32-bit), while the *installed* `RootsMagic.exe` it produces
+is `PE32+ executable ... x86-64` (64-bit, the thing Tequila has run all
+along). This is the common installer-wrapper pattern (Inno
+Setup/InstallShield stubs are routinely 32-bit even when the payload
+they unpack is 64-bit), and it means Tequila's 64-bit-only scope — a
+deliberate boundary, not an oversight — quietly makes `tequila install`
+unusable against most real-world installers for otherwise fully
+64-bit-compatible applications. Worth recording plainly rather than
+glossing over: the feature works (proven against a real MinGW-built
+64-bit fixture), but the single most relevant real installer in this
+project's own corpus can't exercise it. Adding 32-bit PE support to
+clear this is a large, separate undertaking with exactly one data point
+behind it so far — not attempted here; flagging it for a real decision
+rather than deciding it alone.
