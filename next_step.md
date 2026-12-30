@@ -573,3 +573,85 @@ did in the moments right before (not just "Edit Person sometimes
 crashes") is now the single most valuable missing piece — this session's
 negative results make broad, unstructured headless fuzzing of the same
 single-open/close pattern a low-value next step on its own.
+
+## Found and fixed a real, well-evidenced match for the crash's own signature: D2D bitmaps leaked exactly like the already-fixed D3D9 resources, with no defensive output-nulling either
+
+Stepped back from more headless black-box fuzzing (diminishing returns per
+the section above) to a static audit of `graphics.rs` for the same bug
+*shape* the 2026-12-29 disassembly already pinned down: an interface-out
+parameter left holding stale data on a failure path, later released
+unconditionally by RootsMagic's own Delphi-generated cleanup code. The
+`write_null_interface` hardening from commit `b0300ac` covers several
+DirectWrite methods (`CreateTextFormat`, `CreateTextLayout`, both
+`CreateGlyphRunAnalysis` overloads, `GetFirstMatchingFont`,
+`GetFaceNames`) but not `d2d_create_bitmap` (`ID2D1RenderTarget::
+CreateBitmap`) — and that function turned out to have the *exact* bug
+the D3D9 resource leak (fixed earlier this investigation arc,
+`5e1318f`) was already fixed for, never applied here:
+
+- `state.graphics_bitmap_count` only ever `fetch_add`s, never decrements
+  — every bitmap ever created in the process's life counts against it
+  permanently, live or not.
+- `D2D_BITMAP_OBJECTS_OFFSET`'s backing array is a fixed 128-slot range
+  (`count >= 128` gives a hard failure), unlike D3D9 resources, which
+  reserve real address space per object and so have no such cap.
+- Bitmap `AddRef`/`Release` (`bitmap_vtable[1]`/`[2]`) were both the
+  shared `add_ref` no-op stub — a real `Release` never happened, so
+  nothing was ever eligible to free even if the array did support
+  reclaiming.
+- Once the 128-bitmap lifetime cap is hit, every later `CreateBitmap`
+  call returns `E_OUTOFMEMORY` — and, same as the DirectWrite methods
+  before `b0300ac` hardened them, left its output pointer slot
+  completely untouched, so a caller's reused stack slot (confirmed common
+  enough to matter by `b0300ac`'s own fix) keeps whatever stale value it
+  held from an earlier successful call.
+
+This is a materially better match for the disassembled crash than
+anything tested empirically this session: it explains "sometimes," "some
+people not others" (it depends on cumulative session bitmap count, not
+per-person data — exactly why the 19 separate headless probes above,
+each a fresh process starting the counter at 0, never reproduced it no
+matter which real person or how much repeated open/close cycling), and
+RootsMagic's own preferences (`ShowAvatars`/`ShowPictures`/
+`BuildThumbnails`, all `true` per the real `Jose_Luis.rmtree`'s
+`ConfigTable`) mean ordinary extended browsing of a real 40k-person
+tree's thumbnails plausibly burns through 128 cumulative bitmaps well
+within one real session, matching "incidental," not immediate.
+
+**Fixed for real**, mirroring `D3d9Resource`'s own refcounting exactly
+(including its documented reason for not freeing at refcount zero
+immediately — a real app can hold a reference this counter doesn't
+capture, so eager freeing risks freeing something still in use):
+`D2dBitmap` gained a real `refcount: u32` field; `bitmap_vtable[1]`/`[2]`
+are now real `AddRef`/`Release` (`d2d_bitmap_addref`/`d2d_bitmap_release`);
+a new `graphics_bitmap_free_slots` (`Mutex<Vec<usize>>` on `ProcessState`)
+holds reclaimed object addresses; `d2d_create_bitmap` now checks that
+free list before the fixed-size array's counter, and — only once the
+counter has been exhausted at least once — calls
+`reclaim_unreferenced_d2d_bitmaps` (removes every zero-refcount bitmap
+from `graphics_bitmaps` and returns its slot to the free list) before
+retrying, the same lazy-reclaim-under-real-pressure timing
+`reclaim_unreferenced_d3d9_resources` already uses. Separately, and
+independent of the leak fix, `d2d_create_bitmap` now also calls
+`write_null_interface` on its output pointer immediately after validating
+it, before any other work — so even a genuine, otherwise-unavoidable
+`E_OUTOFMEMORY` (the free list legitimately empty) leaves the output
+slot correctly null rather than stale, closing the crash's immediate
+cause even independent of the leak that was really causing the
+exhaustion.
+
+Verified: `cargo build -p tequila-cli` clean (no new warnings beyond the
+three pre-existing ones), `cargo test --workspace` (496 passed, 1
+ignored, same as baseline), and a live headless smoke test against the
+real `Jose_Luis.rmtree` (Edit Person on a person with a photo, which
+exercises `CreateBitmap`) still renders correctly after the change.
+**Not verified**: this was found by static audit and matched against the
+already-disassembled crash signature, not by reproducing the live crash
+itself and confirming it stops — the 128-bitmap threshold is plausible
+but not confirmed to be what the user's real sessions actually hit.
+**Next step here, if the user can reproduce the original crash live
+again**: confirm it's actually gone with a build containing this fix. If
+it still happens, the bitmap leak was real and worth fixing regardless
+but wasn't the (or the only) cause of this specific crash, and the
+disassembly's own next step (an isolated single open-and-crash `--trace`
+run) is still the right next move.

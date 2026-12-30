@@ -399,6 +399,10 @@ pub(crate) struct ProcessState<'h, H: Host> {
         Mutex<HashMap<super::graphics::GlyphAnalysisKey, usize>>,
     pub(crate) graphics_bitmaps: Mutex<HashMap<usize, super::graphics::D2dBitmap>>,
     pub(crate) graphics_bitmap_count: AtomicU32,
+    /// Object addresses reclaimed from a released, unreferenced bitmap
+    /// (see `reclaim_unreferenced_d2d_bitmaps`), ready for `CreateBitmap`
+    /// to reuse once `graphics_bitmap_count`'s fixed-size array is full.
+    pub(crate) graphics_bitmap_free_slots: Mutex<Vec<usize>>,
     /// Each Direct2D render target's DPI (`SetDpi`), by its guest object
     /// pointer. A target with no entry uses the host's real DPI: real
     /// `CreateHwndRenderTarget` defaults to the system DPI until `SetDpi` is
@@ -722,6 +726,7 @@ impl<'h, H: Host> ProcessState<'h, H> {
             graphics_glyph_analysis_keys: Mutex::new(HashMap::new()),
             graphics_bitmaps: Mutex::new(HashMap::new()),
             graphics_bitmap_count: AtomicU32::new(0),
+            graphics_bitmap_free_slots: Mutex::new(Vec::new()),
             graphics_target_dpi: Mutex::new(HashMap::new()),
             graphics_target_transform: Mutex::new(HashMap::new()),
             d3d9_resources: Mutex::new(HashMap::new()),

@@ -111,6 +111,12 @@ pub(crate) struct D2dBitmap {
     pixel_format: u32,
     alpha_mode: u32,
     pixels: Vec<u32>,
+    /// COM reference count, starting at 1 for the reference `CreateBitmap`
+    /// returned. `AddRef`/`Release` keep this real so a long session frees
+    /// the fixed-size object slot (see `D2D_BITMAP_OBJECTS_OFFSET`) instead
+    /// of permanently exhausting it after 128 bitmaps have ever been
+    /// created, the same way `D3d9Resource::refcount` does for D3D9.
+    refcount: u32,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -7197,8 +7203,20 @@ fn initialize_objects<'h, H: Host + Sync>(
             call.set_return_u64(0x8007_0057);
         }
     });
-    bitmap_vtable[1] = add_ref;
-    bitmap_vtable[2] = add_ref;
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[1] = graphics_entry(state, base, &mut code, 1, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let object = call.u64(0) as usize;
+        call.set_return_u64(u64::from(d2d_bitmap_addref(&state, object)));
+    });
+    let weak = Arc::downgrade(state);
+    bitmap_vtable[2] = graphics_entry(state, base, &mut code, 1, move |call| {
+        let Some(state) = weak.upgrade() else { return };
+        let object = call.u64(0) as usize;
+        // Release. Does not free the bitmap immediately at zero — see
+        // `reclaim_unreferenced_d2d_bitmaps` for why.
+        call.set_return_u64(u64::from(d2d_bitmap_release(&state, object)));
+    });
     bitmap_vtable[3] = add_code_stub(&mut code, base, output_object_stub(1, factory, 0));
     let weak = Arc::downgrade(state);
     bitmap_vtable[4] = graphics_entry(state, base, &mut code, 3, move |call| {
@@ -9882,6 +9900,58 @@ fn add_code_stub(code: &mut Vec<u8>, base: usize, bytes: Vec<u8>) -> usize {
     address
 }
 
+fn d2d_bitmap_addref<H: Host + Sync>(state: &ProcessState<'_, H>, object: usize) -> u32 {
+    let mut bitmaps = state.graphics_bitmaps.lock().expect("graphics bitmaps mutex");
+    match bitmaps.get_mut(&object) {
+        Some(bitmap) => {
+            bitmap.refcount = bitmap.refcount.saturating_add(1);
+            bitmap.refcount
+        }
+        None => 1,
+    }
+}
+
+/// Decrements a D2D bitmap's reference count and returns the new count (0 if
+/// `object` is not a tracked bitmap). Does *not* free it at zero — see
+/// `reclaim_unreferenced_d2d_bitmaps`, which mirrors
+/// `reclaim_unreferenced_d3d9_resources`'s same reasoning for D3D9
+/// resources: a real app can hold a bitmap alive past its own last
+/// `Release` in ways this reference count doesn't capture, so freeing the
+/// instant it hits zero risks freeing something still in use.
+fn d2d_bitmap_release<H: Host + Sync>(state: &ProcessState<'_, H>, object: usize) -> u32 {
+    let mut bitmaps = state.graphics_bitmaps.lock().expect("graphics bitmaps mutex");
+    match bitmaps.get_mut(&object) {
+        Some(bitmap) => {
+            bitmap.refcount = bitmap.refcount.saturating_sub(1);
+            bitmap.refcount
+        }
+        None => 0,
+    }
+}
+
+/// Frees every D2D bitmap whose refcount has reached zero and returns its
+/// fixed-size slot (see `D2D_BITMAP_OBJECTS_OFFSET`) to the free list for
+/// reuse. Called only once `d2d_create_bitmap`'s own 128-slot array has
+/// been exhausted at least once, the same lazy-reclaim timing
+/// `reclaim_unreferenced_d3d9_resources` uses and for the same reason.
+fn reclaim_unreferenced_d2d_bitmaps<H: Host + Sync>(state: &ProcessState<'_, H>) {
+    let unreferenced: Vec<usize> = {
+        let mut bitmaps = state.graphics_bitmaps.lock().expect("graphics bitmaps mutex");
+        let unreferenced: Vec<usize> = bitmaps
+            .iter()
+            .filter(|(_, bitmap)| bitmap.refcount == 0)
+            .map(|(&object, _)| object)
+            .collect();
+        for object in &unreferenced {
+            bitmaps.remove(object);
+        }
+        unreferenced
+    };
+    if let Ok(mut slots) = state.graphics_bitmap_free_slots.lock() {
+        slots.extend(unreferenced);
+    }
+}
+
 fn d2d_create_bitmap<H: Host + Sync>(
     state: &ProcessState<'_, H>,
     base: usize,
@@ -9894,6 +9964,14 @@ fn d2d_create_bitmap<H: Host + Sync>(
     let output = call.u64(5) as usize;
     if size_ptr == 0 || properties == 0 || output == 0 {
         call.set_return_u64(0x8007_0057); // E_INVALIDARG
+        return;
+    }
+    // Every early return below leaves this cleared rather than whatever
+    // stale value the caller's stack slot already held, so a caller that
+    // releases its output slot unconditionally (real Delphi-generated
+    // cleanup helpers do) never releases a bogus pointer on failure.
+    if !write_null_interface(state, output) {
+        call.set_return_u64(0x8007_0057);
         return;
     }
     let mut size = [0u8; 8];
@@ -9927,12 +10005,38 @@ fn d2d_create_bitmap<H: Host + Sync>(
         return;
     }
 
-    let count = state.graphics_bitmap_count.fetch_add(1, Ordering::Relaxed) as usize;
-    if count >= 128 {
-        call.set_return_u64(0x8007_000E); // E_OUTOFMEMORY
-        return;
-    }
-    let object = base + D2D_BITMAP_OBJECTS_OFFSET + count * 0x40;
+    let reused = state
+        .graphics_bitmap_free_slots
+        .lock()
+        .ok()
+        .and_then(|mut slots| slots.pop());
+    let object = if let Some(object) = reused {
+        object
+    } else {
+        let count = state.graphics_bitmap_count.fetch_add(1, Ordering::Relaxed) as usize;
+        if count >= 128 {
+            // The fixed-size slot array is exhausted at least once in this
+            // process's lifetime (the counter never goes back down) — see
+            // if any previously-created bitmap has since been released
+            // before giving up, mirroring `d3d9_create_resource`'s own
+            // lazy reclaim under real exhaustion.
+            reclaim_unreferenced_d2d_bitmaps(state);
+            match state
+                .graphics_bitmap_free_slots
+                .lock()
+                .ok()
+                .and_then(|mut slots| slots.pop())
+            {
+                Some(object) => object,
+                None => {
+                    call.set_return_u64(0x8007_000E); // E_OUTOFMEMORY
+                    return;
+                }
+            }
+        } else {
+            base + D2D_BITMAP_OBJECTS_OFFSET + count * 0x40
+        }
+    };
     let mut pixels = vec![0u32; width as usize * height as usize];
     if source != 0 {
         let mut row = vec![0u8; row_bytes];
@@ -9992,6 +10096,7 @@ fn d2d_create_bitmap<H: Host + Sync>(
         pixel_format,
         alpha_mode,
         pixels,
+        refcount: 1,
     };
     if state
         .host
