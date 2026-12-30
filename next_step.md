@@ -922,17 +922,21 @@ TEQUILA_GRAPHICS_TRACE=1 TEQUILA_RM12_GLYPH_TRACE=1 TEQUILA_GDI_TEXT_TRACE=1 \
 TEQUILA_DWRITE_DRAW_TRACE=1 TEQUILA_GDIPLUS_TRACE=1 TEQUILA_DWRITE_ALPHA_TRACE=1 \
 TEQUILA_RM12_BITMAP_TRACE=1 TEQUILA_D3D9_TEXTURE_TRACE=1 TEQUILA_D3D11_FMX_TRACE=1 \
 TEQUILA_OPENGL_TRACE=1 \
-tequila run --display linux --trace-file /tmp/edit-person-crash.jsonl \
+tequila run --display linux --trace \
   "/home/rodney/.wine/drive_c/Program Files (x86)/RootsMagic 12/RootsMagic.exe" \
-  2>/tmp/edit-person-crash.log
+  2>~/tequila-traces/edit-person-crash.log
 ```
 
-Use `--trace-file` here deliberately (unlike this session's own headless
-work, which avoided it to protect `/tmp`'s tmpfs quota during many
-automated runs) — a single live interactive session run once, watched
-for the crash, is the case it's actually meant for. If it crashes, the
-last handful of lines in both files immediately before the crash message
-are the thing to bring back.
+**Corrected after actually using this live (see the entry below)**:
+originally this said to use `--trace-file` into `/tmp`, reasoning a
+single live run would be fine. It wasn't — `/tmp` is a 7.7G tmpfs and a
+live interactive session fills it in about two minutes, which killed the
+process by exhausting disk, not by reproducing the bug, and produced a
+trace with zero real fault events. Use the bounded `--trace` ring buffer
+(shown above) instead: fixed-size, dumped once at exit, no disk growth
+during the run. If `--trace-file`'s complete, non-sampled record is ever
+genuinely wanted, point it at a path with real headroom (not `/tmp`) and
+watch its size throughout, not just at the end.
 
 ## The "blind spot" is closed: confirmed, live, that sk4d.dll (Skia) draws the pedigree canvas and photo directly
 
@@ -1050,3 +1054,47 @@ across a genuinely large amount of effort across this and prior
 sessions, and the live capture (ready-to-paste command above) backed by
 this session's Ghidra/decompile access for a fast stack walk is the
 real next step, not more static auditing.
+
+## Live retest, finally: didn't reproduce — but the first attempt was a false alarm worth recording
+
+Prompted by a good question: nothing in this file had actually confirmed
+the crash *still happens* since `b0300ac`'s hardening landed the same
+evening it was found — every test between then and now was headless,
+and headless never reproduced it even before that fix, so a clean
+headless run was never real evidence either way. Had the user launch
+RootsMagic 12 live and try Edit Person directly, to find out.
+
+**First attempt was a false alarm, not a real repro.** Launched with the
+full combined-trace command from above, using `--trace-file` into
+`/tmp` as written. The user reported a crash ("it went away"), but the
+resulting trace had **zero `EXCEPTION.FAULT` events** anywhere in 9.17
+million recorded events, and its last bytes were cut off mid-write,
+mid-word, inside a JSON object — not what a real access violation looks
+like in this format. `/tmp` is a 7.7G tmpfs; the unbounded trace file
+had grown to 4.6GB and filled it during ordinary interactive use in
+about two minutes, almost certainly killing the process via a failed
+write, not reproducing the bug. **This file's own ready-to-paste command
+above is wrong to use for a real interactive session** — `--trace-file`
+streams unboundedly and a live session generates far more volume than a
+quick headless check does. Corrected for next time: use the bounded
+`--trace` ring buffer (`FlightRecorder::new(32_768)`, fixed-size,
+dumped once at exit, no disk growth during the run at all) instead, or
+if `--trace-file` is ever wanted again for its complete (non-sampled)
+record, point it at a path with real headroom, not `/tmp`, and watch its
+size.
+
+**Second attempt, with the corrected setup (`--trace`, not
+`--trace-file`), did not crash.** The user edited at least one person
+successfully and reported "everything seems to be working" after ~2
+minutes of live interactive use, stopped by request before exhausting
+the intermittent bug's chance of showing up (it was never a guaranteed
+repro, just a `--trace-file` instance). **This directly answers the
+open question above**: it is not confirmed fixed (one clean session
+doesn't prove an intermittent bug is gone), but it is no longer
+accurate to describe this as an actively-reproducing, still-open crash
+without qualification — the honest state now is *unconfirmed either
+way, last known-bad before this session's hardening, clean on the one
+live retest since*. A future session (or the user, casually) trying
+Edit Person on a few more distinct people with `--trace` running would
+either firm up "looks fixed" or finally produce the live sample this
+file has wanted all along.
