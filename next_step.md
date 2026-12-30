@@ -1972,3 +1972,85 @@ passed (was 538). `cargo clippy --workspace`: no new warnings.
 
 Not done, same as before: TLS, exceptions, resources, CRT-level
 termination, and every other real Win32 import.
+
+## TLS, part one: a real, usable FS for 32-bit guest code
+
+The `tequila-abi32` piece of TLS - `call32_with_fs32`, the sibling of
+`call32` that also gives the guest a real, usable `FS` segment for
+the call's duration. This is purely the CPU-transition primitive;
+the loader-level piece (parsing a PE32 TLS directory, building a
+fake TEB, wiring `_tls_index`) is still not started.
+
+Getting `FS` working at all took real empirical research, not
+assumption from documentation, done with throwaway probes before any
+crate code was written: `set_thread_area` returns `ENOSYS` on this
+64-bit kernel (confirmed via a Python/ctypes probe); `modify_ldt`
+still works (confirmed via `strace`, exact decoded `user_desc`
+fields matching intent); loading an LDT-based selector into `FS`
+succeeds, but the very next *compiled* instruction that touches `fs:`
+- even an ordinary helper function's own stack-protector canary check
+- reads through a now-dangling pointer and crashes, since the host's
+own 64-bit code depends on `FS`'s hidden base pointing at its real
+per-thread TLS block. Reproduced directly with a probe before writing
+any production code. `wrfsbase`/`rdfsbase` (needing `FSGSBASE`, see
+`fsgsbase_available`) save/restore the host's real value with one
+instruction each, no syscall - the only way to keep the "guest FS is
+live" window to pure hand-written assembly with zero compiled-code
+calls inside it, the hard constraint the crash above established.
+
+That constraint turned out to reach further than the CPU-transition
+function itself. A gate call - a guest import calling back into real
+Rust - runs `tequila_gate_dispatch`, compiled code, so it needs the
+*host's* `FS` for the length of that call, then the *guest's* `FS`
+again to resume 32-bit execution: `tequila_gate_glue`, shared by
+every gate call regardless of which outer function started the
+excursion, had to become FS-aware too, gated on a new, always-valid
+`R15` convention (`0` = no switching needed, read but never written,
+so the existing, proven `tequila_call32` keeps working bit-for-bit
+once a guest never touches a gate during an FS-aware call) - and
+`tequila_call32` itself needed one small, careful addition (zeroing
+R15 at entry) to establish that sentinel, the only change to already-
+shipped code this required.
+
+Two further, real crashes - not predicted, found by running the new
+code - shaped the final register discipline, both documented in
+`asm.rs`'s own comments at the point they apply:
+
+1. Pushing a saved register *before* capturing the host RSP into R8
+   shifts what R8 captures by a non-16-byte amount, misaligning the
+   stack `tequila_gate_glue` later builds a `call` on top of - a
+   crash inside `Vec`'s own allocator, two frames away from the real
+   cause. Fixed by always shifting RSP by an even number of 8-byte
+   pushes before capturing R8 (padding with `sub rsp, 8` where there
+   is only one register to save).
+2. Even with alignment fixed, saving at a fixed offset *below* R8 -
+   `[r8 - 8]`, `[r8 - 16]` - collides with `tequila_gate_glue`'s own
+   use of "everything below R8" as free scratch for its internal
+   Rust call: the very first gate call during the guest's run
+   silently overwrote the saved value before this function's own
+   restore ever read it back. Fixed by saving *above* R8 instead
+   (`[r8]`, `[r8 + 8]`), landing R8 exactly at the saved value instead
+   of past it, so gate_glue's scratch (strictly below R8) can never
+   reach it.
+
+Proven with four new tests in `tequila-abi32` (17, was 13): a guest
+reading its own `fs:[0]`; the host's own FS_BASE and ordinary
+Rust/heap state surviving several `call32_with_fs32` calls in a row;
+`FS` surviving a round trip through a nested gate call (the test that
+caught both crashes above); and `FS_BASE` restored correctly even
+through `GateOutcome::Exit`'s abandon-and-jump path, which skips the
+ordinary-return code entirely. All four confirmed real: rigged the
+installed LDT selector to a flat host selector instead and watched
+`fs_survives_a_round_trip_through_a_gate_call` crash immediately
+(rather than merely fail), then restored it. Verified repeatedly
+across debug and release, serial and parallel (the two crashes above
+were release-only and parallel-only respectively, as the existing
+`tequila_gate_glue` comment on `R12-R15` already warned this whole
+class of bug tends to be) - 30+ clean runs with no failures after the
+fixes. `cargo test --workspace`: still 539 (no new workspace-level
+tests yet, this is `tequila-abi32`-internal). `cargo clippy -p
+tequila-abi32 --all-targets`: no issues.
+
+Not done: the loader32-level TLS directory/TEB/`_tls_index` work;
+exceptions, resources, CRT-level termination, and every other real
+Win32 import.

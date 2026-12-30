@@ -438,3 +438,208 @@ mod gate {
     }
 }
 
+mod tls32 {
+    use super::guest_stack;
+    use crate::gate::test_guest_page;
+    use crate::trampoline::test_support::tracked_mmap32bit as mmap32bit;
+    use crate::trampoline::test_support::Cleanup;
+    use crate::trampoline::{PROT_EXEC, PROT_READ, PROT_WRITE};
+    use crate::{call32, call32_with_fs32, fsgsbase_available, Gate, GateOutcome};
+
+    fn guest_code(bytes: &[u8]) -> u32 {
+        let base = mmap32bit(4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+        // Safety: `base` is a fresh mapping at least 4096 bytes long, and
+        // `bytes` is at most that.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len());
+        }
+        base as u32
+    }
+
+    /// `true` (and the test proceeds) if [`fsgsbase_available`] says
+    /// this host can run [`call32_with_fs32`] at all; `false` (and the
+    /// caller should return early) if not — skipped, not failed,
+    /// exactly like a test gated on hardware this crate does not
+    /// control, since calling it anyway would be an illegal
+    /// instruction fault, not a meaningful failure of anything this
+    /// crate did wrong.
+    fn require_fsgsbase() -> bool {
+        if fsgsbase_available() {
+            true
+        } else {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            false
+        }
+    }
+
+    #[test]
+    fn guest_can_read_its_own_fs_relative_memory() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        // Safety: a fresh mapping, at least 4 bytes.
+        unsafe {
+            std::ptr::write(teb as usize as *mut u32, 0x1357_9BDFu32);
+        }
+
+        // mov eax, fs:[0] ; ret
+        let code = guest_code(&[0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0xC3]);
+        let esp = guest_stack();
+
+        // Safety: `code` reaches a near `ret` without touching anything
+        // but `eax`; `esp` is a fresh, valid stack; `teb` is a fresh,
+        // valid, mapped low address; `require_fsgsbase` confirmed above.
+        let result = unsafe { call32_with_fs32(code, esp, teb) };
+        assert_eq!(
+            result, 0x1357_9BDF,
+            "fs:[0] should read from fs_base, not from address 0"
+        );
+    }
+
+    #[test]
+    fn host_fs_base_is_restored_so_ordinary_rust_code_keeps_working_after() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        // The real bug this guards against, reproduced directly while
+        // building this mechanism: if FS_BASE is not restored to the
+        // host's own real value, the very next compiled function's own
+        // stack-protector canary check (fs:0x28 on this platform) reads
+        // through a dangling pointer and crashes - not a hypothetical,
+        // an actual page fault inside an ordinary helper function
+        // called right after loading a guest FS value with nothing in
+        // between to restore it first.
+        for i in 0..5u32 {
+            let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+            let mut bytes = vec![0xB8];
+            bytes.extend_from_slice(&i.to_le_bytes());
+            bytes.push(0xC3); // mov eax, i ; ret
+            let code = guest_code(&bytes);
+            let esp = guest_stack();
+
+            // Safety: as above.
+            let result = unsafe { call32_with_fs32(code, esp, teb) };
+            assert_eq!(result, i);
+
+            let text = format!("iteration {i}: {:?}", vec![1, 2, 3]);
+            assert!(
+                text.contains("iteration"),
+                "FS_BASE was not restored after call32_with_fs32"
+            );
+            let local = std::cell::Cell::new(i);
+            assert_eq!(
+                local.get(), i,
+                "ordinary heap/local state broke after call32_with_fs32"
+            );
+        }
+    }
+
+    #[test]
+    fn fs_survives_a_round_trip_through_a_gate_call() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        // Safety: a fresh mapping, at least 4 bytes.
+        unsafe {
+            std::ptr::write(teb as usize as *mut u32, 0x1357_9BDFu32);
+        }
+        let gate = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Return(args[0] + 1)));
+
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(gate.entry());
+        }
+
+        // mov eax, fs:[0] ; push eax ; call [iat_slot] ; mov eax, fs:[0] ; ret
+        //
+        // Proves FS is not just set for the *outer* call: it must
+        // still be correctly in place after a nested gate call returns
+        // control to 32-bit code, not just before the first one.
+        let mut bytes = vec![0x64, 0xA1, 0x00, 0x00, 0x00, 0x00]; // mov eax, fs:[0]
+        bytes.push(0x50); // push eax
+        bytes.push(0xFF); // call dword ptr [iat_slot]
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.extend_from_slice(&[0x64, 0xA1, 0x00, 0x00, 0x00, 0x00]); // mov eax, fs:[0]
+        bytes.push(0xC3);
+
+        // Safety: `page` is a fresh mapping at least 4096 bytes long,
+        // and `bytes` plus the IAT slot fit well within it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as above; `teb` is a fresh, valid, mapped low address.
+        let result = unsafe { call32_with_fs32(page, esp, teb) };
+        assert_eq!(
+            result, 0x1357_9BDF,
+            "fs:[0] should still read correctly after a gate call returns"
+        );
+    }
+
+    #[test]
+    fn host_fs_base_is_restored_after_a_gate_outcome_exit() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        // The Exit path (gate.rs's abandon-and-jump mechanism) lands
+        // straight at tequila_call32_with_fs's own label `2:`, skipping
+        // every instruction an ordinary near-`ret` return would have
+        // run first - this is the regression test proving that path
+        // alone still restores FS_BASE, not just the ordinary-return
+        // path the tests above exercise.
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        let gate = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Exit(args[0])));
+
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(gate.entry());
+        }
+
+        // push 9 ; call [iat_slot] ; add eax, 1000 (never reached) ; ret
+        let mut bytes = vec![0x68];
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.push(0xFF);
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.push(0x05);
+        bytes.extend_from_slice(&1000u32.to_le_bytes());
+        bytes.push(0xC3);
+
+        // Safety: as in `fs_survives_a_round_trip_through_a_gate_call`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as above.
+        let result = unsafe { call32_with_fs32(page, esp, teb) };
+        assert_eq!(result, 9, "GateOutcome::Exit must still abandon the guest");
+
+        // Same regression check as the ordinary-return test above, run
+        // again specifically after an Exit-path call.
+        let text = format!("after exit: {:?}", vec![1, 2, 3]);
+        assert!(
+            text.contains("after exit"),
+            "FS_BASE was not restored after a GateOutcome::Exit through call32_with_fs32"
+        );
+
+        // A plain call32 (no FS involved) right after, to prove this
+        // crate's other, older mechanism is unaffected too.
+        let code = guest_code(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 42 ; ret
+        let esp2 = guest_stack();
+        // Safety: as in the top-level `returns_a_constant_from_real_32_bit_code` test.
+        let plain_result = unsafe { call32(code, esp2) };
+        assert_eq!(plain_result, 42);
+    }
+}
+

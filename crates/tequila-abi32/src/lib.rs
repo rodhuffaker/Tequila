@@ -43,16 +43,23 @@ compile_error!("tequila-abi32 supports x86-64 hosts only");
 
 mod asm;
 mod gate;
+mod tls32;
 mod trampoline;
 
 pub use gate::{Gate, GateOutcome};
+pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 
 use std::sync::Mutex;
 
-static CALL_LOCK: Mutex<()> = Mutex::new(());
+// `pub(crate)`: `tls32.rs`'s `call32_with_fs32` shares this same lock
+// rather than its own — both ultimately drive the same process-wide
+// trampoline page (`trampoline::resume_slot_addr`/`exit32_addr`), so
+// one call of either kind in flight at a time, process-wide, is the
+// same invariant this already existed to enforce, not a new one.
+pub(crate) static CALL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Linux's fixed, always-present 32-bit (IA-32 compatibility mode) user
 /// code segment selector. Present on every x86-64 Linux kernel that can

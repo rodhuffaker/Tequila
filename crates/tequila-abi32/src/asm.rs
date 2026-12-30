@@ -13,6 +13,20 @@
 //!
 //! The far-return protocol a caller must set up (see [`crate::call32`])
 //! and the two-hop exit trampoline are documented in `trampoline.rs`.
+//!
+//! `R15` carries one more piece of shared state now, read (never
+//! written) by [`tequila_gate_glue`]: `0` means "no `FS` switching is
+//! needed for a gate call under this excursion" (what every call
+//! through plain [`tequila_call32`] sets it to, right at entry, so
+//! that function's existing behavior is unchanged bit-for-bit once a
+//! guest never calls back into a gate at all), nonzero means "this is
+//! a guest `FS` selector — reload it after any gate call that needs
+//! to resume 32-bit execution" (set by `tequila_call32_with_fs` in
+//! `tls32.rs`, whose own module doc explains why a gate call needs
+//! `FS` switched to the *host's* value for its own Rust dispatch and
+//! back to the *guest's* value to resume — found, not assumed, by a
+//! real crash the first time a gate call happened while a guest `FS`
+//! segment was active).
 use std::arch::global_asm;
 
 // `tequila_call32(resume_slot, exit32, eip, esp32) -> eax`, System V:
@@ -24,14 +38,40 @@ use std::arch::global_asm;
 //         the exact frame layout written at `esp32 - 20`).
 //
 // Returns whatever the guest left in `eax` when it reached `exit32` by an
-// ordinary near `ret`.
+// ordinary near `ret`. R15 is saved/restored (it is callee-saved in
+// System V, and this function's Rust caller is owed its original value
+// back) purely to zero it for the module doc's `tequila_gate_glue`
+// contract above — this function itself never reads it again.
+//
+// Two real crashes, found empirically rather than guessed, shape how
+// that save/restore is done:
+//
+// 1. The save happens *before* `mov r8, rsp` captures RSP, via `sub
+//    rsp, 8` (padding) then `push r15` — a 16-byte, not 8-byte, shift —
+//    so R8 keeps the exact 16-byte-call alignment `tequila_gate_glue`
+//    needs for its own internal `call` two frames down. An earlier
+//    version captured R8 first and pushed R15 after, an 8-byte shift
+//    that misaligned that call and crashed inside it.
+//
+// 2. The saved value is read back with a plain load from `[r8]`, not
+//    `pop`, and critically lives *at or above* R8, never below it:
+//    `tequila_gate_glue` treats every address *below* R8 as its own
+//    free scratch space for however many gate calls happen during the
+//    excursion (see its own doc), and will silently overwrite anything
+//    stashed there. An earlier version padded/pushed *after* capturing
+//    R8, landing the saved R15 at `[r8 - 8]` — square in that scratch
+//    range — and a single gate call during the guest run was enough to
+//    corrupt it before this restore ever ran.
 global_asm!(
     ".text",
     ".globl tequila_call32",
     ".type tequila_call32,@function",
     "tequila_call32:",
     ".cfi_startproc",
+    "sub rsp, 8",
+    "push r15",
     "mov r8, rsp",
+    "xor r15d, r15d",
     "xor r9d, r9d",
     "mov r9w, ds",
     "xor r10d, r10d",
@@ -52,7 +92,9 @@ global_asm!(
     "retfq",
     "2:",
     "mov r11d, eax",
+    "mov r15, qword ptr [r8]",
     "mov rsp, r8",
+    "add rsp, 16",
     "mov ds, r9w",
     "mov es, r10w",
     "mov eax, r11d",
@@ -62,6 +104,113 @@ global_asm!(
 
 extern "C" {
     pub(crate) fn tequila_call32(resume_slot: u64, exit32: u32, eip: u32, esp32: u32) -> u32;
+}
+
+// `tequila_call32_with_fs(resume_slot, exit32, eip, esp32, fs_selector) ->
+// eax`: exactly [`tequila_call32`] (duplicated rather than shared — see
+// `tls32.rs`'s module doc for why a near-identical copy is the right
+// call here, not a refactor), plus loading `FS` with `fs_selector` (a
+// GDT/LDT selector) for the guest's duration, and restoring the
+// *host's* real `FS_BASE` — not just its selector, see `tls32.rs` for
+// why those are different things on this CPU — before returning.
+//
+// R8 keeps meaning exactly what it does in `tequila_call32`: the
+// saved host RSP, in the one specific register `tequila_gate_glue`
+// *actively reads* (not just avoids clobbering) to borrow as a safe
+// stack for its own Rust call — a real, load-bearing contract, not a
+// convention this function is free to renumber. `fs_selector` arrives
+// in R8 too (System V's 5th integer argument), so it is read out (into
+// both R11W, for this function's own initial `FS` load, and R15W, for
+// `tequila_gate_glue`'s contract — see `asm.rs`'s own module doc)
+// before R8 is repurposed for RSP. DS/ES keep using R9/R10 as before.
+//
+// The new FS_BASE goes in R12; R15 carries the guest's own selector
+// for the module-doc contract above. Both are callee-saved in System
+// V, so both are saved/restored around the whole body — unlike
+// R8-R11, which `tequila_gate_glue` already promises never to touch,
+// R12/R15 need that promise honored for *this function's own Rust
+// caller*, not just the guest, and giving them back their original
+// values is this function's job either way. Both also survive
+// [`crate::GateOutcome::Exit`]'s abandon-and-jump path for the same
+// reason R8-R10 do: that path lands straight at this function's own
+// label `2:`, which needs R12 (and R8-R10) still correct, without
+// ever running the "normal return" code that would have gotten them
+// there otherwise — R15 does not need to survive to label `2:` itself
+// (nothing there reads it), only through however many gate calls
+// happen first.
+//
+// R8 and the save/restore discipline for R12/R15 both follow
+// `tequila_call32`'s own two hard-learned lessons (see that function's
+// comment for the full story of the crashes that taught them): the
+// pushes happen *before* `mov r8, rsp` captures RSP, as an even number
+// of 8-byte pushes (two here — R12 then R15 — needing no extra padding,
+// unlike that function's single register) so R8 keeps the exact
+// 16-byte-call alignment `tequila_gate_glue` needs; and R8 ends up
+// *pointing at* the saved R15 (R12 just above it, at `[r8 + 8]`), never
+// below R8, since everything below R8 is `tequila_gate_glue`'s own free
+// scratch for however many gate calls happen during the excursion, and
+// anything stashed there is corrupted by the very first one.
+//
+// `fs_selector` arrives in R8 too (System V's 5th integer argument),
+// so it is read out into R11W *before* R8 is touched at all — not even
+// the pushes disturb R8's incoming value, only `mov r8, rsp` does —
+// and R15 is only set from R11W *after* its own prior (caller's) value
+// is already pushed to memory.
+//
+// SysV: rdi=resume_slot, esi=exit32, edx=eip, ecx=esp32, r8w=fs_selector.
+global_asm!(
+    ".text",
+    ".globl tequila_call32_with_fs",
+    ".type tequila_call32_with_fs,@function",
+    "tequila_call32_with_fs:",
+    ".cfi_startproc",
+    "mov r11w, r8w",
+    "push r12",
+    "push r15",
+    "mov r8, rsp",
+    "mov r15w, r11w",
+    "xor r9d, r9d",
+    "mov r9w, ds",
+    "xor r10d, r10d",
+    "mov r10w, es",
+    "rdfsbase r12",
+    "lea rax, [rip + 2f]",
+    "mov [rdi], rax",
+    "mov eax, ecx",
+    "sub eax, 20",
+    "mov dword ptr [rax], edx",
+    "mov dword ptr [rax + 4], 0",
+    "mov dword ptr [rax + 8], 0x23",
+    "mov dword ptr [rax + 12], 0",
+    "mov dword ptr [rax + 16], esi",
+    "mov r14w, 0x2b",
+    "mov ds, r14w",
+    "mov es, r14w",
+    "mov fs, r11w",
+    "mov esp, eax",
+    "retfq",
+    "2:",
+    "mov r14d, eax",
+    "wrfsbase r12",
+    "mov r15, qword ptr [r8]",
+    "mov r12, qword ptr [r8 + 8]",
+    "mov rsp, r8",
+    "add rsp, 16",
+    "mov ds, r9w",
+    "mov es, r10w",
+    "mov eax, r14d",
+    "ret",
+    ".cfi_endproc",
+);
+
+extern "C" {
+    pub(crate) fn tequila_call32_with_fs(
+        resume_slot: u64,
+        exit32: u32,
+        eip: u32,
+        esp32: u32,
+        fs_selector: u16,
+    ) -> u32;
 }
 
 // tequila_gate_glue: the shared landing point every Gate's per-gate
@@ -84,7 +233,7 @@ extern "C" {
 // and restoring all four before resuming 32-bit mode, exactly as any
 // real stdcall function would.
 //
-// R12-R15 are *not* touched at all, deliberately, even though nothing
+// R12-R15 are *never written* here, deliberately, even though nothing
 // here is entered via an ordinary `call` the compiler could see: a
 // first version used them as free scratch, reasoning (wrongly) that
 // since nothing calls this function in the usual sense, their SysV
@@ -97,6 +246,13 @@ extern "C" {
 // only when a guest import called one of these gates). Every value
 // that must survive the call into Rust below is threaded through
 // EAX/ECX/EDX/R11 and a few bytes of the host stack instead.
+//
+// R12/R15 are *read* (R15 always; R12 only when R15W is nonzero) for
+// the FS-switching contract documented at the top of `asm.rs` — reading
+// without writing keeps the promise above exactly as true as it always
+// was: whatever `tequila_call32`/`tequila_call32_with_fs` left there
+// is still there, unperturbed, when this returns to 32-bit mode or
+// jumps to the outer function's own exit.
 //
 // r8's value is also the *host's own real stack pointer* (it was
 // `rsp` right when the outermost tequila_call32 began), so it is
@@ -137,6 +293,17 @@ global_asm!(
     "lea r8, [rsp + 24]",
     "mov edi, r11d",
     "mov esi, dword ptr [rsp]",
+    // If R15W is nonzero (see asm.rs's module doc: a guest FS selector
+    // is active under this excursion), FS must be switched to the
+    // *host's* real value before this call — tequila_gate_dispatch is
+    // real compiled Rust, and its own stack-protector check alone
+    // depends on that, as a real crash while building this confirmed
+    // directly. R12 still holds it, untouched since
+    // tequila_call32_with_fs's own rdfsbase.
+    "test r15w, r15w",
+    "jz 4f",
+    "wrfsbase r12",
+    "4:",
     "call tequila_gate_dispatch",
     "mov r11d, eax",
     "mov r9d, dword ptr [rsp + 24]",
@@ -154,6 +321,17 @@ global_asm!(
     "pop r10",
     "pop r9",
     "pop r8",
+    // Reload FS with the guest's own selector (R15W, read but never
+    // written here) before resuming 32-bit execution - the mirror of
+    // the switch-to-host above, needed only on the path that actually
+    // returns to 32-bit code; the exit path below never resumes
+    // anything, so it has no matching reload (FS is simply left at
+    // the host's value tequila_call32_with_fs's own label `2:` will
+    // set again regardless, via wrfsbase, redundantly but harmlessly).
+    "test r15w, r15w",
+    "jz 5f",
+    "mov fs, r15w",
+    "5:",
     // Resume 32-bit execution via trampoline::resume32_addr (still in
     // eax at this point): far-return there with the real target
     // ESP/EIP already in EDX/ECX (not EAX, which the guest expects to
