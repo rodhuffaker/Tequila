@@ -371,3 +371,46 @@ Common-dialog A strings now decode and encode Windows-1252, including the
 0x80–0x9F punctuation range, for initial paths, titles, filters, selected
 paths, and custom-filter writeback. Other active ANSI code pages remain
 unsupported, and this mapping has not been checked against a Windows oracle.
+
+**The `common_dialog.rs` CP1252 table (`CP1252_HIGH`, the 0x80-0x9F
+range) was checked and is exactly right** -- it's not actually a
+Windows-oracle question, since it's a fixed, published standard (the
+same 32-code-point mapping WHATWG/Unicode.org document for
+windows-1252), independent of any particular Windows build. Verified
+byte-for-byte against that published table. One real, separate gap
+found while looking: `encode_cp1252`'s fallback for an unmappable
+character is a literal `'?'`, but Windows' own `WideCharToMultiByte`
+defaults to "best-fit" substitution instead (curly quotes to straight
+quotes, en/em-dash to hyphen, etc. -- documented Win32 behavior, not
+oracle-dependent either). Not fixed yet: it's a real discrepancy but a
+narrow one (only visible if a path/title/filter string ever contains one
+of those typographic characters), and the ellipsis case (`…` to three
+literal periods) doesn't fit the current one-char-in/one-byte-out
+function shape, so a proper fix needs a small signature change first.
+
+Separately looked at the Zenity-fallback/native-GTK3-picker wildcard
+matching (`gtk_patterns` in `tequila-host-linux/src/files.rs`, and
+`windows_glob` in `tools/tequila-file-dialog.py`, the GTK3 helper the
+native picker actually uses for matching -- not GTK's own
+case-sensitive `add_pattern`). Both already handle the semantics that
+matter for a modern app's filter strings: case-insensitive match,
+`*.*` to `*`, `*`/`?` wildcards, literal (non-fnmatch) bracket
+characters, per Microsoft's own documented filter rules (already cited
+above). There's a deeper, genuinely obscure quirk beyond that: NT's
+`FsRtlIsNameInExpression`/legacy `FindFirstFile` wildcard matching has
+special-cased 8.3-compatibility translations (`DOS_STAR`, `DOS_QM`,
+`DOS_DOT`) for patterns with a trailing `?` or a bare `*.` with no
+following extension -- real, documented Windows behavior, but one that
+only bites a pattern RootsMagic has no reason to ever generate.
+RootsMagic's own "Current File" panel (confirmed on screen via a
+headless `--dump-frame` capture of `Claudia.rmtree`) shows its native
+format is the plain, fixed `.rmtree` extension; tried to directly
+observe its actual `GetOpenFileName` filter string by clicking through
+to Files -> "Open a RootsMagic file" under
+`TEQUILA_FILE_DIALOG_TRACE=1`, but the click never actually landed (no
+`FILE-DIALOG` trace line fired across several attempts, same
+already-documented FireMonkey click-routing unreliability as the Edit
+Person investigation, not a new bug). Given that and the fixed-extension
+evidence already in hand, implementing the DOS_STAR/QM/DOT legacy
+quirk isn't worth it without concrete evidence it's ever exercised --
+recorded here so a future session doesn't have to re-derive this.
