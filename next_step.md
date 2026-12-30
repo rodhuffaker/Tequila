@@ -1668,3 +1668,48 @@ in debug and release, serial and parallel. `cargo test --workspace`:
 Not done, same as before: CRT-level termination, and everything else
 this loader still lacks (TLS, exceptions, resources, per-section
 protection, every non-termination import).
+
+## Per-section memory protection: no more blanket RWX
+
+`tequila-loader32` locks each section down to its own real declared
+protection (`apply_section_protections`, called once every write this
+loader itself needs to make — section data, relocations, import
+binding — is done): `.text` ends up read+execute, not writable;
+`.rdata`/`.idata`/`.reloc` end up read-only. Before this, the entire
+image stayed read/write/execute for its whole life, meaning a bug
+(or hostile code) writing into `.text` or executing out of `.data`
+would have gone unnoticed; now the kernel itself refuses either,
+exactly as real Windows would.
+
+A section's characteristics map to `PROT_READ`/`WRITE`/`EXEC` through
+the three bits that matter (`IMAGE_SCN_MEM_READ`/`_WRITE`/`_EXECUTE`);
+a section declaring none of them (malformed or just unusual) falls
+back to read-only rather than mapping something unreachable. Rounded
+out to whole pages, since `mprotect` grants no finer control — correct
+as long as `SectionAlignment` is at least a page, true of every
+real-world PE seen so far; two sections sharing a page because of an
+unusually small `SectionAlignment` would get whichever one's
+protection was applied last for that shared page, a known, accepted
+imprecision, documented rather than silently wrong. The header region
+and any gap past the last section stay at the mapping's original
+read/write/execute permissions — real Windows locks those down too;
+this loader does not yet.
+
+Proven against real, kernel-enforced ground truth, not just "this
+crate's own `mprotect` call returned success": a new test reads
+`/proc/self/maps` after loading `entry_imports32.exe` (through a
+test-only `load_without_running`, which stops right after protections
+are applied instead of running the entry point and freeing the
+mapping) and checks the actual reported permissions of `.text` and
+`.idata`, found by name from the same parse this loader itself does,
+not hard-coded addresses. Checked the test can actually fail, not just
+pass vacuously, by temporarily disabling the protection call and
+confirming it caught the regression before restoring it.
+
+9 tests in `tequila-loader32` (up from 8), confirmed passing repeatedly
+in debug and release, serial and parallel. `cargo test --workspace`:
+534 passed (up from 533). `cargo clippy --workspace`: no new warnings.
+
+Not done, same as before: TLS, exceptions, resources, CRT-level
+termination, header-region protection, and every non-termination
+import.

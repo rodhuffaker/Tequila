@@ -28,11 +28,15 @@
 //! from outside it. An import with no bound handler is a load error,
 //! not a silent garbage IAT slot.
 //!
+//! Sections are locked down to their own real declared protection
+//! (`apply_section_protections`) once every write this loader itself
+//! needs to make — section data, relocations, import binding — is
+//! done; the header region and any gap past the last section still
+//! stay read/write/execute (see that function's own doc for why).
+//!
 //! What a real loader has that this one deliberately does not, yet:
-//! TLS, exceptions, resources, and per-section memory protection
-//! (everything stays read/write/execute rather than locked down to
-//! each section's real characteristics). This loads one image, runs
-//! its entry point to completion on the calling thread, and hands back
+//! TLS, exceptions, and resources. This loads one image, runs its
+//! entry point to completion on the calling thread, and hands back
 //! whatever it left in `EAX`.
 //!
 //! **Running genuinely malformed guest code can crash the host process,
@@ -54,7 +58,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tequila_abi32::{mmap32bit_at, munmap32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE};
+use tequila_abi32::{
+    mmap32bit_at, mprotect32, munmap32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
+};
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
 /// One Rust function bound to a module+name pair, callable any number of
@@ -316,6 +322,14 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
 
     bind_imports(&image, mem, imports)?;
 
+    // Lock each section down to its own real declared protection only
+    // now: both the section-data copy above and import binding just
+    // above need every section writable (and, for .text, executable
+    // too, since this loader has no separate write-then-finalize step)
+    // regardless of what it will really need once the guest actually
+    // runs.
+    apply_section_protections(&image, base, mem.len())?;
+
     let stack_base = mmap32bit_at(0, DEFAULT_STACK_SIZE, PROT_READ | PROT_WRITE);
     let _stack_mapping = Mapping32::new(stack_base, DEFAULT_STACK_SIZE);
     let esp32 = (stack_base + DEFAULT_STACK_SIZE) as u32;
@@ -388,6 +402,86 @@ fn bind_imports(image: &PeImage32, mem: &mut [u8], imports: &Imports) -> Result<
     Ok(())
 }
 
+/// `IMAGE_SCN_MEM_EXECUTE`/`_READ`/`_WRITE`: the three section
+/// characteristics bits that matter for memory protection (the many
+/// others — alignment, `CODE`/`INITIALIZED_DATA` and so on — describe
+/// the section's *content*, not what the loader should let the CPU do
+/// to its mapped bytes).
+const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+/// The real protection a section's `characteristics` declares, as
+/// `tequila_abi32`'s `PROT_*` bits. A section declaring none of
+/// `READ`/`WRITE`/`EXECUTE` at all (malformed, or just unusual) falls
+/// back to read-only rather than mapping something the guest's own
+/// code could never legitimately reach at all.
+fn protection_for(characteristics: u32) -> i32 {
+    let mut prot = 0;
+    if characteristics & IMAGE_SCN_MEM_READ != 0 {
+        prot |= PROT_READ;
+    }
+    if characteristics & IMAGE_SCN_MEM_WRITE != 0 {
+        prot |= PROT_WRITE;
+    }
+    if characteristics & IMAGE_SCN_MEM_EXECUTE != 0 {
+        prot |= PROT_EXEC;
+    }
+    if prot == 0 {
+        PROT_READ
+    } else {
+        prot
+    }
+}
+
+/// Locks each of `image`'s sections down to its own real declared
+/// protection, rounded out to whole pages (`mprotect` grants no finer
+/// control): correct as long as `SectionAlignment` is at least a page,
+/// true of every real-world PE this loader has seen and required by
+/// the format's own spec in practice, if not quite in the letter of
+/// it. Two sections sharing a page because `SectionAlignment` is
+/// *not* page-sized (format-legal, just unusual) would get whichever
+/// one happened to be protected last for that shared page — a known,
+/// accepted imprecision, not silently wrong in the way running with
+/// no protection at all would be.
+///
+/// Does not touch the header region (`SizeOfHeaders` bytes at the
+/// start of the image) or any gap between the end of the last section
+/// and `SizeOfImage`: both stay at the mapping's own original
+/// read/write/execute permissions. Real Windows locks the header down
+/// too; this loader does not yet.
+fn apply_section_protections(
+    image: &PeImage32,
+    base: usize,
+    mem_len: usize,
+) -> Result<(), LoadError> {
+    for section in &image.sections.0 {
+        let offset = section.virtual_address as usize;
+        let virtual_size = if section.virtual_size != 0 {
+            section.virtual_size
+        } else {
+            section.size_of_raw_data
+        } as usize;
+        let end = offset
+            .checked_add(virtual_size)
+            .ok_or(LoadError::Malformed("section extent overflows"))?;
+        if end > mem_len {
+            return Err(LoadError::Malformed("section extends past SizeOfImage"));
+        }
+        if virtual_size == 0 {
+            continue; // nothing to protect; mprotect of a zero-length range is pointless.
+        }
+
+        let page_start = (base + offset) & !(PAGE_SIZE - 1);
+        let page_end = (base + end).next_multiple_of(PAGE_SIZE);
+        let prot = protection_for(section.characteristics);
+        if !mprotect32(page_start, page_end - page_start, prot) {
+            return Err(LoadError::Malformed("failed to set a section's memory protection"));
+        }
+    }
+    Ok(())
+}
+
 fn apply_relocation(mem: &mut [u8], reloc: &Relocation, delta: i64) -> Result<(), LoadError> {
     let rva = reloc.rva as usize;
     let bad_rva = || LoadError::Malformed("relocation RVA outside the mapped image");
@@ -423,6 +517,85 @@ fn apply_relocation(mem: &mut [u8], reloc: &Relocation, delta: i64) -> Result<()
     Ok(())
 }
 
+/// As [`load_and_run_with_imports`], but stopping right after sections
+/// are locked down to their real protections, instead of running the
+/// entry point and freeing the mapping — so a test can inspect the
+/// live mapping's real, kernel-enforced permissions before anything
+/// else touches it. Mirrors that function's own steps up to that point
+/// rather than sharing code with it, so a test using this one can
+/// never accidentally pass because this loader's main path happens to
+/// skip the very thing being tested.
+#[cfg(test)]
+fn load_without_running(data: &[u8], imports: &Imports) -> Result<(usize, usize), LoadError> {
+    let image = PeImage32::parse(data)?;
+    let opt = &image.optional_header;
+
+    if opt.size_of_image == 0 {
+        return Err(LoadError::Malformed("SizeOfImage is zero"));
+    }
+    if opt.size_of_headers > opt.size_of_image {
+        return Err(LoadError::Malformed("SizeOfHeaders exceeds SizeOfImage"));
+    }
+
+    let image_len = (opt.size_of_image as usize).next_multiple_of(PAGE_SIZE);
+    let base = mmap32bit_at(
+        opt.image_base as usize,
+        image_len,
+        PROT_READ | PROT_WRITE | PROT_EXEC,
+    );
+    // Safety: `base` is a fresh anonymous mapping exactly `image_len`
+    // bytes long, just allocated above with read/write permission.
+    let mem = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, image_len) };
+
+    let header_len = (opt.size_of_headers as usize)
+        .min(data.len())
+        .min(mem.len());
+    mem[..header_len].copy_from_slice(&data[..header_len]);
+
+    for section in &image.sections.0 {
+        let offset = section.virtual_address as usize;
+        let virtual_size = if section.virtual_size != 0 {
+            section.virtual_size
+        } else {
+            section.size_of_raw_data
+        } as usize;
+        let end = offset
+            .checked_add(virtual_size)
+            .ok_or(LoadError::Malformed("section extent overflows"))?;
+        if end > mem.len() {
+            return Err(LoadError::Malformed("section extends past SizeOfImage"));
+        }
+        let raw_available = data
+            .len()
+            .saturating_sub(section.pointer_to_raw_data as usize);
+        let copy_len = (section.size_of_raw_data as usize)
+            .min(virtual_size)
+            .min(raw_available);
+        if copy_len > 0 {
+            let start = section.pointer_to_raw_data as usize;
+            mem[offset..offset + copy_len].copy_from_slice(&data[start..start + copy_len]);
+        }
+    }
+
+    let delta = base as i64 - opt.image_base as i64;
+    if delta != 0 {
+        let relocations = image.base_relocations()?;
+        if relocations.is_empty() {
+            return Err(LoadError::Malformed(
+                "image could not be placed at its preferred base and has no base relocations",
+            ));
+        }
+        for reloc in &relocations {
+            apply_relocation(mem, reloc, delta)?;
+        }
+    }
+
+    bind_imports(&image, mem, imports)?;
+    apply_section_protections(&image, base, mem.len())?;
+
+    Ok((base, image_len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +611,78 @@ mod tests {
     /// resource, not of real Tequila use (one process loads one image).
     /// Serializing the tests that call `load_and_run` is the honest fix.
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    /// The real, kernel-enforced permissions (`/proc/self/maps`'s
+    /// `rwxp`-style field) of whatever mapping contains `addr` — ground
+    /// truth for a protection test, not just "this crate's own
+    /// `mprotect` call happened to return success".
+    fn perms_at(addr: usize) -> String {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        for line in maps.lines() {
+            let mut fields = line.split_whitespace();
+            let range = fields.next().expect("maps line has a range field");
+            let perms = fields.next().expect("maps line has a perms field");
+            let (start, end) = range.split_once('-').expect("range is start-end");
+            let start = usize::from_str_radix(start, 16).expect("hex start");
+            let end = usize::from_str_radix(end, 16).expect("hex end");
+            if (start..end).contains(&addr) {
+                return perms.to_string();
+            }
+        }
+        panic!("no /proc/self/maps entry contains {addr:#x}");
+    }
+
+    #[test]
+    fn sections_are_locked_down_to_their_real_declared_protection() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_imports32.exe's real sections, per `objdump -h`: .text
+        // is CODE (read+execute, no write); .rdata/.idata/.reloc are
+        // all plain DATA marked READONLY (read-only, no write, no
+        // execute) - looked up by name from the same parse this loader
+        // itself does, not hard-coded RVAs, so this stays correct if
+        // the fixture is ever rebuilt with a different section layout.
+        let exe = include_bytes!("../../../tests/pe32/entry_imports32.exe");
+        let image = PeImage32::parse(exe).expect("fixture should parse");
+        let text_rva = image
+            .sections
+            .0
+            .iter()
+            .find(|s| s.name() == ".text")
+            .expect("fixture has a .text section")
+            .virtual_address as usize;
+        let idata_rva = image
+            .sections
+            .0
+            .iter()
+            .find(|s| s.name() == ".idata")
+            .expect("fixture has an .idata section")
+            .virtual_address as usize;
+
+        let mut imports = Imports::new();
+        imports.bind_standard_exits();
+        let (base, image_len) =
+            load_without_running(exe, &imports).expect("fixture should load");
+
+        let text_perms = perms_at(base + text_rva);
+        let idata_perms = perms_at(base + idata_rva);
+
+        // Safety: `base`/`image_len` is exactly the mapping just made,
+        // and the permission checks above are the last thing that
+        // needed it alive.
+        unsafe {
+            munmap32(base, image_len);
+        }
+
+        assert!(
+            text_perms.starts_with("r-x"),
+            ".text should be read+execute, not writable (this loader's old blanket RWX \
+             would show rwx here instead): {text_perms}"
+        );
+        assert!(
+            !idata_perms.contains('w') && !idata_perms.contains('x'),
+            ".idata is plain DATA, READONLY: should be neither writable nor executable: {idata_perms}"
+        );
+    }
 
     #[test]
     fn binds_a_real_import_to_a_rust_closure_and_resumes_correctly() {
