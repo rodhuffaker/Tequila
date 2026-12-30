@@ -933,3 +933,65 @@ automated runs) — a single live interactive session run once, watched
 for the crash, is the case it's actually meant for. If it crashes, the
 last handful of lines in both files immediately before the crash message
 are the thing to bring back.
+
+## The "blind spot" is closed: confirmed, live, that sk4d.dll (Skia) draws the pedigree canvas and photo directly
+
+The user pointed out Ghidra is installed (`~/Applications/
+ghidra_12.1.4_PUBLIC`, just not on `PATH` — an earlier `find` this
+session didn't go deep enough). More importantly, a full prior
+decompilation of this exact RootsMagic 12 install already exists at
+`~/Documents/ghidra-projects/rootsmagic12/` (`RootsMagic_decompiled.c`,
+4.93M lines; `sk4d_decompiled.c`; Ghidra `.gpr` projects for both, plus
+`WebView2Loader.dll`/`pdfium.dll`), built by sessions working in the
+separate `~/rootsmagic-wine-test` tree on a different bug (see `[[rootsmagic-familysearch-fsid-popup]]`,
+`[[rootsmagic-nav-selected-text]]`). That work had already identified
+`sk4d.dll` (the Skia4Delphi binding FireMonkey uses for its "FMX.Skia"
+canvas backend) as the real content renderer for a *different* symptom,
+and already built real, in-tree, reusable tooling for it
+(`crates/tequila-runtime/src/behaviors/probe.rs`'s `TEQUILA_PROBE_BP` —
+an in-process software-breakpoint probe, since no external debugger can
+keep up with this app's threading).
+
+Grepping `RootsMagic_decompiled.c` for `sk4d_` turns up 745 references to
+real, named Skia C-API calls (`sk4d_canvas_draw_image`,
+`sk4d_canvas_draw_image_rect`, `sk4d_canvas_draw_glyphs`,
+`sk4d_canvas_draw_rect`, `sk4d_canvas_clip_rect`, dozens more) — called
+*directly* by RootsMagic.exe's own FireMonkey paint dispatch (confirmed
+reading the decompiled text-control-draw function, `FUN_140907170`: it
+clips via a canvas-interface vtable call, then recurses into each child
+control's own paint method through vtable slot `0x90`, exactly a
+FireMonkey scene-graph paint traversal, with the "canvas" being whatever
+concrete object implements that vtable — never once touching a `D2D`/
+`DWrite`/GDI call directly). `crates/tequila-runtime/src/behaviors/
+library.rs` and `probe.rs`'s own comments confirm Tequila has zero
+special-case handling for `sk4d.dll` — it is loaded and executed as
+ordinary guest PE code, like any other DLL, which is exactly why none of
+Tequila's traced Win32 APIs ever see this content: there was never a
+missing API implementation to find, because the real drawing happens
+entirely inside a third-party binary Tequila faithfully runs as guest
+code, invisible to any Windows-API-level trace by construction.
+
+**Verified live, directly, not just by reading decompiled source**:
+pulled `sk4d_canvas_draw_image_rect`'s real load address
+(`0x180003760`, from `sk4d_decompiled.c`'s own address comment — this
+module loads at a fixed, deterministic `0x180000000` base under Tequila,
+matching the same base seen in an unrelated earlier crash trace) and ran
+`TEQUILA_PROBE_BP=0x180003730,0x180003760,0x1800036d0,0x1800038c0`
+(`sk4d_canvas_draw_image`, `_image_rect`, `_draw_glyphs`, `_draw_rect`)
+against a cold pedigree-with-photo load. `sk4d_canvas_draw_image_rect`
+alone hit the 50-sample cap immediately — confirmed, live, not inferred,
+that RootsMagic 12 draws the pedigree canvas's images through this exact
+Skia call.
+
+**Net effect on this investigation**: there is no further unexplored
+mystery about *why* Tequila's traced APIs see none of this content — the
+mechanism is fully identified and confirmed, with working tooling
+already in the tree to go further (e.g., probing `sk4d_canvas_make_surface`
+to find how a finished Skia surface actually reaches the screen, if that
+specific question is ever worth chasing for its own sake). It doesn't
+bear on the Edit Person access-violation crash this file has mostly been
+chasing, since that crash's disassembled site (`0x14001c160`, in
+`RootsMagic.exe`, not `sk4d.dll`) is Delphi's own generic interface-
+release helper, not a Skia call — but it closes out, with actual
+evidence, a question this project has carried as an open hypothesis
+across two separate investigations and several months.
