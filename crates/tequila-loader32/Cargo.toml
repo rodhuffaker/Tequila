@@ -1,0 +1,9 @@
+[package]
+name = "tequila-loader32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tequila-pe = { path = "../tequila-pe" }
+tequila-abi32 = { path = "../tequila-abi32" }

@@ -14,14 +14,14 @@
 //! in 32-bit mode* can only encode a 32-bit target address — see
 //! `trampoline.rs`) returns to 64-bit mode.
 //!
-//! This crate is deliberately narrow: it is the CPU-mode transition alone,
-//! verified end to end by this crate's own tests. It does not parse PE32
-//! images, does not implement the 32-bit Win32 calling convention
-//! (stdcall's stack-based argument passing), and does not allocate guest
-//! memory — [`call32`]'s caller is responsible for `eip` and `esp32`
-//! already being valid, mapped, executable/writable addresses under
-//! 4 GiB (`mmap(MAP_32BIT)` on Linux is the natural way to get such an
-//! allocation; nothing here does it automatically).
+//! This crate is deliberately narrow: it is the CPU-mode transition,
+//! verified end to end by this crate's own tests, plus the low-memory
+//! allocator ([`mmap32bit`], [`mmap32bit_at`], [`mprotect32`]) that
+//! [`call32`]'s caller needs to give it a valid `eip`/`esp32` in the
+//! first place. It does not parse PE32 images and does not implement
+//! the 32-bit Win32 calling convention (stdcall's stack-based argument
+//! passing) — see `tequila-loader32` for the PE32 loader built on top of
+//! this.
 //!
 //! Development plan reference: Phase 2/3's PE32+-only scope ("32-bit
 //! Windows applications: out of scope initially") left this door open on
@@ -43,6 +43,10 @@ compile_error!("tequila-abi32 supports x86-64 hosts only");
 
 mod asm;
 mod trampoline;
+
+pub use trampoline::{
+    mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,
+};
 
 use std::sync::Mutex;
 

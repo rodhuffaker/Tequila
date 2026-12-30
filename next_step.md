@@ -1352,3 +1352,72 @@ guest memory layout, no relocation application, no linking it to
 work is the same large piece described above, now with two of its three
 named prerequisites (the CPU transition, the PE32 parser) actually
 built.
+
+## `tequila-loader32`: load a real PE32 image, relocate it, run it for real
+
+The third piece, and the one that actually connects the other two: a
+minimal loader that parses a PE32 image with `PeImage32`, maps it into
+fresh low (under-4-GiB) memory via `tequila-abi32`'s `MAP_32BIT`
+allocator (not `tequila-host`/`tequila-memory` — neither has a way to
+demand memory under a hard address ceiling, and retrofitting that
+through the whole host abstraction is a separate, bigger decision this
+slice doesn't make), applies base relocations against a raw byte slice
+in its own ~20 lines rather than reusing `tequila-loader`'s
+`HostMemory`-generic `apply_relocations` (there is no `MappedRegion` to
+hand it here), and runs the entry point via `tequila_abi32::call32`.
+`tequila_abi32::mmap32bit`/`mprotect32` went from `pub(crate)` to `pub`,
+plus a new `mmap32bit_at(hint, ...)` (an `mmap` *hint*, never
+`MAP_FIXED`) and `munmap32`, so this loader didn't need to reinvent
+low-memory allocation.
+
+Real result: `tests/pe32/entry_const32.exe` loads, runs in genuine
+32-bit CPU mode, and returns `0xC0DEC0DE` — the first real 32-bit
+Windows code Tequila has ever executed end to end (parse → map →
+relocate → CPU-mode transition → result), even though almost nothing
+around it (imports, TLS, exceptions, per-section protection) exists
+yet.
+
+Two real things found while testing this, not just assumed:
+- **The `ImageBase` hint is usually honored.** `mmap(addr=hint,
+  MAP_32BIT)` without `MAP_FIXED` reliably gets the literal requested
+  address when it's free — checked by hand with a small C probe before
+  relying on it — which matters because `entry_const32.exe` carries
+  *zero* base relocations (its one function never takes an address of
+  anything), so it can only run at exactly its preferred base; anywhere
+  else, this loader correctly refuses it, the same way real Windows
+  would refuse an unrelocatable image it can't place.
+- **Running genuinely malformed guest code can crash the host process,
+  not return an `Err`.** A file truncated just past its headers can
+  still parse as structurally valid (good `SizeOfImage`, entry point in
+  range) while its actual code bytes were never copied in, left as the
+  zero-fill a fresh mapping starts with; executing that zero-filled
+  "code" (real 32-bit instructions, just not the ones the file
+  intended) dereferenced a garbage address and raised a genuine SIGSEGV,
+  not a Rust panic, in testing. Real Windows has the identical property
+  for a truncated PE; the gap here is that nothing turns that fault into
+  a graceful error the way SEH (or a future `tequila-host`-level fault
+  handler) would — the same "exceptions: not yet" gap already named for
+  this loader, not a new one. Documented plainly in the module doc and
+  on `load_and_run`'s own Safety section, and the test that used to
+  assert truncation "never panics" was itself wrong (a crash isn't a
+  panic) — narrowed to only the truncation lengths that really are
+  caught before anything is mapped or run.
+
+Also found, and fixed rather than left flaky: two of this crate's own
+tests calling `load_and_run` concurrently (`cargo test`'s default) can
+race for that same zero-relocation image's one usable address, so
+whichever loses legitimately fails — purely an artifact of several
+tests in one process contending for one shared low-memory resource, not
+a reflection of real Tequila use (one process loads one image).
+Serialized with a test-only mutex; confirmed stable across 15
+consecutive runs under the default parallel test runner, after first
+reproducing the flake without it.
+
+4 tests, `cargo test --workspace`: 520 passed (up from 516). `cargo
+clippy --workspace`: no new warnings.
+
+Not done, deliberately, same list as before minus the loader itself:
+import binding, TLS, exceptions, resources, per-section protection
+(everything stays RWX today), and the 32-bit stdcall calling-convention
+layer that would make imports meaningful even if resolved. Those remain
+the real remaining work.

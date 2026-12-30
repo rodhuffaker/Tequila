@@ -18,9 +18,9 @@
 //! written once and reused by every call.
 use std::sync::OnceLock;
 
-pub(crate) const PROT_READ: i32 = 0x1;
-pub(crate) const PROT_WRITE: i32 = 0x2;
-pub(crate) const PROT_EXEC: i32 = 0x4;
+pub const PROT_READ: i32 = 0x1;
+pub const PROT_WRITE: i32 = 0x2;
+pub const PROT_EXEC: i32 = 0x4;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_32BIT: i32 = 0x40;
@@ -34,20 +34,30 @@ extern "C" {
         fd: i32,
         offset: i64,
     ) -> *mut core::ffi::c_void;
+    fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
 }
 
 /// An anonymous mapping of `len` bytes, guaranteed entirely under 4 GiB
 /// (`MAP_32BIT`), for 32-bit-addressable guest code or stack. Used by the
-/// trampoline page itself, and reused by this crate's own tests to build
-/// guest code/stack to call into — real Tequila guest memory allocation
-/// (once a PE32 loader exists) belongs in `tequila-loader`/`tequila-host`,
-/// not here.
-pub(crate) fn mmap32bit(len: usize, prot: i32) -> usize {
+/// trampoline page itself, by this crate's own tests, and by
+/// `tequila-loader32`'s PE32 loader.
+pub fn mmap32bit(len: usize, prot: i32) -> usize {
+    mmap32bit_at(0, len, prot)
+}
+
+/// As [`mmap32bit`], but with `hint` (a guest-visible RVA-style address,
+/// e.g. a PE's preferred `ImageBase`) passed to `mmap` as a placement
+/// hint — honored whenever that range is free, which it reliably is this
+/// low in a 64-bit process's address space, but never forced (no
+/// `MAP_FIXED`): a hint that cannot be honored is not an error, `mmap`
+/// just picks elsewhere. `hint == 0` means no preference.
+pub fn mmap32bit_at(hint: usize, len: usize, prot: i32) -> usize {
     // Safety: a fixed-size anonymous, non-file-backed mapping; the
     // returned pointer is checked against failure below before use.
     let ptr = unsafe {
         mmap(
-            std::ptr::null_mut(),
+            hint as *mut core::ffi::c_void,
             len,
             prot,
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT,
@@ -60,8 +70,31 @@ pub(crate) fn mmap32bit(len: usize, prot: i32) -> usize {
         "mmap(MAP_32BIT) failed"
     );
     let base = ptr as usize;
-    assert!(base + len <= 0xFFFF_FFFF, "MAP_32BIT mapping was not under 4 GiB");
+    assert!(
+        base + len <= 0xFFFF_FFFF,
+        "MAP_32BIT mapping was not under 4 GiB"
+    );
     base
+}
+
+/// Changes protection on an existing mapping obtained from [`mmap32bit`]
+/// or [`mmap32bit_at`]. `false` means the host `mprotect(2)` call failed
+/// (e.g. `addr`/`len` do not exactly cover a page-aligned mapped range).
+#[must_use]
+pub fn mprotect32(addr: usize, len: usize, prot: i32) -> bool {
+    // Safety: the caller is changing protection on memory it owns from
+    // this module's own allocator; a bad range fails rather than faults.
+    unsafe { mprotect(addr as *mut core::ffi::c_void, len, prot) == 0 }
+}
+
+/// Releases a mapping obtained from [`mmap32bit`] or [`mmap32bit_at`].
+///
+/// # Safety
+/// `addr`/`len` must exactly match a still-live mapping from this
+/// module's allocator, and nothing may use any address within that
+/// range afterward.
+pub unsafe fn munmap32(addr: usize, len: usize) -> bool {
+    unsafe { munmap(addr as *mut core::ffi::c_void, len) == 0 }
 }
 
 /// Byte offset, within the trampoline page, of the 32-bit entry point: the

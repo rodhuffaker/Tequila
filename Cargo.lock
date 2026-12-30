@@ -1762,6 +1762,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tequila-loader32"
+version = "0.2.0"
+dependencies = [
+ "tequila-abi32",
+ "tequila-pe",
+]
+
+[[package]]
 name = "tequila-memory"
 version = "0.2.0"
 dependencies = [

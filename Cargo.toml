@@ -4,6 +4,7 @@ members = [
     "crates/tequila-pe",
     "crates/tequila-abi",
     "crates/tequila-abi32",
+    "crates/tequila-loader32",
     "crates/tequila-unwind",
     "crates/tequila-loader",
     "crates/tequila-runtime",
