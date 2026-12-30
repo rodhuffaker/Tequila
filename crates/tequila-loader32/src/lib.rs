@@ -35,6 +35,12 @@
 //! characteristics, the header region and any unclaimed trailing
 //! padding to read-only, matching real Windows.
 //!
+//! `Imports` itself knows only one ordinary (resuming) import so far —
+//! `GetCurrentProcessId` (`Imports::bind_standard_process_info`),
+//! bound to the real host process id — alongside the three exiting
+//! ones; every other real Win32 function still has to be bound by
+//! hand, by whoever builds the `Imports` table.
+//!
 //! What a real loader has that this one deliberately does not, yet:
 //! TLS, exceptions, and resources. This loads one image, runs its
 //! entry point to completion on the calling thread, and hands back
@@ -150,6 +156,24 @@ impl Imports {
         });
         self.bind_with_outcome("KERNEL32.dll", "ExitThread", 1, |args| {
             GateOutcome::Exit(args[0])
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `GetCurrentProcessId` to the real OS
+    /// process id (`std::process::id()`) — this loader's first
+    /// *ordinary* (resuming, not exiting) real import, proving the
+    /// `Return` half of [`GateOutcome`] against a real ground-truth
+    /// value rather than an arbitrary test closure's own made-up
+    /// result.
+    ///
+    /// Real Windows gives every process its own distinct id; this
+    /// loader runs the guest directly on the host process (no separate
+    /// process of its own), so the two ids are simply the same number
+    /// — not a simplification specific to this function, the same
+    /// identity this loader's whole design already has.
+    pub fn bind_standard_process_info(&mut self) {
+        self.bind("KERNEL32.dll", "GetCurrentProcessId", 0, |_args| {
+            std::process::id()
         });
     }
 }
@@ -796,6 +820,24 @@ mod tests {
             result, 7,
             "TerminateProcess's code is its *second* argument, not its first"
         );
+    }
+
+    #[test]
+    fn bind_standard_process_info_resumes_with_the_real_process_id() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_getcurrentprocessid32.exe's `entry()` is `return
+        // GetCurrentProcessId();` - a real, zero-argument import whose
+        // result the guest must resume with (not exit), checked
+        // against the real OS process id, not a value this test made
+        // up itself.
+        let exe = include_bytes!("../../../tests/pe32/entry_getcurrentprocessid32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_process_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(result, std::process::id());
     }
 
     #[test]

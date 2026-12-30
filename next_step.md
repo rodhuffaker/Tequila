@@ -1753,3 +1753,35 @@ clippy --workspace`: no new warnings.
 Not done: TLS, exceptions, resources, CRT-level termination, and
 every non-termination import — per-section (and now header/padding)
 memory protection is complete for what this loader actually does.
+
+## The first ordinary import: GetCurrentProcessId
+
+Every import bound so far ended the guest (`ExitProcess`,
+`TerminateProcess`, `ExitThread`) — proving `GateOutcome::Exit`
+against real fixtures, but never the ordinary, far more common case:
+a real Win32 function the guest calls and gets a real answer back
+from, then keeps running. `Imports::bind_standard_process_info()`
+binds `KERNEL32.dll`'s `GetCurrentProcessId` (zero arguments) to
+`std::process::id()` — the real host process id, not a value made up
+for the test. This loader runs the guest directly on the host
+process, with no process of its own, so the two ids being the same
+number isn't a simplification specific to this function; it's the
+same identity the loader's whole design already has.
+
+Proven with a new fixture, `entry_getcurrentprocessid32.exe`
+(`return GetCurrentProcessId();`), whose real IAT call and IAT slot
+`objdump -d`/`-p` confirm match what the loader itself expects, and a
+test asserting the guest's result equals `std::process::id()` read
+from the same test process — checked against real ground truth, not
+an arbitrary expected value, the same discipline as every fixture
+before it. Confirmed non-vacuous by temporarily rigging the binding to
+return a wrong, fixed number and watching the assertion fail before
+restoring it.
+
+10 tests in `tequila-loader32` (was 9), all passing repeatedly across
+debug/release, serial/parallel. `cargo test --workspace`: 535 passed
+(was 534). `cargo clippy --workspace`: no new warnings.
+
+Not done, same as before: TLS, exceptions, resources, CRT-level
+termination, and every other real Win32 import — `GetCurrentProcessId`
+is the first of many, not the last.

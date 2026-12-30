@@ -16,7 +16,7 @@ for src in "$root"/tests/pe32/entry_*.c; do
     name="$(basename "$src" .c)"
     extra=()
     case "$name" in
-        entry_imports32|entry_exitthread32|entry_terminateprocess32) extra=(-lkernel32) ;;
+        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32) extra=(-lkernel32) ;;
     esac
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \
         -fno-stack-protector -Wall -Wextra \
