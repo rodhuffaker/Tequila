@@ -1713,3 +1713,43 @@ in debug and release, serial and parallel. `cargo test --workspace`:
 Not done, same as before: TLS, exceptions, resources, CRT-level
 termination, header-region protection, and every non-termination
 import.
+
+## Finishing per-section protection: the header and the trailing gap
+
+The two remaining gaps the last piece named are closed.
+`apply_section_protections` now also locks `SizeOfHeaders` bytes at
+the start of the image to read-only (matching real Windows: the
+header is data a loader or debugger might read, never code the guest
+should run or data it should modify), and any gap between the
+furthest a section actually reaches and `SizeOfImage` — padding the
+file declares but no section claims — to read-only too. Both are
+applied with the same page-rounding and "later call wins a shared
+page" reasoning already in place for sections, with the header applied
+*first* so a section whose own first page happens to overlap it still
+ends up with its own, correct protection taking precedence; the
+trailing gap's start is computed from every section's own rounded-up
+extent, so it can never claim a page a section's own call already
+covered.
+
+Proven for the header the same way as the sections themselves: the
+existing `/proc/self/maps` test now also checks address `base + 0`
+(cleanly inside the header's own page in `entry_imports32.exe`, which
+doesn't overlap `.text`) comes back read-only, and — the same
+discipline as before — confirmed the assertion can actually fail by
+temporarily disabling just that `mprotect` call. The trailing-gap case
+is *not* exercised by a dedicated fixture: real compiler output always
+makes `SizeOfImage` exactly match its sections' own extent, so a real
+gap is an unusual, essentially adversarial-input case, not something
+`i686-w64-mingw32-gcc` will ever produce — building a fixture for it
+would mean hand-crafting PE bytes rather than compiling real code, for
+a defensive measure covered by the same formula (and the same
+confidence) as the header case already is.
+
+Same 9 tests in `tequila-loader32` (one extended, not a new one),
+confirmed passing repeatedly in debug and release, serial and
+parallel. `cargo test --workspace`: 534 passed, unchanged. `cargo
+clippy --workspace`: no new warnings.
+
+Not done: TLS, exceptions, resources, CRT-level termination, and
+every non-termination import — per-section (and now header/padding)
+memory protection is complete for what this loader actually does.

@@ -28,11 +28,12 @@
 //! from outside it. An import with no bound handler is a load error,
 //! not a silent garbage IAT slot.
 //!
-//! Sections are locked down to their own real declared protection
-//! (`apply_section_protections`) once every write this loader itself
-//! needs to make — section data, relocations, import binding — is
-//! done; the header region and any gap past the last section still
-//! stay read/write/execute (see that function's own doc for why).
+//! Every part of a loaded image is locked down to its own real
+//! protection (`apply_section_protections`) once every write this
+//! loader itself needs to make — section data, relocations, import
+//! binding — is done: each section to its own declared
+//! characteristics, the header region and any unclaimed trailing
+//! padding to read-only, matching real Windows.
 //!
 //! What a real loader has that this one deliberately does not, yet:
 //! TLS, exceptions, and resources. This loads one image, runs its
@@ -328,7 +329,7 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     // too, since this loader has no separate write-then-finalize step)
     // regardless of what it will really need once the guest actually
     // runs.
-    apply_section_protections(&image, base, mem.len())?;
+    apply_section_protections(&image, base, mem.len(), opt.size_of_headers as usize)?;
 
     let stack_base = mmap32bit_at(0, DEFAULT_STACK_SIZE, PROT_READ | PROT_WRITE);
     let _stack_mapping = Mapping32::new(stack_base, DEFAULT_STACK_SIZE);
@@ -434,27 +435,48 @@ fn protection_for(characteristics: u32) -> i32 {
     }
 }
 
-/// Locks each of `image`'s sections down to its own real declared
-/// protection, rounded out to whole pages (`mprotect` grants no finer
-/// control): correct as long as `SectionAlignment` is at least a page,
-/// true of every real-world PE this loader has seen and required by
-/// the format's own spec in practice, if not quite in the letter of
-/// it. Two sections sharing a page because `SectionAlignment` is
-/// *not* page-sized (format-legal, just unusual) would get whichever
-/// one happened to be protected last for that shared page — a known,
-/// accepted imprecision, not silently wrong in the way running with
-/// no protection at all would be.
+/// Locks every part of a loaded image down to its own real protection,
+/// rounded out to whole pages (`mprotect` grants no finer control):
+/// `size_of_headers` bytes at the start as read-only, matching real
+/// Windows (the header is data a loader or debugger might read, never
+/// code the guest should run or data it should modify); each of
+/// `image`'s sections to its own declared `characteristics`; and any
+/// gap between the furthest a section reaches and `mem_len` — padding
+/// `SizeOfImage` declares but no section actually claims — as
+/// read-only too, since guest code has no legitimate reason to run
+/// from or write into space nothing describes.
 ///
-/// Does not touch the header region (`SizeOfHeaders` bytes at the
-/// start of the image) or any gap between the end of the last section
-/// and `SizeOfImage`: both stay at the mapping's own original
-/// read/write/execute permissions. Real Windows locks the header down
-/// too; this loader does not yet.
+/// Order matters for correctness here, not just tidiness: the header
+/// is locked down *first*, so a section whose own first page happens
+/// to overlap the header's last one (unusual, but not disallowed by
+/// the format) still ends up with its own correct protection, applied
+/// after and so taking precedence; the trailing gap is computed from
+/// every section's own rounded-up extent, so its own range can never
+/// claim a page any section's own protection call already covered.
+///
+/// Within the sections themselves: correct as long as
+/// `SectionAlignment` is at least a page, true of every real-world PE
+/// this loader has seen and required by the format's own spec in
+/// practice, if not quite in the letter of it. Two sections sharing a
+/// page because `SectionAlignment` is *not* page-sized (format-legal,
+/// just unusual) would get whichever one happened to be protected
+/// last for that shared page — a known, accepted imprecision, not
+/// silently wrong in the way running with no protection at all would
+/// be.
 fn apply_section_protections(
     image: &PeImage32,
     base: usize,
     mem_len: usize,
+    size_of_headers: usize,
 ) -> Result<(), LoadError> {
+    let header_end = size_of_headers.min(mem_len).next_multiple_of(PAGE_SIZE);
+    if header_end > 0 && !mprotect32(base, header_end, PROT_READ) {
+        return Err(LoadError::Malformed(
+            "failed to set the header region's memory protection",
+        ));
+    }
+
+    let mut claimed_end = 0usize;
     for section in &image.sections.0 {
         let offset = section.virtual_address as usize;
         let virtual_size = if section.virtual_size != 0 {
@@ -478,6 +500,13 @@ fn apply_section_protections(
         if !mprotect32(page_start, page_end - page_start, prot) {
             return Err(LoadError::Malformed("failed to set a section's memory protection"));
         }
+        claimed_end = claimed_end.max(end.next_multiple_of(PAGE_SIZE));
+    }
+
+    if mem_len > claimed_end && !mprotect32(base + claimed_end, mem_len - claimed_end, PROT_READ) {
+        return Err(LoadError::Malformed(
+            "failed to set the trailing gap's memory protection",
+        ));
     }
     Ok(())
 }
@@ -591,7 +620,7 @@ fn load_without_running(data: &[u8], imports: &Imports) -> Result<(usize, usize)
     }
 
     bind_imports(&image, mem, imports)?;
-    apply_section_protections(&image, base, mem.len())?;
+    apply_section_protections(&image, base, mem.len(), opt.size_of_headers as usize)?;
 
     Ok((base, image_len))
 }
@@ -633,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn sections_are_locked_down_to_their_real_declared_protection() {
+    fn sections_and_the_header_are_locked_down_to_their_real_protection() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         // entry_imports32.exe's real sections, per `objdump -h`: .text
         // is CODE (read+execute, no write); .rdata/.idata/.reloc are
@@ -665,6 +694,11 @@ mod tests {
 
         let text_perms = perms_at(base + text_rva);
         let idata_perms = perms_at(base + idata_rva);
+        // The header region (SizeOfHeaders = 0x400, rounded up to one
+        // page) ends exactly where .text's own page starts (RVA
+        // 0x1000) in this fixture, so address `base + 0` is cleanly
+        // inside the header's own page, not accidentally .text's.
+        let header_perms = perms_at(base);
 
         // Safety: `base`/`image_len` is exactly the mapping just made,
         // and the permission checks above are the last thing that
@@ -681,6 +715,10 @@ mod tests {
         assert!(
             !idata_perms.contains('w') && !idata_perms.contains('x'),
             ".idata is plain DATA, READONLY: should be neither writable nor executable: {idata_perms}"
+        );
+        assert!(
+            !header_perms.contains('w') && !header_perms.contains('x'),
+            "the header region should be read-only, like real Windows: {header_perms}"
         );
     }
 
