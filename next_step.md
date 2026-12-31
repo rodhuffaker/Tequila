@@ -2540,3 +2540,56 @@ warnings.
 Not done: no two-pass `__finally` unwind semantics; `SIGTRAP` not
 caught; resources; CRT-level termination; and every other real Win32
 import.
+
+## SEH, part six: `SIGTRAP` is caught too — `int3` and single-stepping both
+
+Closes the last item on part five's own "not done" list that was
+small enough to take directly: `SIGTRAP` joins `SIGSEGV`/`SIGBUS`/
+`SIGFPE`/`SIGILL` in `SIGNALS` (now 5 entries, matching `tequila-
+host-linux`'s own array exactly), with `FaultKind32` gaining
+`Breakpoint` (`int3`, real Windows's own `STATUS_BREAKPOINT`,
+`0x80000003`) and `SingleStep` (the trap flag stepping one
+instruction, `si_code == TRAP_TRACE`; real Windows's own
+`STATUS_SINGLE_STEP`, `0x80000004`) — `tequila-loader32`'s
+`exception_code_for` gained both. Distinguishing the two mirrors
+`tequila-host-linux`'s own `on_fault` exactly: `TRAP_TRACE` (`2`)
+means single-step, anything else (ordinarily `TRAP_BRKPT`, `1`) means
+a breakpoint.
+
+Found a real bug building the single-step test: the trap flag
+(`EFLAGS` bit 8) is *not* cleared by hardware on trap delivery — it is
+still set in the very context `tequila_fault32_dispatch` reads,
+confirmed directly (a first version of the new test asserted the
+opposite, on the reasonable-looking but wrong assumption that
+exception entry clears it the way it does for some other flags).
+Redirecting to `exit32` without also clearing it live, in `gregs`,
+left the trap flag set for whatever ran *next* — ordinary, unrelated
+64-bit host cleanup code inside `tequila_call32` itself, not the
+guest at all — which then single-stepped too, faulting again almost
+immediately with nothing installed to catch *that* one: a real,
+reproduced crash, confirmed via `coredumpctl gdb`'s backtrace landing
+exactly where predicted, several traps later inside that cleanup
+path. Fixed by clearing the live flag in `gregs` right before the
+redirect — `FaultFrame32::eflags` itself still reports the real,
+unmodified value from the moment of the trap, for whatever caller
+wants to inspect it; only what runs *after* the fault is reported
+changes. Confirmed by reverting just that one line and reproducing
+the exact same crash, then restoring it.
+
+Two new tests: `an_int3_breakpoint_comes_back_as_a_breakpoint_not_a_
+crash` (also checks `Eip` already points *past* the one-byte `0xCC` —
+trap-style delivery, not fault-style, the same convention real
+Windows's own `STATUS_BREAKPOINT` `ExceptionAddress` uses);
+`a_single_step_trap_comes_back_as_a_single_step_not_a_crash` (sets
+the trap flag via `pushfd`/`or`/`popfd` rather than a direct `EFLAGS`
+write, since the trap it causes only starts one real instruction
+later — the following `nop` — the real hardware semantics this test
+exists to exercise, not a shortcut around them).
+
+`tequila-abi32` gained 2 tests (27, was 25). `cargo test --workspace`,
+debug and release, repeated, serial and parallel: 561 passed, 1
+ignored, every run. `cargo clippy --workspace --all-targets`: no new
+warnings.
+
+Not done: no two-pass `__finally` unwind semantics; resources;
+CRT-level termination; and every other real Win32 import.

@@ -671,6 +671,8 @@ fn exception_code_for(kind: FaultKind32) -> u32 {
         FaultKind32::IntegerOverflow => 0xC000_0095,
         FaultKind32::IllegalInstruction => 0xC000_001D,
         FaultKind32::FloatException => 0xC000_008E,
+        FaultKind32::Breakpoint => 0x8000_0003,
+        FaultKind32::SingleStep => 0x8000_0004,
     }
 }
 

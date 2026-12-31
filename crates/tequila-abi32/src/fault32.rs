@@ -53,13 +53,15 @@
 //! guest that keeps re-faulting
 //! ([`resume32_with_fs32_catching_faults`]'s own doc, and
 //! `tequila-loader32`'s `dispatch_seh`), no longer races the signal
-//! frame itself against that same stack. `SIGTRAP` (so `int3`/
-//! single-step) is still not caught. And, since `dispatch_seh` lives in
-//! `tequila-loader32`, not here: real, guest-visible structured
-//! exception handling itself (walking `fs:[0]`, calling the guest's own
-//! handler with real data, and resuming on `ExceptionContinueExecution`
-//! via [`resume32_with_fs32_catching_faults`]) is built on top of what
-//! this module provides, not inside it.
+//! frame itself against that same stack. `SIGTRAP` (`int3`, or the trap
+//! flag single-stepping — [`FaultKind32::Breakpoint`]/
+//! [`FaultKind32::SingleStep`]) is caught the same as every other kind
+//! here. And, since `dispatch_seh` lives in `tequila-loader32`, not
+//! here: real, guest-visible structured exception handling itself
+//! (walking `fs:[0]`, calling the guest's own handler with real data,
+//! and resuming on `ExceptionContinueExecution` via
+//! [`resume32_with_fs32_catching_faults`]) is built on top of what this
+//! module provides, not inside it.
 //!
 //! The redirect itself needs no new assembly beyond the entry trampoline
 //! above: it retargets the faulting context's `RIP` to
@@ -97,6 +99,14 @@ pub enum FaultKind32 {
     IllegalInstruction,
     /// A misaligned or otherwise impossible access (`SIGBUS`).
     DataMisaligned,
+    /// `int3` (`SIGTRAP`, any `si_code` other than [`TRAP_TRACE`]) —
+    /// real Windows's own `STATUS_BREAKPOINT`, continuable the same
+    /// way every other kind here already is (a debugger moves `Eip`
+    /// past the one-byte `0xCC` and resumes).
+    Breakpoint,
+    /// The trap flag stepped one instruction (`SIGTRAP`,
+    /// [`TRAP_TRACE`]) — real Windows's own `STATUS_SINGLE_STEP`.
+    SingleStep,
 }
 
 /// The guest's own 32-bit register state at the moment of the fault —
@@ -272,11 +282,23 @@ pub(crate) static IN_FS_EXCURSION: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
 pub(crate) static TEQUILA_HOST_FS_BASE: AtomicU64 = AtomicU64::new(0);
 
-const SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL];
+const SIGNALS: [c_int; 5] = [
+    libc::SIGSEGV,
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGILL,
+    libc::SIGTRAP,
+];
 const FPE_INTOVF: c_int = 2;
+/// `si_code` for a single-step `SIGTRAP` — the trap flag stepped one
+/// instruction, as opposed to an `int3` breakpoint; the `libc` crate
+/// does not name it (same reasoning as [`FPE_INTOVF`]). Matches
+/// `tequila-host-linux`'s own `TRAP_TRACE` constant for the 64-bit
+/// case.
+const TRAP_TRACE: c_int = 2;
 
-static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 4] =
-    [const { std::mem::MaybeUninit::zeroed() }; 4];
+static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 5] =
+    [const { std::mem::MaybeUninit::zeroed() }; 5];
 static INSTALL: Once = Once::new();
 
 extern "C" {
@@ -349,6 +371,13 @@ extern "C" fn tequila_fault32_dispatch(
                     FaultKind32::IntegerDivideByZero
                 }
             }
+            libc::SIGTRAP => {
+                if (*info).si_code == TRAP_TRACE {
+                    FaultKind32::SingleStep
+                } else {
+                    FaultKind32::Breakpoint
+                }
+            }
             _ => FaultKind32::AccessViolation,
         };
         let address = match kind {
@@ -372,6 +401,21 @@ extern "C" fn tequila_fault32_dispatch(
             eflags: gregs[libc::REG_EFL as usize] as u32,
         };
         LAST_FAULT.with(|f| f.set(Some(frame)));
+
+        // A `SingleStep` fault's own trap flag (`EFLAGS` bit 8) is
+        // still live in this context — real hardware does not clear
+        // it on trap delivery, only on entry to a real interrupt
+        // *gate*, which this redirect is not. Left alone, the very
+        // next instruction after redirecting below (unrelated 64-bit
+        // host cleanup code, not the guest) would trap again too, and
+        // keep doing so with nothing installed to catch it there —
+        // found the hard way, as a real, reproduced crash landing
+        // several traps later inside `tequila_call32`'s own cleanup.
+        // `frame.eflags` above already captured the real value for
+        // the caller to inspect; clearing it here only affects what
+        // runs *after* this fault is reported, never what was
+        // reported.
+        gregs[libc::REG_EFL as usize] &= !0x100;
 
         // Redirect to the same exit stub a guest's own `ret` already
         // reaches on a normal return — see this module's doc for why

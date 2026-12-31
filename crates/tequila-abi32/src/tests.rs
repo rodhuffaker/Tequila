@@ -678,6 +678,63 @@ mod fault32 {
     }
 
     #[test]
+    fn an_int3_breakpoint_comes_back_as_a_breakpoint_not_a_crash() {
+        let _cleanup = Cleanup::new();
+        // int3 ; ret
+        let code = guest_code(&[0xCC, 0xC3]);
+        let esp = guest_stack();
+        // Safety: as `a_null_pointer_write_comes_back_as_an_access_
+        // violation_not_a_crash` above - `int3` is also a deliberate,
+        // survivable fault, not a soundness problem.
+        let result = unsafe { call32_catching_faults(code, esp) };
+        let fault = result.expect_err("int3 should fault, not succeed");
+        assert_eq!(fault.kind, FaultKind32::Breakpoint);
+        assert_eq!(
+            fault.eip,
+            code + 1,
+            "SIGTRAP from int3 is trap-style, not fault-style: EIP should \
+             already point *past* the one-byte 0xCC, the same convention \
+             real Windows's own STATUS_BREAKPOINT ExceptionAddress uses"
+        );
+    }
+
+    #[test]
+    fn a_single_step_trap_comes_back_as_a_single_step_not_a_crash() {
+        let _cleanup = Cleanup::new();
+        // pushfd ; or dword ptr [esp], 0x100 ; popfd ; nop ; ret
+        // Sets the trap flag (bit 8) via the stack rather than any
+        // single instruction that writes EFLAGS directly, so the trap
+        // it causes starts one instruction later - the `nop` - exactly
+        // the real hardware semantics `TRAP_TRACE` reports.
+        let code = guest_code(&[
+            0x9C, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, 0x9D, 0x90, 0xC3,
+        ]);
+        let esp = guest_stack();
+        // Safety: as above - a deliberate, survivable single-step trap.
+        let result = unsafe { call32_catching_faults(code, esp) };
+        let fault = result.expect_err("a single-step trap should fault, not succeed");
+        assert_eq!(fault.kind, FaultKind32::SingleStep);
+        // The CPU does *not* clear the trap flag on delivery (unlike
+        // the IF/RF handling some other exceptions get) - confirmed
+        // directly, the hard way: a first version of this module
+        // cleared it only in this test's own assertion, not in
+        // `tequila_fault32_dispatch` itself, and the very next
+        // instruction after redirecting to `exit32` - unrelated
+        // 64-bit host cleanup code, not the guest - trapped again
+        // too, with nothing installed to catch *that*, a real,
+        // reproduced crash several traps later inside `tequila_
+        // call32`'s own cleanup. `fault.eflags` reports the real,
+        // still-set value from the moment of the trap; it is
+        // `tequila_fault32_dispatch`'s own job to clear the *live*
+        // flag before resuming anything else, not this field's.
+        assert_ne!(
+            fault.eflags & 0x100,
+            0,
+            "the captured EFLAGS should show the trap flag as it really was, unmodified"
+        );
+    }
+
+    #[test]
     fn ordinary_code_still_returns_normally_through_the_same_entry_point() {
         let _cleanup = Cleanup::new();
         // mov eax, 0x42 ; ret
