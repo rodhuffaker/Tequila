@@ -80,12 +80,13 @@
 //! with trusted input, or input already sandboxed by some other means.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tequila_abi32::{
-    call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available, mmap32bit_at,
-    mprotect32, munmap32, resume32_with_fs32_catching_faults, FaultFrame32, FaultKind32, Gate,
-    GateOutcome, GuestContext32, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32, USER_DS_FLAT,
+    call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available, mmap32bit,
+    mmap32bit_at, mprotect32, munmap32, resume32_with_fs32_catching_faults, FaultFrame32,
+    FaultKind32, Gate, GateOutcome, GuestContext32, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32,
+    USER_DS_FLAT,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
@@ -339,6 +340,121 @@ impl Imports {
         let epoch = std::time::Instant::now();
         self.bind("KERNEL32.dll", "GetTickCount", 0, move |_args| {
             epoch.elapsed().as_millis() as u32
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `VirtualAlloc`/`VirtualFree` and
+    /// `GetProcessHeap`/`HeapAlloc`/`HeapFree` — the first imports a
+    /// real guest's own CRT allocator (`malloc`/`new`, ultimately)
+    /// depends on, not something a hand-assembled fixture would ever
+    /// call directly.
+    ///
+    /// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`
+    /// backs every call with a real [`mmap32bit_at`] — `lpAddress`,
+    /// if nonzero, as a placement *hint* only (never forced, the same
+    /// honest limit [`mmap32bit_at`]'s own doc already states; this
+    /// loader does not separately track `MEM_RESERVE` from
+    /// `MEM_COMMIT`, so a `MEM_COMMIT` call on an already-reserved
+    /// region at the *same* address happens to work by reusing that
+    /// hint, but a reservation this loader could not actually place
+    /// there would silently move - a real, documented gap, not
+    /// undefined behavior). `flProtect`'s one real-Windows value this
+    /// loader cannot honor at all is `PAGE_NOACCESS`, mapped to no
+    /// permissions at all (closest real equivalent) rather than
+    /// refused. `VirtualFree` with `MEM_RELEASE` frees the exact
+    /// mapping `VirtualAlloc` made (tracked by address, in `sizes`
+    /// below - real Windows requires `dwSize == 0` for `MEM_RELEASE`
+    /// too, for the same reason: only the original allocation's own
+    /// size is ever valid to release); `MEM_DECOMMIT` is a no-op
+    /// (honest, for the same reserve/commit reason above - this
+    /// loader never actually decommits physical pages separately from
+    /// releasing the whole mapping).
+    ///
+    /// `GetProcessHeap` returns one fixed, opaque handle value (`1` -
+    /// meaningless to a guest beyond passing it straight back into
+    /// `HeapAlloc`/`HeapFree`, the same as a real Windows `HANDLE`).
+    /// `HeapAlloc`/`HeapFree` are themselves backed by a fresh
+    /// `mmap32bit` per call rather than a real sub-allocating heap
+    /// manager - correct (every allocation really is its own
+    /// independently freeable mapping) but not space- or
+    /// syscall-efficient for many small allocations, an honest
+    /// simplification this loader makes rather than implementing a
+    /// real allocator; `HEAP_ZERO_MEMORY` needs no extra work, since
+    /// a fresh anonymous mapping already reads as zero.
+    pub fn bind_standard_heap(&mut self) {
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_EXECUTE: u32 = 0x10;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+        const PROCESS_HEAP: u32 = 1;
+
+        fn win_prot_to_native(flags: u32) -> i32 {
+            match flags {
+                PAGE_READONLY => PROT_READ,
+                PAGE_READWRITE => PROT_READ | PROT_WRITE,
+                PAGE_EXECUTE => PROT_EXEC,
+                PAGE_EXECUTE_READ => PROT_READ | PROT_EXEC,
+                PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE | PROT_EXEC,
+                _ => 0, // PAGE_NOACCESS, and anything this loader doesn't recognize.
+            }
+        }
+
+        // Every live VirtualAlloc/HeapAlloc mapping's own real length,
+        // by address - the only way to later give munmap32 the exact
+        // `len` it requires, since neither VirtualFree nor HeapFree
+        // is ever told it on real Windows either.
+        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let for_valloc = Arc::clone(&sizes);
+        self.bind("KERNEL32.dll", "VirtualAlloc", 4, move |args| {
+            let requested = args[1] as usize;
+            if requested == 0 {
+                return 0;
+            }
+            let len = requested.next_multiple_of(PAGE_SIZE);
+            let prot = win_prot_to_native(args[3]);
+            let base = mmap32bit_at(args[0] as usize, len, prot);
+            for_valloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, len);
+            base as u32
+        });
+        let for_vfree = Arc::clone(&sizes);
+        self.bind("KERNEL32.dll", "VirtualFree", 3, move |args| {
+            if args[2] & MEM_RELEASE == 0 {
+                return 1; // MEM_DECOMMIT: a deliberate no-op, see this method's own doc.
+            }
+            let Some(len) = for_vfree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&args[0])
+            else {
+                return 0; // Not an address this table ever handed out.
+            };
+            // Safety: `len` is the exact length this same table
+            // recorded when `VirtualAlloc` made this mapping; nothing
+            // else in this process can still be using it, the same
+            // trust real `VirtualFree` places in its caller.
+            u32::from(unsafe { munmap32(args[0] as usize, len) })
+        });
+
+        self.bind("KERNEL32.dll", "GetProcessHeap", 0, move |_args| PROCESS_HEAP);
+
+        let for_halloc = Arc::clone(&sizes);
+        self.bind("KERNEL32.dll", "HeapAlloc", 3, move |args| {
+            let requested = (args[2] as usize).max(1);
+            let len = requested.next_multiple_of(PAGE_SIZE);
+            let base = mmap32bit(len, PROT_READ | PROT_WRITE);
+            for_halloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, len);
+            base as u32
+        });
+        self.bind("KERNEL32.dll", "HeapFree", 3, move |args| {
+            let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[2])
+            else {
+                return 0;
+            };
+            // Safety: as `VirtualFree` above.
+            u32::from(unsafe { munmap32(args[2] as usize, len) })
         });
     }
 }
@@ -1629,6 +1745,30 @@ mod tests {
             u128::from(result) <= max_elapsed,
             "GetTickCount's result ({result}ms) should never exceed the \
              real wall-clock time this whole call took ({max_elapsed}ms)"
+        );
+    }
+
+    #[test]
+    fn bind_standard_heap_backs_virtualalloc_and_heapalloc_with_real_usable_memory() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_heap32.exe's own entry() writes to the first *and*
+        // last byte of a full VirtualAlloc'd page (proving the whole
+        // requested size is really usable, not a token few bytes),
+        // frees it, then round-trips a value through HeapAlloc/
+        // HeapFree too - returning one of several distinct sentinels
+        // so a failure here points at exactly which real import
+        // misbehaved, not just "something went wrong somewhere."
+        let exe = include_bytes!("../../../tests/pe32/entry_heap32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_heap();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
         );
     }
 

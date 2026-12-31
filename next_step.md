@@ -2593,3 +2593,49 @@ warnings.
 
 Not done: no two-pass `__finally` unwind semantics; resources;
 CRT-level termination; and every other real Win32 import.
+
+## Real memory: `VirtualAlloc`/`VirtualFree` and `GetProcessHeap`/`HeapAlloc`/`HeapFree`
+
+The first imports a real guest's own CRT allocator (`malloc`/`new`,
+ultimately) actually depends on — every import before this one was
+something a hand-assembled fixture could call directly, but no real
+compiled program allocates memory any other way. `Imports::bind_
+standard_heap` (`tequila-loader32`) backs `VirtualAlloc` with a real
+`mmap32bit_at` per call (`lpAddress`, if given, only as a placement
+*hint*, honoring `mmap32bit_at`'s own existing "never forced" limit
+— this loader does not separately track `MEM_RESERVE` from `MEM_
+COMMIT`, an honest, documented gap, not a soundness problem);
+`VirtualFree`/`MEM_RELEASE` frees the exact mapping by address,
+tracked in a small shared `HashMap<u32, usize>` (real Windows also
+requires `dwSize == 0` for `MEM_RELEASE`, for the same reason: only
+the original allocation's own size is ever valid to release);
+`MEM_DECOMMIT` is a deliberate no-op, the same reserve/commit gap.
+`GetProcessHeap` returns one fixed, opaque handle (`1`); `HeapAlloc`/
+`HeapFree` are themselves backed by a fresh `mmap32bit` per call
+rather than a real sub-allocating heap manager — correct, but not
+space- or syscall-efficient for many small allocations, an honest
+simplification rather than a real allocator implementation.
+
+New fixture `entry_heap32.c`: writes the first *and* last byte of a
+full `VirtualAlloc`'d page (proving the whole requested size is
+really usable, not a token few bytes), frees it, then round-trips a
+value through `HeapAlloc`/`HeapFree` too, returning one of several
+distinct `0xDEAD000N` sentinels naming exactly which step failed, or
+`0x600DF00D` if every step succeeded.
+
+Sanity-checked the hard way: deliberately mapped `PAGE_READWRITE` to
+read-only (`PROT_READ` alone) and confirmed the fixture's own write
+to the allocated page comes back as a real `LoadError::GuestFault`
+(an access violation) rather than silently passing — then restored
+the correct mapping and reconfirmed success.
+
+`tequila-loader32` gained 1 test (22, was 21). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 562
+passed, 1 ignored, every run. `cargo clippy --workspace --all-targets`:
+no new warnings.
+
+Not done: no two-pass `__finally` unwind semantics; resources;
+CRT-level termination; and the much longer remaining list of real
+Win32 imports (`LoadLibrary`/`GetProcAddress`, file I/O beyond
+`WriteFile`, synchronization primitives, and everything else a real
+application beyond this handful of fixtures would actually call).
