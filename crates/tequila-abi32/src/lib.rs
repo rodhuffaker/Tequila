@@ -47,7 +47,10 @@ mod gate;
 mod tls32;
 mod trampoline;
 
-pub use fault32::{call32_catching_faults, call32_with_fs32_catching_faults, FaultFrame32, FaultKind32};
+pub use fault32::{
+    call32_catching_faults, call32_with_fs32_catching_faults, resume32_with_fs32_catching_faults,
+    FaultFrame32, FaultKind32, GuestContext32,
+};
 pub use gate::{Gate, GateOutcome};
 pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{

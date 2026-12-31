@@ -2383,3 +2383,112 @@ time, since there's no fresh call to set up); no two-pass `__finally`
 unwind semantics (only one handler walk, no stack unwinding); no
 dedicated alternate signal stack; `SIGTRAP` not caught; resources;
 CRT-level termination; and every other real Win32 import.
+
+## SEH, part four: `ExceptionContinueExecution` actually resumes the guest
+
+Part four builds the primitive part three deferred:
+`tequila_resume32_with_context` (`tequila-abi32/src/asm.rs`), a real
+mid-function CPU resume - every GPR restored from a `GuestContext32`
+(the ten `u32` fields a resume actually needs: `eax, ebx, ecx, edx,
+esi, edi, ebp, eip, esp, eflags`), EFLAGS via `push`/`popfq` before
+the far return (`retfq` itself never touches it), and the far-return
+frame built on the *guest's own stack* (`context.esp - 16`) rather
+than a synthetic location - no "fresh call" return value to plant,
+unlike `tequila_call32_with_fs`. `fault32::resume32_with_fs32_
+catching_faults` and `tls32::resume32_with_context` wrap it the same
+way the existing `call32_with_fs32` pair does. `tequila-loader32`'s
+`dispatch_seh` now actually acts on `EXCEPTION_CONTINUE_EXECUTION`
+(0): reads the real, possibly handler-modified `CONTEXT` back out of
+the same scratch page, builds a `GuestContext32` from it, and calls
+the new primitive - recursing back into itself on a second fault,
+bounded by a small `MAX_RESUME_ATTEMPTS` (8, deliberately much
+smaller than the chain-walk's own `MAX_SEH_CHAIN_LENGTH`, see below
+for why). `LoadError::GuestExceptionResumeNotYetSupported` is gone -
+resuming is no longer "not yet supported."
+
+Three real, independent bugs, found the hard way, in order:
+
+1. **`wrfsbase` using the wrong register.** At the resume's own
+   restore label, `r12` was reloaded from the stack *before*
+   `wrfsbase r12` ran, so it wrote back the *caller's* leftover `r12`
+   instead of the real host `FS_BASE` this function had captured
+   earlier - exactly the bug class `tequila_call32_with_fs`'s own doc
+   already warned about, reintroduced in the new function by getting
+   the two lines' order backwards. Symptom: an immediate, uncaught
+   `SIGSEGV` with `FS_BASE` reading back as `0xffffffff`. `gdb -batch`
+   live-attach does not work in this sandbox at all (`cannot get
+   thread info`, threads permanently "running") - diagnosed instead
+   via `strace -f -e trace=none` (showed the fault's own `si_addr`)
+   plus `ulimit -c unlimited` + `coredumpctl info`/`coredumpctl gdb`
+   for a full symbolized backtrace without live ptrace, a technique
+   that worked well and is worth remembering for next time this
+   sandbox's ptrace restriction bites. Confirmed by reverting the
+   fix and reproducing the exact same crash, then restoring it.
+2. **A test fixture that forgot to unwind its own SEH frame.** The
+   new round-trip fixture (`entry_sehresume32.s`) resumes with `Esp`
+   unchanged from fault time, with its own two pushed dwords (the
+   installed `EXCEPTION_REGISTRATION_RECORD`) still sitting above it
+   - a plain `ret` popped one of *those*, not the real return address,
+   landing execution in whatever garbage the old `fs:[0]` chain-head
+   value pointed at. Not a loader bug at all - real SEH-aware code is
+   expected to unwind its own installed frames (`pop fs:[0]; add esp,
+   4`) before returning normally, same as it would on real Windows;
+   the fixture simply hadn't done it. Found by checking `ecx`/`edx`
+   individually (each came back correct on its own) before realizing
+   the *combined* check's own `ret` was the problem, not the restored
+   registers.
+3. **`RBX` clobbered with no save/restore, release builds only.** The
+   new function loads `EBX` with the guest's own value but, unlike
+   `R12`/`R13`/`R14`/`R15` right next to it, never saved or restored
+   the real `RBX` - callee-saved under the SysV ABI this `extern "C"`
+   function's own signature promises, the same contract
+   `tequila_call32_with_fs` already respects with its own `push rbx`/
+   `pop rbx`. Debug builds never happened to keep a live value in
+   `RBX` across this call site, so every test passed there; a release
+   build did (an `Err(FaultFrame32)`'s own hidden struct-return
+   pointer, this time), and the resumed-guest fixture crashed - not
+   inside this function's own asm at all, but later, writing through
+   a now-zeroed pointer that had been sitting safely in `RBX` the
+   whole time. The debug/release split, with the crash one call frame
+   away from the real cause, is exactly why this one took a
+   `coredumpctl gdb` disassembly at the fault `$pc` to actually see
+   (an `xmm`-register struct copy writing through `rbx == 0`), not
+   just a stack trace. Confirmed by reverting the `push rbx`/`pop rbx`
+   pair and reproducing the same release-only crash, then restoring.
+
+New fixture: `entry_sehresume32.s` - one real SEH frame, a null-write
+fault, a handler that patches its real `CONTEXT->Eip` past the fault
+(via `lea`, correctly relocation-aware the same way `entry_seh32.s`'s
+own `lea eax, [handler]` already was) and returns
+`ExceptionContinueExecution`; `entry()` sets `ecx`/`edx` to known,
+distinct values *before* faulting and sums them *after* resuming,
+proving real CPU state crossed the resume, not just the right `Eip`.
+`entry_seh32.exe` (part three's own fixture) gets a second test too:
+its `handler2` asks to resume without ever moving `Eip`, so the
+resumed guest immediately faults again at the same instruction,
+forever - this is exactly what `MAX_RESUME_ATTEMPTS` is for, and the
+test now expects the bounded `LoadError::GuestFault` that gives up
+rather than the old "not yet supported" error.
+
+`MAX_RESUME_ATTEMPTS` is deliberately small (8), separate from and
+much smaller than `MAX_SEH_CHAIN_LENGTH` (64): each resume attempt
+that re-faults re-enters the signal handler on top of the *same* OS
+thread stack (no dedicated alternate signal stack yet - still on the
+"not done" list), so a bound sized like the chain-walk's own risked a
+real stack overflow instead of a clean error - not yet hit in
+practice at 8, but worth remembering if that number ever needs to
+grow.
+
+`tequila-abi32` gained 2 tests (24, was 22); `tequila-loader32`
+gained 1 net (21, was 20 - one new round-trip test, one old test's
+expectation updated, no count change there). `cargo test --workspace`,
+debug and release, repeated, serial and parallel: 558 passed, 1
+ignored, every run. `cargo clippy --workspace --all-targets`: no new
+warnings (the only 3 remaining are pre-existing, in `tequila-pe`,
+unrelated to any of this).
+
+Not done: no dedicated alternate signal stack (the `MAX_RESUME_
+ATTEMPTS` bound above is a workaround for not having one, not a
+replacement); no two-pass `__finally` unwind semantics; `SIGTRAP` not
+caught; resources; CRT-level termination; and every other real Win32
+import.

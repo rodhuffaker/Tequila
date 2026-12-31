@@ -84,8 +84,8 @@ use std::sync::Arc;
 
 use tequila_abi32::{
     call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available, mmap32bit_at,
-    mprotect32, munmap32, FaultFrame32, FaultKind32, Gate, GateOutcome, PROT_EXEC, PROT_READ,
-    PROT_WRITE, USER_CS32, USER_DS_FLAT,
+    mprotect32, munmap32, resume32_with_fs32_catching_faults, FaultFrame32, FaultKind32, Gate,
+    GateOutcome, GuestContext32, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32, USER_DS_FLAT,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
@@ -380,17 +380,6 @@ pub enum LoadError {
     /// guest was ever asked" rather than "the guest was asked, and
     /// declined."
     GuestFault(FaultFrame32),
-    /// A guest handler on the `fs:[0]` chain returned
-    /// `ExceptionContinueExecution` — it believes it fixed things and
-    /// wants the guest to simply resume — but this loader cannot
-    /// actually resume a guest's full register state yet (that needs
-    /// a new CPU-transition primitive, symmetric with but distinct
-    /// from [`tequila_abi32::call32_with_fs32`]'s own "start a fresh
-    /// call" one). Ending the run this way, honestly, rather than
-    /// silently treating "the guest asked to continue" as "the guest
-    /// never asked at all" ([`LoadError::GuestFault`]) or quietly
-    /// doing nothing and hanging.
-    GuestExceptionResumeNotYetSupported(FaultFrame32),
 }
 
 impl From<PeError> for LoadError {
@@ -415,12 +404,6 @@ impl std::fmt::Display for LoadError {
                 f,
                 "unhandled guest exception: {:?} at eip=0x{:08x}, address=0x{:08x}",
                 fault.kind, fault.eip, fault.address
-            ),
-            LoadError::GuestExceptionResumeNotYetSupported(fault) => write!(
-                f,
-                "a guest handler asked to resume after {:?} at eip=0x{:08x}, \
-                 but this loader cannot resume a guest's registers yet",
-                fault.kind, fault.eip
             ),
         }
     }
@@ -644,12 +627,30 @@ const MAX_SEH_CHAIN_LENGTH: usize = 64;
 /// `Next` field hold this when there is nothing further to try.
 const SEH_END_OF_CHAIN: u32 = 0xFFFF_FFFF;
 
+/// How many times a resumed guest is allowed to fault again and get
+/// re-dispatched here before this loader gives up — much smaller than
+/// [`MAX_SEH_CHAIN_LENGTH`] on purpose: each resume attempt that
+/// re-faults runs the signal handler again on top of the *same* OS
+/// thread stack (no `sigaltstack` of its own), so a bound sized like
+/// the chain-length one risks a real stack overflow rather than a
+/// clean [`LoadError::GuestFault`] — found the hard way, in release
+/// mode specifically (optimized frames apparently left just enough
+/// headroom for debug builds not to show it).
+const MAX_RESUME_ATTEMPTS: usize = 8;
+
 /// `EXCEPTION_DISPOSITION` values a real cdecl SEH handler returns in
-/// `EAX`. Only `ExceptionContinueSearch` is actually acted on here —
-/// see [`LoadError::GuestExceptionResumeNotYetSupported`]'s own doc
-/// for why every other value (`ExceptionContinueExecution` included)
-/// ends the run rather than being silently misinterpreted as either
-/// "handled" or "search further."
+/// `EAX`. `ExceptionContinueSearch` walks on to the next record;
+/// `ExceptionContinueExecution` resumes the guest via
+/// [`tequila_abi32::resume32_with_fs32_catching_faults`], with
+/// whatever the handler left in its real `CONTEXT*` (Eip included —
+/// a handler that doesn't move it past the faulting instruction just
+/// gets the same fault again, bounded by
+/// [`MAX_RESUME_ATTEMPTS`]-many resume attempts before this gives up
+/// as an ordinary [`LoadError::GuestFault`]). Any other value is not a
+/// real `EXCEPTION_DISPOSITION` this loader's single-pass dispatch
+/// (no nested-exception/collided-unwind second pass) can mean
+/// anything by, so it is treated the same as an unhandled fault.
+const EXCEPTION_CONTINUE_EXECUTION: u32 = 0;
 const EXCEPTION_CONTINUE_SEARCH: u32 = 1;
 
 /// Real Windows x86 `EXCEPTION_RECORD` size: `ExceptionCode`,
@@ -689,11 +690,11 @@ fn exception_code_for(kind: FaultKind32) -> u32 {
 /// ([`MAX_SEH_CHAIN_LENGTH`]), means no guest handler claimed the
 /// fault at all: a real, guest-visible unhandled exception
 /// ([`LoadError::GuestFault`]), not "nothing was ever asked" (what
-/// every guest fault meant before this function existed). Any other
-/// return value, `ExceptionContinueExecution` included, means a
-/// handler *did* claim the fault but asked to resume — not yet acted
-/// on, see [`LoadError::GuestExceptionResumeNotYetSupported`]'s own
-/// doc for why.
+/// every guest fault meant before this function existed).
+/// [`EXCEPTION_CONTINUE_EXECUTION`] resumes the guest with the real,
+/// possibly handler-modified `CONTEXT` read back from this same
+/// scratch page — recursing back into this function if that resumed
+/// run faults again, bounded the same way the chain walk itself is.
 ///
 /// Real Windows runs this in two passes (a first to find a handler
 /// that wants the exception, a second to unwind intervening frames'
@@ -704,6 +705,22 @@ fn exception_code_for(kind: FaultKind32) -> u32 {
 /// every test fixture so far is), not yet a full implementation of
 /// real SEH's own two-pass semantics.
 fn dispatch_seh(teb_addr: u32, fault: &FaultFrame32) -> Result<u32, LoadError> {
+    dispatch_seh_at_depth(teb_addr, fault, 0)
+}
+
+/// `depth` bounds how many times a resumed guest is allowed to fault
+/// and get re-dispatched here (a handler that returns
+/// `ExceptionContinueExecution` without actually fixing anything just
+/// gets the same fault again) — a much smaller budget than the
+/// chain walk itself, see [`MAX_RESUME_ATTEMPTS`]'s own doc for why.
+fn dispatch_seh_at_depth(
+    teb_addr: u32,
+    fault: &FaultFrame32,
+    depth: usize,
+) -> Result<u32, LoadError> {
+    if depth >= MAX_RESUME_ATTEMPTS {
+        return Err(LoadError::GuestFault(*fault));
+    }
     let scratch_len = EXCEPTION_RECORD_SIZE.next_multiple_of(PAGE_SIZE);
     let scratch_base = mmap32bit_at(0, scratch_len, PROT_READ | PROT_WRITE);
     let _scratch_mapping = Mapping32::new(scratch_base, scratch_len);
@@ -818,7 +835,33 @@ fn dispatch_seh(teb_addr: u32, fault: &FaultFrame32) -> Result<u32, LoadError> {
             rec = next;
             continue;
         }
-        return Err(LoadError::GuestExceptionResumeNotYetSupported(*fault));
+        if disposition == EXCEPTION_CONTINUE_EXECUTION {
+            // Read the CONTEXT back out of guest memory rather than
+            // reusing `fault`'s own fields: the handler just ran with
+            // a real pointer to this exact structure, and is free to
+            // have changed any of it (Eip most of all — that's the
+            // entire point of asking to resume at all).
+            let field = |offset: usize| -> u32 {
+                u32::from_le_bytes(scratch[ctx + offset..ctx + offset + 4].try_into().unwrap())
+            };
+            let context = GuestContext32 {
+                eax: field(176),
+                ebx: field(164),
+                ecx: field(172),
+                edx: field(168),
+                esi: field(160),
+                edi: field(156),
+                ebp: field(180),
+                eip: field(184),
+                esp: field(196),
+                eflags: field(192),
+            };
+            return match unsafe { resume32_with_fs32_catching_faults(&context, teb_addr) } {
+                Ok(value) => Ok(value),
+                Err(new_fault) => dispatch_seh_at_depth(teb_addr, &new_fault, depth + 1),
+            };
+        }
+        return Err(LoadError::GuestFault(*fault));
     }
 
     Err(LoadError::GuestFault(*fault))
@@ -1712,22 +1755,51 @@ mod tests {
         // unconditionally declines; handler2 (next, and the chain's
         // last frame) only accepts if its own real EXCEPTION_RECORD*
         // argument really does say STATUS_ACCESS_VIOLATION at address
-        // 0 - see the fixture's own comment. Reaching
-        // `GuestExceptionResumeNotYetSupported` here is only possible
-        // if both handlers really ran, in order, with real data.
+        // 0 - see the fixture's own comment. handler2 asks to resume
+        // (`ExceptionContinueExecution`) without ever moving Eip past
+        // the faulting instruction, so the resumed guest immediately
+        // faults again, at the exact same address, and walks the
+        // exact same chain again - this loader's own bounded give-up
+        // (`MAX_RESUME_ATTEMPTS`-many resume attempts), not a hang,
+        // is what this test actually checks; a real round-trip resume
+        // that completes is `a_handler_that_fixes_eip_lets_the_guest_
+        // genuinely_resume` below, with a fixture that does move Eip.
         let exe = include_bytes!("../../../tests/pe32/entry_seh32.exe");
         // Safety: a known, trusted fixture built by this repo's own
         // tools; it does fault, by design, into its own real SEH
         // chain.
         let err = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
-            .expect_err("a handler asking to resume should surface as an Err, not succeed");
+            .expect_err("a handler that never fixes anything should still end in an Err");
         match err {
-            LoadError::GuestExceptionResumeNotYetSupported(fault) => {
+            LoadError::GuestFault(fault) => {
                 assert_eq!(fault.kind, tequila_abi32::FaultKind32::AccessViolation);
                 assert_eq!(fault.address, 0);
             }
-            other => panic!("expected LoadError::GuestExceptionResumeNotYetSupported, got {other:?}"),
+            other => panic!("expected LoadError::GuestFault, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_handler_that_fixes_eip_lets_the_guest_genuinely_resume() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        // entry_sehresume32.exe's handler patches its real CONTEXT*'s
+        // Eip past the faulting instruction and returns
+        // ExceptionContinueExecution (0); entry() then adds its own
+        // ecx/edx (set before the fault, so only present if those
+        // registers really did survive the resume, not merely
+        // whatever a fresh call32 excursion would start with) and
+        // returns a sentinel only reachable by genuinely continuing.
+        let exe = include_bytes!("../../../tests/pe32/entry_sehresume32.exe");
+        // Safety: a known, trusted fixture built by this repo's own
+        // tools; it does fault, by design, then resumes into its own
+        // real code.
+        let result = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+            .expect("a handler-fixed resume should let the guest finish normally");
+        assert_eq!(result, 0x1234_5678);
     }
 
     #[test]

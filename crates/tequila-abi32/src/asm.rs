@@ -405,6 +405,150 @@ extern "C" {
 // signal frame, including its restorer return address, is completely
 // undisturbed, so `tequila_fault32_dispatch`'s own eventual `ret`
 // reaches it exactly as if the kernel had called it directly.
+// tequila_resume32_with_context(resume_slot, context, fs_selector) ->
+// eax: not a fresh call like `tequila_call32_with_fs` — a genuine
+// mid-function *resume*, restoring every GPR a guest SEH handler may
+// have modified (`EXCEPTION_CONTINUE_EXECUTION`'s own real meaning),
+// not just starting execution at a new EIP with a fresh ESP/EAX.
+//
+// `GuestContext32`'s own field order (`fault32.rs`) is this function's
+// entire contract with Rust: `eax, ebx, ecx, edx, esi, edi, ebp, eip,
+// esp, eflags`, ten `u32`s at offsets `0, 4, .., 36` — this reads every
+// one of them, by that exact offset, with nothing computed from
+// `#[repr(C)]` beyond "all `u32` fields are sequential with no
+// padding," which is simple enough to state in this comment and rely
+// on directly.
+//
+// SysV: rdi=resume_slot, rsi=context (a `*const GuestContext32`),
+// dx=fs_selector.
+//
+// Register roles mirror `tequila_call32_with_fs` wherever the job is
+// the same — R8 the saved host RSP (`tequila_gate_glue`'s own
+// contract, unchanged), R9/R10 saved DS/ES, R12 the host `FS_BASE`,
+// R15 the guest's `FS` selector for that same gate-glue contract
+// (a resumed guest can still make gate calls) — plus two more
+// pushed, properly saved/restored registers, R13/R14, this function
+// alone needs: building a genuine resume has more live state in
+// flight at once (a frame-base address *and* a staged `EIP`/`EFLAGS`
+// value, all before any guest register can be loaded) than a fresh
+// call's simpler "ESP and EIP, nothing else" ever does. Four pushes
+// (R12, R15, R13, R14 — 32 bytes) before `mov r8, rsp`, not two,
+// keeping the even-push-count, 16-byte-multiple discipline
+// `tequila_call32`'s own doc explains the *reason* for; R8 still ends
+// up pointing at the topmost saved value, never below it, same reason.
+// R11 (SysV-volatile, nothing to preserve for this function's own
+// caller) holds the context pointer, freely reused once every field
+// has been read out of it.
+//
+// Found the hard way, the same bug class `tequila_call32`'s own doc
+// already warns about: at label `2:`, `wrfsbase r12` must run *before*
+// `r12` is restored from `[r8 + 24]`, not after — otherwise it writes
+// back the *caller's* leftover `r12`, not the real host `FS_BASE` this
+// function itself captured earlier, corrupting `FS_BASE` for
+// everything that runs next on this thread. A first version restored
+// `r12` first; the very first real resume this function ever ran
+// crashed inside the fault handler's own signal-delivery path with
+// `FS_BASE` reading back as the caller's unrelated leftover `r12`
+// value — not a theoretical risk, a real, reproduced crash, fixed by
+// matching `tequila_call32_with_fs`'s own already-correct order
+// exactly.
+//
+// Found the hard way, a second time: `EBX` is loaded with the guest's
+// own value below, but `RBX` is callee-saved under the SysV ABI this
+// `extern "C"` function's own signature promises its Rust caller —
+// the same contract `tequila_call32_with_fs` itself already respects
+// with its own `push rbx`/`pop rbx` pair. A first version of this
+// function clobbered it with no save/restore at all; debug builds
+// never put a live value in `RBX` across this particular call site,
+// so every test passed there, but a release build did, and reusing
+// this function from `tequila-loader32` crashed — not inside this
+// function's own asm at all, but later, inside its Rust *caller*,
+// writing through a now-zeroed pointer that had been sitting safely in
+// `RBX` the whole time. Fixed by saving/restoring it exactly where
+// `R12`/`R13`/`R14`/`R15` already are.
+//
+// The far-return frame goes on the *guest's own stack*, just below
+// its real post-resume `ESP` (`context.esp - 16`), not a fresh
+// `esp32` this function invents — there is no "fresh call" here to
+// give a synthetic return address to, only a real mid-function
+// resume, so nothing is planted at `[context.esp]` itself at all. This
+// is exactly the same convention real hardware interrupt/exception
+// delivery itself relies on: pushing onto the *current* stack, below
+// whatever is already live there, trusting that any real calling
+// convention leaves that space free. `EFLAGS` is restored via `popfq`
+// *before* the far return — `retfq` itself never touches it, so this
+// is the only place that can happen while still in 64-bit mode, with
+// 64-bit `RSP` still addressable the ordinary way.
+global_asm!(
+    ".text",
+    ".globl tequila_resume32_with_context",
+    ".type tequila_resume32_with_context,@function",
+    "tequila_resume32_with_context:",
+    ".cfi_startproc",
+    "mov r11, rsi",
+    "push r12",
+    "push r15",
+    "push r13",
+    "push r14",
+    "push rbx",
+    "mov r8, rsp",
+    "mov r15w, dx",
+    "xor r9d, r9d",
+    "mov r9w, ds",
+    "xor r10d, r10d",
+    "mov r10w, es",
+    "rdfsbase r12",
+    "mov qword ptr [rip + TEQUILA_HOST_FS_BASE], r12",
+    "lea rax, [rip + 2f]",
+    "mov [rdi], rax",
+    "mov r13d, dword ptr [r11 + 32]",
+    "sub r13, 16",
+    "mov r14d, dword ptr [r11 + 28]",
+    "mov dword ptr [r13], r14d",
+    "mov dword ptr [r13 + 4], 0",
+    "mov dword ptr [r13 + 8], 0x23",
+    "mov dword ptr [r13 + 12], 0",
+    "mov r14d, dword ptr [r11 + 36]",
+    "push r14",
+    "popfq",
+    "mov ebx, dword ptr [r11 + 4]",
+    "mov ecx, dword ptr [r11 + 8]",
+    "mov edx, dword ptr [r11 + 12]",
+    "mov esi, dword ptr [r11 + 16]",
+    "mov edi, dword ptr [r11 + 20]",
+    "mov ebp, dword ptr [r11 + 24]",
+    "mov eax, dword ptr [r11]",
+    "mov r11w, 0x2b",
+    "mov ds, r11w",
+    "mov es, r11w",
+    "mov fs, r15w",
+    "mov rsp, r13",
+    "retfq",
+    "2:",
+    "mov r11d, eax",
+    "wrfsbase r12",
+    "mov rbx, qword ptr [r8]",
+    "mov r14, qword ptr [r8 + 8]",
+    "mov r13, qword ptr [r8 + 16]",
+    "mov r15, qword ptr [r8 + 24]",
+    "mov r12, qword ptr [r8 + 32]",
+    "mov rsp, r8",
+    "add rsp, 40",
+    "mov ds, r9w",
+    "mov es, r10w",
+    "mov eax, r11d",
+    "ret",
+    ".cfi_endproc",
+);
+
+extern "C" {
+    pub(crate) fn tequila_resume32_with_context(
+        resume_slot: u64,
+        context: *const crate::fault32::GuestContext32,
+        fs_selector: u16,
+    ) -> u32;
+}
+
 global_asm!(
     ".text",
     ".globl tequila_fault32_entry",

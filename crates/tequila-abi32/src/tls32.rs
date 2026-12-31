@@ -172,3 +172,31 @@ pub unsafe fn call32_with_fs32(eip: u32, esp32: u32, fs_base: u32) -> u32 {
     crate::fault32::IN_FS_EXCURSION.store(false, std::sync::atomic::Ordering::Release);
     result
 }
+
+/// As [`call32_with_fs32`], but resumes the guest with every register
+/// set exactly from `context` instead of starting a fresh call at
+/// `(eip, esp32)` — the real meaning of a guest SEH handler returning
+/// `ExceptionContinueExecution`, not a new entry point. See
+/// `asm.rs`'s own doc on `tequila_resume32_with_context` for the
+/// far-return mechanism this uses (the guest's own stack, just below
+/// `context.esp`, not a synthetic return address the way a fresh call
+/// gets one).
+///
+/// # Safety
+/// Every precondition [`call32_with_fs32`] documents, plus:
+/// `context.esp` must have at least 16 real, writable bytes mapped
+/// below it.
+pub(crate) unsafe fn resume32_with_context(
+    context: &crate::fault32::GuestContext32,
+    fs_base: u32,
+) -> u32 {
+    let _guard = crate::CALL_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    install_ldt_entry(fs_base);
+    let resume_slot = trampoline::resume_slot_addr();
+    crate::fault32::IN_FS_EXCURSION.store(true, std::sync::atomic::Ordering::Release);
+    // Safety: forwarded to the caller; `resume_slot` is this process's
+    // own trampoline address, always valid once initialized.
+    let result = unsafe { asm::tequila_resume32_with_context(resume_slot, context, LDT_SELECTOR) };
+    crate::fault32::IN_FS_EXCURSION.store(false, std::sync::atomic::Ordering::Release);
+    result
+}

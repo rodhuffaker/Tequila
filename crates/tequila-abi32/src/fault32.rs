@@ -115,6 +115,52 @@ pub struct FaultFrame32 {
     pub eflags: u32,
 }
 
+/// A guest's full 32-bit register state to resume *with* — not a
+/// fresh call's `(eip, esp32)`, but every GPR a guest SEH handler may
+/// have modified before asking to resume
+/// (`EXCEPTION_CONTINUE_EXECUTION`'s real meaning). Field order is
+/// load-bearing: `tequila_resume32_with_context` (`asm.rs`) reads
+/// every field by this exact offset (`eax` at `0`, each following
+/// `u32` field four bytes after the last, `eflags` at `36`) — see that
+/// function's own doc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct GuestContext32 {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub esi: u32,
+    pub edi: u32,
+    pub ebp: u32,
+    pub eip: u32,
+    pub esp: u32,
+    pub eflags: u32,
+}
+
+impl From<FaultFrame32> for GuestContext32 {
+    /// A fault's own register state is already a valid (if unmodified)
+    /// context to "resume" with — useful on its own for testing the
+    /// resume primitive against a fault that never actually happened,
+    /// and the natural starting point a real caller patches before
+    /// handing a *modified* context to
+    /// [`resume32_with_fs32_catching_faults`].
+    fn from(fault: FaultFrame32) -> Self {
+        GuestContext32 {
+            eax: fault.eax,
+            ebx: fault.ebx,
+            ecx: fault.ecx,
+            edx: fault.edx,
+            esi: fault.esi,
+            edi: fault.edi,
+            ebp: fault.ebp,
+            eip: fault.eip,
+            esp: fault.esp,
+            eflags: fault.eflags,
+        }
+    }
+}
+
 thread_local! {
     static LAST_FAULT: Cell<Option<FaultFrame32>> = const { Cell::new(None) };
 }
@@ -297,6 +343,34 @@ pub unsafe fn call32_with_fs32_catching_faults(
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::call32_with_fs32(eip, esp32, fs_base) };
+    match LAST_FAULT.with(Cell::take) {
+        Some(frame) => Err(frame),
+        None => Ok(result),
+    }
+}
+
+/// Resumes a 32-bit guest with every register set exactly from
+/// `context` — not a fresh call, a genuine mid-function resume, the
+/// real meaning of a guest SEH handler returning
+/// `ExceptionContinueExecution` — with `FS` real and usable for the
+/// duration (based at `fs_base`), and a fault during the resumed
+/// execution coming back as `Err(FaultFrame32)` instead of killing
+/// the process, exactly like [`call32_with_fs32_catching_faults`].
+///
+/// # Safety
+/// Every precondition [`crate::call32_with_fs32`] documents, plus:
+/// `context.esp` must have at least 16 real, writable bytes mapped
+/// below it — the far-return frame this builds lands there, the same
+/// real convention hardware interrupt/exception delivery itself
+/// relies on, not a `tequila`-specific requirement.
+pub unsafe fn resume32_with_fs32_catching_faults(
+    context: &GuestContext32,
+    fs_base: u32,
+) -> Result<u32, FaultFrame32> {
+    install();
+    LAST_FAULT.with(|f| f.set(None));
+    // Safety: forwarded to the caller.
+    let result = unsafe { crate::tls32::resume32_with_context(context, fs_base) };
     match LAST_FAULT.with(Cell::take) {
         Some(frame) => Err(frame),
         None => Ok(result),

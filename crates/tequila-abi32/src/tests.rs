@@ -645,7 +645,10 @@ mod tls32 {
 
 mod fault32 {
     use super::{guest_code, guest_stack};
-    use crate::fault32::{call32_catching_faults, call32_with_fs32_catching_faults, FaultKind32};
+    use crate::fault32::{
+        call32_catching_faults, call32_with_fs32_catching_faults,
+        resume32_with_fs32_catching_faults, FaultKind32, GuestContext32,
+    };
     use crate::trampoline::test_support::tracked_mmap32bit as mmap32bit;
     use crate::trampoline::test_support::Cleanup;
     use crate::trampoline::{PROT_READ, PROT_WRITE};
@@ -778,6 +781,110 @@ mod fault32 {
         // Safety: as above.
         let second = unsafe { call32_with_fs32_catching_faults(ok_code, esp2, teb2) };
         assert_eq!(second, Ok(9));
+    }
+
+    #[test]
+    fn resuming_with_a_context_restores_every_register_not_just_eip_and_esp() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+
+        // jnc skip; add eax, 0x100; skip: add eax,ebx; add eax,ecx;
+        // add eax,edx; add eax,esi; add eax,edi; add eax,ebp; ret -
+        // the *first* instruction checks CF (from the resumed EFLAGS,
+        // untouched by anything before it), everything after sums
+        // every other GPR into EAX, so the one EAX this gets back
+        // pins down all eight fields at once: any one wrong and the
+        // total is wrong too.
+        let code = guest_code(&[
+            0x73, 0x05, // jnc +5
+            0x05, 0x00, 0x01, 0x00, 0x00, // add eax, 0x100
+            0x03, 0xC3, // add eax, ebx
+            0x03, 0xC1, // add eax, ecx
+            0x03, 0xC2, // add eax, edx
+            0x03, 0xC6, // add eax, esi
+            0x03, 0xC7, // add eax, edi
+            0x03, 0xC5, // add eax, ebp
+            0xC3, // ret
+        ]);
+
+        // `context.esp` itself holds the return address (exactly what
+        // a fresh call's own `esp32 - 4` convention leaves there too,
+        // except this test plants it by hand, since a genuine resume
+        // trusts whatever the guest's own stack already has) - the 16
+        // bytes below it are the far-return frame's own real
+        // requirement, and real headroom below *that* keeps this well
+        // clear of `guest_stack()`'s lowest mapped byte.
+        let esp = guest_stack() - 64;
+        // Safety: `esp` is inside a fresh, valid, mapped guest stack
+        // page; this is this test's own plant of the return address a
+        // real entry would have left there automatically.
+        unsafe { (esp as *mut u32).write(crate::trampoline::exit32_addr()) };
+
+        let context = GuestContext32 {
+            eax: 1,
+            ebx: 2,
+            ecx: 4,
+            edx: 8,
+            esi: 16,
+            edi: 32,
+            ebp: 64,
+            eip: code,
+            esp,
+            eflags: 0x1, // CF set
+        };
+        // Safety: `context.eip` holds exactly the instruction sequence
+        // above; `context.esp` has the real return address just
+        // planted, with 16 real mapped bytes below it (well inside
+        // the same page); `teb`/`require_fsgsbase` as above.
+        let result = unsafe { resume32_with_fs32_catching_faults(&context, teb) };
+        assert_eq!(
+            result,
+            Ok(1 + 0x100 + 2 + 4 + 8 + 16 + 32 + 64),
+            "every field of GuestContext32 should reach the guest exactly, EFLAGS included"
+        );
+    }
+
+    #[test]
+    fn resuming_without_the_carry_flag_skips_the_bonus_the_other_test_relies_on() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        let code = guest_code(&[
+            0x73, 0x05, // jnc +5
+            0x05, 0x00, 0x01, 0x00, 0x00, // add eax, 0x100
+            0x03, 0xC3, // add eax, ebx
+            0x03, 0xC1, // add eax, ecx
+            0x03, 0xC2, // add eax, edx
+            0x03, 0xC6, // add eax, esi
+            0x03, 0xC7, // add eax, edi
+            0x03, 0xC5, // add eax, ebp
+            0xC3, // ret
+        ]);
+        let esp = guest_stack() - 64;
+        // Safety: as above.
+        unsafe { (esp as *mut u32).write(crate::trampoline::exit32_addr()) };
+        let context = GuestContext32 {
+            eax: 1,
+            ebx: 2,
+            ecx: 4,
+            edx: 8,
+            esi: 16,
+            edi: 32,
+            ebp: 64,
+            eip: code,
+            esp,
+            eflags: 0, // CF clear this time
+        };
+        // Safety: as the test above, with CF clear instead of set -
+        // the real, independent half of that test's own proof that
+        // EFLAGS genuinely reaches the guest, not just a hardcoded 1.
+        let result = unsafe { resume32_with_fs32_catching_faults(&context, teb) };
+        assert_eq!(result, Ok(1 + 2 + 4 + 8 + 16 + 32 + 64));
     }
 }
 
