@@ -2492,3 +2492,51 @@ ATTEMPTS` bound above is a workaround for not having one, not a
 replacement); no two-pass `__finally` unwind semantics; `SIGTRAP` not
 caught; resources; CRT-level termination; and every other real Win32
 import.
+
+## SEH, part five: a dedicated alternate signal stack, closing the gap part four's own workaround named
+
+Part four's own `MAX_RESUME_ATTEMPTS` note above named the real reason
+for its small bound: every resumed-and-refaulted guest re-enters the
+signal handler on top of whatever stack was current at fault time -
+the guest's own, or in a nested-excursion case, the host thread's -
+with no dedicated alternate stack the way `tequila-host-linux`'s own
+64-bit fault handling already uses. This closes that gap directly,
+the same pattern: `ensure_alt_stack` (`fault32.rs`) gives each calling
+thread its own 256 KiB `mmap`-backed alternate stack (far smaller
+than `tequila-host-linux`'s 1 MiB - this handler never runs unwind
+machinery or calls back into arbitrary host code, only builds a
+`FaultFrame32` and redirects `RIP`), installed via `sigaltstack` and
+torn down by a thread-local `Drop` guard when the thread ends, with
+`SA_ONSTACK` added to every signal's `sigaction`. All three
+`*_catching_faults` entry points call it (idempotent per thread, a
+plain thread-local pointer check, not the process-wide `Once`
+`install()` itself uses - `sigaltstack` is per-thread). The signal
+handler's own execution no longer touches the interrupted stack at
+all; the interrupted context still resumes on its own real stack
+exactly as before (`sigaltstack` only relocates where the *handler*
+runs, never where the resumed code does), so this does not change
+`MAX_RESUME_ATTEMPTS`'s own value - that bound is still worth keeping
+as a logical guard against a genuinely infinite resume loop, just no
+longer the only thing standing between a pathological guest and a
+real stack overflow.
+
+New test `a_catching_call_gives_this_thread_its_own_alternate_signal_
+stack`: queries `sigaltstack(NULL, ...)` after an ordinary, fault-free
+catching call and checks the reported size exactly matches this
+module's own 256 KiB, not just "some stack is configured" - found,
+checking first, that Rust's own runtime *already* configures an
+unrelated 8 KiB alternate stack on every thread for its own
+stack-overflow detection, so a looser "not `SS_DISABLE`" check would
+have passed whether or not this module's own installation ever ran at
+all. Confirmed by commenting out every `ensure_alt_stack()` call site
+and watching the test fail with exactly that - Rust's `8192` where
+`262144` was expected - then restoring it.
+
+`tequila-abi32` gained 1 test (25, was 24). `cargo test --workspace`,
+debug and release, repeated, serial and parallel: 559 passed, 1
+ignored, every run. `cargo clippy --workspace --all-targets`: no new
+warnings.
+
+Not done: no two-pass `__finally` unwind semantics; `SIGTRAP` not
+caught; resources; CRT-level termination; and every other real Win32
+import.

@@ -886,5 +886,44 @@ mod fault32 {
         let result = unsafe { resume32_with_fs32_catching_faults(&context, teb) };
         assert_eq!(result, Ok(1 + 2 + 4 + 8 + 16 + 32 + 64));
     }
+
+    #[test]
+    fn a_catching_call_gives_this_thread_its_own_alternate_signal_stack() {
+        let _cleanup = Cleanup::new();
+        // Any one of the `*_catching_faults` entry points installs it;
+        // an ordinary, fault-free call is enough to prove it, with no
+        // need to actually catch anything here.
+        let code = guest_code(&[0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3]);
+        let esp = guest_stack();
+        // Safety: as `ordinary_code_still_returns_normally_through_the_
+        // same_entry_point` above.
+        let result = unsafe { call32_catching_faults(code, esp) };
+        assert_eq!(result, Ok(0x42));
+
+        // Safety: a plain query (`ss_sp`/`ss_flags`/`ss_size` out,
+        // nothing in - the `NULL` first argument means "don't change
+        // anything").
+        let mut current: libc::stack_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sigaltstack(std::ptr::null(), &mut current) };
+        assert_eq!(rc, 0, "sigaltstack query itself should never fail");
+        assert_eq!(
+            current.ss_flags & libc::SS_DISABLE,
+            0,
+            "this thread should have a real alternate stack configured, not none"
+        );
+        // Rust's own runtime already configures a small (8 KiB)
+        // alternate stack of its own, on every thread, for its own
+        // stack-overflow detection - not SS_DISABLE either, so
+        // checking the exact size this module's own `ensure_alt_
+        // stack` requests is what actually distinguishes "this
+        // module's own stack took effect" from "Rust's default was
+        // already there regardless," found by checking what a fresh
+        // thread reports *before* this module ever runs.
+        assert_eq!(
+            current.ss_size,
+            crate::fault32::ALT_STACK_BYTES,
+            "the configured stack should be this module's own, not Rust's unrelated default"
+        );
+    }
 }
 

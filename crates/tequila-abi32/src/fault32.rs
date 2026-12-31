@@ -45,14 +45,21 @@
 //! registered as the signal entry point directly — only
 //! [`tequila_fault32_entry`] gives it the precondition it depends on.
 //!
-//! **Also not yet done:** this signal is delivered on whatever stack was
-//! current at fault time — the guest's own, typically — not a dedicated
-//! alternate stack the way `tequila-host-linux`'s equivalent uses for the
-//! 64-bit case; a guest already at the edge of a near-exhausted stack
-//! could still lose this race. `SIGTRAP` (so `int3`/single-step) is not
-//! caught either. And this is still only fault *survival*: no real,
-//! guest-visible structured exception handling (`fs:[0]` chain walking,
-//! calling the guest's own handler) yet.
+//! **The alternate-stack question, and SEH:** this signal is delivered
+//! on each calling thread's own alternate signal stack
+//! ([`ensure_alt_stack`], `SA_ONSTACK`), the same discipline
+//! `tequila-host-linux`'s equivalent already uses for the 64-bit case —
+//! a guest already at the edge of a near-exhausted stack, or a resumed
+//! guest that keeps re-faulting
+//! ([`resume32_with_fs32_catching_faults`]'s own doc, and
+//! `tequila-loader32`'s `dispatch_seh`), no longer races the signal
+//! frame itself against that same stack. `SIGTRAP` (so `int3`/
+//! single-step) is still not caught. And, since `dispatch_seh` lives in
+//! `tequila-loader32`, not here: real, guest-visible structured
+//! exception handling itself (walking `fs:[0]`, calling the guest's own
+//! handler with real data, and resuming on `ExceptionContinueExecution`
+//! via [`resume32_with_fs32_catching_faults`]) is built on top of what
+//! this module provides, not inside it.
 //!
 //! The redirect itself needs no new assembly beyond the entry trampoline
 //! above: it retargets the faulting context's `RIP` to
@@ -163,6 +170,90 @@ impl From<FaultFrame32> for GuestContext32 {
 
 thread_local! {
     static LAST_FAULT: Cell<Option<FaultFrame32>> = const { Cell::new(None) };
+}
+
+/// This handler's own alternate signal stack, one per thread — not the
+/// guest's own stack the way delivery used to work (see this module's
+/// doc's "Also not yet done" note, now done): a guest already near the
+/// bottom of a near-exhausted stack, or a resumed guest that keeps
+/// re-faulting (`tequila-loader32`'s own `dispatch_seh`, bounded but
+/// real), no longer races the signal frame itself against that same
+/// stack. Much smaller than `tequila-host-linux`'s own 1 MiB
+/// equivalent: this handler never runs compiled unwind machinery or
+/// calls back into arbitrary host code, it only builds a
+/// [`FaultFrame32`] and redirects `RIP` — a few hundred bytes of real
+/// stack at most, so this leaves generous headroom without the bigger
+/// reservation that case actually needs.
+pub(crate) const ALT_STACK_BYTES: usize = 256 * 1024;
+
+thread_local! {
+    static ALT_STACK: Cell<*mut libc::c_void> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+struct AltStack;
+impl Drop for AltStack {
+    fn drop(&mut self) {
+        ALT_STACK.with(|s| {
+            let p = s.replace(std::ptr::null_mut());
+            if !p.is_null() {
+                let disable = libc::stack_t {
+                    ss_sp: std::ptr::null_mut(),
+                    ss_flags: libc::SS_DISABLE,
+                    ss_size: 0,
+                };
+                // Safety: disabling this thread's alternate stack, then
+                // releasing the memory that was its stack — mirrors
+                // `tequila-host-linux`'s own `AltStack` guard exactly.
+                unsafe {
+                    libc::sigaltstack(&disable, std::ptr::null_mut());
+                    libc::munmap(p, ALT_STACK_BYTES);
+                }
+            }
+        });
+    }
+}
+thread_local! {
+    static ALT_STACK_GUARD: AltStack = const { AltStack };
+}
+
+/// Gives the calling thread its own alternate signal stack, once — a
+/// thread-local, idempotent check, not the process-wide [`Once`]
+/// `install()` uses, since `sigaltstack` is itself per-thread: every
+/// thread that might call into a `*_catching_faults` function needs
+/// its own.
+fn ensure_alt_stack() {
+    ALT_STACK.with(|slot| {
+        if !slot.get().is_null() {
+            return;
+        }
+        // Safety: a private anonymous mapping becomes this thread's
+        // alternate signal stack, released by `ALT_STACK_GUARD`'s own
+        // `Drop` when the thread ends.
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                ALT_STACK_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if p == libc::MAP_FAILED {
+                return;
+            }
+            let stack = libc::stack_t {
+                ss_sp: p,
+                ss_flags: 0,
+                ss_size: ALT_STACK_BYTES,
+            };
+            if libc::sigaltstack(&stack, std::ptr::null_mut()) != 0 {
+                libc::munmap(p, ALT_STACK_BYTES);
+                return;
+            }
+            slot.set(p);
+        }
+    });
+    ALT_STACK_GUARD.with(|_| {});
 }
 
 /// Set for the whole duration of a [`crate::call32_with_fs32`] excursion
@@ -299,7 +390,7 @@ fn install() {
             for (i, sig) in SIGNALS.iter().enumerate() {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = tequila_fault32_entry as *const () as usize;
-                action.sa_flags = libc::SA_SIGINFO;
+                action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
                 libc::sigemptyset(&mut action.sa_mask);
                 let mut previous: libc::sigaction = std::mem::zeroed();
                 libc::sigaction(*sig, std::ptr::null(), &mut previous);
@@ -317,6 +408,7 @@ fn install() {
 /// Every precondition [`crate::call32`] documents.
 pub unsafe fn call32_catching_faults(eip: u32, esp32: u32) -> Result<u32, FaultFrame32> {
     install();
+    ensure_alt_stack();
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::call32(eip, esp32) };
@@ -340,6 +432,7 @@ pub unsafe fn call32_with_fs32_catching_faults(
     fs_base: u32,
 ) -> Result<u32, FaultFrame32> {
     install();
+    ensure_alt_stack();
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::call32_with_fs32(eip, esp32, fs_base) };
@@ -368,6 +461,7 @@ pub unsafe fn resume32_with_fs32_catching_faults(
     fs_base: u32,
 ) -> Result<u32, FaultFrame32> {
     install();
+    ensure_alt_stack();
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::tls32::resume32_with_context(context, fs_base) };
