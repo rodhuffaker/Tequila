@@ -27,3 +27,4 @@ difference from the `tests/pe/` fixtures beyond the compiler itself.
 | `entry_tlscallback32` | `tequila-loader32`'s TLS callback invocation, with a real non-null `AddressOfCallBacks` — checks the exact stdcall arguments passed (`DllHandle`/`Reason`/`Reserved`) and that the callback runs before `entry()` |
 | `entry_fault32` | `tequila-loader32`'s fault-catching (`LoadError::GuestFault`) — a deliberate null-pointer write, checking that the host process survives a real guest `SIGSEGV` instead of dying with it |
 | `entry_tlsfault32` | As `entry_fault32`, but with a real TLS directory too — proves fault-catching also survives a fault during an FS-based (TLS) excursion, not just the no-TLS case |
+| `entry_seh32` | No TLS directory, but installs two real `fs:[0]` SEH frames before faulting — proves `tequila-loader32`'s `dispatch_seh` actually walks the chain and calls each real handler, in order, with real `EXCEPTION_RECORD`/`CONTEXT` data |

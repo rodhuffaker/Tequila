@@ -2289,9 +2289,97 @@ place of its real body, so the same fault now runs through
 debug and release, 5+ repetitions each, serial and parallel: all
 green. `cargo clippy`: no new warnings in any file this touched.
 
-Not done: real guest-visible SEH (`fs:[0]` chain walking, calling the
-guest's own handler, `EXCEPTION_RECORD`/`CONTEXT` construction,
-`EXCEPTION_CONTINUE_EXECUTION` support - this is still "the host
-survives," not "the guest can catch it"); no dedicated alternate
-signal stack; `SIGTRAP` not caught; resources; CRT-level termination;
-and every other real Win32 import.
+Not done (at the point part two landed): real guest-visible SEH
+(`fs:[0]` chain walking, calling the guest's own handler,
+`EXCEPTION_RECORD`/`CONTEXT` construction, `EXCEPTION_CONTINUE_
+EXECUTION` support - this is still "the host survives," not "the
+guest can catch it"); no dedicated alternate signal stack; `SIGTRAP`
+not caught; resources; CRT-level termination; and every other real
+Win32 import.
+
+## SEH, part three: the guest's own handler gets a real chance
+
+Part three makes `tequila-loader32` actually ask the guest: on a
+caught fault, `dispatch_seh` now walks `fs:[0]`'s own
+`EXCEPTION_REGISTRATION_RECORD` chain - the exact real mechanism a
+`push handler; push fs:[0]; mov fs:[0], esp` installs, nothing
+synthetic - building a real `EXCEPTION_RECORD` and a real (honest-
+subset) `CONTEXT` from the caught `FaultFrame32`, and calling each
+handler in turn with the same cdecl convention real Windows itself
+uses: `handler(ExceptionRecord*, EstablisherFrame, ContextRecord*,
+DispatcherContext)`, reading `EXCEPTION_DISPOSITION` back out of
+`EAX`. A handler returning `ExceptionContinueSearch` (1) means "not
+mine" - the walk continues to `Next`. The chain ending (or running
+implausibly long - `MAX_SEH_CHAIN_LENGTH`, same discipline as
+`MAX_TLS_CALLBACKS`) still means `LoadError::GuestFault`, but now
+that means "the guest's own handlers were asked, and none claimed
+it," not "nothing was ever asked" (what every fault meant before this
+landed). A handler returning anything else -
+`ExceptionContinueExecution` included - gets a new, distinct error,
+`LoadError::GuestExceptionResumeNotYetSupported`: a handler *did*
+claim the fault and asked to resume, but actually resuming a guest's
+full register state needs a new CPU-transition primitive this loader
+does not have yet (symmetric with, but distinct from,
+`call32_with_fs32`'s own "start a fresh call" one) - ending the run
+this way, honestly, rather than silently treating "asked to continue"
+as "never asked" or quietly hanging.
+
+This needed one prerequisite refactor first: `fs:[0]` only means
+anything if every guest gets a real TEB, not just TLS-using ones, so
+`build_tls_teb` became `build_teb` - it now builds this loader's own
+honest-subset TEB (`ExceptionList`, `StackBase`/`StackLimit`, `Self`)
+for *every* image unconditionally, with the TLS-specific data block
+and pointer array staying conditional on an actual TLS directory.
+`load_and_run_with_imports` now always runs through
+`call32_with_fs32_catching_faults`, never the plain, TEB-less
+`call32_catching_faults`, except in the one case a host cannot
+provide a real `FS` at all (`!fsgsbase_available()`) and the image
+has no TLS directory either - the same graceful, backward-compatible
+fallback the pre-refactor code already had, kept rather than ripped
+out, so every existing test still passes unchanged on such a host.
+
+Found the hard way that the handler-call's own scratch stack space
+was wrong: writing its 4 cdecl arguments at `stack_top - ARG_SLACK` -
+exactly where `run_tls_callbacks` safely writes its own, since
+nothing has touched the stack yet at that point - silently clobbered
+the guest's *own* `fs:[0]` chain records the moment they were shallow
+(installed close to the top of the stack, as the test fixture does):
+a real, observed corruption - `Next`/`Handler` fields read back as
+addresses that were never real code - not a theoretical risk. Fixed
+by computing the handler-call's scratch space below `fault.esp` (the
+guest's real stack pointer at the moment it faulted) instead of below
+`stack_top`: always free, the same real convention hardware interrupt
+delivery itself relies on - pushing exception data onto the *current*
+stack, below whatever is already live there. Confirmed by deliberately
+reverting to the broken placement and watching the test fail with the
+exact same class of corrupted-chain symptom, then restoring the fix.
+
+Proof fixture: `entry_seh32.s` - no TLS directory at all (proving
+`build_teb`'s "every image" promise means something), installs two
+real SEH frames, then faults. `handler1` (the chain's head)
+unconditionally declines. `handler2` (`Next`, and the chain's last
+frame) inspects its own real `EXCEPTION_RECORD*` argument - only
+returns `ExceptionContinueExecution` if `ExceptionCode` really is
+`STATUS_ACCESS_VIOLATION` and `ExceptionInformation[1]` really is the
+faulting address `0` - so reaching
+`LoadError::GuestExceptionResumeNotYetSupported` is only possible if
+both handlers actually ran, in the right order, with real data; wrong
+or missing data makes `handler2` decline too, which - since it is the
+last frame - ends the walk as `LoadError::GuestFault` instead, a
+visibly different, test-distinguishable result.
+`tequila-loader32` gained 1 test (20, was 19). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: all
+green. `cargo clippy`: no new warnings in any file this touched.
+
+Not done: `ExceptionContinueExecution` - a handler that claims the
+fault and asks the guest to actually resume - since that needs a new
+"resume with a handler-modified full register state" CPU-transition
+primitive (`tequila_resume32_with_context`, design sketched but not
+yet built or tested - restoring every GPR from a context struct,
+EFLAGS via `popfq` before a far return straight to the guest's own
+`eip`/`esp`, no synthetic return address planted, building the far-
+return frame on the host's own stack rather than guest memory this
+time, since there's no fresh call to set up); no two-pass `__finally`
+unwind semantics (only one handler walk, no stack unwinding); no
+dedicated alternate signal stack; `SIGTRAP` not caught; resources;
+CRT-level termination; and every other real Win32 import.

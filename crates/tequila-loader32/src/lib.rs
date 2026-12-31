@@ -84,7 +84,8 @@ use std::sync::Arc;
 
 use tequila_abi32::{
     call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available, mmap32bit_at,
-    mprotect32, munmap32, FaultFrame32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
+    mprotect32, munmap32, FaultFrame32, FaultKind32, Gate, GateOutcome, PROT_EXEC, PROT_READ,
+    PROT_WRITE, USER_CS32, USER_DS_FLAT,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
@@ -368,15 +369,28 @@ pub enum LoadError {
     /// image anyway with `FS` pointing at nothing it expects.
     TlsRequiresFsgsbase,
     /// A hardware fault in the guest (a bad write, divide-by-zero, an
-    /// illegal instruction...) that nothing in the guest itself caught —
-    /// this loader has no real structured-exception-handling support
-    /// yet (no `fs:[0]` chain walked, no guest handler ever called), so
-    /// every guest fault ends the run this way. A real, meaningful
-    /// improvement over the alternative, though: before
-    /// [`tequila_abi32::call32_catching_faults`] existed, this was a
-    /// real `SIGSEGV` (or similar) that killed the whole host process,
-    /// not a `Result` this caller could do anything about.
+    /// illegal instruction...) that the guest's own `fs:[0]` chain
+    /// either has no handler for, or every handler on it declined
+    /// (`ExceptionContinueSearch`) — a real, guest-visible "unhandled
+    /// exception", the same outcome real Windows itself reaches when
+    /// no `__except` catches it. Before [`tequila_abi32::
+    /// call32_catching_faults`] existed, any guest fault at all was a
+    /// real `SIGSEGV` that killed the whole host process; before
+    /// [`dispatch_seh`] existed, this variant meant "nothing in the
+    /// guest was ever asked" rather than "the guest was asked, and
+    /// declined."
     GuestFault(FaultFrame32),
+    /// A guest handler on the `fs:[0]` chain returned
+    /// `ExceptionContinueExecution` — it believes it fixed things and
+    /// wants the guest to simply resume — but this loader cannot
+    /// actually resume a guest's full register state yet (that needs
+    /// a new CPU-transition primitive, symmetric with but distinct
+    /// from [`tequila_abi32::call32_with_fs32`]'s own "start a fresh
+    /// call" one). Ending the run this way, honestly, rather than
+    /// silently treating "the guest asked to continue" as "the guest
+    /// never asked at all" ([`LoadError::GuestFault`]) or quietly
+    /// doing nothing and hanging.
+    GuestExceptionResumeNotYetSupported(FaultFrame32),
 }
 
 impl From<PeError> for LoadError {
@@ -399,8 +413,14 @@ impl std::fmt::Display for LoadError {
             ),
             LoadError::GuestFault(fault) => write!(
                 f,
-                "guest fault: {:?} at eip=0x{:08x}, address=0x{:08x}",
+                "unhandled guest exception: {:?} at eip=0x{:08x}, address=0x{:08x}",
                 fault.kind, fault.eip, fault.address
+            ),
+            LoadError::GuestExceptionResumeNotYetSupported(fault) => write!(
+                f,
+                "a guest handler asked to resume after {:?} at eip=0x{:08x}, \
+                 but this loader cannot resume a guest's registers yet",
+                fault.kind, fault.eip
             ),
         }
     }
@@ -546,12 +566,14 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     let _stack_mapping = Mapping32::new(stack_base, DEFAULT_STACK_SIZE);
     let esp32 = (stack_base + DEFAULT_STACK_SIZE) as u32;
 
-    // `_tls_mappings` must outlive the call below if present, same
-    // reasoning as `_image_mapping`/`_stack_mapping`; `teb` is `Some`
-    // only when `tls_teb` built one, i.e. only when `image` actually
-    // declares a TLS directory.
-    let tls_teb = build_tls_teb(&image, mem, base, delta, stack_base, esp32)?;
-    let (_tls_mappings, teb) = match tls_teb {
+    // `_teb_mappings` must outlive everything below that might fault
+    // against it, same reasoning as `_image_mapping`/`_stack_mapping`.
+    // `teb` is `None` only on a host without `fsgsbase_available()`
+    // running an image with no TLS directory — see `build_teb`'s own
+    // doc for why that one case still falls back to the old,
+    // TEB-less, SEH-less path rather than refusing to load.
+    let built_teb = build_teb(&image, mem, base, delta, stack_base, esp32)?;
+    let (_teb_mappings, teb) = match built_teb {
         Some((teb_mapping, data_mapping, teb_addr)) => {
             (Some((teb_mapping, data_mapping)), Some(teb_addr))
         }
@@ -579,16 +601,24 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     // just built, and `fsgsbase_available()` was already confirmed
     // there before using it.
     //
-    // A hardware fault, TLS-using image or not, comes back as a clean
-    // `LoadError::GuestFault` rather than killing the host process —
-    // see `tequila_abi32::fault32`'s own module doc for how the
-    // FS-based case is made safe for its signal handler's own
-    // compiled Rust to run.
+    // A hardware fault, TLS-using image or not, is caught rather than
+    // killing the host process — see `tequila_abi32::fault32`'s own
+    // module doc for how the FS-based case is made safe for its
+    // signal handler's own compiled Rust to run. On `teb` hosts (the
+    // overwhelming common case), a caught fault still gets one real
+    // chance at the guest's own `fs:[0]` SEH chain before this
+    // surfaces it as `LoadError::GuestFault`.
     let result = match teb {
         Some(teb_addr) => unsafe { call32_with_fs32_catching_faults(eip, esp32, teb_addr) },
         None => unsafe { call32_catching_faults(eip, esp32) },
     };
-    let result = result.map_err(LoadError::GuestFault)?;
+    let result = match result {
+        Ok(value) => value,
+        Err(fault) => match teb {
+            Some(teb_addr) => dispatch_seh(teb_addr, &fault)?,
+            None => return Err(LoadError::GuestFault(fault)),
+        },
+    };
 
     // This loader supports exactly one image per call and nothing it ran
     // can still reference this memory once call32 has returned (no
@@ -603,8 +633,202 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     Ok(result)
 }
 
-/// Builds this loader's own honest-subset TEB, and — only if `image`
-/// declares a TLS directory — the per-image TLS data block and the
+/// Generous but finite, same discipline as [`MAX_TLS_CALLBACKS`]: a
+/// real `fs:[0]` chain is at most a handful of frames deep, so this
+/// many without reaching `SEH_END_OF_CHAIN` means a corrupt or cyclic
+/// chain, not a real one.
+const MAX_SEH_CHAIN_LENGTH: usize = 64;
+
+/// Real Windows's own sentinel for "no more `EXCEPTION_REGISTRATION_
+/// RECORD`s" — the head of the chain (`fs:[0]`) and every record's own
+/// `Next` field hold this when there is nothing further to try.
+const SEH_END_OF_CHAIN: u32 = 0xFFFF_FFFF;
+
+/// `EXCEPTION_DISPOSITION` values a real cdecl SEH handler returns in
+/// `EAX`. Only `ExceptionContinueSearch` is actually acted on here —
+/// see [`LoadError::GuestExceptionResumeNotYetSupported`]'s own doc
+/// for why every other value (`ExceptionContinueExecution` included)
+/// ends the run rather than being silently misinterpreted as either
+/// "handled" or "search further."
+const EXCEPTION_CONTINUE_SEARCH: u32 = 1;
+
+/// Real Windows x86 `EXCEPTION_RECORD` size: `ExceptionCode`,
+/// `ExceptionFlags`, `ExceptionRecord` (chained record pointer, always
+/// null here — this loader never nests exceptions),
+/// `ExceptionAddress`, `NumberParameters`, and
+/// `ExceptionInformation[15]` — `4 + 4 + 4 + 4 + 4 + 15 * 4`.
+const EXCEPTION_RECORD_SIZE: usize = 80;
+
+/// Real Windows x86 NTSTATUS exception codes — the same values a real
+/// `GetExceptionCode()` or filter expression compares against, not
+/// placeholders this loader invented.
+fn exception_code_for(kind: FaultKind32) -> u32 {
+    match kind {
+        FaultKind32::AccessViolation => 0xC000_0005,
+        FaultKind32::DataMisaligned => 0xC000_0006,
+        FaultKind32::IntegerDivideByZero => 0xC000_0094,
+        FaultKind32::IntegerOverflow => 0xC000_0095,
+        FaultKind32::IllegalInstruction => 0xC000_001D,
+        FaultKind32::FloatException => 0xC000_008E,
+    }
+}
+
+/// Walks `teb_addr`'s own `fs:[0]` SEH chain — the guest's own
+/// singly-linked `EXCEPTION_REGISTRATION_RECORD` list, `{ Next: u32,
+/// Handler: u32 }` pairs, `Next == `[`SEH_END_OF_CHAIN`]` ending it,
+/// exactly as a real `push handler; push fs:[0]; mov fs:[0], esp`
+/// installs one — calling each handler in turn with a real
+/// `EXCEPTION_RECORD`/`CONTEXT` built from `fault`, via the same cdecl
+/// convention real Windows itself uses:
+/// `handler(ExceptionRecord*, EstablisherFrame, ContextRecord*,
+/// DispatcherContext)`, returning `EXCEPTION_DISPOSITION` in `EAX`.
+///
+/// A handler returning [`EXCEPTION_CONTINUE_SEARCH`] means "not mine" —
+/// this walks on to the next record. The chain ending
+/// ([`SEH_END_OF_CHAIN`]), or being implausibly long
+/// ([`MAX_SEH_CHAIN_LENGTH`]), means no guest handler claimed the
+/// fault at all: a real, guest-visible unhandled exception
+/// ([`LoadError::GuestFault`]), not "nothing was ever asked" (what
+/// every guest fault meant before this function existed). Any other
+/// return value, `ExceptionContinueExecution` included, means a
+/// handler *did* claim the fault but asked to resume — not yet acted
+/// on, see [`LoadError::GuestExceptionResumeNotYetSupported`]'s own
+/// doc for why.
+///
+/// Real Windows runs this in two passes (a first to find a handler
+/// that wants the exception, a second to unwind intervening frames'
+/// own `__finally` blocks) through compiler-generated
+/// `_except_handler3`/`4` runtime support interpreting a scope table;
+/// this calls each handler directly, once, with no unwind pass at
+/// all — correct for a single, unnested handler built by hand (as
+/// every test fixture so far is), not yet a full implementation of
+/// real SEH's own two-pass semantics.
+fn dispatch_seh(teb_addr: u32, fault: &FaultFrame32) -> Result<u32, LoadError> {
+    let scratch_len = EXCEPTION_RECORD_SIZE.next_multiple_of(PAGE_SIZE);
+    let scratch_base = mmap32bit_at(0, scratch_len, PROT_READ | PROT_WRITE);
+    let _scratch_mapping = Mapping32::new(scratch_base, scratch_len);
+    // Safety: `scratch_base` is a fresh mapping at least `scratch_len`
+    // bytes long, just allocated above with read/write permission,
+    // and `EXCEPTION_RECORD_SIZE` fits within one page alongside the
+    // `CONTEXT` written right after it.
+    let scratch = unsafe { std::slice::from_raw_parts_mut(scratch_base as *mut u8, scratch_len) };
+
+    let record_addr = scratch_base as u32;
+    let context_addr = record_addr + EXCEPTION_RECORD_SIZE as u32;
+
+    // EXCEPTION_RECORD.
+    let is_access_violation = matches!(
+        fault.kind,
+        FaultKind32::AccessViolation | FaultKind32::DataMisaligned
+    );
+    scratch[0..4].copy_from_slice(&exception_code_for(fault.kind).to_le_bytes());
+    scratch[4..8].copy_from_slice(&0u32.to_le_bytes()); // ExceptionFlags: continuable
+    scratch[8..12].copy_from_slice(&0u32.to_le_bytes()); // ExceptionRecord: not chained
+    scratch[12..16].copy_from_slice(&fault.eip.to_le_bytes()); // ExceptionAddress
+    scratch[16..20].copy_from_slice(&(if is_access_violation { 2u32 } else { 0 }).to_le_bytes());
+    // ExceptionInformation[0] (access type — this loader does not yet
+    // distinguish read from write, a real, honest gap — always `0`)
+    // and [1] (the faulting address), only meaningful for an access
+    // violation; the rest of the 15-entry array stays zero either way.
+    if is_access_violation {
+        scratch[20..24].copy_from_slice(&0u32.to_le_bytes());
+        scratch[24..28].copy_from_slice(&fault.address.to_le_bytes());
+    }
+
+    // CONTEXT, i386 subset: CONTEXT_CONTROL | CONTEXT_INTEGER |
+    // CONTEXT_SEGMENTS (`0x10000 | 0x1 | 0x2 | 0x4`) — the
+    // floating-point and debug-register portions this loader does not
+    // track stay zero, with `ContextFlags` not claiming them, the same
+    // honest-gap discipline as the TEB itself.
+    let ctx = EXCEPTION_RECORD_SIZE;
+    scratch[ctx..ctx + 4].copy_from_slice(&0x0001_0007u32.to_le_bytes());
+    // SegGs/SegFs: left zero — this loader does not track a guest's
+    // own GS, and the real selector `fs` held during the fault isn't
+    // captured in `FaultFrame32`, the same kind of honest gap as the
+    // segment registers `tequila_abi32::fault32` itself doesn't read.
+    scratch[ctx + 148..ctx + 152].copy_from_slice(&u32::from(USER_DS_FLAT).to_le_bytes()); // SegEs
+    scratch[ctx + 152..ctx + 156].copy_from_slice(&u32::from(USER_DS_FLAT).to_le_bytes()); // SegDs
+    scratch[ctx + 156..ctx + 160].copy_from_slice(&fault.edi.to_le_bytes());
+    scratch[ctx + 160..ctx + 164].copy_from_slice(&fault.esi.to_le_bytes());
+    scratch[ctx + 164..ctx + 168].copy_from_slice(&fault.ebx.to_le_bytes());
+    scratch[ctx + 168..ctx + 172].copy_from_slice(&fault.edx.to_le_bytes());
+    scratch[ctx + 172..ctx + 176].copy_from_slice(&fault.ecx.to_le_bytes());
+    scratch[ctx + 176..ctx + 180].copy_from_slice(&fault.eax.to_le_bytes());
+    scratch[ctx + 180..ctx + 184].copy_from_slice(&fault.ebp.to_le_bytes());
+    scratch[ctx + 184..ctx + 188].copy_from_slice(&fault.eip.to_le_bytes());
+    scratch[ctx + 188..ctx + 192].copy_from_slice(&u32::from(USER_CS32).to_le_bytes());
+    scratch[ctx + 192..ctx + 196].copy_from_slice(&fault.eflags.to_le_bytes());
+    scratch[ctx + 196..ctx + 200].copy_from_slice(&fault.esp.to_le_bytes());
+    scratch[ctx + 200..ctx + 204].copy_from_slice(&u32::from(USER_DS_FLAT).to_le_bytes()); // SegSs
+
+    // Real hardware exception delivery, and `run_tls_callbacks`'s own
+    // argument writes, both use space on the *current* stack rather
+    // than a separately allocated one — but `run_tls_callbacks` runs
+    // before the guest's own code does anything with the stack at
+    // all, so `stack_top - ARG_SLACK` is free there. Here the guest's
+    // own `fs:[0]` chain already lives just below `stack_top` (every
+    // record was `push`ed onto the guest's real stack by the guest
+    // itself, exactly as real SEH-frame installation always does) —
+    // sitting this call's own arguments `ARG_SLACK` below `stack_top`
+    // instead would silently overwrite that chain the moment it is
+    // shallow (a real bug this loader's own test for `dispatch_seh`
+    // caught: a corrupted `Next`/`Handler` pair, read back as handler
+    // addresses that were never real code). `fault.esp` — the guest's
+    // real stack pointer at the moment it faulted — is always at or
+    // below everything it has pushed so far, so space below *that* is
+    // always free, the same real convention hardware interrupt
+    // delivery itself relies on.
+    let call_esp = fault.esp - ARG_SLACK;
+
+    // Safety: `teb_addr` is a fresh, valid TEB this function's own
+    // caller already confirmed; `ExceptionList` is `fs:[0]`, offset 0.
+    let mut rec = unsafe { (teb_addr as *const u32).read() };
+
+    for _ in 0..MAX_SEH_CHAIN_LENGTH {
+        if rec == SEH_END_OF_CHAIN {
+            return Err(LoadError::GuestFault(*fault));
+        }
+        // Safety: `rec` is either the TEB's own `ExceptionList` (just
+        // read above) or the previous record's own `Next` field (read
+        // below) — a real guest's own chain, inside memory mapped for
+        // this process; a corrupt chain is only as bad as the guest's
+        // own bug, not a soundness issue for this loader.
+        let next = unsafe { (rec as *const u32).read() };
+        let handler = unsafe { ((rec + 4) as *const u32).read() };
+
+        // Safety: `call_esp`/`call_esp + 12` is real headroom below
+        // `fault.esp`, as computed and explained just above; these
+        // are this handler's 4 real cdecl arguments, written directly
+        // above it.
+        unsafe {
+            (call_esp as *mut u32).write(record_addr);
+            ((call_esp + 4) as *mut u32).write(rec);
+            ((call_esp + 8) as *mut u32).write(context_addr);
+            ((call_esp + 12) as *mut u32).write(0);
+        }
+        // Safety: `handler` is a real address from the guest's own
+        // chain; `teb_addr` is the same, already-valid TEB; `call_esp`
+        // just had this handler's own arguments written above it, the
+        // same shape as a real `call` to it.
+        let disposition =
+            unsafe { call32_with_fs32_catching_faults(handler, call_esp, teb_addr) }
+                .map_err(LoadError::GuestFault)?;
+
+        if disposition == EXCEPTION_CONTINUE_SEARCH {
+            rec = next;
+            continue;
+        }
+        return Err(LoadError::GuestExceptionResumeNotYetSupported(*fault));
+    }
+
+    Err(LoadError::GuestFault(*fault))
+}
+
+/// Builds this loader's own honest-subset TEB for *every* image — real
+/// Windows gives every thread one unconditionally, and real guest SEH
+/// (walking `fs:[0]`, see [`dispatch_seh`]) only means anything when
+/// `fs:[0]` always points somewhere real — and, only if `image`
+/// declares a TLS directory, the per-image TLS data block and the
 /// one-entry "TLS pointer array" real Windows's own
 /// `fs:[0x2C]`-based indirection uses, via `fs:[0x2C]` ->
 /// one-entry array -> `array[_tls_index]` (`_tls_index` is always `0`
@@ -614,36 +838,40 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
 /// own comment for why that fixture is hand-assembled rather than
 /// compiled.
 ///
-/// Returns `None` for an image with no TLS directory at all;
-/// [`load_and_run_with_imports`] runs such an image through plain
-/// [`tequila_abi32::call32`] in that case, since nothing needs `FS` to
-/// be anything in particular. Returns
-/// [`LoadError::TlsRequiresFsgsbase`] rather than a TEB for an image
-/// that *does* declare one, on a host that cannot provide a real `FS`
-/// segment at all — never silently running such an image without one.
+/// Returns `None` only when `image` has *no* TLS directory and this
+/// host cannot provide a real `FS` segment at all
+/// (`!fsgsbase_available()`) — [`load_and_run_with_imports`] falls
+/// back to plain, TEB-less, SEH-less [`tequila_abi32::call32`] in that
+/// one case rather than refusing to load, since nothing an image with
+/// no TLS directory does *requires* `FS` to be anything in particular.
+/// Returns [`LoadError::TlsRequiresFsgsbase`] instead, rather than
+/// silently falling back, for an image that *does* declare a TLS
+/// directory on such a host: that image's own code really does need a
+/// real `FS`, and running it without one would be silently wrong, not
+/// merely limited.
 ///
 /// What this builds is a genuinely honest *subset* of a real TEB, not
-/// a full one: `ExceptionList` (`0xFFFFFFFF` — no SEH chain, since this
-/// loader has none yet), `StackBase`/`StackLimit` (the real bounds of
-/// the guest stack `load_and_run_with_imports` itself allocated),
-/// `Self`, and `ThreadLocalStoragePointer` are filled in because they
-/// are cheap and correct to fill in; most other real TEB fields (the
-/// PEB pointer, `LastErrorValue` — note this is a *different* storage
-/// from `Imports::bind_standard_last_error`'s `GetLastError`/
-/// `SetLastError`, so compiled code that reads `fs:[0x34]` directly
-/// rather than calling the API would not see the same value — fiber
-/// data, and more) are simply left zero, the same honest-gap
-/// discipline as everywhere else in this loader.
-/// `AddressOfCallBacks`, when an image declares one, is read but never
-/// invoked: TLS callbacks are not supported yet.
-fn build_tls_teb(
+/// a full one: `ExceptionList` (the head of the guest's own SEH chain
+/// — `0xFFFFFFFF` until the guest installs a frame of its own, same
+/// real sentinel real Windows uses for "no handler"),
+/// `StackBase`/`StackLimit` (the real bounds of the guest stack
+/// `load_and_run_with_imports` itself allocated), `Self`, and (only
+/// when `image` has a TLS directory) `ThreadLocalStoragePointer` are
+/// filled in because they are cheap and correct to fill in; most other
+/// real TEB fields (the PEB pointer, `LastErrorValue` — note this is a
+/// *different* storage from `Imports::bind_standard_last_error`'s
+/// `GetLastError`/`SetLastError`, so compiled code that reads
+/// `fs:[0x34]` directly rather than calling the API would not see the
+/// same value — fiber data, and more) are simply left zero, the same
+/// honest-gap discipline as everywhere else in this loader.
+fn build_teb(
     image: &PeImage32,
     mem: &mut [u8],
     base: usize,
     delta: i64,
     stack_base: usize,
     stack_top: u32,
-) -> Result<Option<(Mapping32, Mapping32, u32)>, LoadError> {
+) -> Result<Option<(Mapping32, Option<Mapping32>, u32)>, LoadError> {
     const TEB_EXCEPTION_LIST_OFFSET: usize = 0x00;
     const TEB_STACK_BASE_OFFSET: usize = 0x04;
     const TEB_STACK_LIMIT_OFFSET: usize = 0x08;
@@ -655,11 +883,12 @@ fn build_tls_teb(
     const TEB_PAGE_SIZE: usize = PAGE_SIZE;
     const TLS_ARRAY_OFFSET: usize = 0x100;
 
-    let Some(tls) = image.tls_directory()? else {
-        return Ok(None);
-    };
+    let tls = image.tls_directory()?;
     if !fsgsbase_available() {
-        return Err(LoadError::TlsRequiresFsgsbase);
+        return match tls {
+            Some(_) => Err(LoadError::TlsRequiresFsgsbase),
+            None => Ok(None),
+        };
     }
 
     // `tls`'s own fields are virtual addresses relative to the image's
@@ -669,56 +898,64 @@ fn build_tls_teb(
     // is the same adjustment `eip`'s own computation makes.
     let effective = |va: u32| -> u32 { (va as i64 + delta) as u32 };
 
-    let start = effective(tls.start_address_of_raw_data);
-    let end = effective(tls.end_address_of_raw_data);
-    if end < start {
-        return Err(LoadError::Malformed(
-            "TLS EndAddressOfRawData precedes StartAddressOfRawData",
-        ));
-    }
-    let raw_len = (end - start) as usize;
-    let total_len = raw_len
-        .checked_add(tls.size_of_zero_fill as usize)
-        .ok_or(LoadError::Malformed("TLS data size overflows"))?;
-
-    let start_rva = (start as usize)
-        .checked_sub(base)
-        .ok_or(LoadError::Malformed("TLS raw data starts outside the image"))?;
-    let template = mem
-        .get(start_rva..start_rva + raw_len)
-        .ok_or(LoadError::Malformed("TLS raw data range outside the image"))?
-        .to_vec();
-
-    let data_len = total_len.max(1).next_multiple_of(PAGE_SIZE);
-    let data_base = mmap32bit_at(0, data_len, PROT_READ | PROT_WRITE);
-    let data_mapping = Mapping32::new(data_base, data_len);
-    // Safety: `data_base` is a fresh mapping at least `data_len` bytes
-    // long, just allocated above with read/write permission.
-    let data_mem = unsafe { std::slice::from_raw_parts_mut(data_base as *mut u8, data_len) };
-    data_mem[..raw_len].copy_from_slice(&template);
-    // The zero-fill tail (`total_len - raw_len` bytes) is already
-    // zero: a fresh anonymous mapping always reads as zero.
-
-    // Writes this module's own (always `0`) TLS index into the image's
-    // own `_tls_index` memory, exactly where compiled guest code reads
-    // it from.
-    let index_addr = effective(tls.address_of_index);
-    let index_rva = (index_addr as usize)
-        .checked_sub(base)
-        .ok_or(LoadError::Malformed("TLS AddressOfIndex outside the image"))?;
-    mem.get_mut(index_rva..index_rva + 4)
-        .ok_or(LoadError::Malformed("TLS AddressOfIndex outside the image"))?
-        .copy_from_slice(&0u32.to_le_bytes());
-
     let teb_base = mmap32bit_at(0, TEB_PAGE_SIZE, PROT_READ | PROT_WRITE);
     let teb_mapping = Mapping32::new(teb_base, TEB_PAGE_SIZE);
     // Safety: `teb_base` is a fresh mapping at least `TEB_PAGE_SIZE`
     // bytes long, just allocated above with read/write permission.
     let teb_mem = unsafe { std::slice::from_raw_parts_mut(teb_base as *mut u8, TEB_PAGE_SIZE) };
 
-    let array_addr = teb_base as u32 + TLS_ARRAY_OFFSET as u32;
-    teb_mem[TLS_ARRAY_OFFSET..TLS_ARRAY_OFFSET + 4]
-        .copy_from_slice(&(data_base as u32).to_le_bytes());
+    let data_mapping = if let Some(tls) = tls {
+        let start = effective(tls.start_address_of_raw_data);
+        let end = effective(tls.end_address_of_raw_data);
+        if end < start {
+            return Err(LoadError::Malformed(
+                "TLS EndAddressOfRawData precedes StartAddressOfRawData",
+            ));
+        }
+        let raw_len = (end - start) as usize;
+        let total_len = raw_len
+            .checked_add(tls.size_of_zero_fill as usize)
+            .ok_or(LoadError::Malformed("TLS data size overflows"))?;
+
+        let start_rva = (start as usize)
+            .checked_sub(base)
+            .ok_or(LoadError::Malformed("TLS raw data starts outside the image"))?;
+        let template = mem
+            .get(start_rva..start_rva + raw_len)
+            .ok_or(LoadError::Malformed("TLS raw data range outside the image"))?
+            .to_vec();
+
+        let data_len = total_len.max(1).next_multiple_of(PAGE_SIZE);
+        let data_base = mmap32bit_at(0, data_len, PROT_READ | PROT_WRITE);
+        let data_mapping = Mapping32::new(data_base, data_len);
+        // Safety: `data_base` is a fresh mapping at least `data_len`
+        // bytes long, just allocated above with read/write permission.
+        let data_mem = unsafe { std::slice::from_raw_parts_mut(data_base as *mut u8, data_len) };
+        data_mem[..raw_len].copy_from_slice(&template);
+        // The zero-fill tail (`total_len - raw_len` bytes) is already
+        // zero: a fresh anonymous mapping always reads as zero.
+
+        // Writes this module's own (always `0`) TLS index into the
+        // image's own `_tls_index` memory, exactly where compiled
+        // guest code reads it from.
+        let index_addr = effective(tls.address_of_index);
+        let index_rva = (index_addr as usize)
+            .checked_sub(base)
+            .ok_or(LoadError::Malformed("TLS AddressOfIndex outside the image"))?;
+        mem.get_mut(index_rva..index_rva + 4)
+            .ok_or(LoadError::Malformed("TLS AddressOfIndex outside the image"))?
+            .copy_from_slice(&0u32.to_le_bytes());
+
+        let array_addr = teb_base as u32 + TLS_ARRAY_OFFSET as u32;
+        teb_mem[TLS_ARRAY_OFFSET..TLS_ARRAY_OFFSET + 4]
+            .copy_from_slice(&(data_base as u32).to_le_bytes());
+        teb_mem[TEB_TLS_POINTER_OFFSET..TEB_TLS_POINTER_OFFSET + 4]
+            .copy_from_slice(&array_addr.to_le_bytes());
+
+        Some(data_mapping)
+    } else {
+        None
+    };
 
     teb_mem[TEB_EXCEPTION_LIST_OFFSET..TEB_EXCEPTION_LIST_OFFSET + 4]
         .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
@@ -726,8 +963,6 @@ fn build_tls_teb(
     teb_mem[TEB_STACK_LIMIT_OFFSET..TEB_STACK_LIMIT_OFFSET + 4]
         .copy_from_slice(&(stack_base as u32).to_le_bytes());
     teb_mem[TEB_SELF_OFFSET..TEB_SELF_OFFSET + 4].copy_from_slice(&(teb_base as u32).to_le_bytes());
-    teb_mem[TEB_TLS_POINTER_OFFSET..TEB_TLS_POINTER_OFFSET + 4]
-        .copy_from_slice(&array_addr.to_le_bytes());
 
     Ok(Some((teb_mapping, data_mapping, teb_base as u32)))
 }
@@ -740,7 +975,7 @@ fn build_tls_teb(
 const MAX_TLS_CALLBACKS: usize = 64;
 
 /// Invokes every callback in `image`'s TLS callback array (read from
-/// `mem`, i.e. *after* relocation — unlike [`build_tls_teb`]'s own
+/// `mem`, i.e. *after* relocation — unlike [`build_teb`]'s own
 /// `tls.start_address_of_raw_data`-style fields, which come from the
 /// original, unrelocated file bytes, the array's own entries are
 /// ordinary absolute pointers the real linker already emitted base
@@ -788,9 +1023,11 @@ fn run_tls_callbacks(
     const DLL_PROCESS_ATTACH: u32 = 1;
     let call_esp = stack_top - ARG_SLACK;
 
-    let tls = image
-        .tls_directory()?
-        .expect("caller only invokes this when build_tls_teb already confirmed Some");
+    // `build_teb` now builds a TEB for every image, TLS directory or
+    // not — nothing to do here for one that has none.
+    let Some(tls) = image.tls_directory()? else {
+        return Ok(());
+    };
     if tls.address_of_callbacks == 0 {
         return Ok(());
     }
@@ -1458,6 +1695,38 @@ mod tests {
                 assert_eq!(fault.address, 0);
             }
             other => panic!("expected LoadError::GuestFault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_guest_fault_reaches_the_guests_own_seh_handlers_in_order_with_real_data() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        // entry_seh32.exe: no TLS directory at all, but `build_teb`
+        // now gives every image a real TEB/`fs:[0]` regardless, so
+        // entry()'s own `push handler; push fs:[0]; mov fs:[0], esp`
+        // frames are real, not inert. handler1 (the chain's head)
+        // unconditionally declines; handler2 (next, and the chain's
+        // last frame) only accepts if its own real EXCEPTION_RECORD*
+        // argument really does say STATUS_ACCESS_VIOLATION at address
+        // 0 - see the fixture's own comment. Reaching
+        // `GuestExceptionResumeNotYetSupported` here is only possible
+        // if both handlers really ran, in order, with real data.
+        let exe = include_bytes!("../../../tests/pe32/entry_seh32.exe");
+        // Safety: a known, trusted fixture built by this repo's own
+        // tools; it does fault, by design, into its own real SEH
+        // chain.
+        let err = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+            .expect_err("a handler asking to resume should surface as an Err, not succeed");
+        match err {
+            LoadError::GuestExceptionResumeNotYetSupported(fault) => {
+                assert_eq!(fault.kind, tequila_abi32::FaultKind32::AccessViolation);
+                assert_eq!(fault.address, 0);
+            }
+            other => panic!("expected LoadError::GuestExceptionResumeNotYetSupported, got {other:?}"),
         }
     }
 
