@@ -543,6 +543,10 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
         None => (None, None),
     };
 
+    if let Some(teb_addr) = teb {
+        run_tls_callbacks(&image, mem, base, delta, teb_addr, esp32)?;
+    }
+
     // Lock each section down to its own real declared protection only
     // now: the section-data copy, import binding, and TLS setup above
     // all need every section writable (and, for .text, executable too,
@@ -704,6 +708,113 @@ fn build_tls_teb(
         .copy_from_slice(&array_addr.to_le_bytes());
 
     Ok(Some((teb_mapping, data_mapping, teb_base as u32)))
+}
+
+/// Generous but finite: a real image has at most a handful of TLS
+/// callbacks, so this many unterminated entries means a corrupt or
+/// hostile `AddressOfCallBacks` array, not a real one — the same
+/// "a bogus count can't force unbounded work" discipline
+/// `tequila-pe`'s own data-directory parsing already applies.
+const MAX_TLS_CALLBACKS: usize = 64;
+
+/// Invokes every callback in `image`'s TLS callback array (read from
+/// `mem`, i.e. *after* relocation — unlike [`build_tls_teb`]'s own
+/// `tls.start_address_of_raw_data`-style fields, which come from the
+/// original, unrelocated file bytes, the array's own entries are
+/// ordinary absolute pointers the real linker already emitted base
+/// relocations for, the same as any other absolute address reference,
+/// so by the time they are read here they already hold the correct,
+/// relocated addresses — no further adjustment needed), in file order,
+/// each with the real stdcall calling convention real Windows uses for
+/// them: `callback(DllHandle, Reason, Reserved)`, `DllHandle` the
+/// image's own base, `Reason` always `DLL_PROCESS_ATTACH` (`1`) —
+/// this loader has no other lifecycle event to report, since it never
+/// unloads an image or starts a second thread — and `Reserved` always
+/// `0`. Does nothing at all if `AddressOfCallBacks` is `0`, the
+/// overwhelmingly common case (no callbacks declared).
+///
+/// Called with `teb_addr` already built and `stack_top` already
+/// allocated: a callback gets the *same* `FS`/TEB and the *same* guest
+/// stack region `entry()` itself will use right after — reusing it is
+/// exactly as correct as a real call stack reusing the same memory for
+/// sequential, non-overlapping calls, and avoids a second guest-stack
+/// allocation for something that only ever runs before `entry()`,
+/// never concurrently with it.
+///
+/// `stack_top` itself (`entry()`'s own `esp32`) is the stack mapping's
+/// exclusive upper bound, one byte past its last real, mapped byte —
+/// fine for `entry()`, which takes no stack arguments and never reads
+/// or writes at or above it, but a stdcall callback's three arguments
+/// belong *above* its own return-address slot, i.e. at `esp32` and
+/// up — addresses that, for `entry()`'s own `esp32`, are not mapped at
+/// all. So the callback call below runs at `stack_top - ARG_SLACK`
+/// instead, real headroom (`DEFAULT_STACK_SIZE` is 64 KiB; 16 bytes is
+/// nothing next to that) below the true top, confirmed the hard way:
+/// an earlier version called straight at `stack_top` and wrote the
+/// first argument one byte past the mapping's own end, a real SIGSEGV
+/// caught by actually running this, not spotted by inspection.
+const ARG_SLACK: u32 = 16;
+
+fn run_tls_callbacks(
+    image: &PeImage32,
+    mem: &[u8],
+    base: usize,
+    delta: i64,
+    teb_addr: u32,
+    stack_top: u32,
+) -> Result<(), LoadError> {
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    let call_esp = stack_top - ARG_SLACK;
+
+    let tls = image
+        .tls_directory()?
+        .expect("caller only invokes this when build_tls_teb already confirmed Some");
+    if tls.address_of_callbacks == 0 {
+        return Ok(());
+    }
+
+    let effective = |va: u32| -> u32 { (va as i64 + delta) as u32 };
+    let array_rva = (effective(tls.address_of_callbacks) as usize)
+        .checked_sub(base)
+        .ok_or(LoadError::Malformed(
+            "TLS AddressOfCallBacks outside the image",
+        ))?;
+
+    for i in 0..MAX_TLS_CALLBACKS {
+        let at = array_rva + i * 4;
+        let bytes: [u8; 4] = mem
+            .get(at..at + 4)
+            .ok_or(LoadError::Malformed("TLS callback array outside the image"))?
+            .try_into()
+            .unwrap();
+        let callback = u32::from_le_bytes(bytes);
+        if callback == 0 {
+            return Ok(());
+        }
+
+        // Safety: `call_esp` (`stack_top - ARG_SLACK`) is real
+        // headroom below the top of a fresh, writable guest stack
+        // `load_and_run_with_imports` allocated (`DEFAULT_STACK_SIZE`
+        // is 64 KiB, `ARG_SLACK` just 16), the same stack `entry()`
+        // itself will use right after.
+        unsafe {
+            (call_esp as usize as *mut u32).write(base as u32);
+            ((call_esp as usize + 4) as *mut u32).write(DLL_PROCESS_ATTACH);
+            ((call_esp as usize + 8) as *mut u32).write(0);
+        }
+        // Safety: `callback` is a real address from the image's own
+        // TLS callback array, inside the executable image just
+        // mapped; `teb_addr` is a fresh, valid TEB, built only after
+        // `fsgsbase_available()` was already confirmed; the 3 stdcall
+        // arguments this callback expects were just written directly
+        // above `call_esp`.
+        unsafe {
+            call32_with_fs32(callback, call_esp, teb_addr);
+        }
+    }
+    Err(LoadError::Malformed(
+        "TLS callback array has no null terminator within a reasonable bound",
+    ))
 }
 
 /// PE32's legacy, absolute-address relocation kinds, applied directly
@@ -1256,6 +1367,27 @@ mod tests {
                 .expect("fixture should load and run");
             assert_eq!(result, 0x1001);
         }
+    }
+
+    #[test]
+    fn tls_callback_runs_before_entry_with_the_real_stdcall_arguments() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        // entry_tlscallback32.exe's tls_callback writes (Reason << 8 |
+        // Reserved) into the module's own TLS block before entry()
+        // ever runs; entry() just reads it back. DLL_PROCESS_ATTACH
+        // (1) and a 0 Reserved give exactly 0x100 - any other value
+        // means either the callback never ran, ran with the wrong
+        // arguments, or ran after (not before) entry() read the
+        // template's own untouched 0xDEADBEEF value instead.
+        let exe = include_bytes!("../../../tests/pe32/entry_tlscallback32.exe");
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 0x100, "DLL_PROCESS_ATTACH (1) << 8 | Reserved (0)");
     }
 
     #[test]

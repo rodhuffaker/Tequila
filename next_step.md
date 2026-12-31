@@ -2133,6 +2133,50 @@ An image that declares TLS on a host without `FSGSBASE`
 (`fsgsbase_available()` false) is `LoadError::TlsRequiresFsgsbase`,
 not a silent run with no real `FS` segment.
 
-Not done: TLS callbacks (read from the directory, never invoked);
-exceptions, resources, CRT-level termination, and every other real
-Win32 import.
+## TLS, part three: actually invoking the callbacks
+
+`AddressOfCallBacks` was parsed from the start but never invoked.
+`run_tls_callbacks` now reads the real, null-terminated array of
+32-bit function pointers it points at (each entry already relocated,
+since by the time it's read back from mapped memory the linker's own
+`.reloc` entries for the array have already been applied — unlike the
+TLS directory's own fields, which this loader reads from the
+*original* file bytes and adjusts with `+delta` by hand) and calls
+each one, in order, before `entry()` ever runs: real
+`DLL_PROCESS_ATTACH` (`1`) stdcall semantics
+(`callback(DllHandle, Reason, Reserved)`, `DllHandle` the image's own
+base, `Reserved` always `0`) — the only lifecycle event this loader
+ever has reason to report, since it never unloads an image or starts
+a second thread. A corrupt or hostile array that never reaches a null
+entry is `LoadError::Malformed` after 64 entries, not an unbounded
+loop. `entry_tlscallback32.s` is the proof: a real callback, invoked
+through `i686-w64-mingw32-ld`'s real `_tls_used`/callback-array
+convention, that uses its own `FS`-based TLS access to write
+`(Reason << 8 | Reserved)` into the module's own TLS block before
+`entry()` reads it back — pins down the *exact* argument values
+passed, not just that something ran before `entry()`.
+
+Found the hard way, not by inspection: a callback's three stdcall
+arguments belong *above* its own return-address slot on the guest
+stack - at `esp32` and up - but `esp32` itself (`entry()`'s own stack
+top) is a mapping's *exclusive* upper bound, one byte past its last
+real, mapped byte. `entry()` never touches memory there since it
+takes no arguments, so this had gone unnoticed; invoking a callback
+*at* that same `esp32` wrote its first argument one byte past the
+mapping's end - a real SIGSEGV, reproduced and diagnosed with `gdb`
+(caught the faulting `mov %edx,(%rcx)` directly, confirmed `%rcx` was
+exactly the mapping's one-past-the-end address), fixed by running the
+callback at `esp32 - 16` instead, real headroom below the true top.
+Confirmed real: reverted to calling at the unmodified `esp32` and
+watched the fixture crash again, then restored the fix.
+
+`tequila-loader32`'s own test count: 18 (was 16). `cargo test
+--workspace`, debug and release, parallel and `--test-threads=1`,
+5+ repetitions each: all green. `cargo clippy`: no new warnings in
+any file this touched.
+
+Not done: TLS callback invocation only ever reports
+`DLL_PROCESS_ATTACH` (no `DLL_PROCESS_DETACH` at exit, no thread
+events - this loader has no process-detach moment or second thread to
+report one for); exceptions, resources, CRT-level termination, and
+every other real Win32 import.
