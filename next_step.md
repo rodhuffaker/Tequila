@@ -2242,8 +2242,56 @@ usable for a second, unrelated call right after a caught fault.
 --workspace`, debug and release, 5+ repetitions each: all green,
 546 total. `cargo clippy`: no new warnings in any file this touched.
 
+Not done (at the point part one landed): real guest-visible SEH
+(`fs:[0]` chain walking, calling the guest's own handler); fault-
+catching during an FS/TLS excursion; resources; CRT-level
+termination; and every other real Win32 import.
+
+## SEH, part two: catching a fault during a TLS excursion too
+
+Part one's own fault handler declined whenever `IN_FS_EXCURSION` was
+set, because the handler is ordinary compiled Rust, and Rust's own
+thread-local machinery reaches through `FS` the same way the host's
+own code always does - exactly the hazard `tequila_gate_glue` already
+solves for a *synchronous* gate call, by flipping `FS` back in hand-
+written assembly before any compiled Rust runs at all. Part two gives
+the *asynchronous* fault handler that same guarantee, the same way:
+`tequila_fault32_entry` (new, in `asm.rs`) is the *real* signal entry
+point now - hand-written, not compiled, registered with `sigaction`
+directly - and it checks `IN_FS_EXCURSION` itself (a plain byte read,
+nothing that touches `FS`) before a single Rust instruction runs; if
+set, it restores `FS_BASE` to the host's own real value (from
+`TEQUILA_HOST_FS_BASE`, which `tequila_call32_with_fs` now stashes
+the moment it reads it for its own, synchronous restore - nothing
+extra to compute) and only *then* tail-jumps (`jmp`, not `call` - no
+return address pushed, so the kernel's own restorer is still exactly
+where the kernel left it) into the ordinary compiled Rust dispatcher
+that used to be the whole handler. `tequila-abi32` gained a second
+entry point, `call32_with_fs32_catching_faults`, alongside the
+existing `call32_catching_faults`; `tequila-loader32` now uses it for
+*both* `entry()` and TLS callback invocation, so `LoadError::
+GuestFault` covers every guest fault this loader can reach, TLS or
+not.
+
+Found the hard way that this really was load-bearing, not redundant
+caution: disabled just the new FS fixup (left the rest of the
+trampoline alone) and watched a real `SIGSEGV` come back - inside the
+fault handler's own compiled Rust, reading through the dangling `FS`
+pointer the fixup exists to prevent - then restored it and re-ran
+clean.
+
+Proof fixture: `entry_tlsfault32.s` - `entry_tls32.s`'s own real TLS
+directory, with `entry_fault32.s`'s deliberate null-pointer write in
+place of its real body, so the same fault now runs through
+`call32_with_fs32_catching_faults`, not the no-TLS path
+`entry_fault32.s` already covered. `tequila-abi32`: 22 tests (was 20).
+`tequila-loader32`: 19 (was 18). `cargo test --workspace`: 554 total,
+debug and release, 5+ repetitions each, serial and parallel: all
+green. `cargo clippy`: no new warnings in any file this touched.
+
 Not done: real guest-visible SEH (`fs:[0]` chain walking, calling the
 guest's own handler, `EXCEPTION_RECORD`/`CONTEXT` construction,
-`EXCEPTION_CONTINUE_EXECUTION` support); fault-catching during an
-FS/TLS excursion; resources; CRT-level termination; and every other
-real Win32 import.
+`EXCEPTION_CONTINUE_EXECUTION` support - this is still "the host
+survives," not "the guest can catch it"); no dedicated alternate
+signal stack; `SIGTRAP` not caught; resources; CRT-level termination;
+and every other real Win32 import.

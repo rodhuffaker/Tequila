@@ -174,6 +174,12 @@ global_asm!(
     "xor r10d, r10d",
     "mov r10w, es",
     "rdfsbase r12",
+    // `fault32.rs`'s own asm entry trampoline reads this back to make
+    // its own, asynchronous FS-safety fixup possible - see that
+    // module's doc. Stored here, not computed there, because this is
+    // the one place that already has the real value in a register
+    // with zero extra cost; same reasoning as R12 itself.
+    "mov qword ptr [rip + TEQUILA_HOST_FS_BASE], r12",
     "lea rax, [rip + 2f]",
     "mov [rdi], rax",
     "mov eax, ecx",
@@ -380,3 +386,37 @@ global_asm!(
 extern "C" {
     pub(crate) fn tequila_gate_glue();
 }
+
+// tequila_fault32_entry: the real signal entry point `fault32.rs`
+// registers with `sigaction`, not `tequila_fault32_dispatch` itself —
+// see that module's own doc for why. SysV signal handler ABI:
+// edi=sig, rsi=info, rdx=ctx — all three untouched below, so a plain
+// `jmp` into the ordinary compiled Rust dispatcher, once `FS` is safe
+// for it, forwards them exactly as the kernel passed them in.
+//
+// `IN_FS_EXCURSION`/`TEQUILA_HOST_FS_BASE` (both in `fault32.rs`,
+// `#[no_mangle]` so this can name them) are a plain byte and a plain
+// qword respectively — reading them needs nothing from `FS`, so this
+// can check "is FS maybe wrong" and fix it *before* a single
+// instruction of compiled Rust runs, the same guarantee
+// `tequila_gate_glue` already gives `tequila_gate_dispatch` for a
+// synchronous gate call, now given to an asynchronous fault too.
+// No stack frame of its own (no push/pop at all): the kernel's own
+// signal frame, including its restorer return address, is completely
+// undisturbed, so `tequila_fault32_dispatch`'s own eventual `ret`
+// reaches it exactly as if the kernel had called it directly.
+global_asm!(
+    ".text",
+    ".globl tequila_fault32_entry",
+    ".type tequila_fault32_entry,@function",
+    "tequila_fault32_entry:",
+    ".cfi_startproc",
+    "movzx eax, byte ptr [rip + IN_FS_EXCURSION]",
+    "test al, al",
+    "jz 1f",
+    "mov rax, qword ptr [rip + TEQUILA_HOST_FS_BASE]",
+    "wrfsbase rax",
+    "1:",
+    "jmp tequila_fault32_dispatch",
+    ".cfi_endproc",
+);

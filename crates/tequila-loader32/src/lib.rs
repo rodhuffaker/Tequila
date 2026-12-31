@@ -83,8 +83,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tequila_abi32::{
-    call32_catching_faults, call32_with_fs32, fsgsbase_available, mmap32bit_at, mprotect32,
-    munmap32, FaultFrame32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
+    call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available, mmap32bit_at,
+    mprotect32, munmap32, FaultFrame32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
@@ -579,14 +579,13 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     // just built, and `fsgsbase_available()` was already confirmed
     // there before using it.
     //
-    // A hardware fault only comes back as a clean `Err` for the
-    // no-TLS case so far: `call32_catching_faults` declines any fault
-    // during an FS-based excursion (see its own module doc) rather
-    // than risk running compiled Rust with `FS` still pointing at a
-    // guest TEB. A TLS-using image that faults still ends the host
-    // process today, exactly as every guest fault did before this.
+    // A hardware fault, TLS-using image or not, comes back as a clean
+    // `LoadError::GuestFault` rather than killing the host process —
+    // see `tequila_abi32::fault32`'s own module doc for how the
+    // FS-based case is made safe for its signal handler's own
+    // compiled Rust to run.
     let result = match teb {
-        Some(teb_addr) => Ok(unsafe { call32_with_fs32(eip, esp32, teb_addr) }),
+        Some(teb_addr) => unsafe { call32_with_fs32_catching_faults(eip, esp32, teb_addr) },
         None => unsafe { call32_catching_faults(eip, esp32) },
     };
     let result = result.map_err(LoadError::GuestFault)?;
@@ -832,8 +831,9 @@ fn run_tls_callbacks(
         // arguments this callback expects were just written directly
         // above `call_esp`.
         unsafe {
-            call32_with_fs32(callback, call_esp, teb_addr);
+            call32_with_fs32_catching_faults(callback, call_esp, teb_addr)
         }
+        .map_err(LoadError::GuestFault)?;
     }
     Err(LoadError::Malformed(
         "TLS callback array has no null terminator within a reasonable bound",
@@ -1426,6 +1426,30 @@ mod tests {
         // Safety: a known, trusted fixture built by this repo's own
         // tools; it does fault, by design, but exactly the fault this
         // loader now promises to survive.
+        let err = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+            .expect_err("a null-pointer write should surface as an Err, not succeed");
+        match err {
+            LoadError::GuestFault(fault) => {
+                assert_eq!(fault.kind, tequila_abi32::FaultKind32::AccessViolation);
+                assert_eq!(fault.address, 0);
+            }
+            other => panic!("expected LoadError::GuestFault, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_guest_fault_during_a_tls_excursion_also_comes_back_as_a_clean_error() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        // entry_tlsfault32.exe: a real TLS directory (so entry() runs
+        // through call32_with_fs32_catching_faults, not the plain
+        // call32_catching_faults the test above exercises), whose
+        // entry() still does the same deliberate null-pointer write.
+        let exe = include_bytes!("../../../tests/pe32/entry_tlsfault32.exe");
+        // Safety: a known, trusted fixture built by this repo's own tools.
         let err = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
             .expect_err("a null-pointer write should surface as an Err, not succeed");
         match err {

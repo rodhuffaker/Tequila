@@ -645,8 +645,11 @@ mod tls32 {
 
 mod fault32 {
     use super::{guest_code, guest_stack};
-    use crate::fault32::{call32_catching_faults, FaultKind32};
+    use crate::fault32::{call32_catching_faults, call32_with_fs32_catching_faults, FaultKind32};
+    use crate::trampoline::test_support::tracked_mmap32bit as mmap32bit;
     use crate::trampoline::test_support::Cleanup;
+    use crate::trampoline::{PROT_READ, PROT_WRITE};
+    use crate::fsgsbase_available;
 
     #[test]
     fn a_null_pointer_write_comes_back_as_an_access_violation_not_a_crash() {
@@ -704,6 +707,77 @@ mod fault32 {
             Ok(7),
             "a caught fault must not leave call32 itself unusable afterward"
         );
+    }
+
+    /// `true` (test proceeds) or `false` (caller should return early) —
+    /// as `tls32`'s own `require_fsgsbase`, see its doc for why this is
+    /// a skip, not a failure.
+    fn require_fsgsbase() -> bool {
+        if fsgsbase_available() {
+            true
+        } else {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            false
+        }
+    }
+
+    #[test]
+    fn a_fault_during_an_fs_excursion_is_also_caught_not_fatal() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        // mov dword ptr [0], 0xDEADBEEF ; ret - a fault while FS points
+        // at `teb`, not at address 0 (so this is genuinely exercising
+        // the FS-excursion path, not accidentally hitting the same
+        // null-pointer case the plain call32 test already covers).
+        let mut bytes = vec![0xC7, 0x05];
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        bytes.push(0xC3);
+        let code = guest_code(&bytes);
+        let esp = guest_stack();
+        // Safety: `code`/`esp` as the plain call32_catching_faults
+        // test; `teb` a fresh, valid, mapped low address;
+        // `require_fsgsbase` confirmed above.
+        let result = unsafe { call32_with_fs32_catching_faults(code, esp, teb) };
+        let fault = result.expect_err("a null-pointer write should fault, not succeed");
+        assert_eq!(fault.kind, FaultKind32::AccessViolation);
+        assert_eq!(fault.address, 0);
+    }
+
+    #[test]
+    fn ordinary_rust_code_keeps_working_after_a_fault_caught_during_an_fs_excursion() {
+        if !require_fsgsbase() {
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        let teb = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        let mut bytes = vec![0xC7, 0x05];
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.push(0xC3);
+        let code = guest_code(&bytes);
+        let esp = guest_stack();
+        // Safety: as above.
+        let result = unsafe { call32_with_fs32_catching_faults(code, esp, teb) };
+        assert!(result.is_err());
+
+        // The real regression this guards against: if the entry
+        // trampoline's own FS fixup were missing or wrong, the fault
+        // handler's own compiled Rust — or this check, right after —
+        // would be reading through a dangling FS_BASE, the same bug
+        // `tls32`'s own tests guard against for the synchronous case.
+        let text = format!("after a caught FS-excursion fault: {:?}", vec![1, 2, 3]);
+        assert!(text.contains("after a caught"));
+
+        let ok_code = guest_code(&[0xB8, 0x09, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 9 ; ret
+        let esp2 = guest_stack();
+        let teb2 = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        // Safety: as above.
+        let second = unsafe { call32_with_fs32_catching_faults(ok_code, esp2, teb2) };
+        assert_eq!(second, Ok(9));
     }
 }
 
