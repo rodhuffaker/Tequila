@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00004044
+  DeleteCriticalSection hint=289
+  EnterCriticalSection hint=324
+  InitializeCriticalSection hint=903
+  InitializeCriticalSectionAndSpinCount hint=904
+  LeaveCriticalSection hint=1001
+  TryEnterCriticalSection hint=1467

@@ -583,6 +583,73 @@ impl Imports {
             u32::from(unsafe { close(fd) } == 0)
         });
     }
+
+    /// Binds `KERNEL32.dll`'s whole `CRITICAL_SECTION` family -
+    /// `InitializeCriticalSection`/`InitializeCriticalSectionAndSpinCount`,
+    /// `EnterCriticalSection`/`TryEnterCriticalSection`,
+    /// `LeaveCriticalSection`, `DeleteCriticalSection` - to real no-op
+    /// semantics. Unlike every earlier "honest simplification" in
+    /// this file, these aren't simplified at all: this loader runs
+    /// exactly one guest thread, so real contention for a critical
+    /// section is not a case this loader simplifies away - it is a
+    /// case that cannot occur here, the same way
+    /// `GetCurrentThreadId`'s single real answer already is the
+    /// whole truth for a loader with only one thread to ask about.
+    /// `EnterCriticalSection`/`TryEnterCriticalSection` always
+    /// succeed immediately (`TryEnterCriticalSection` resumes with
+    /// `TRUE`) because there is never another thread already holding
+    /// the section to wait on or fail against; `LeaveCriticalSection`/
+    /// `DeleteCriticalSection` do nothing because there is no second
+    /// thread whose later `Enter` call needs anything undone first.
+    ///
+    /// This matters well beyond any fixture that calls these
+    /// directly: several real C runtimes, MinGW's included, call
+    /// `InitializeCriticalSection` during CRT startup to serialize
+    /// their own heap allocator - a real guest's `main` never even
+    /// running without it bound is a more realistic failure mode
+    /// than a guest that calls these by name itself.
+    ///
+    /// `InitializeCriticalSection`/`InitializeCriticalSectionAndSpinCount`
+    /// zero the real 32-bit `RTL_CRITICAL_SECTION`'s own 24 bytes at
+    /// `lpCriticalSection` - not load-bearing for this loader's own
+    /// no-op `Enter`/`Leave` (neither one ever reads the structure
+    /// back), but a deterministic, documented value beats leaving
+    /// whatever garbage the guest's own stack or `.bss` already held,
+    /// on the chance something else ever inspects it.
+    pub fn bind_standard_critical_section(&mut self) {
+        /// The real size of 32-bit Windows's own `RTL_CRITICAL_SECTION`:
+        /// `DebugInfo`/`LockCount`/`RecursionCount`/`OwningThread`/
+        /// `LockSemaphore`/`SpinCount`, six 4-byte fields.
+        const CRITICAL_SECTION_BYTES: usize = 24;
+
+        fn zero_critical_section(addr: u32) {
+            let ptr = addr as usize as *mut u8;
+            // Safety: the guest's own `CRITICAL_SECTION`-sized
+            // buffer, the same trust this loader already places in
+            // every other guest-supplied pointer.
+            unsafe { std::ptr::write_bytes(ptr, 0, CRITICAL_SECTION_BYTES) };
+        }
+
+        self.bind("KERNEL32.dll", "InitializeCriticalSection", 1, |args| {
+            zero_critical_section(args[0]);
+            0
+        });
+        self.bind(
+            "KERNEL32.dll",
+            "InitializeCriticalSectionAndSpinCount",
+            2,
+            |args| {
+                zero_critical_section(args[0]);
+                1 // TRUE: this loader never fails to "initialize" one.
+            },
+        );
+        self.bind("KERNEL32.dll", "EnterCriticalSection", 1, |_args| 0);
+        self.bind("KERNEL32.dll", "TryEnterCriticalSection", 1, |_args| {
+            1 // TRUE: never contended, so never anything to fail.
+        });
+        self.bind("KERNEL32.dll", "LeaveCriticalSection", 1, |_args| 0);
+        self.bind("KERNEL32.dll", "DeleteCriticalSection", 1, |_args| 0);
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -1914,6 +1981,31 @@ mod tests {
         let mut imports = Imports::new();
         imports.bind_standard_console_output();
         imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_critical_section_survives_the_whole_real_call_sequence() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_criticalsection32.exe's own entry() first fills its
+        // static CRITICAL_SECTION with 0xFF (so the zero-check below
+        // is a real proof InitializeCriticalSection actually wrote
+        // something, not a tautology a fresh zeroed .bss variable
+        // would pass regardless), then exercises every bound
+        // function in the family - returning one of several distinct
+        // sentinels so a failure here points at exactly which import
+        // misbehaved.
+        let exe = include_bytes!("../../../tests/pe32/entry_criticalsection32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_critical_section();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

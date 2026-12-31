@@ -2697,3 +2697,54 @@ Not done: no two-pass `__finally` unwind semantics; resources;
 CRT-level termination; `LoadLibrary`/`GetProcAddress`; synchronization
 primitives; and everything else a real application beyond this
 handful of fixtures would actually call.
+
+## `CRITICAL_SECTION`: a whole family bound to real no-ops, not simplified ones
+
+Picks up the "synchronization primitives" item the last entry's own
+"not done" list named. `Imports::bind_standard_critical_section`
+(`tequila-loader32`) binds `InitializeCriticalSection`/
+`InitializeCriticalSectionAndSpinCount`, `EnterCriticalSection`/
+`TryEnterCriticalSection` (the latter resuming with `TRUE`),
+`LeaveCriticalSection`, and `DeleteCriticalSection`. Unlike every
+earlier "honest simplification" bound so far, these aren't
+simplified at all: this loader runs exactly one guest thread, so
+real contention for a critical section is not a case being
+approximated away - it is a case that structurally cannot occur
+here, the same way `GetCurrentThreadId`'s single real answer already
+*is* the whole truth for a loader with only one thread to ask about.
+`Initialize`/`InitializeAndSpinCount` zero the real 32-bit
+`RTL_CRITICAL_SECTION`'s own 24 bytes - not load-bearing for the
+no-op `Enter`/`Leave` (neither ever reads the structure back), but a
+deterministic value beats leaving whatever garbage the guest's own
+stack or `.bss` already held.
+
+This matters past any fixture that calls the family directly:
+several real C runtimes, MinGW's included, call
+`InitializeCriticalSection` during their own startup to serialize
+heap access - a real guest's `main` never even running without this
+bound is a more realistic failure mode than a guest that calls these
+by name itself.
+
+New fixture `entry_criticalsection32.c`: deliberately fills a static
+`CRITICAL_SECTION` with `0xFF` before calling `Initialize` (so the
+zero-check afterward is a real proof something was written, not a
+tautology a fresh, already-zero `.bss` variable would pass
+regardless), then exercises every bound function in the family,
+returning a distinct `0xDEAD000N` sentinel naming exactly which step
+failed, or `0x600DF00D` if every step succeeded.
+
+Sanity-checked the hard way: shrank the zeroing write from 24 bytes
+to `0`, rebuilt, and confirmed the fixture's own `0xDEAD0001`
+sentinel (the zero-check failing, exactly as predicted) came back
+instead of silently passing — then restored the real byte count and
+reconfirmed success.
+
+`tequila-loader32` gained 1 test (24, was 23). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 564
+passed, 1 ignored, every run. `cargo clippy --workspace --all-targets`:
+no new warnings.
+
+Not done: no two-pass `__finally` unwind semantics; resources;
+CRT-level termination; `LoadLibrary`/`GetProcAddress`; and everything
+else a real application beyond this handful of fixtures would
+actually call.
