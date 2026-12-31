@@ -83,8 +83,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tequila_abi32::{
-    call32_with_fs32, fsgsbase_available, mmap32bit_at, mprotect32, munmap32, Gate, GateOutcome,
-    PROT_EXEC, PROT_READ, PROT_WRITE,
+    call32_catching_faults, call32_with_fs32, fsgsbase_available, mmap32bit_at, mprotect32,
+    munmap32, FaultFrame32, Gate, GateOutcome, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
 
@@ -367,6 +367,16 @@ pub enum LoadError {
     /// Refusing to load is the honest choice here, not running the
     /// image anyway with `FS` pointing at nothing it expects.
     TlsRequiresFsgsbase,
+    /// A hardware fault in the guest (a bad write, divide-by-zero, an
+    /// illegal instruction...) that nothing in the guest itself caught —
+    /// this loader has no real structured-exception-handling support
+    /// yet (no `fs:[0]` chain walked, no guest handler ever called), so
+    /// every guest fault ends the run this way. A real, meaningful
+    /// improvement over the alternative, though: before
+    /// [`tequila_abi32::call32_catching_faults`] existed, this was a
+    /// real `SIGSEGV` (or similar) that killed the whole host process,
+    /// not a `Result` this caller could do anything about.
+    GuestFault(FaultFrame32),
 }
 
 impl From<PeError> for LoadError {
@@ -386,6 +396,11 @@ impl std::fmt::Display for LoadError {
             LoadError::TlsRequiresFsgsbase => write!(
                 f,
                 "image declares a TLS directory, but this host's CPU/kernel cannot provide a real FS segment for it"
+            ),
+            LoadError::GuestFault(fault) => write!(
+                f,
+                "guest fault: {:?} at eip=0x{:08x}, address=0x{:08x}",
+                fault.kind, fault.eip, fault.address
             ),
         }
     }
@@ -563,10 +578,18 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     // When `teb` is `Some`, it is a fresh, valid mapping `build_tls_teb`
     // just built, and `fsgsbase_available()` was already confirmed
     // there before using it.
+    //
+    // A hardware fault only comes back as a clean `Err` for the
+    // no-TLS case so far: `call32_catching_faults` declines any fault
+    // during an FS-based excursion (see its own module doc) rather
+    // than risk running compiled Rust with `FS` still pointing at a
+    // guest TEB. A TLS-using image that faults still ends the host
+    // process today, exactly as every guest fault did before this.
     let result = match teb {
-        Some(teb_addr) => unsafe { call32_with_fs32(eip, esp32, teb_addr) },
-        None => unsafe { tequila_abi32::call32(eip, esp32) },
+        Some(teb_addr) => Ok(unsafe { call32_with_fs32(eip, esp32, teb_addr) }),
+        None => unsafe { call32_catching_faults(eip, esp32) },
     };
+    let result = result.map_err(LoadError::GuestFault)?;
 
     // This loader supports exactly one image per call and nothing it ran
     // can still reference this memory once call32 has returned (no
@@ -1388,6 +1411,30 @@ mod tests {
         let result = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
             .expect("fixture should load and run");
         assert_eq!(result, 0x100, "DLL_PROCESS_ATTACH (1) << 8 | Reserved (0)");
+    }
+
+    #[test]
+    fn a_guest_fault_comes_back_as_a_clean_error_not_a_process_crash() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_fault32.exe's entry() is `*(int*)0 = 0xDEADBEEF;` - a
+        // real SIGSEGV. Before tequila_abi32::call32_catching_faults
+        // existed, reaching this would have taken the whole test
+        // process down with it; running this test at all (rather than
+        // the harness reporting a crashed process) is most of the
+        // proof here.
+        let exe = include_bytes!("../../../tests/pe32/entry_fault32.exe");
+        // Safety: a known, trusted fixture built by this repo's own
+        // tools; it does fault, by design, but exactly the fault this
+        // loader now promises to survive.
+        let err = unsafe { load_and_run_with_imports(exe, &Imports::new()) }
+            .expect_err("a null-pointer write should surface as an Err, not succeed");
+        match err {
+            LoadError::GuestFault(fault) => {
+                assert_eq!(fault.kind, tequila_abi32::FaultKind32::AccessViolation);
+                assert_eq!(fault.address, 0);
+            }
+            other => panic!("expected LoadError::GuestFault, got {other:?}"),
+        }
     }
 
     #[test]

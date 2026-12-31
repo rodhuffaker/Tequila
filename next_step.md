@@ -2180,3 +2180,70 @@ Not done: TLS callback invocation only ever reports
 events - this loader has no process-detach moment or second thread to
 report one for); exceptions, resources, CRT-level termination, and
 every other real Win32 import.
+
+## SEH, part one: surviving a guest's own hardware fault
+
+Before this, a 32-bit guest's own bug - a null write, a bad jump - was
+a real `SIGSEGV` delivered to *this process*, which killed it: one
+guest mistake took the whole host down, tests included. That's the
+gap this closes, deliberately not yet the bigger one (real `fs:[0]`
+structured exception handling, walking the guest's own chain and
+calling its handler) - this is "the host survives," not yet "the
+guest can catch it," staged the same way TLS was.
+
+`tequila_abi32::call32_catching_faults` is `call32` with a signal
+handler (`fault32.rs`, new) behind it: on `SIGSEGV`/`SIGBUS`/`SIGFPE`/
+`SIGILL`, it checks `CS` is still `0x23` - a reliable test, since
+nothing else in this process ever sets it - builds a `FaultFrame32`
+from the guest's own register state at the fault (the low 32 bits of
+each host GPR, already exactly the guest's real registers under
+compat-mode's own zero-extension), and redirects straight to
+`trampoline::exit32_addr()`: the *same* stub a guest's own `ret`
+already reaches on a normal return. No new assembly at all - that
+stub is pure control transfer (a far jump, then an indirect jump
+through the resume slot) with no register dependency of its own, so
+retargeting `RIP` there from the signal handler is the entire fix.
+`tequila-loader32` wires this into `entry()`'s own call site (the
+no-TLS path only, see below) and surfaces a caught fault as a new
+`LoadError::GuestFault`, not a crash.
+
+Found the hard way *why* the obvious-looking alternative ("just leave
+`RIP` where it was and let it keep going") is wrong, not guessed:
+tried it first, and the fixture hung instead of crashing - a null
+write re-faults on the *exact same instruction* forever, since
+nothing about the fault ever changes if `RIP` doesn't move. Confirmed
+with `gdb`/a kill, then fixed by redirecting to `exit32_addr()` for
+real.
+
+**Scoped out on purpose, not yet done:** a fault during an FS-based
+(`call32_with_fs32`/TLS) excursion is still left exactly as fatal as
+before. `fault32.rs`'s own module doc explains why: this handler is
+ordinary compiled Rust, and Rust's own thread-local machinery reaches
+through `FS` the same way the host's own code always does - if `FS`
+still pointed at a guest TEB when this ran, the first such access
+(even one this handler's own prologue might make) would read through
+a dangling pointer, the exact hazard `tequila_gate_glue` already
+fixes for a *synchronous* gate call by flipping `FS` back in
+hand-written assembly before any compiled Rust runs. Doing that
+safely from an *asynchronous* signal handler needs more care than
+this first pass gives it, so `call32_with_fs32` now sets a new
+`IN_FS_EXCURSION` flag for its own duration, and the handler declines
+(chains to whatever was there before, i.e. the old, fatal behavior)
+whenever it's set. Also not done: no dedicated alternate signal
+stack (delivered on the guest's own, so a near-exhausted guest stack
+could still lose this race), and `SIGTRAP` is not caught.
+
+Proof fixture: `entry_fault32.s`, `entry()` = a deliberate null-pointer
+write. `tequila-abi32` gained 3 new tests (20 total, was 17):
+real `AccessViolation` survival, ordinary code still returning
+normally through the same entry point, and the guest stack still
+usable for a second, unrelated call right after a caught fault.
+`tequila-loader32` gained 1 (18 total, was 17). `cargo test
+--workspace`, debug and release, 5+ repetitions each: all green,
+546 total. `cargo clippy`: no new warnings in any file this touched.
+
+Not done: real guest-visible SEH (`fs:[0]` chain walking, calling the
+guest's own handler, `EXCEPTION_RECORD`/`CONTEXT` construction,
+`EXCEPTION_CONTINUE_EXECUTION` support); fault-catching during an
+FS/TLS excursion; resources; CRT-level termination; and every other
+real Win32 import.

@@ -3,3 +3,12 @@ name = "tequila-abi32"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+# For fault32.rs's signal handling only (sigaction/siginfo_t/ucontext_t):
+# real structs with a kernel-matching layout, same crate
+# `tequila-host-linux` already trusts for the 64-bit equivalent, instead
+# of hand-declaring them (a silent, hard-to-debug layout bug, not a
+# compile error, is too easy to introduce that way). Everything else in
+# this crate still goes through raw `syscall`/`mmap`, unchanged.
+libc = "0.2"

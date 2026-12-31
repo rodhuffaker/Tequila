@@ -42,10 +42,12 @@
 compile_error!("tequila-abi32 supports x86-64 hosts only");
 
 mod asm;
+mod fault32;
 mod gate;
 mod tls32;
 mod trampoline;
 
+pub use fault32::{call32_catching_faults, FaultFrame32, FaultKind32};
 pub use gate::{Gate, GateOutcome};
 pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{

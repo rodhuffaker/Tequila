@@ -643,3 +643,67 @@ mod tls32 {
     }
 }
 
+mod fault32 {
+    use super::{guest_code, guest_stack};
+    use crate::fault32::{call32_catching_faults, FaultKind32};
+    use crate::trampoline::test_support::Cleanup;
+
+    #[test]
+    fn a_null_pointer_write_comes_back_as_an_access_violation_not_a_crash() {
+        let _cleanup = Cleanup::new();
+        // mov dword ptr [0], 0xDEADBEEF ; ret
+        let mut bytes = vec![0xC7, 0x05];
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        bytes.push(0xC3);
+        let code = guest_code(&bytes);
+        let esp = guest_stack();
+        // Safety: `code` is a fresh, valid 32-bit instruction sequence
+        // (it does fault, by design, but that is exactly what this
+        // function promises to survive); `esp` a fresh guest stack.
+        let result = unsafe { call32_catching_faults(code, esp) };
+        let fault = result.expect_err("a null-pointer write should fault, not succeed");
+        assert_eq!(fault.kind, FaultKind32::AccessViolation);
+        assert_eq!(fault.address, 0);
+        assert_eq!(
+            fault.eip, code,
+            "EIP should point at the faulting instruction itself, not somewhere else"
+        );
+    }
+
+    #[test]
+    fn ordinary_code_still_returns_normally_through_the_same_entry_point() {
+        let _cleanup = Cleanup::new();
+        // mov eax, 0x42 ; ret
+        let code = guest_code(&[0xB8, 0x42, 0x00, 0x00, 0x00, 0xC3]);
+        let esp = guest_stack();
+        // Safety: as in the top-level `returns_a_constant_from_real_32_bit_code` test.
+        let result = unsafe { call32_catching_faults(code, esp) };
+        assert_eq!(result, Ok(0x42));
+    }
+
+    #[test]
+    fn the_guest_stack_still_works_normally_after_a_caught_fault() {
+        let _cleanup = Cleanup::new();
+        let mut bytes = vec![0xC7, 0x05];
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.push(0xC3);
+        let faulting_code = guest_code(&bytes);
+        let esp1 = guest_stack();
+        // Safety: as above.
+        let first = unsafe { call32_catching_faults(faulting_code, esp1) };
+        assert!(first.is_err());
+
+        let ok_code = guest_code(&[0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3]); // mov eax, 7 ; ret
+        let esp2 = guest_stack();
+        // Safety: as above.
+        let second = unsafe { call32_catching_faults(ok_code, esp2) };
+        assert_eq!(
+            second,
+            Ok(7),
+            "a caught fault must not leave call32 itself unusable afterward"
+        );
+    }
+}
+

@@ -25,3 +25,4 @@ difference from the `tests/pe/` fixtures beyond the compiler itself.
 | `entry_gettickcount32` | `tequila-loader32`'s `GetTickCount` binding, checked against a real wall-clock sandwich bound rather than an exact value |
 | `entry_tls32` | `tequila-loader32`'s TLS/TEB wiring, against a real native PE32 TLS directory — hand-assembled, not compiled (see its own `.s` source's comment for why), via `i686-w64-mingw32-ld`'s real `_tls_used` convention |
 | `entry_tlscallback32` | `tequila-loader32`'s TLS callback invocation, with a real non-null `AddressOfCallBacks` — checks the exact stdcall arguments passed (`DllHandle`/`Reason`/`Reserved`) and that the callback runs before `entry()` |
+| `entry_fault32` | `tequila-loader32`'s fault-catching (`LoadError::GuestFault`) — a deliberate null-pointer write, checking that the host process survives a real guest `SIGSEGV` instead of dying with it |

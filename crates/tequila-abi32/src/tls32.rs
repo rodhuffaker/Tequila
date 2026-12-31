@@ -158,8 +158,17 @@ pub unsafe fn call32_with_fs32(eip: u32, esp32: u32, fs_base: u32) -> u32 {
     install_ldt_entry(fs_base);
     let resume_slot = trampoline::resume_slot_addr();
     let exit32 = trampoline::exit32_addr();
+    // `fault32.rs`'s own signal handler checks this before doing
+    // anything that might touch `FS` through ordinary compiled Rust -
+    // see its module doc for why a fault during this excursion isn't
+    // safe for it to handle yet. Set for the whole excursion, not just
+    // around the asm call, since a signal can land anywhere in here
+    // once `FS` is switched.
+    crate::fault32::IN_FS_EXCURSION.store(true, std::sync::atomic::Ordering::Release);
     // Safety: forwarded to the caller; `resume_slot`/`exit32` are this
     // process's own trampoline addresses, always valid once
     // initialized, exactly as in `call32` itself.
-    unsafe { asm::tequila_call32_with_fs(resume_slot, exit32, eip, esp32, LDT_SELECTOR) }
+    let result = unsafe { asm::tequila_call32_with_fs(resume_slot, exit32, eip, esp32, LDT_SELECTOR) };
+    crate::fault32::IN_FS_EXCURSION.store(false, std::sync::atomic::Ordering::Release);
+    result
 }

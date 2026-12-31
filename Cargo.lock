@@ -1686,6 +1686,9 @@ dependencies = [
 [[package]]
 name = "tequila-abi32"
 version = "0.2.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "tequila-cli"

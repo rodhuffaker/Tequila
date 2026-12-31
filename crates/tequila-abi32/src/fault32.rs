@@ -1,0 +1,226 @@
+//! Hardware faults in 32-bit guest code, survived.
+//!
+//! Without this, a 32-bit guest's own bug — a null write, a bad jump, an
+//! `int 3` it never meant to hit — is a real `SIGSEGV`/`SIGBUS`/`SIGFPE`/
+//! `SIGILL` delivered to *this process*, which by default kills it: one
+//! guest mistake takes the whole host down with it, including every other
+//! guest it might be running. [`call32_catching_faults`] is
+//! [`crate::call32`] with that fault turned into an `Err` instead.
+//!
+//! **Scope, on purpose, for now:** this only catches a fault while the
+//! current excursion is *not* an FS-based ([`crate::call32_with_fs32`])
+//! one. Reaching this handler at all means CS is still `0x23` — a
+//! genuinely reliable signal, since nothing else in this process ever
+//! sets it — but the signal handler itself is ordinary compiled Rust, and
+//! Rust's own thread-local machinery (the allocator, panic bookkeeping,
+//! anything a called function happens to touch) reaches through `FS` the
+//! same way the host's own code always does. If `FS` were still pointing
+//! at a guest TEB (an active `call32_with_fs32` excursion) when this
+//! runs, the very first such access would read through a dangling
+//! pointer — the exact hazard `asm.rs`'s own module doc describes
+//! `tequila_gate_glue` fixing for a *synchronous* gate call, by flipping
+//! `FS` back in hand-written assembly before any compiled Rust runs at
+//! all. Doing that safely from an *asynchronous* signal handler — whose
+//! own entry is compiler-generated, not hand-written — needs more care
+//! than this first pass gives it, so [`IN_FS_EXCURSION`] is checked
+//! first and such a fault is left exactly as fatal as it is today.
+//!
+//! **Also not yet done:** this signal is delivered on whatever stack was
+//! current at fault time — the guest's own, typically — not a dedicated
+//! alternate stack the way `tequila-host-linux`'s equivalent uses for the
+//! 64-bit case; a guest already at the edge of a near-exhausted stack
+//! could still lose this race. `SIGTRAP` (so `int3`/single-step) is not
+//! caught either.
+//!
+//! The redirect itself needs no new assembly at all: it retargets the
+//! faulting context's `RIP` to [`trampoline::exit32_addr`] — the same
+//! stub a guest's own ordinary `ret` already reaches on a normal return,
+//! still 32-bit (`CS` stays `0x23`, exactly what it already is) and
+//! touching no register this function depends on, so it needs nothing
+//! else set up first. From there the already-proven two-hop path (far
+//! jump to 64-bit, then the indirect jump through the resume slot) takes
+//! over exactly as it does for a real guest return, landing back in
+//! [`crate::call32`]'s own cleanup with the guest's registers at the
+//! moment of the fault left for [`call32_catching_faults`] to read back
+//! out of [`LAST_FAULT`], not in `EAX` the way a real return value would
+//! be.
+
+use std::cell::Cell;
+use std::ffi::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
+
+use crate::trampoline;
+
+/// What the guest was doing when it faulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind32 {
+    /// An access the memory did not allow; see [`FaultFrame32::address`].
+    AccessViolation,
+    IntegerDivideByZero,
+    IntegerOverflow,
+    FloatException,
+    IllegalInstruction,
+    /// A misaligned or otherwise impossible access (`SIGBUS`).
+    DataMisaligned,
+}
+
+/// The guest's own 32-bit register state at the moment of the fault —
+/// the low 32 bits of each host GPR at that instant are exactly the
+/// guest's real registers, zero-extended by the CPU itself on every
+/// 32-bit write while in compatibility mode, so no masking is needed
+/// beyond the `u32` truncation already applied when this was built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaultFrame32 {
+    pub kind: FaultKind32,
+    /// For `AccessViolation`/`DataMisaligned`, the address that was
+    /// touched; `0` for every other kind.
+    pub address: u32,
+    pub eip: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+    pub esi: u32,
+    pub edi: u32,
+    pub ebp: u32,
+    pub esp: u32,
+    pub eflags: u32,
+}
+
+thread_local! {
+    static LAST_FAULT: Cell<Option<FaultFrame32>> = const { Cell::new(None) };
+}
+
+/// Set for the whole duration of a [`crate::call32_with_fs32`] excursion
+/// (by that function itself): tells this module's handler "`FS` may not
+/// be the host's own right now" — see this module's own doc for why that
+/// means declining the fault rather than handling it, for now.
+pub(crate) static IN_FS_EXCURSION: AtomicBool = AtomicBool::new(false);
+
+const SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGFPE, libc::SIGILL];
+const FPE_INTOVF: c_int = 2;
+
+static mut PREVIOUS: [std::mem::MaybeUninit<libc::sigaction>; 4] =
+    [const { std::mem::MaybeUninit::zeroed() }; 4];
+static INSTALL: Once = Once::new();
+
+/// Hands the signal to whoever had it installed before this module did —
+/// a fault outside any of our own excursions is not ours to intercept.
+///
+/// # Safety
+/// Called from the signal handler with its own arguments.
+unsafe fn chain(index: usize, sig: c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    // Safety: PREVIOUS[index] was filled before the handler was
+    // installed and is not written again.
+    let previous = unsafe { (*std::ptr::addr_of!(PREVIOUS))[index].assume_init_ref() };
+    let handler = previous.sa_sigaction;
+    if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
+        unsafe { libc::signal(sig, libc::SIG_DFL) };
+    } else if previous.sa_flags & libc::SA_SIGINFO != 0 {
+        let f: extern "C" fn(c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            unsafe { std::mem::transmute(handler) };
+        f(sig, info, ctx);
+    } else {
+        let f: extern "C" fn(c_int) = unsafe { std::mem::transmute(handler) };
+        f(sig);
+    }
+}
+
+extern "C" fn on_fault(sig: c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    let index = SIGNALS.iter().position(|s| *s == sig).unwrap_or(0);
+    // Safety: the kernel passes a valid `siginfo_t` and `ucontext_t`;
+    // every field read below is one the kernel always fills in for
+    // these signals.
+    unsafe {
+        let uc = ctx as *mut libc::ucontext_t;
+        let gregs = &mut (*uc).uc_mcontext.gregs;
+        let cs = gregs[libc::REG_CSGSFS as usize] as u64 & 0xFFFF;
+        // Not one of our own 32-bit excursions (CS is the one thing
+        // nothing else in this process ever sets to 0x23), or FS may
+        // not be safe for this handler's own compiled Rust to run with
+        // (see this module's doc) — not ours to handle.
+        if cs != u64::from(crate::USER_CS32) || IN_FS_EXCURSION.load(Ordering::Acquire) {
+            return chain(index, sig, info, ctx);
+        }
+
+        let kind = match sig {
+            libc::SIGSEGV => FaultKind32::AccessViolation,
+            libc::SIGBUS => FaultKind32::DataMisaligned,
+            libc::SIGILL => FaultKind32::IllegalInstruction,
+            libc::SIGFPE => {
+                if (*info).si_code == FPE_INTOVF {
+                    FaultKind32::IntegerOverflow
+                } else {
+                    FaultKind32::IntegerDivideByZero
+                }
+            }
+            _ => FaultKind32::AccessViolation,
+        };
+        let address = match kind {
+            FaultKind32::AccessViolation | FaultKind32::DataMisaligned => {
+                (*info).si_addr() as u64 as u32
+            }
+            _ => 0,
+        };
+        let frame = FaultFrame32 {
+            kind,
+            address,
+            eip: gregs[libc::REG_RIP as usize] as u32,
+            eax: gregs[libc::REG_RAX as usize] as u32,
+            ebx: gregs[libc::REG_RBX as usize] as u32,
+            ecx: gregs[libc::REG_RCX as usize] as u32,
+            edx: gregs[libc::REG_RDX as usize] as u32,
+            esi: gregs[libc::REG_RSI as usize] as u32,
+            edi: gregs[libc::REG_RDI as usize] as u32,
+            ebp: gregs[libc::REG_RBP as usize] as u32,
+            esp: gregs[libc::REG_RSP as usize] as u32,
+            eflags: gregs[libc::REG_EFL as usize] as u32,
+        };
+        LAST_FAULT.with(|f| f.set(Some(frame)));
+
+        // Redirect to the same exit stub a guest's own `ret` already
+        // reaches on a normal return — see this module's doc for why
+        // nothing else needs to change (R8/R9/R10, which that path's
+        // own cleanup depends on, were never touched by compat-mode
+        // guest code in the first place, so they're still exactly
+        // right).
+        gregs[libc::REG_RIP as usize] = trampoline::exit32_addr() as i64;
+    }
+}
+
+fn install() {
+    INSTALL.call_once(|| {
+        // Safety: installing signal handlers, once, for this process.
+        unsafe {
+            for (i, sig) in SIGNALS.iter().enumerate() {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = on_fault as *const () as usize;
+                action.sa_flags = libc::SA_SIGINFO;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(*sig, std::ptr::null(), &mut previous);
+                (*std::ptr::addr_of_mut!(PREVIOUS))[i] = std::mem::MaybeUninit::new(previous);
+                libc::sigaction(*sig, &action, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+/// As [`crate::call32`], but a hardware fault in the guest comes back as
+/// `Err(FaultFrame32)` instead of killing the process — as long as the
+/// fault happens outside any FS-based excursion; see this module's own
+/// doc for exactly what that excludes, for now.
+///
+/// # Safety
+/// Every precondition [`crate::call32`] documents.
+pub unsafe fn call32_catching_faults(eip: u32, esp32: u32) -> Result<u32, FaultFrame32> {
+    install();
+    LAST_FAULT.with(|f| f.set(None));
+    // Safety: forwarded to the caller.
+    let result = unsafe { crate::call32(eip, esp32) };
+    match LAST_FAULT.with(Cell::take) {
+        Some(frame) => Err(frame),
+        None => Ok(result),
+    }
+}
