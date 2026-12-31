@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x0000303c
+  CloseHandle hint=146
+  CreateFileA hint=210
+  ReadFile hint=1187
+  WriteFile hint=1582

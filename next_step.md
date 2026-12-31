@@ -2639,3 +2639,61 @@ CRT-level termination; and the much longer remaining list of real
 Win32 imports (`LoadLibrary`/`GetProcAddress`, file I/O beyond
 `WriteFile`, synchronization primitives, and everything else a real
 application beyond this handful of fixtures would actually call).
+
+## Real file I/O: `CreateFileA`/`ReadFile`/`CloseHandle`, and `WriteFile` generalized
+
+Completes the open/write/read/close cycle through one real file,
+continuing straight down the "every other real Win32 import" item
+the last entry's own "not done" list named first. `Imports::bind_
+standard_file_io` (`tequila-loader32`) backs each with the real
+`open(2)`/`read(2)`/`close(2)` syscalls (declared directly, matching
+this crate's own existing `extern "C"` style for `write`/`gettid`
+rather than adding a `libc` dependency): `CreateFileA`'s
+`lpFileName` is read as a real NUL-terminated guest string, same
+trust this loader already places in guest pointers elsewhere;
+`dwDesiredAccess`'s `GENERIC_WRITE` bit picks `O_WRONLY` over
+`O_RDONLY`, and `dwCreationDisposition` maps to the matching real
+`O_CREAT`/`O_EXCL`/`O_TRUNC` combination. A handle this hands out
+*is* a real fd — the same identity `GetStdHandle`'s own fixed `1`/`2`
+already relied on — so `bind_standard_console_output`'s existing
+`WriteFile` binding, which used to only accept those two fixed
+values, was generalized to accept any handle value directly: no
+separate handle table needed to keep the two methods in sync, and a
+guest with both bound can now write to a `CreateFileA`-opened file
+through the exact same `WriteFile` import it already had.
+`CloseHandle` is a real `close(2)` except on fd `1`/`2`, deliberately
+never closed for real — those are this whole *host* process's own
+stdout/stderr, shared with everything else running in it, not a
+resource `CreateFileA` ever handed this guest; it tells the guest it
+succeeded regardless, since nothing distinguishes that from real
+Windows's own behavior from the guest's side.
+
+New fixture `entry_fileio32.c`: writes a known message to a real
+(fixed) path, closes it, reopens it for reading, reads it back, and
+checks every byte round-tripped — one of several distinct
+`0xDEAD000N` sentinels names exactly which step failed, or
+`0x600DF00D` if every step succeeded. The fixed path is the same
+"real effects are fine, this is testing real behavior" choice
+`entry_writefile32.c` already makes by writing to the real OS stdout;
+`tequila-loader32`'s own tests already serialize through
+`TEST_SERIAL`, so nothing else in the same test binary can run this
+fixture concurrently with itself.
+
+Sanity-checked the hard way: deliberately inverted the
+`GENERIC_WRITE` check (`!= 0` to `== 0`), rebuilt, and confirmed the
+fixture came back with its own `0xDEAD0002` sentinel (the write step
+failing, exactly as predicted — the file opened read-only, so the
+real `write(2)` underneath `WriteFile` failed) rather than silently
+passing — then restored the correct check and reconfirmed success.
+
+`tequila-loader32` gained 1 test (23, was 22). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 563
+passed, 1 ignored, every run. `cargo clippy --workspace --all-targets`:
+no new warnings (the only new warnings surfaced by this clippy run are
+pre-existing ones in `tequila-runtime`, a crate untouched by this
+entry).
+
+Not done: no two-pass `__finally` unwind semantics; resources;
+CRT-level termination; `LoadLibrary`/`GetProcAddress`; synchronization
+primitives; and everything else a real application beyond this
+handful of fixtures would actually call.

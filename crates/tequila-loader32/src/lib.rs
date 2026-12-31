@@ -102,7 +102,24 @@ extern "C" {
     /// guest pointer is already a valid host pointer, and "deliver
     /// these bytes to stdout" is a real syscall away, not a stub.
     fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    /// The real `read(2)`, `Imports::bind_standard_file_io`'s
+    /// `ReadFile` binding's mirror image of `write` above.
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    /// The real `open(2)`, for `Imports::bind_standard_file_io`'s
+    /// `CreateFileA` binding - variadic, matching libc's own
+    /// declaration (`mode` only matters when `flags` includes
+    /// `O_CREAT`, but is harmless to always pass).
+    fn open(path: *const i8, flags: i32, ...) -> i32;
+    /// The real `close(2)`, for `Imports::bind_standard_file_io`'s
+    /// `CloseHandle` binding.
+    fn close(fd: i32) -> i32;
 }
+
+const O_RDONLY: i32 = 0x0000;
+const O_WRONLY: i32 = 0x0001;
+const O_CREAT: i32 = 0x0040;
+const O_EXCL: i32 = 0x0080;
+const O_TRUNC: i32 = 0x0200;
 
 /// One Rust function bound to a module+name pair, callable any number of
 /// times, by any number of loaded images sharing this table.
@@ -295,11 +312,13 @@ impl Imports {
             _ => INVALID_HANDLE_VALUE,
         });
         self.bind("KERNEL32.dll", "WriteFile", 5, |args| {
-            let fd = match args[0] {
-                1 => 1i32,
-                2 => 2i32,
-                _ => return 0, // FALSE: not a handle this loader ever handed out.
-            };
+            // Any handle value is accepted, not just the two this
+            // method itself hands out: a handle from
+            // `bind_standard_file_io`'s `CreateFileA` is, by this
+            // loader's own design, already a real fd - the same
+            // identity `GetStdHandle`'s fixed `1`/`2` already rely on
+            // - so `WriteFile` honoring it needs no separate lookup.
+            let fd = args[0] as i32;
             let buffer = args[1] as usize as *const std::ffi::c_void;
             let len = args[2] as usize;
             // Safety: the guest and this loader share one address
@@ -455,6 +474,113 @@ impl Imports {
             };
             // Safety: as `VirtualFree` above.
             u32::from(unsafe { munmap32(args[2] as usize, len) })
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `CreateFileA`/`ReadFile`/`CloseHandle` -
+    /// real file I/O, through the real `open(2)`/`read(2)`/`close(2)`
+    /// syscalls, completing the open/read/write/close set that
+    /// `bind_standard_console_output`'s `WriteFile` started (that
+    /// method's own `WriteFile` binding only ever worked against the
+    /// two fixed handles `GetStdHandle` hands out *before* this
+    /// method exists; binding this alongside it lets the same
+    /// `WriteFile` call also write to a handle `CreateFileA` returns,
+    /// since a handle value here already *is* a real fd, the same
+    /// identity `GetStdHandle`'s own `1`/`2` rely on - no separate
+    /// handle table to keep in sync).
+    ///
+    /// `CreateFileA`'s `lpFileName` is read as a real NUL-terminated
+    /// guest string (the same trust in guest-supplied pointers this
+    /// whole loader already places elsewhere); `dwDesiredAccess`'s
+    /// `GENERIC_READ`/`GENERIC_WRITE` bits map to `O_RDONLY`/
+    /// `O_WRONLY`/`O_RDWR`, and `dwCreationDisposition` to the real
+    /// `O_CREAT`/`O_EXCL`/`O_TRUNC` combination matching each of
+    /// `CREATE_NEW`/`CREATE_ALWAYS`/`OPEN_EXISTING`/`OPEN_ALWAYS`/
+    /// `TRUNCATE_EXISTING`'s own real-Windows semantics; a newly
+    /// created file gets real mode `0o644` - an honest default, not
+    /// an attempt to model real Windows's own ACL-based permissions,
+    /// which this loader does not implement at all. Failure (a
+    /// negative real fd) resumes with `INVALID_HANDLE_VALUE`, real
+    /// `CreateFileA`'s own failure return.
+    ///
+    /// `ReadFile` is `WriteFile`'s mirror image: a real `read(2)` into
+    /// the guest's own buffer, with the real byte count stored at
+    /// `lpNumberOfBytesRead` when that pointer is non-null.
+    ///
+    /// `CloseHandle` is a real `close(2)` - except on fd `1`/`2`,
+    /// deliberately never closed here: those numbers are this whole
+    /// *host* process's own real stdout/stderr, shared with
+    /// everything else running in it (this test binary's own output
+    /// included), not a resource `CreateFileA` ever handed this
+    /// particular guest - closing them for real would be a
+    /// process-wide side effect no guest action should be able to
+    /// cause, not a per-guest one; `CloseHandle` tells the guest it
+    /// succeeded regardless, since from the guest's own point of view
+    /// (real Windows's `CloseHandle` on a real std handle really does
+    /// close it) nothing distinguishes this from success.
+    pub fn bind_standard_file_io(&mut self) {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_NEW: u32 = 1;
+        const CREATE_ALWAYS: u32 = 2;
+        const OPEN_ALWAYS: u32 = 4;
+        const TRUNCATE_EXISTING: u32 = 5;
+        const INVALID_HANDLE_VALUE: u32 = 0xFFFF_FFFF;
+
+        self.bind("KERNEL32.dll", "CreateFileA", 7, |args| {
+            let path_ptr = args[0] as usize as *const i8;
+            // Safety: the guest's own NUL-terminated string, the same
+            // trust this loader already places in guest pointers.
+            let path = unsafe { std::ffi::CStr::from_ptr(path_ptr) };
+
+            let access = args[1];
+            let mut flags = if access & GENERIC_WRITE != 0 {
+                O_WRONLY
+            } else {
+                O_RDONLY
+            };
+            flags |= match args[4] {
+                CREATE_NEW => O_CREAT | O_EXCL,
+                CREATE_ALWAYS => O_CREAT | O_TRUNC,
+                OPEN_ALWAYS => O_CREAT,
+                TRUNCATE_EXISTING => O_TRUNC,
+                _ => 0, // OPEN_EXISTING, and anything else this loader doesn't recognize.
+            };
+
+            // Safety: `path`'s pointer is only used for the duration
+            // of this real `open(2)` call.
+            let fd = unsafe { open(path.as_ptr(), flags, 0o644) };
+            if fd < 0 {
+                INVALID_HANDLE_VALUE
+            } else {
+                fd as u32
+            }
+        });
+
+        self.bind("KERNEL32.dll", "ReadFile", 5, |args| {
+            let fd = args[0] as i32;
+            let buffer = args[1] as usize as *mut std::ffi::c_void;
+            let len = args[2] as usize;
+            // Safety: the guest's own buffer, the same trust
+            // `WriteFile` already places in its own buffer argument.
+            let n = unsafe { read(fd, buffer, len) };
+            if args[3] != 0 {
+                let out = args[3] as usize as *mut u32;
+                // Safety: as above - trusting the guest's own pointer.
+                unsafe { out.write(n.max(0) as u32) };
+            }
+            u32::from(n >= 0)
+        });
+
+        self.bind("KERNEL32.dll", "CloseHandle", 1, |args| {
+            let fd = args[0] as i32;
+            if fd == 1 || fd == 2 {
+                return 1; // See this method's own doc: never really closed.
+            }
+            // Safety: a real fd this same table's `CreateFileA`
+            // handed out, or garbage - `close(2)` on garbage just
+            // fails (EBADF), the ordinary case this loader's return
+            // value already distinguishes.
+            u32::from(unsafe { close(fd) } == 0)
         });
     }
 }
@@ -1761,6 +1887,33 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_heap32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_heap();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_file_io_round_trips_a_real_file_through_createfilea_and_readfile() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_fileio32.exe's own entry() writes a known message to
+        // a real path, closes it, reopens it for reading, and checks
+        // every byte came back exactly as written - returning one of
+        // several distinct sentinels so a failure here points at
+        // exactly which real import misbehaved. Also exercises
+        // WriteFile's generalization to an arbitrary real handle
+        // (bind_standard_console_output's own binding, bound here
+        // too, is what the fixture's first CreateFileA'd write
+        // actually calls - not a second, separate WriteFile).
+        let exe = include_bytes!("../../../tests/pe32/entry_fileio32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_console_output();
+        imports.bind_standard_file_io();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
