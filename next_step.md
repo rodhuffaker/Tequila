@@ -3548,3 +3548,74 @@ regardless of the guest's real active code page (a far bigger,
 separate undertaking - real code-page-aware decoding, not just
 `CP_UTF8`); everything else this log's own running "not done" list
 already names.
+
+## ADVAPI32.dll: RegOpenKeyExW/RegQueryValueExW/RegCloseKey, tequila-loader32's second real module
+
+The real installer's own `ADVAPI32.dll` imports split into two
+clusters: three plain registry functions, and ten SID/token/security
+descriptor functions (`AllocateAndInitializeSid`,
+`ConvertStringSecurityDescriptorToSecurityDescriptorW`,
+`OpenProcessToken`, and the rest) for a much later increment. Bound
+the registry three - the real installer's *only* registry imports,
+all read-only; it never calls `RegCreateKeyExW` or any
+`RegSetValueEx*`.
+
+This loader has no real Windows/Wine registry of its own to read from
+- unlike every binding so far, there was no genuine system behavior to
+fall back on for an unseeded key. Confirmed against Wine's own
+`dlls/kernelbase/registry.c` that this is itself real, honest Windows
+behavior: a key nobody created really does fail with
+`ERROR_FILE_NOT_FOUND` on a real, fresh system, not a special case
+this loader invented. `bind_standard_registry` returns a new
+`RegistrySeed` handle a caller - today, only a test; maybe eventually
+a real host handing this loader an actual Wine prefix's registry
+contents - uses to make specific keys and values real before running
+a guest, through `RegistrySeed::set_value`.
+
+Confirmed directly in Wine's source, not assumed: the five predefined
+roots (`HKEY_CLASSES_ROOT`/`_CURRENT_USER`/`_LOCAL_MACHINE`/`_USERS`/
+`_CURRENT_CONFIG`) are never real handles - opening one with an empty
+subkey name returns the same value back without a real open
+(`RegOpenKeyExW`'s own early special case), and closing one is a
+no-op `ERROR_SUCCESS` that never touches the handle table at all
+(`RegCloseKey`'s own `hkey >= (HKEY)0x80000000` check) - only a
+genuine handle this loader itself allocated is ever really removed,
+so closing it twice is a real, detectable `ERROR_INVALID_HANDLE` the
+second time. `RegQueryValueExW`'s own easy-to-miss real detail,
+confirmed the same way: a destination buffer too small for the real
+value still writes the real type and the real required size back
+through `lpType`/`lpcbData` before returning `ERROR_MORE_DATA` - only
+a value that genuinely does not exist leaves both untouched. Key and
+value names are matched case-insensitively, real Windows's own
+documented registry behavior.
+
+New fixture `entry_registry32.c`: the Rust test seeds
+`HKEY_CURRENT_USER\Software\Tequila`'s `Version` (`REG_SZ`, `"1.0"`)
+before running it; the fixture opens `HKEY_CURRENT_USER` itself with
+an empty name, fails to open an unseeded key, opens the seeded one,
+queries its value three ways (size-query, too-small buffer,
+correctly-sized buffer), fails on a missing value name, and exercises
+`RegCloseKey`'s three cases (a real handle, a predefined root, a
+`NULL` handle) including the double-close failure. Sanity-checked the
+hard way, twice: removed `RegQueryValueExW`'s own type/size write-back
+on the overflow path (failed at exactly the predicted check); made
+`RegCloseKey` stop actually removing a handle from the table (failed
+at exactly the predicted double-close check). Both reverted after
+confirming.
+
+`tequila-loader32` gained 1 more test (31, was 30). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 576
+passed, 1 ignored (up from 575), every run. `cargo clippy -p tequila-
+loader32 --all-targets`: no new warnings (the same three pre-existing
+ones, in `tequila-pe`, untouched).
+
+Not done: the ten SID/token/security-descriptor `ADVAPI32.dll`
+imports the real installer also names; `RegCreateKeyExW`/
+`RegSetValueExW`/`RegDeleteKeyW` (not in the real installer's own
+import list, so not attempted here); real subkey enumeration
+(`RegEnumKeyExW`/`RegEnumValueW` - this table tracks only plain
+string paths, no real hierarchy walk); `comctl32.dll`'s
+`InitCommonControls`, the real installer's only import from a fifth
+module; `user32.dll`'s sixteen imports (a real message-loop-shaped
+module, a much bigger undertaking); everything else this log's own
+running "not done" list already names.

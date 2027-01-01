@@ -1,0 +1,4 @@
+ADVAPI32.dll iat=0x00003038
+  RegCloseKey hint=614
+  RegOpenKeyExW hint=663
+  RegQueryValueExW hint=676

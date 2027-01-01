@@ -1509,6 +1509,250 @@ impl Imports {
             0 // Real S_OK.
         });
     }
+
+    /// Binds `ADVAPI32.dll`'s `RegOpenKeyExW`/`RegQueryValueExW`/
+    /// `RegCloseKey` - the real installer's only three registry
+    /// imports, all read-only (it never calls `RegCreateKeyExW` or
+    /// any `RegSetValueEx*`) - against a fresh, empty, seedable table
+    /// this method returns a [`RegistrySeed`] handle for. This loader
+    /// has no real Windows/Wine registry of its own to read from, so
+    /// unlike every binding so far, there is no genuine system
+    /// behavior to fall back on for a key nobody seeded: that is
+    /// itself real, honest Windows behavior (`ERROR_FILE_NOT_FOUND`,
+    /// confirmed against Wine's `dlls/kernelbase/registry.c`) for
+    /// what a real, freshly installed system would tell an installer
+    /// probing for a key that genuinely is not there.
+    ///
+    /// Real Windows's five predefined roots this loader recognizes -
+    /// `HKEY_CLASSES_ROOT`, `HKEY_CURRENT_USER`, `HKEY_LOCAL_MACHINE`,
+    /// `HKEY_USERS`, `HKEY_CURRENT_CONFIG` - are never real handles:
+    /// opening one with an empty subkey name returns the same value
+    /// back (confirmed: `RegOpenKeyExW`'s own early special-case, not
+    /// a real open), and closing one is a no-op returning
+    /// `ERROR_SUCCESS` without touching the table at all (confirmed:
+    /// `RegCloseKey`'s own `hkey >= (HKEY)0x80000000` check) - a real,
+    /// genuine handle this loader itself allocated is the only kind
+    /// `RegCloseKey` ever actually removes.
+    ///
+    /// `RegQueryValueExW`'s own real, easy-to-miss detail, confirmed
+    /// directly in Wine's source rather than assumed: a destination
+    /// buffer too small for the real value still writes the real
+    /// type and the real required size back through `lpType`/
+    /// `lpcbData` before returning `ERROR_MORE_DATA` - only a value
+    /// that genuinely does not exist leaves both untouched. The
+    /// `NULL`-destination size-query convention every other
+    /// string-producing import here already honors applies the same
+    /// way: `lpData == NULL` asks only for the real size and type,
+    /// never a partial copy.
+    ///
+    /// Every key and value name is matched case-insensitively (real
+    /// Windows's own documented registry behavior) by lowercasing both
+    /// sides before comparing, the same approach
+    /// `tequila-runtime`'s own, separate registry implementation
+    /// (`behaviors/registry.rs`, built on a real persistent tree this
+    /// minimal loader has no equivalent of) already takes. Unlike that
+    /// implementation, this one tracks no subkey hierarchy beyond
+    /// plain string paths - enough for the real installer's own flat
+    /// probes, not a general registry.
+    pub fn bind_standard_registry(&mut self) -> RegistrySeed {
+        const ERROR_SUCCESS: u32 = 0;
+        const ERROR_FILE_NOT_FOUND: u32 = 2;
+        const ERROR_INVALID_HANDLE: u32 = 6;
+        const ERROR_INVALID_PARAMETER: u32 = 87;
+        const ERROR_MORE_DATA: u32 = 234;
+
+        fn read_wide_string(ptr: u32) -> String {
+            if ptr == 0 {
+                return String::new();
+            }
+            let mut units = Vec::new();
+            let mut p = ptr as usize as *const u16;
+            loop {
+                // Safety: a real NUL-terminated UTF-16LE guest string
+                // has a real `u16` 0 somewhere at or after `ptr`, the
+                // same contract `bind_standard_text_conversion`'s own
+                // `WideCharToMultiByte` already relies on.
+                let unit = unsafe { p.read_unaligned() };
+                if unit == 0 {
+                    break;
+                }
+                units.push(unit);
+                p = p.wrapping_add(1);
+            }
+            String::from_utf16_lossy(&units)
+        }
+
+        fn path_of(state: &RegistryState, hkey: u32) -> Option<String> {
+            if is_predefined_hkey(hkey) {
+                return Some(format!("{hkey:08x}"));
+            }
+            state.open.get(&hkey).cloned()
+        }
+
+        let state: Arc<Mutex<RegistryState>> = Arc::new(Mutex::new(RegistryState {
+            next_handle: 0x1000,
+            open: HashMap::new(),
+            keys: std::collections::HashSet::new(),
+            values: HashMap::new(),
+        }));
+
+        let for_open = Arc::clone(&state);
+        self.bind("ADVAPI32.dll", "RegOpenKeyExW", 5, move |args| {
+            let hkey = args[0];
+            let result_ptr = args[4];
+            if result_ptr == 0 {
+                return ERROR_INVALID_PARAMETER;
+            }
+            let name = read_wide_string(args[1]);
+            let mut st = for_open.lock().unwrap_or_else(|p| p.into_inner());
+            if name.is_empty() && is_predefined_hkey(hkey) {
+                // Safety: guest pointer, the same trust already placed
+                // in every other pointer argument this loader binds.
+                unsafe { (result_ptr as usize as *mut u32).write(hkey) };
+                return ERROR_SUCCESS;
+            }
+            let Some(base) = path_of(&st, hkey) else {
+                unsafe { (result_ptr as usize as *mut u32).write(0) };
+                return ERROR_INVALID_HANDLE;
+            };
+            let full = join_registry_path(&base, &name);
+            if !st.keys.contains(&full) {
+                unsafe { (result_ptr as usize as *mut u32).write(0) };
+                return ERROR_FILE_NOT_FOUND;
+            }
+            let handle = st.next_handle;
+            st.next_handle += 1;
+            st.open.insert(handle, full);
+            unsafe { (result_ptr as usize as *mut u32).write(handle) };
+            ERROR_SUCCESS
+        });
+
+        let for_query = Arc::clone(&state);
+        self.bind("ADVAPI32.dll", "RegQueryValueExW", 6, move |args| {
+            let hkey = args[0];
+            let type_ptr = args[3];
+            let data_ptr = args[4];
+            let count_ptr = args[5];
+            if data_ptr != 0 && count_ptr == 0 {
+                return ERROR_INVALID_PARAMETER;
+            }
+            let st = for_query.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(path) = path_of(&st, hkey) else {
+                return ERROR_INVALID_HANDLE;
+            };
+            let name = read_wide_string(args[1]).to_ascii_lowercase();
+            let Some((reg_type, data)) = st.values.get(&path).and_then(|v| v.get(&name)) else {
+                return ERROR_FILE_NOT_FOUND;
+            };
+            let real_size = data.len() as u32;
+            // Safety: every pointer written below is this loader's
+            // own usual trusted-guest-pointer contract.
+            unsafe {
+                if data_ptr == 0 {
+                    if count_ptr != 0 {
+                        (count_ptr as usize as *mut u32).write(real_size);
+                    }
+                    if type_ptr != 0 {
+                        (type_ptr as usize as *mut u32).write(*reg_type);
+                    }
+                    return ERROR_SUCCESS;
+                }
+                let capacity = (count_ptr as usize as *const u32).read();
+                if capacity < real_size {
+                    (count_ptr as usize as *mut u32).write(real_size);
+                    if type_ptr != 0 {
+                        (type_ptr as usize as *mut u32).write(*reg_type);
+                    }
+                    return ERROR_MORE_DATA;
+                }
+                std::slice::from_raw_parts_mut(data_ptr as usize as *mut u8, data.len())
+                    .copy_from_slice(data);
+                (count_ptr as usize as *mut u32).write(real_size);
+                if type_ptr != 0 {
+                    (type_ptr as usize as *mut u32).write(*reg_type);
+                }
+            }
+            ERROR_SUCCESS
+        });
+
+        let for_close = Arc::clone(&state);
+        self.bind("ADVAPI32.dll", "RegCloseKey", 1, move |args| {
+            let hkey = args[0];
+            if hkey == 0 {
+                return ERROR_INVALID_HANDLE;
+            }
+            if is_predefined_hkey(hkey) {
+                return ERROR_SUCCESS;
+            }
+            let mut st = for_close.lock().unwrap_or_else(|p| p.into_inner());
+            if st.open.remove(&hkey).is_some() {
+                ERROR_SUCCESS
+            } else {
+                ERROR_INVALID_HANDLE
+            }
+        });
+
+        RegistrySeed(state)
+    }
+}
+
+/// Real Windows's five predefined registry roots this loader
+/// recognizes - fixed constants, never real handles (confirmed against
+/// Wine's `dlls/kernelbase/registry.c`).
+pub const HKEY_CLASSES_ROOT: u32 = 0x8000_0000;
+pub const HKEY_CURRENT_USER: u32 = 0x8000_0001;
+pub const HKEY_LOCAL_MACHINE: u32 = 0x8000_0002;
+pub const HKEY_USERS: u32 = 0x8000_0003;
+pub const HKEY_CURRENT_CONFIG: u32 = 0x8000_0005;
+
+fn is_predefined_hkey(h: u32) -> bool {
+    matches!(
+        h,
+        HKEY_CLASSES_ROOT | HKEY_CURRENT_USER | HKEY_LOCAL_MACHINE | HKEY_USERS | HKEY_CURRENT_CONFIG
+    )
+}
+
+/// `hive` (one of the `HKEY_*` constants above, formatted as this
+/// table's own internal root key) joined with `subpath`, both matched
+/// case-insensitively like real Windows registry paths.
+fn join_registry_path(base: &str, subpath: &str) -> String {
+    if subpath.is_empty() {
+        base.to_ascii_lowercase()
+    } else {
+        format!("{}\\{}", base.to_ascii_lowercase(), subpath.to_ascii_lowercase())
+    }
+}
+
+struct RegistryState {
+    next_handle: u32,
+    open: HashMap<u32, String>,
+    keys: std::collections::HashSet<String>,
+    values: HashMap<String, HashMap<String, (u32, Vec<u8>)>>,
+}
+
+/// A handle [`Imports::bind_standard_registry`] returns for seeding the
+/// table it just bound: this loader has no real registry of its own to
+/// read, so a caller - today, only a test; eventually, perhaps, a real
+/// host handing this loader an actual Wine prefix's registry contents -
+/// makes whatever keys and values a guest should find real, before
+/// running it, through [`RegistrySeed::set_value`].
+pub struct RegistrySeed(Arc<Mutex<RegistryState>>);
+
+impl RegistrySeed {
+    /// Makes `hive\subpath`'s `name` value (the unnamed/default value,
+    /// if `name` is empty) real: a later `RegOpenKeyExW` can open
+    /// `hive\subpath`, and `RegQueryValueExW` on it can read `name`
+    /// back, exactly as if a real system already had it.
+    pub fn set_value(&self, hive: u32, subpath: &str, name: &str, reg_type: u32, data: Vec<u8>) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let full = join_registry_path(&format!("{hive:08x}"), subpath);
+        state.keys.insert(full.clone());
+        state
+            .values
+            .entry(full)
+            .or_default()
+            .insert(name.to_ascii_lowercase(), (reg_type, data));
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -3231,6 +3475,42 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_oleaut32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_oleaut_strings();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_registry_resolves_real_keys_and_values_through_a_seeded_table() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_registry32.exe exercises RegOpenKeyExW/RegQueryValueExW/
+        // RegCloseKey: opening HKEY_CURRENT_USER itself with an empty
+        // subkey name; a key nobody seeded failing with
+        // ERROR_FILE_NOT_FOUND; the seeded key opening successfully; a
+        // NULL-destination query reporting the real type and size; a
+        // too-small buffer failing with ERROR_MORE_DATA while still
+        // reporting the real type and size; a correctly sized buffer
+        // reading the real bytes back; a missing value name failing
+        // with ERROR_FILE_NOT_FOUND; a handle closed twice failing the
+        // second time with ERROR_INVALID_HANDLE; closing
+        // HKEY_CURRENT_USER itself being a no-op success; and closing
+        // a NULL handle failing with ERROR_INVALID_HANDLE.
+        let exe = include_bytes!("../../../tests/pe32/entry_registry32.exe");
+        let mut imports = Imports::new();
+        let registry = imports.bind_standard_registry();
+        registry.set_value(
+            HKEY_CURRENT_USER,
+            "Software\\Tequila",
+            "Version",
+            1, // REG_SZ
+            "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        );
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
