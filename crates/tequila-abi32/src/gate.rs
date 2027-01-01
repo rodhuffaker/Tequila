@@ -45,9 +45,7 @@
 
 use std::sync::Mutex;
 
-use crate::trampoline::{build_two_hop_stub, resume32_addr};
-#[cfg(test)]
-use crate::trampoline::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::trampoline::{build_two_hop_stub, mmap32bit, resume32_addr, PROT_EXEC, PROT_READ, PROT_WRITE};
 
 /// `tequila_gate_glue()`: the shared 64-bit landing point every gate's
 /// per-gate stub jumps to, and [`tequila_gate_dispatch`]: the Rust half
@@ -65,6 +63,19 @@ pub enum GateOutcome {
     /// `ExitProcess` means, and which an ordinary `Return` cannot
     /// express (it always resumes the guest).
     Exit(u32),
+    /// Resume 32-bit execution at `eip`/`esp` exactly as given, with
+    /// `eax` already in place — unlike `Return`, neither is derived
+    /// from this call's own stdcall arguments (the real return address
+    /// on the guest's stack, the real post-call `ESP`): the handler
+    /// names both outright. What real x86 `RtlUnwind` needs (it
+    /// resumes at the context captured at *its own* call site, not by
+    /// unwinding through a normal `ret`) and, more generally, what any
+    /// "call one 32-bit function after another without ever truly
+    /// returning to a waiting Rust stack frame in between" chain needs.
+    /// [`Continuation`] is the other half of that: a place such a
+    /// chain's *next* handler call can land back in Rust after its own
+    /// plain `ret`.
+    Jump { eip: u32, esp: u32, eax: u32 },
 }
 
 /// A gate's handler: receives its stdcall arguments and decides what
@@ -153,6 +164,96 @@ impl Gate {
     }
 }
 
+/// A landing point for 32-bit code that reaches it via an ordinary near
+/// `ret`, not a `call` — planted as a fake "return address" below a
+/// [`GateOutcome::Jump`]-redirected function call, so that function's own
+/// real cdecl return value (left in `EAX` the moment it reaches its own
+/// `ret`, the same convention a real `EXCEPTION_DISPOSITION` handler's
+/// own return already uses) can be observed in Rust *before* becoming
+/// "real Rust code again" has any chance to clobber it.
+///
+/// A [`Gate`]'s own landing pad cannot be reused for this directly: it
+/// uses `EAX` as scratch the moment it runs (`tequila_gate_glue`'s own
+/// first instruction is `mov rax, rsp`), so the handler's real return
+/// value would already be gone by the time any Rust code saw it.
+/// `Continuation` instead runs one extra real 32-bit instruction first —
+/// `mov [scratch], eax`, saving the value to a small dedicated slot
+/// while still safely in 32-bit mode — before becoming an ordinary,
+/// zero-argument [`Gate`] whose handler reads that slot back and reports
+/// it as a plain `u32`, not a stdcall argument (nothing pushed it).
+///
+/// What a chain of 32-bit function calls that must run one after another
+/// without ever truly returning to a waiting Rust stack frame in between
+/// needs — this loader's own SEH two-pass unwind walk (`RtlUnwind`)
+/// calls each intervening frame's handler this way, in turn, deciding
+/// whether to call the next one or finish based on what each one's own
+/// real return value was.
+pub struct Continuation {
+    entry: u32,
+    // Kept alive for the same reason `Gate::new`'s own `GATES` entry is
+    // leaked deliberately (see that method's own doc): this struct's
+    // `entry` stays a valid guest-callable address for as long as the
+    // guest might reach it, in practice the whole process's lifetime.
+    // `Gate` itself holds no real resource beyond that static table
+    // entry, but keeping the handle here (rather than letting it drop)
+    // documents the real, load-bearing relationship rather than relying
+    // on `GATES` never being cleared.
+    _gate: Gate,
+}
+
+impl Continuation {
+    /// `handler` receives the real `EAX` a 32-bit `ret` reaching this
+    /// continuation's own `entry()` left there, and returns a
+    /// [`GateOutcome`] saying what happens next — ordinarily another
+    /// [`GateOutcome::Jump`] (there is no real "caller" to `Return` to;
+    /// nothing but the handler's own tracked state knows what running
+    /// next actually means), but nothing here enforces that.
+    pub fn new(handler: impl Fn(u32) -> GateOutcome + Send + Sync + 'static) -> Self {
+        // Safety: a fresh, dedicated, real read/write mapping, at least
+        // 4 bytes long - this continuation's own scratch slot, nothing
+        // else's.
+        let scratch = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        let gate = Gate::new(
+            0,
+            Box::new(move |_args: &[u32]| {
+                // Safety: `scratch` is this continuation's own
+                // dedicated slot, written by its own stub (below)
+                // immediately before every arrival here.
+                let disposition = unsafe { (scratch as *const u32).read() };
+                handler(disposition)
+            }),
+        );
+
+        let stub = mmap32bit(4096, PROT_READ | PROT_WRITE | PROT_EXEC) as u32;
+        let mut code = Vec::with_capacity(10);
+        code.push(0xA3); // A3 <imm32>: mov [scratch], eax.
+        code.extend_from_slice(&scratch.to_le_bytes());
+        code.push(0xE9); // E9 <rel32>: jmp gate.entry() (near - both well
+        // under 4 GiB, reliably within a rel32's own +-2 GiB reach).
+        let next_insn = stub.wrapping_add(10); // this 5+5-byte encoding's own end.
+        let rel32 = (gate.entry() as i64 - next_insn as i64) as i32;
+        code.extend_from_slice(&rel32.to_le_bytes());
+        debug_assert_eq!(code.len(), 10);
+
+        // Safety: `stub` is a fresh mapping, read/write/exec, at least
+        // `code.len()` bytes long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+        }
+
+        Continuation {
+            entry: stub,
+            _gate: gate,
+        }
+    }
+
+    /// The guest-visible entry point: plant this as the fake "return
+    /// address" below a [`GateOutcome::Jump`]-redirected function call.
+    pub fn entry(&self) -> u32 {
+        self.entry
+    }
+}
+
 /// Called from `tequila_gate_glue` (`asm.rs`) once it has switched to a
 /// safe host stack and saved `r8`/`r9`/`r10`. Reads this gate's
 /// arguments directly out of guest memory at `guest_esp` (valid: Tequila
@@ -232,6 +333,18 @@ unsafe extern "C" fn tequila_gate_dispatch(
                 out_resume32.write(0);
             }
             code
+        }
+        GateOutcome::Jump { eip, esp, eax } => {
+            // Safety: forwarded from this function's own contract - the
+            // same "Resume" path `Return` uses above, just with `eip`/
+            // `esp` the handler named outright instead of ones derived
+            // from `guest_esp`/`return_addr`.
+            unsafe {
+                out_eip32.write(eip);
+                out_esp32.write(esp);
+                out_resume32.write(resume32_addr());
+            }
+            eax
         }
     }
 }

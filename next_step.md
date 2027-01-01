@@ -2917,3 +2917,126 @@ termination; real `LoadLibrary` (a second module's own real file to
 load - still the one piece of the "LoadLibrary/GetProcAddress" item
 this loader cannot do at all); and everything else a real application
 beyond this handful of fixtures would actually call.
+
+## The real blocker named, then built: `GateOutcome::Jump` and `Continuation`, the nested-call primitive two-pass unwind needed
+
+Checked what this is all actually for, directly, rather than guessing
+between the "not done" list's remaining items: `RootsMagic-12-Setup.exe`
+itself (`~/rootsmagic-wine-test/RootsMagic-12-Setup.exe`, a real,
+already-owned file - RootsMagic the *application* is 64-bit and already
+runs; its *installer* is the 32-bit stub this whole track exists for).
+`objdump -p` against the real file shows a large, real Inno-Setup-shaped
+import surface (`comctl32`/`user32`/`oleaut32`/`advapi32`, almost
+entirely the `W` (wide) variants, `TlsGetValue`/`TlsSetValue`,
+`CreateThread`, real window/COM/registry calls) - running it for real is
+many sessions away, not a next step. But `KERNEL32.dll::RtlUnwind` is
+right there in that real import list, which settles a real question:
+two-pass `__finally` unwind semantics is not a hypothetical nice-to-have,
+it is a confirmed, real blocker for the one installer this whole
+32-bit track exists to eventually run.
+
+The actual blocker investigated last entry - dispatch_seh's single
+synchronous handler-chain walk works from *outside* any active
+excursion (called only after `call32_with_fs32_catching_faults` has
+already returned with a caught fault - confirmed by rereading
+`load_and_run_with_imports` itself: the match on `Err(fault)` runs
+*after* that call, `CALL_LOCK` already released); a `Gate` handler
+(`RtlUnwind`, called by the guest *while* an excursion is still active)
+cannot reuse that same path to call a guest frame handler without
+re-acquiring the same, non-reentrant `CALL_LOCK` a `Mutex<()>` on the
+very same thread - a real deadlock, not a style objection.
+
+Found a way around needing that reentrant call at all, by rereading
+real x86 `RtlUnwind`'s own semantics directly from Wine's
+`dlls/ntdll/signal_i386.c` rather than assuming: it does *not* itself
+jump to `TargetIp` - it captures the context at its own call site
+(`RtlCaptureContext`), walks/pops frames calling each one's handler
+with `EXCEPTION_UNWINDING` set, then resumes *there* via `NtContinue`
+with `EAX` set to `ReturnValue`. The actual jump to `TargetIp` is the
+*caller's own* job, done right after the call returns (real
+compiler-generated code emits `call RtlUnwind` immediately followed by
+`jmp TargetIp`) - meaning `RtlUnwind`'s own real job is only "call each
+intervening frame's handler in turn, then resume exactly where it was
+called from with `EAX = ReturnValue`," never a foreign jump at all.
+
+That walk still needs to call 32-bit handler functions one after
+another without ever truly returning to a single waiting Rust stack
+frame in between - the real nested-call shape - but it turns out to
+need no new raw assembly at all, because `tequila_gate_dispatch`
+already treats a gate's own "resume 32-bit execution" path completely
+generically: `out_eip32`/`out_esp32` can be *any* values Rust computes,
+not only ones derived from the calling convention's own return
+address and argument count. Two small, purely-Rust-level additions in
+`tequila-abi32` (`gate.rs`) exploit that directly:
+
+- **`GateOutcome::Jump { eip, esp, eax }`**: resumes 32-bit execution
+  at an address and stack pointer the handler names outright, with
+  `eax` already in place - one new match arm in
+  `tequila_gate_dispatch`, reusing the exact same "Resume" out-pointer
+  path `Return` already uses, no assembly changed at all.
+- **`Continuation::new(handler: impl Fn(u32) -> GateOutcome)`**: a
+  landing point for 32-bit code that reaches it via a plain near
+  `ret`, not a `call` - built to be planted as the fake "return
+  address" below a `Jump`-redirected function call. An ordinary
+  `Gate`'s own landing pad cannot serve this: `tequila_gate_glue`'s
+  very first instruction (`mov rax, rsp`) already uses `EAX` as
+  scratch, destroying a just-returned cdecl value before any Rust code
+  could see it. `Continuation` instead runs one extra real 32-bit
+  instruction first, in a small dedicated stub - `mov [scratch], eax`
+  (opcode `A3`), saving the value to its own 4-byte slot while still
+  genuinely in 32-bit mode - before falling into an ordinary
+  zero-argument `Gate` whose handler reads that slot back and hands it
+  to the real closure as a plain `u32` ("the real return value," not a
+  stdcall argument - nothing pushed it).
+
+Together: a `Jump` to a real 32-bit function, with a `Continuation`'s
+own `entry()` planted as its fake return address, lets Rust call one
+guest function after another - deciding what runs next after *each*
+one's own real return value - all without ever re-entering
+`call32`/`call32_with_fs32` or touching `CALL_LOCK` at all, since
+nothing here is a fresh excursion: it is the *same* already-active one,
+just redirected, the exact same already-proven mechanism every
+ordinary `GateOutcome::Return` already resumes 32-bit execution
+through.
+
+Three new tests in `tequila-abi32`'s own `tests::gate` module, each
+proving one real piece before any of this goes near
+`tequila-loader32`'s real SEH code:
+`gate_jump_redirects_execution_to_an_arbitrary_address_with_a_given_eax`
+(Jump alone - a hand-assembled `dest` that only runs if Jump really
+redirected there, verified by a second gate call whose own argument is
+`dest`'s own `push eax`, proving `eax` crossed the redirect too, not a
+leftover register); `a_continuation_observes_the_real_eax_a_guest_ret_left_there`
+(Continuation alone - ordinary straight-line guest code, `push
+continuation.entry(); mov eax, DISPOSITION; ret`, no Jump involved at
+all); `a_jump_whose_return_address_is_a_continuation_completes_a_full_nested_call_round_trip`
+(both together - the *exact* shape two-pass unwind needs: Jump to a
+hand-assembled "handler" that returns a known value via a plain `ret`,
+landing on a `Continuation` that observes it and finishes with a value
+derived from it, proving the real return value crosses the whole
+redirect-call-return chain intact).
+
+Sanity-checked the hard way, twice: (1) pointed `Continuation`'s own
+`mov [scratch], eax` at `scratch + 8` instead of `scratch` and
+confirmed both tests that exercise it failed with the real, literal
+stale value (`0`, a never-written fresh mapping) instead of the real
+disposition, not a crash masking the bug; (2) shifted `Jump`'s own
+`eip` by one byte and confirmed a real `SIGSEGV` (landing mid-
+instruction) rather than a silent pass. Both reverted after confirming.
+
+`tequila-abi32` gained 3 tests (30, was 27). `cargo test --workspace`,
+debug and release, repeated, serial and parallel: 569 passed, 1
+ignored, every run. `cargo clippy -p tequila-abi32 --all-targets`: no
+new warnings (two pre-existing doc-list-indentation warnings in this
+same new text were fixed in passing, not left for a future clippy run
+to flag).
+
+Not done: this is the primitive alone, not yet wired into
+`tequila-loader32`'s own `RtlUnwind` binding or real two-pass unwind
+walk (the actual chain-walking logic, the new fixture with real
+`__finally`-shaped handlers, and the `teb`-address shared cell
+`RtlUnwind`'s own closure will need, the same pattern `resources`/
+`exports` already established) - a real next step now that the
+primitive it depends on is built and proven, not a new open question;
+CRT-level termination; real `LoadLibrary`; and everything else a real
+application beyond this handful of fixtures would actually call.

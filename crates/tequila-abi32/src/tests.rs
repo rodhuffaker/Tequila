@@ -128,7 +128,7 @@ mod gate {
     use crate::call32;
     use crate::gate::test_guest_page;
     use crate::trampoline::test_support::Cleanup;
-    use crate::{Gate, GateOutcome};
+    use crate::{Continuation, Gate, GateOutcome};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
@@ -435,6 +435,168 @@ mod gate {
         // Safety: as in `call_gate`.
         let result = unsafe { call32(page, esp) };
         assert_eq!(result, 7, "the second gate's Exit must still abandon the guest");
+    }
+
+    #[test]
+    fn gate_jump_redirects_execution_to_an_arbitrary_address_with_a_given_eax() {
+        let _cleanup = Cleanup::new();
+        // `verify` proves both halves of Jump actually took effect: it
+        // only ever runs if execution really landed at `dest` (not
+        // wherever an ordinary `Return` would have gone - back to this
+        // run's own caller, which has no `call [verify_slot]` in it at
+        // all), and its own argument is `dest`'s own `push eax`, proving
+        // `eax` really carried Jump's own value across the redirect, not
+        // some leftover register value.
+        let verify = Gate::new(1, Box::new(|args: &[u32]| GateOutcome::Exit(args[0])));
+
+        let dest_page = test_guest_page();
+        let verify_slot = dest_page + 3072;
+        // Safety: `verify_slot` is inside the fresh `dest_page`.
+        unsafe { (verify_slot as *mut u32).write(verify.entry()) };
+        // push eax; call dword ptr [verify_slot]
+        let mut dest_bytes = vec![0x50, 0xFF, 0x15];
+        dest_bytes.extend_from_slice(&verify_slot.to_le_bytes());
+        // Safety: `dest_page` is a fresh mapping at least 3072 bytes
+        // long (`verify_slot` lives well past this code).
+        unsafe {
+            std::ptr::copy_nonoverlapping(dest_bytes.as_ptr(), dest_page as *mut u8, dest_bytes.len());
+        }
+        let dest_esp = guest_stack();
+
+        const JUMP_EAX: u32 = 0xCAFE_F00D;
+        let trigger = Gate::new(
+            0,
+            Box::new(move |_args: &[u32]| GateOutcome::Jump {
+                eip: dest_page,
+                esp: dest_esp,
+                eax: JUMP_EAX,
+            }),
+        );
+
+        let page = test_guest_page();
+        let trigger_slot = page + 3072;
+        // Safety: `trigger_slot` is inside the fresh `page`.
+        unsafe { (trigger_slot as *mut u32).write(trigger.entry()) };
+        // call dword ptr [trigger_slot] - nothing after it ever runs:
+        // Jump never returns here.
+        let mut bytes = vec![0xFF, 0x15];
+        bytes.extend_from_slice(&trigger_slot.to_le_bytes());
+        // Safety: as above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: every address above is a fresh, valid mapping; every
+        // piece of guest code reaches either a real `call` through a
+        // bound gate or a near `ret`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(
+            result, JUMP_EAX,
+            "Jump must redirect to dest with eax in place, not resume the caller"
+        );
+    }
+
+    #[test]
+    fn a_continuation_observes_the_real_eax_a_guest_ret_left_there() {
+        let _cleanup = Cleanup::new();
+        const DISPOSITION: u32 = 0xABCD_1234;
+        let continuation = Continuation::new(GateOutcome::Exit);
+
+        let page = test_guest_page();
+        // push continuation.entry() (a fake "return address"); mov eax,
+        // DISPOSITION; ret - exactly the shape a real EXCEPTION_
+        // DISPOSITION handler's own plain `ret` has, driven here by
+        // ordinary straight-line code rather than a real call, since
+        // this test's only job is the continuation's own landing, not
+        // the whole call chain around it.
+        let mut bytes = vec![0x68];
+        bytes.extend_from_slice(&continuation.entry().to_le_bytes());
+        bytes.push(0xB8);
+        bytes.extend_from_slice(&DISPOSITION.to_le_bytes());
+        bytes.push(0xC3);
+        // Safety: `page` is a fresh mapping at least `bytes.len()` long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as above.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(
+            result, DISPOSITION,
+            "the continuation must see the real EAX the guest's own ret left, \
+             not whatever an ordinary gate's own EAX-as-scratch landing pad would"
+        );
+    }
+
+    #[test]
+    fn a_jump_whose_return_address_is_a_continuation_completes_a_full_nested_call_round_trip() {
+        let _cleanup = Cleanup::new();
+        // The exact shape `tequila-loader32`'s own two-pass SEH unwind
+        // walk needs: call one 32-bit function (mimicking a real
+        // EXCEPTION_DISPOSITION handler) via Jump, with its "return
+        // address" pointing at a Continuation that observes what it
+        // returned and decides what runs next - here, simply finishing
+        // with a value derived from it, proving the real return value
+        // crossed the whole redirect-call-return chain intact.
+        const HANDLER_RETURN: u32 = 0x1122_3344;
+        let continuation = Continuation::new(|disposition| GateOutcome::Exit(disposition + 1));
+
+        let handler_page = test_guest_page();
+        // mov eax, HANDLER_RETURN; ret - a handler that takes no
+        // arguments and just returns a known value, the minimal real
+        // shape of the cdecl `EXCEPTION_DISPOSITION handler(...)`
+        // contract this mechanism exists to serve.
+        let mut handler_bytes = vec![0xB8];
+        handler_bytes.extend_from_slice(&HANDLER_RETURN.to_le_bytes());
+        handler_bytes.push(0xC3);
+        // Safety: `handler_page` is a fresh mapping at least 5 bytes long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(handler_bytes.as_ptr(), handler_page as *mut u8, handler_bytes.len());
+        }
+
+        // The handler's own call frame, built by hand exactly as a real
+        // `call` would leave it: `[call_esp]` holds its "return
+        // address" (the continuation, not a real caller - nothing here
+        // ever executes an actual `call` instruction to reach the
+        // handler at all), matching `GateOutcome::Jump`'s own contract
+        // that `esp` is whatever the handler should see as its `ESP` on
+        // entry.
+        let call_esp = guest_stack() - 4096; // a whole fresh page of headroom.
+        // Safety: `call_esp` is inside the fresh mapping `guest_stack()`
+        // just returned (its low end, 4096 bytes below the top it
+        // reports).
+        unsafe { (call_esp as *mut u32).write(continuation.entry()) };
+
+        let trigger = Gate::new(
+            0,
+            Box::new(move |_args: &[u32]| GateOutcome::Jump {
+                eip: handler_page,
+                esp: call_esp,
+                eax: 0, // irrelevant: this starts a fresh call, not a resume.
+            }),
+        );
+
+        let page = test_guest_page();
+        let trigger_slot = page + 3072;
+        // Safety: `trigger_slot` is inside the fresh `page`.
+        unsafe { (trigger_slot as *mut u32).write(trigger.entry()) };
+        let mut bytes = vec![0xFF, 0x15];
+        bytes.extend_from_slice(&trigger_slot.to_le_bytes());
+        // Safety: as above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: every mapping above is fresh and valid; every guest
+        // code path reaches either a bound gate through a real `call`
+        // or a near `ret`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(
+            result,
+            HANDLER_RETURN + 1,
+            "the continuation must see the handler's own real return value, \
+             not a stale or default one"
+        );
     }
 }
 
