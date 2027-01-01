@@ -409,11 +409,28 @@ impl Imports {
         });
     }
 
-    /// Binds `KERNEL32.dll`'s `VirtualAlloc`/`VirtualFree` and
-    /// `GetProcessHeap`/`HeapAlloc`/`HeapFree` — the first imports a
-    /// real guest's own CRT allocator (`malloc`/`new`, ultimately)
-    /// depends on, not something a hand-assembled fixture would ever
-    /// call directly.
+    /// Binds `KERNEL32.dll`'s `VirtualAlloc`/`VirtualFree`/
+    /// `VirtualProtect` and `GetProcessHeap`/`HeapAlloc`/`HeapFree` —
+    /// the first imports a real guest's own CRT allocator (`malloc`/
+    /// `new`, ultimately) depends on, not something a hand-assembled
+    /// fixture would ever call directly.
+    ///
+    /// `VirtualProtect(lpAddress, dwSize, flNewProtect,
+    /// lpflOldProtect)` is a real, confirmed thin wrapper in real
+    /// Windows too (`VirtualProtectEx` → `NtProtectVirtualMemory`,
+    /// confirmed against Wine's `dlls/kernelbase/memory.c`) - here,
+    /// a real `mprotect32` on `lpAddress`'s own tracked
+    /// `VirtualAlloc` mapping (never `HeapAlloc`'s - nothing this
+    /// loader's own fixtures need calls `VirtualProtect` on a heap
+    /// block, and real Windows would refuse a sub-region spanning
+    /// more than one real allocation anyway, the same constraint this
+    /// loader enforces by requiring `dwSize` fit within the one
+    /// region `lpAddress` itself names, not attempting a real partial
+    /// re-protection within a larger mapping). `lpflOldProtect`
+    /// receives the real, previously recorded Win32 protection flags,
+    /// genuinely readable and actionable by a guest afterward, not a
+    /// placeholder, which is why `sizes` below tracks each mapping's
+    /// current protection alongside its length, not length alone.
     ///
     /// `VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect)`
     /// backs every call with a real [`mmap32bit_at`] — `lpAddress`,
@@ -467,11 +484,16 @@ impl Imports {
             }
         }
 
-        // Every live VirtualAlloc/HeapAlloc mapping's own real length,
-        // by address - the only way to later give munmap32 the exact
-        // `len` it requires, since neither VirtualFree nor HeapFree
-        // is ever told it on real Windows either.
-        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        // Every live VirtualAlloc/HeapAlloc mapping's own real length
+        // and current real Win32 protection flags, by address - the
+        // length is the only way to later give munmap32 the exact
+        // `len` it requires, since neither VirtualFree nor HeapFree is
+        // ever told it on real Windows either; the protection is
+        // `VirtualProtect`'s own real `lpflOldProtect` value, which a
+        // guest can genuinely read back and act on (real installers'
+        // own runtime support code does, e.g. before a CPU-feature
+        // probe that deliberately writes to executable memory).
+        let sizes: Arc<Mutex<HashMap<u32, (usize, u32)>>> = Arc::new(Mutex::new(HashMap::new()));
 
         let for_valloc = Arc::clone(&sizes);
         self.bind("KERNEL32.dll", "VirtualAlloc", 4, move |args| {
@@ -482,7 +504,10 @@ impl Imports {
             let len = requested.next_multiple_of(PAGE_SIZE);
             let prot = win_prot_to_native(args[3]);
             let base = mmap32bit_at(args[0] as usize, len, prot);
-            for_valloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, len);
+            for_valloc
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(base as u32, (len, args[3]));
             base as u32
         });
         let for_vfree = Arc::clone(&sizes);
@@ -490,7 +515,7 @@ impl Imports {
             if args[2] & MEM_RELEASE == 0 {
                 return 1; // MEM_DECOMMIT: a deliberate no-op, see this method's own doc.
             }
-            let Some(len) = for_vfree
+            let Some((len, _)) = for_vfree
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&args[0])
@@ -504,6 +529,33 @@ impl Imports {
             u32::from(unsafe { munmap32(args[0] as usize, len) })
         });
 
+        let for_vprotect = Arc::clone(&sizes);
+        self.bind("KERNEL32.dll", "VirtualProtect", 4, move |args| {
+            let addr = args[0];
+            let requested_size = args[1] as usize;
+            let new_protect = args[2];
+            let old_protect_ptr = args[3];
+            let mut st = for_vprotect.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(&(len, old_protect)) = st.get(&addr) else {
+                return 0; // Not a region this table itself ever handed out.
+            };
+            if requested_size == 0 || requested_size > len {
+                return 0;
+            }
+            // Safety: `addr..addr + len` is this same table's own
+            // tracked `VirtualAlloc` mapping, still live.
+            if !mprotect32(addr as usize, len, win_prot_to_native(new_protect)) {
+                return 0;
+            }
+            st.insert(addr, (len, new_protect));
+            if old_protect_ptr != 0 {
+                // Safety: guest pointer, this loader's usual trusted-
+                // pointer contract.
+                unsafe { (old_protect_ptr as usize as *mut u32).write(old_protect) };
+            }
+            1
+        });
+
         self.bind("KERNEL32.dll", "GetProcessHeap", 0, move |_args| PROCESS_HEAP);
 
         let for_halloc = Arc::clone(&sizes);
@@ -511,11 +563,14 @@ impl Imports {
             let requested = (args[2] as usize).max(1);
             let len = requested.next_multiple_of(PAGE_SIZE);
             let base = mmap32bit(len, PROT_READ | PROT_WRITE);
-            for_halloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, len);
+            for_halloc
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(base as u32, (len, PAGE_READWRITE));
             base as u32
         });
         self.bind("KERNEL32.dll", "HeapFree", 3, move |args| {
-            let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[2])
+            let Some((len, _)) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[2])
             else {
                 return 0;
             };
@@ -3524,6 +3579,32 @@ mod tests {
         // so a failure here points at exactly which real import
         // misbehaved, not just "something went wrong somewhere."
         let exe = include_bytes!("../../../tests/pe32/entry_heap32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_heap();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_heap_virtualprotect_changes_real_protection_and_reports_the_old_value() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_virtualprotect32.exe's own entry() protects a real
+        // VirtualAlloc'd page to PAGE_READONLY, checks the real
+        // previous protection (PAGE_READWRITE) came back through
+        // lpflOldProtect and the page's own data survived unchanged,
+        // protects it back to PAGE_READWRITE (reporting PAGE_READONLY
+        // as the old value this time) so VirtualFree can run safely,
+        // then checks two failure paths: a request bigger than the
+        // tracked region's own real size, and an address this loader
+        // never handed out.
+        let exe = include_bytes!("../../../tests/pe32/entry_virtualprotect32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_heap();
 

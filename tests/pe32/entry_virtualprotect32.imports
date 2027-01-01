@@ -1,0 +1,4 @@
+KERNEL32.dll iat=0x00003038
+  VirtualAlloc hint=1499
+  VirtualFree hint=1504
+  VirtualProtect hint=1508

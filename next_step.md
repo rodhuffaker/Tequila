@@ -3701,3 +3701,61 @@ calendar/version-comparison cluster (`CompareStringW`/
 every one of these is a materially bigger undertaking than this
 entry's own cluster, each worth its own increment; everything else
 this log's own running "not done" list already names.
+
+## VirtualProtect: extending bind_standard_heap's own tracking table to cover real protection, not just length
+
+Picked `VirtualProtect` next - one of `kernel32.dll`'s remaining real
+imports, and a natural extension of `bind_standard_heap`'s existing
+`VirtualAlloc`/`VirtualFree` tracking rather than a new, separate
+table: confirmed against Wine's own `dlls/kernelbase/memory.c` that
+real `VirtualProtect` is itself just a thin wrapper
+(`VirtualProtectEx` → `NtProtectVirtualMemory`), so a real `mprotect32`
+on the same tracked mapping is the right, honest implementation here
+too, not a separate concept.
+
+`lpflOldProtect` is a real, readable value a guest can genuinely act
+on afterward (real installers' own runtime support code does, e.g.
+before a CPU-feature probe that deliberately writes to executable
+memory) - not a placeholder - which meant `sizes`' own value type
+had to grow from a bare length to `(length, current Win32 protection)`
+for every caller already sharing that table (`VirtualAlloc`/
+`VirtualFree`/`HeapAlloc`/`HeapFree`, all updated to carry the extra
+field even though only `VirtualProtect` itself reads it back).
+Deliberately scoped to whole tracked regions only: `VirtualProtect`
+on a `HeapAlloc`'d block is not supported (nothing this loader's own
+fixtures need calls it there, and real Windows would refuse a
+sub-region spanning more than one real allocation anyway - the same
+constraint this binding enforces by requiring `dwSize` fit within the
+one region `lpAddress` itself names, not attempting a real partial
+re-protection within a larger mapping).
+
+New fixture `entry_virtualprotect32.c`: protects a real `VirtualAlloc`'d
+page to `PAGE_READONLY`, checks the real previous protection came
+back correctly and the page's own data survived the change
+unmodified, protects it back to `PAGE_READWRITE` (reporting
+`PAGE_READONLY` as the old value this time, so `VirtualFree` can run
+safely afterward), then checks two failure paths: a request larger
+than the tracked region's own real size, and an address this loader
+never handed out. Sanity-checked the hard way, twice: swapped
+`lpflOldProtect`'s write-back to report the *new* protection instead
+of the old one (failed at exactly the predicted check); removed the
+oversized-request guard entirely (failed at exactly the predicted
+check too - and usefully confirmed this guard is the only thing
+stopping a too-large `VirtualProtect` request from reaching
+`mprotect32` with a range extending into unrelated, adjacent memory
+this loader never tracked at all). Both reverted after confirming.
+
+`tequila-loader32` gained 1 more test (33, was 32). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 578
+passed, 1 ignored (up from 577), every run. `cargo clippy -p tequila-
+loader32 --all-targets`: no new warnings (the same three pre-existing
+ones, in `tequila-pe`, untouched; one new one of this entry's own,
+a doc-comment markdown list item clippy misread as unindented,
+fixed by rewording rather than suppressing).
+
+Not done: `VirtualQuery`/`VirtualQueryEx` (also real installer
+imports, deliberately deferred - the "address not in this loader's
+own tracked table" case needs a real design decision about what a
+free/unallocated region honestly looks like here, a bigger question
+than this entry's own scope); everything else this log's own running
+"not done" list already names.
