@@ -13,6 +13,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cc="${CC:-i686-w64-mingw32-gcc}"
 as="${AS:-i686-w64-mingw32-as}"
 ld="${LD:-i686-w64-mingw32-ld}"
+windres="${WINDRES:-i686-w64-mingw32-windres}"
 
 # entry_tls32.s is hand-assembled, not compiled: this toolchain's C
 # compiler cannot produce a real native TLS directory at all (see that
@@ -34,13 +35,27 @@ for src in "$root"/tests/pe32/entry_*.c; do
     name="$(basename "$src" .c)"
     extra=()
     case "$name" in
-        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32|entry_lasterror32|entry_getcurrentthreadid32|entry_writefile32|entry_gettickcount32|entry_heap32|entry_fileio32|entry_criticalsection32) extra=(-lkernel32) ;;
+        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32|entry_lasterror32|entry_getcurrentthreadid32|entry_writefile32|entry_gettickcount32|entry_heap32|entry_fileio32|entry_criticalsection32|entry_resources32) extra=(-lkernel32) ;;
     esac
+    # A fixture with its own entry_NAME.rc gets a real `.rsrc` section,
+    # compiled by windres into a plain COFF object and linked in
+    # alongside the C source - entry_resources32 is the first (and so
+    # far only) fixture that needs one.
+    rsrc_obj=()
+    rc="$root/tests/pe32/$name.rc"
+    if [[ -f "$rc" ]]; then
+        obj="$(mktemp -t "$name-rc-XXXXXX.o")"
+        "$windres" "$rc" -O coff -o "$obj"
+        rsrc_obj=("$obj")
+    fi
     "$cc" -O1 -s -nostdlib -ffreestanding -fno-asynchronous-unwind-tables -fno-ident \
         -fno-stack-protector -Wall -Wextra \
         -Wl,-e,_entry -Wl,--subsystem,console -Wl,--dynamicbase \
         -Wl,--stack,0x40000 -Wl,--file-alignment,0x200 -Wl,--no-insert-timestamp \
-        "$src" "${extra[@]}" -o "$root/tests/pe32/$name.exe"
+        "$src" "${extra[@]}" "${rsrc_obj[@]}" -o "$root/tests/pe32/$name.exe"
+    if [[ ${#rsrc_obj[@]} -gt 0 ]]; then
+        rm -f "${rsrc_obj[@]}"
+    fi
     # Independent record of the import table, from binutils rather than
     # from Tequila. objdump -p's 32-bit function-listing line is laid out
     # with runs of spaces, not the tabs the PE32+ script's awk expects

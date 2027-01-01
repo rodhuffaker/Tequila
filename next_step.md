@@ -2748,3 +2748,93 @@ Not done: no two-pass `__finally` unwind semantics; resources;
 CRT-level termination; `LoadLibrary`/`GetProcAddress`; and everything
 else a real application beyond this handful of fixtures would
 actually call.
+
+## Resources: `FindResourceA`/`LoadResource`/`SizeofResource`/`LockResource`, against a real `.rsrc` section
+
+Picks up "resources" from the last several entries' own "not done"
+list - and, unlike `LoadLibrary`/`GetProcAddress` (which needs real
+second-module files this loader has no way to supply) or two-pass
+`__finally` unwind semantics (which needs a new "call back into the
+guest from inside an already-active excursion" CPU primitive this
+loader does not have yet), resources needed neither: `tequila-pe`
+already parses a real `.rsrc` directory tree (`PeImage32::resources`,
+built for an earlier TLS/resources investigation and never used until
+now), and every resource byte already lives inside the same mapped
+image section every other import here already trusts.
+
+`Imports` gained one new piece of cross-cutting state, the same shape
+as `bind_standard_last_error`'s shared cell: a `ResourceContext`
+(`base`, the parsed `ResourceDirectory`, and a flat `data_rva`-plus-
+`base` -> `size` map) behind `Imports::set_resources`, called once by
+`load_and_run_with_imports` right after `bind_imports` - the first
+point this image's real mapped `base` is known, which a resource's
+`data_rva` means nothing as a guest address without. No earlier
+`bind_standard_*` method needed its own image's base address to answer
+a guest call at all; this is the first one that does.
+
+`Imports::bind_standard_resources` binds all four imports, only for
+`hModule == NULL` ("this executable" - the only module this loader can
+ever run, with no `LoadLibrary` to load a second one). `FindResourceA`
+walks the real three-level Type/Name/Language tree (`find_resource`),
+matching each of `lpType`/`lpName` the real `MAKEINTRESOURCE` way - an
+integer id if the value's high 16 bits are zero, otherwise a real guest
+ASCII string, compared case-insensitively against a `ResourceId::Name`
+(real Windows resource name matching always is). Its own `HRSRC`
+*is* the resource's real, final guest address (`base + data_rva`) -
+not a separate handle table, since that address is already exactly
+what `LoadResource`/`LockResource` need to hand back, and
+`SizeofResource`'s own lookup is keyed by it directly.
+`LoadResource` resumes with that same address unchanged, and
+`LockResource` is a plain identity function - both match real, modern
+Windows's own behavior exactly: resources are not actually copied or
+moved by either call. Picking a resource's language is not locale-aware
+at all - `find_resource` always takes the first language entry a
+matching Type/Name pair has, an honest simplification for a loader
+with no notion of a guest's own locale to begin with.
+
+New fixture `entry_resources32.c`, paired with a real `entry_resources32.rc`
+(embedded by `i686-w64-mingw32-windres`, not hand-built): two real
+`RT_RCDATA` resources, one found by numeric id (`101`), one by a real
+string name (`"MYNAMED"`, looked up once in a different case too - a
+real proof the match is case-insensitive, not exact-string luck), plus
+one lookup for an id that does not exist at all, which must come back
+`NULL`. `tools/build-pe32-fixtures.sh` gained a `windres` step, run only
+for a `.c` fixture with a matching `.rc` file.
+
+Checked the hard way, before writing the fixture's own expected values:
+a throwaway `windres`-plus-`objdump` probe, then `tequila-pe`'s own
+`resources()` against the real linked `.exe`, to confirm a plain
+quoted-string `RCDATA` item's parsed `size` is exactly its character
+count, with *no* implicit NUL terminator (unlike a C string literal's
+own `sizeof`) - the fixture compares against `sizeof(...) - 1`, not a
+guessed value.
+
+Sanity-checked the hard way, twice: (1) changed the name match from
+`eq_ignore_ascii_case` to plain `==` and confirmed the fixture's own
+differently-cased lookup failed with exactly its predicted
+`0xDEAD0007` sentinel, not a silent pass; (2) changed `find_resource`'s
+returned address from `base.wrapping_add(data.data_rva)` to plain
+`data.data_rva` (dropping `base`) and confirmed `SizeofResource` came
+back `0` - the predicted `0xDEAD0002` - since the `sizes` map is keyed
+by the real, `base`-included address. Both reverted after confirming.
+
+`tequila-loader32` gained 1 test (25, was 24). `cargo test --workspace`,
+debug and release, repeated, serial and parallel: 565 passed, 1
+ignored, every run. `cargo clippy -p tequila-loader32 --all-targets`:
+no new warnings (the only 3 are pre-existing, in `tequila-pe`, unrelated
+to any of this).
+
+Not done: no two-pass `__finally` unwind semantics (still needs a new
+"call into the guest from inside an already-active excursion" CPU
+primitive - investigated this session: real x86 `RtlUnwind`, per
+Wine's own `dlls/ntdll/signal_i386.c`, does *not* itself jump to
+`TargetIp` at all - it captures the context at its own call site,
+walks/pops frames calling each handler with `EXCEPTION_UNWINDING` set,
+then resumes *there* with `EAX` set to `ReturnValue`; the actual jump
+to `TargetIp` is the *caller's* own job, done right after the call
+returns - which simplifies the "what does RtlUnwind return" question a
+lot, but a hand-written fixture's own unwound frame handlers still need
+calling while the outer excursion is active, the real gap); CRT-level
+termination; `LoadLibrary`/`GetProcAddress` (no real second-module
+files to load); and everything else a real application beyond this
+handful of fixtures would actually call.

@@ -1,0 +1,11 @@
+/* Real `.rsrc` data for tests/pe32/entry_resources32.c, embedded by
+ * i686-w64-mingw32-windres, not hand-built: one RT_RCDATA resource
+ * named by a numeric ID (101), one named by a real string ("MYNAMED").
+ * Checked the hard way (a throwaway probe under a plain windres + objdump,
+ * then tequila-pe's own resources() against the linked .exe) that a
+ * plain quoted-string RCDATA item's real, parsed `size` is exactly its
+ * character count - no implicit NUL terminator, unlike a C string
+ * literal's own `sizeof` - which is why entry_resources32.c compares
+ * against `sizeof(...) - 1`, not `sizeof(...)`. */
+101 RCDATA { "Payload by numeric id and type" }
+"MYNAMED" RCDATA { "Payload by string name" }

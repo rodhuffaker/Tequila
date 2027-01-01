@@ -88,7 +88,9 @@ use tequila_abi32::{
     FaultKind32, Gate, GateOutcome, GuestContext32, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32,
     USER_DS_FLAT,
 };
-use tequila_pe::{PeError, PeImage32, Relocation, RelocationType};
+use tequila_pe::{
+    PeError, PeImage32, Relocation, RelocationType, ResourceDirectory, ResourceId, ResourceNode,
+};
 
 extern "C" {
     /// glibc's own thin wrapper over the `gettid` syscall (glibc 2.30+,
@@ -125,6 +127,21 @@ const O_TRUNC: i32 = 0x0200;
 /// times, by any number of loaded images sharing this table.
 type ImportHandler = Arc<dyn Fn(&[u32]) -> GateOutcome + Send + Sync>;
 
+/// This image's own already-parsed `.rsrc` tree, plus what
+/// [`Imports::bind_standard_resources`]'s four imports need that the
+/// tree alone does not give back: `base`, so a leaf's `data_rva` can
+/// become the real guest address `FindResourceA` hands out as its own
+/// `HRSRC` (see that method's own doc for why that address doubles as
+/// the handle), and `sizes`, a flat lookup from that same real address
+/// back to the leaf's own byte count - the one thing `SizeofResource`
+/// needs that is no longer reachable once `FindResourceA`'s own walk
+/// has already returned past the directory entry that held it.
+struct ResourceContext {
+    base: u32,
+    tree: ResourceDirectory,
+    sizes: HashMap<u32, u32>,
+}
+
 /// A set of real Win32 imports to bind, by (module, function name), each
 /// to a Rust closure: what [`load_and_run_with_imports`] resolves a
 /// guest's IAT slots against, through [`tequila_abi32::Gate`].
@@ -136,6 +153,14 @@ type ImportHandler = Arc<dyn Fn(&[u32]) -> GateOutcome + Send + Sync>;
 #[derive(Default)]
 pub struct Imports {
     table: HashMap<(String, String), (u32, ImportHandler)>,
+    /// `None` until [`Imports::set_resources`] runs - which
+    /// [`load_and_run_with_imports`] only does once this image's real
+    /// mapped base is known, since a resource's `data_rva` means
+    /// nothing as a guest address before then. Every
+    /// [`Imports::bind_standard_resources`] closure shares this same
+    /// cell, the same way [`Imports::bind_standard_last_error`]'s
+    /// `GetLastError`/`SetLastError` pair already shares one.
+    resources: Arc<Mutex<Option<ResourceContext>>>,
 }
 
 impl Imports {
@@ -650,6 +675,108 @@ impl Imports {
         self.bind("KERNEL32.dll", "LeaveCriticalSection", 1, |_args| 0);
         self.bind("KERNEL32.dll", "DeleteCriticalSection", 1, |_args| 0);
     }
+
+    /// Makes this image's own already-parsed `.rsrc` tree available to
+    /// every [`Imports::bind_standard_resources`] call this same table
+    /// bound - called once, by [`load_and_run_with_imports`], only once
+    /// this image's real mapped `base` is actually known (a resource's
+    /// `data_rva` means nothing as a guest address before then; nothing
+    /// else this loader binds needs its own image's base address to
+    /// answer a guest call, which is why no earlier `bind_standard_*`
+    /// method needed anything like this).
+    ///
+    /// `tree` being `None` (an image with no `.rsrc` section at all)
+    /// leaves every one of the four resource imports returning its own
+    /// real "not found" value for every call - no different, from the
+    /// guest's own side, than a real Windows process whose module
+    /// genuinely has no matching resource.
+    fn set_resources(&self, base: u32, tree: Option<ResourceDirectory>) {
+        let Some(tree) = tree else { return };
+        let mut sizes = HashMap::new();
+        collect_resource_sizes(&tree, base, &mut sizes);
+        *self.resources.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(ResourceContext { base, tree, sizes });
+    }
+
+    /// Binds `KERNEL32.dll`'s `FindResourceA`/`LoadResource`/
+    /// `SizeofResource`/`LockResource` against this image's own
+    /// already-parsed `.rsrc` tree - [`Imports::set_resources`], wired
+    /// in by [`load_and_run_with_imports`] once this image's real
+    /// mapped base is known (see that method's own doc for why the
+    /// order matters). Only `hModule == NULL` ("this executable") is
+    /// supported - the only module this loader can ever run at all,
+    /// with no `LoadLibrary` yet to load a second one; any other value
+    /// is treated the same as a lookup miss, not a separate error.
+    ///
+    /// `lpName`/`lpType` follow real Windows's own `MAKEINTRESOURCE`
+    /// convention: a value whose high 16 bits are all zero is an
+    /// integer resource ID, compared directly against a
+    /// [`ResourceId::Id`]; anything else is a real pointer to a guest
+    /// ASCII string, compared case-insensitively against a
+    /// [`ResourceId::Name`] - real Windows resource name matching is
+    /// always case-insensitive, not a simplification made here.
+    ///
+    /// A real resource directory has a third level (language) this
+    /// walk does not pick by locale at all: [`find_resource`] always
+    /// takes the first language entry a matching Type/Name pair has -
+    /// an honest simplification for a loader with no notion of a
+    /// guest's own locale to begin with, not an attempt to implement
+    /// `MAKELANGID`-aware matching.
+    ///
+    /// `FindResourceA`'s own `HRSRC` *is* the resource's real, final
+    /// guest address (`base + data_rva`), not a separate opaque handle
+    /// table - that address is already exactly what
+    /// `LoadResource`/`LockResource` need to hand back, and
+    /// `SizeofResource`'s own lookup is keyed by it directly.
+    /// `LoadResource` resumes with that same address unchanged - real,
+    /// modern Windows does the same thing for the same reason:
+    /// resources are not actually copied or moved by either call, which
+    /// is also why `LockResource` is bound as a plain identity function
+    /// here, matching its own real, documented behavior on every
+    /// Windows version since resources stopped being lockable/movable
+    /// for real. Any of the four that cannot find a match (or, for
+    /// `SizeofResource`/`LoadResource`, is handed an `hResInfo` this
+    /// table never gave out) resumes with `0`/`NULL`, real Windows's own
+    /// failure return for each.
+    pub fn bind_standard_resources(&mut self) {
+        let resources = Arc::clone(&self.resources);
+        self.bind("KERNEL32.dll", "FindResourceA", 3, move |args| {
+            if args[0] != 0 {
+                return 0; // hModule: only NULL ("this module") is supported.
+            }
+            let (kind, name) = (args[2], args[1]);
+            match resources.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                // Safety: `kind`/`name` are the guest's own
+                // MAKEINTRESOURCE-style arguments, the same trust
+                // this loader already places in every other
+                // string-taking import's own pointer argument.
+                Some(ctx) => unsafe { find_resource(&ctx.tree, ctx.base, kind, name) }.unwrap_or(0),
+                None => 0,
+            }
+        });
+
+        let resources = Arc::clone(&self.resources);
+        self.bind("KERNEL32.dll", "LoadResource", 2, move |args| {
+            let h_res_info = args[1];
+            match resources.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                Some(ctx) if ctx.sizes.contains_key(&h_res_info) => h_res_info,
+                _ => 0,
+            }
+        });
+
+        let resources = Arc::clone(&self.resources);
+        self.bind("KERNEL32.dll", "SizeofResource", 2, move |args| {
+            let h_res_info = args[1];
+            resources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .and_then(|ctx| ctx.sizes.get(&h_res_info).copied())
+                .unwrap_or(0)
+        });
+
+        self.bind("KERNEL32.dll", "LockResource", 1, |args| args[0]);
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -719,6 +846,85 @@ impl std::fmt::Display for LoadError {
 }
 
 impl std::error::Error for LoadError {}
+
+/// Walks `dir`'s own leaf (`ResourceNode::Data`) entries, recording
+/// each one's real, final guest address (`base + data_rva`) against
+/// its real byte count — [`Imports::bind_standard_resources`]'s
+/// `SizeofResource` has nothing else to look that up by once
+/// `FindResourceA`'s own walk has already returned past the directory
+/// entry that held it.
+fn collect_resource_sizes(dir: &ResourceDirectory, base: u32, out: &mut HashMap<u32, u32>) {
+    for entry in &dir.entries {
+        match &entry.node {
+            ResourceNode::Directory(subdir) => collect_resource_sizes(subdir, base, out),
+            ResourceNode::Data(data) => {
+                out.insert(base.wrapping_add(data.data_rva), data.size);
+            }
+        }
+    }
+}
+
+/// Whether a real Win32 `MAKEINTRESOURCE`-style value (an integer ID if
+/// its high 16 bits are all zero, a real pointer to a guest ASCII
+/// string otherwise — exactly `IS_INTRESOURCE`'s own real test) matches
+/// `id`. A string match is case-insensitive, matching real Windows
+/// resource name comparison.
+///
+/// # Safety
+/// `guest_value`, when not an integer ID, must be a valid pointer to a
+/// real NUL-terminated guest string — the same trust this loader
+/// already places in every other string-taking import's own pointer
+/// argument.
+unsafe fn resource_id_matches(id: &ResourceId, guest_value: u32) -> bool {
+    const IS_INTRESOURCE_LIMIT: u32 = 0x1_0000;
+    if guest_value < IS_INTRESOURCE_LIMIT {
+        return matches!(id, ResourceId::Id(i) if *i == guest_value);
+    }
+    let ResourceId::Name(want) = id else {
+        return false;
+    };
+    // Safety: forwarded from this function's own contract.
+    let got = unsafe { std::ffi::CStr::from_ptr(guest_value as usize as *const i8) };
+    got.to_str().is_ok_and(|s| s.eq_ignore_ascii_case(want))
+}
+
+/// Walks a resource directory tree's three real levels — Type, Name,
+/// Language, exactly as `IMAGE_RESOURCE_DIRECTORY`'s own real nesting
+/// always has — matching `kind` against a top-level `Type` entry and
+/// `name` against that entry's own `Name` level (see
+/// [`resource_id_matches`] for how), then always taking the first
+/// language entry a match has (see
+/// [`Imports::bind_standard_resources`]'s own doc for why). Returns the
+/// matching leaf's real, final guest address (`base + data_rva`), or
+/// `None` if nothing at any level matched.
+///
+/// # Safety
+/// `kind`/`name` must each be either a real `MAKEINTRESOURCE` integer
+/// or a valid pointer to a real NUL-terminated guest string — the same
+/// contract [`resource_id_matches`] itself documents.
+unsafe fn find_resource(tree: &ResourceDirectory, base: u32, kind: u32, name: u32) -> Option<u32> {
+    // Safety: forwarded from this function's own contract.
+    let type_entry = tree
+        .entries
+        .iter()
+        .find(|e| unsafe { resource_id_matches(&e.id, kind) })?;
+    let ResourceNode::Directory(name_dir) = &type_entry.node else {
+        return None;
+    };
+    // Safety: as above.
+    let name_entry = name_dir
+        .entries
+        .iter()
+        .find(|e| unsafe { resource_id_matches(&e.id, name) })?;
+    let leaf = match &name_entry.node {
+        ResourceNode::Directory(lang_dir) => &lang_dir.entries.first()?.node,
+        data @ ResourceNode::Data(_) => data, // tolerate a 2-level tree too.
+    };
+    match leaf {
+        ResourceNode::Data(data) => Some(base.wrapping_add(data.data_rva)),
+        ResourceNode::Directory(_) => None, // deeper than 3 levels: not a real resource tree.
+    }
+}
 
 /// Frees a `mmap32bit`-family mapping when dropped, success or error
 /// alike — see [`load_and_run_with_imports`]'s own use of it for why
@@ -849,6 +1055,11 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     }
 
     bind_imports(&image, mem, imports)?;
+    // `base` is already final at this point (the mapping above never
+    // moves) - see `Imports::set_resources`'s own doc for why a
+    // resource's `data_rva` means nothing as a guest address before
+    // this runs.
+    imports.set_resources(base as u32, image.resources()?);
 
     // Allocated before TLS setup (which needs real stack bounds for the
     // TEB's StackBase/StackLimit) and before section protections lock
@@ -1981,6 +2192,30 @@ mod tests {
         let mut imports = Imports::new();
         imports.bind_standard_console_output();
         imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_resources_finds_and_reads_back_a_real_rsrc_section() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_resources32.exe's own .rsrc section (entry_resources32.rc,
+        // embedded by windres) holds two real RT_RCDATA resources, one
+        // named by a numeric id, one by a real string - entry() looks
+        // up both through FindResourceA/LoadResource/SizeofResource/
+        // LockResource and checks every byte came back exactly as
+        // written, returning one of several distinct sentinels so a
+        // failure here points at exactly which import misbehaved.
+        let exe = include_bytes!("../../../tests/pe32/entry_resources32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_resources();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
