@@ -1,0 +1,6 @@
+KERNEL32.dll iat=0x00003040
+  GetCurrentProcess hint=559
+  GetExitCodeProcess hint=596
+  GetProcessHeap hint=721
+  HeapCreate hint=876
+  HeapDestroy hint=878

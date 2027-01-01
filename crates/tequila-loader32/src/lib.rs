@@ -409,6 +409,20 @@ impl Imports {
         });
     }
 
+    /// Binds `COMCTL32.dll`'s `InitCommonControls` - a real `void`
+    /// function with no parameters, whose only real-Windows effect is
+    /// registering a fixed set of built-in window classes (progress
+    /// bars, status bars, and the rest of `comctl32`'s pre-6.0
+    /// control set) with the process's own window-class table, so
+    /// later `CreateWindowEx` calls naming one of those classes by
+    /// name succeed. This loader has no window-class table, nor any
+    /// window manager at all - a genuine, honest no-op, not a
+    /// simplified version of something this binding could otherwise
+    /// do faithfully.
+    pub fn bind_standard_common_controls(&mut self) {
+        self.bind("COMCTL32.dll", "InitCommonControls", 0, |_args| 0);
+    }
+
     /// Binds `KERNEL32.dll`'s `VirtualAlloc`/`VirtualFree`/
     /// `VirtualProtect` and `GetProcessHeap`/`HeapAlloc`/`HeapFree` —
     /// the first imports a real guest's own CRT allocator (`malloc`/
@@ -464,6 +478,20 @@ impl Imports {
     /// simplification this loader makes rather than implementing a
     /// real allocator; `HEAP_ZERO_MEMORY` needs no extra work, since
     /// a fresh anonymous mapping already reads as zero.
+    ///
+    /// `HeapCreate` hands out a fresh, unique, opaque handle (never
+    /// `1`, `GetProcessHeap`'s own value) with no real per-heap
+    /// footprint of its own - a real simplification, since
+    /// `HeapAlloc`/`HeapFree` above already ignore *which* heap
+    /// handle they are given either way. `HeapDestroy` fails on any
+    /// handle not still live in its own tracked set - covering a
+    /// genuine double-destroy, a bogus handle, *and* the process
+    /// heap's own fixed `1` (never inserted there in the first
+    /// place, so it needs no special case to fail the same real way
+    /// real Windows's own `RtlDestroyHeap` does); any other handle
+    /// succeeds as a no-op, since no allocation is ever actually
+    /// grouped under a
+    /// particular heap handle here to free along with it.
     pub fn bind_standard_heap(&mut self) {
         const MEM_RELEASE: u32 = 0x8000;
         const PAGE_READONLY: u32 = 0x02;
@@ -576,6 +604,41 @@ impl Imports {
             };
             // Safety: as `VirtualFree` above.
             u32::from(unsafe { munmap32(args[2] as usize, len) })
+        });
+
+        // Opaque handles `HeapCreate` hands out - real, unique, never
+        // confused with `GetProcessHeap`'s own fixed `1` (that value
+        // is never inserted here, so `HeapDestroy` on it, or on any
+        // handle this table never created, fails with no special
+        // case needed - the same real Windows refusal either way,
+        // confirmed against Wine's own `RtlDestroyHeap` call), but
+        // otherwise pure identifiers: `HeapAlloc`/`HeapFree` above
+        // already ignore *which* heap handle they're given (every
+        // allocation is its own independently freeable mapping
+        // regardless), so a "private heap" here has no real footprint
+        // of its own beyond being a handle that is, or is not, still
+        // live.
+        let heap_handles: Arc<Mutex<std::collections::HashSet<u32>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let next_heap_handle = Arc::new(Mutex::new(0x9000_0000u32));
+        let for_hcreate = Arc::clone(&heap_handles);
+        self.bind("KERNEL32.dll", "HeapCreate", 3, move |_args| {
+            let mut n = next_heap_handle.lock().unwrap_or_else(|p| p.into_inner());
+            let handle = *n;
+            *n += 0x10;
+            for_hcreate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(handle);
+            handle
+        });
+        self.bind("KERNEL32.dll", "HeapDestroy", 1, move |args| {
+            u32::from(
+                heap_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&args[0]),
+            )
         });
     }
 
@@ -1760,7 +1823,14 @@ impl Imports {
     /// Windows's own documented pseudo handles, `(HANDLE)-1`/
     /// `(HANDLE)-2` - confirmed against Wine's
     /// `dlls/kernelbase/process.c`/`thread.c` - never real handles,
-    /// so this loader does not track them anywhere), `lstrlenW` (a
+    /// so this loader does not track them anywhere),
+    /// `GetExitCodeProcess` (real Windows's own `STILL_ACTIVE` =
+    /// `STATUS_PENDING` = `0x103`, confirmed against Wine's
+    /// `minwinbase.h` - reported only for `GetCurrentProcess`'s own
+    /// pseudo handle, the one case this loader can answer honestly at
+    /// all, since it still *is* running whenever this binding itself
+    /// runs; any other handle fails, a genuine gap - this loader
+    /// tracks no other real process), `lstrlenW` (a
     /// real `wcslen`), `LocalAlloc`/`LocalFree` (the same
     /// `mmap32bit`-per-allocation approach `bind_standard_heap`
     /// already takes; `LMEM_MOVEABLE` is not supported - every block
@@ -1816,6 +1886,18 @@ impl Imports {
 
         self.bind("KERNEL32.dll", "GetCurrentProcess", 0, |_args| GENERIC_HANDLE_MINUS_1);
         self.bind("KERNEL32.dll", "GetCurrentThread", 0, |_args| GENERIC_HANDLE_MINUS_2);
+
+        self.bind("KERNEL32.dll", "GetExitCodeProcess", 2, |args| {
+            const STILL_ACTIVE: u32 = 0x0000_0103; // STATUS_PENDING, confirmed via Wine's minwinbase.h.
+            if args[0] != GENERIC_HANDLE_MINUS_1 {
+                return 0; // Honest gap: no other real process this loader tracks at all.
+            }
+            if args[1] != 0 {
+                // Safety: guest pointer, this loader's usual trusted-pointer contract.
+                unsafe { (args[1] as usize as *mut u32).write(STILL_ACTIVE) };
+            }
+            1
+        });
 
         self.bind("KERNEL32.dll", "lstrlenW", 1, |args| {
             if args[0] == 0 {
@@ -3616,6 +3698,47 @@ mod tests {
             "expected the fixture's own all-steps-succeeded sentinel, \
              not a 0xDEAD000N failure code naming which import misbehaved"
         );
+    }
+
+    #[test]
+    fn bind_standard_heap_create_and_destroy_and_get_exit_code_process_match_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_heapcreate32.exe's own entry() checks a fresh
+        // HeapCreate handle differs from GetProcessHeap's own fixed
+        // value, destroying it succeeds, destroying it again fails
+        // (a genuine double-destroy), destroying the process heap
+        // itself fails too (real, documented Windows behavior), our
+        // own still-running process reports STILL_ACTIVE through
+        // GetExitCodeProcess, and any other handle honestly fails.
+        let exe = include_bytes!("../../../tests/pe32/entry_heapcreate32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_heap();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_common_controls_lets_initcommoncontrols_resolve_and_run() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_comctl32.exe's own entry() calls InitCommonControls -
+        // a real void function with nothing else to observe beyond
+        // the import resolving and control returning to the guest.
+        let exe = include_bytes!("../../../tests/pe32/entry_comctl32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_common_controls();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(result, 0x600D_F00D);
     }
 
     #[test]

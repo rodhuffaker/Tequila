@@ -3759,3 +3759,64 @@ own tracked table" case needs a real design decision about what a
 free/unallocated region honestly looks like here, a bigger question
 than this entry's own scope); everything else this log's own running
 "not done" list already names.
+
+## HeapCreate/HeapDestroy, GetExitCodeProcess, and comctl32.dll's InitCommonControls - three small, well-scoped real imports
+
+Picked three unrelated-but-small real installer imports rather than
+one bigger cluster: `HeapCreate`/`HeapDestroy` (a natural extension
+of `bind_standard_heap`'s existing state), `GetExitCodeProcess` (a
+natural extension of `bind_standard_system_info`'s existing pseudo-
+handle bindings), and `comctl32.dll`'s `InitCommonControls` (this
+loader's fifth real module, and the only import that module's own
+real installer import list names at all).
+
+`HeapCreate` hands out a fresh, unique, opaque handle, distinct from
+`GetProcessHeap`'s own fixed `1` - with no real per-heap footprint of
+its own, since `HeapAlloc`/`HeapFree` already ignore *which* heap
+handle they're given either way (an honest simplification already
+established, not a new one). `HeapDestroy` fails on any handle not
+still live in its own tracked set - which, with no special case at
+all, already covers a genuine double-destroy, a bogus handle, *and*
+the process heap's own fixed `1` (since that value is never inserted
+into the tracked set in the first place) - a real finding from this
+entry's own first hard-way check: an explicit `if handle ==
+PROCESS_HEAP` guard was written first, confirmed against Wine's own
+`RtlDestroyHeap` call, then found to be pure redundancy once actually
+sanity-checked the hard way (removing it changed nothing - the test
+still passed, for the right underlying reason), so it was removed
+rather than kept as dead weight; a *second* hard-way check, on the
+double-destroy path specifically, did fail at exactly the predicted
+sentinel, confirming that check is the one actually load-bearing.
+
+`GetExitCodeProcess` reports real Windows's own `STILL_ACTIVE` =
+`STATUS_PENDING` = `0x103` (confirmed against Wine's
+`minwinbase.h`) for `GetCurrentProcess`'s own pseudo handle - the one
+case this loader can answer honestly, since it is still running
+whenever this binding itself runs - and fails on any other handle, a
+genuine gap (no other real process is ever tracked here at all; this
+loader still does not bind `CreateProcessW`). `InitCommonControls` is
+a real, genuine no-op: its only real effect on real Windows is
+registering comctl32's own built-in window classes with the
+process's window-class table, and this loader has no window-class
+table, nor a window manager at all, to register anything with.
+
+Two new fixtures: `entry_heapcreate32.c` (covers both bindings
+together, plus the double-destroy and process-heap-refusal paths)
+and `entry_comctl32.c` (this loader's simplest fixture yet - nothing
+to check beyond the import resolving and control returning). Sanity-
+checked the hard way twice more beyond the redundant-guard finding
+above: broke `GetExitCodeProcess`'s `STILL_ACTIVE` write-back (failed
+at exactly the predicted check, reverted).
+
+`tequila-loader32` gained 2 more tests (35, was 33). `cargo test
+--workspace`, debug and release, serial and parallel: 580 passed, 1
+ignored (up from 578), every run. `cargo clippy -p tequila-loader32
+--all-targets`: no new warnings.
+
+Not done: `VirtualQuery`/`VirtualQueryEx` (still deferred, see above);
+the ten SID/token/security-descriptor `ADVAPI32.dll` imports;
+`user32.dll`'s sixteen imports; the rest of `kernel32.dll`'s own
+still-unbound imports (`CreateProcessW`, dynamic loading via
+`LoadLibrary*`, the locale/calendar cluster, file/volume info); the
+still-unresolved mmap/munmap-volume SIGSEGV root cause; everything
+else this log's own running "not done" list already names.
