@@ -3914,3 +3914,56 @@ Not done: reassessing phases 11-13 more carefully once there is reason
 to (a real Windows-VM oracle wired up, or a deliberate audit of the
 application corpus's own breadth); everything else this log's own
 running "not done" list already names.
+
+## GetSystemInfo: real CPUID, not a guessed processor identity
+
+Picked `kernel32.dll`'s `GetSystemInfo` next - a real installer import,
+self-contained, no filesystem/locale design question attached. Real
+Windows's own field layout and values confirmed against Wine's
+`dlls/kernelbase/memory.c` (`fill_system_info`) and `dlls/ntdll/unix/
+system.c`/`virtual.c`: `wProcessorArchitecture` =
+`PROCESSOR_ARCHITECTURE_INTEL` (`0`, since this is genuinely 32-bit
+x86 code running, never WOW64); `dwPageSize` = this loader's own
+existing `PAGE_SIZE`; `lpMinimumApplicationAddress` = `0x10000`,
+`dwAllocationGranularity` = `0x10000` (both confirmed against Wine's
+`virtual.c`); `lpMaximumApplicationAddress` = `0x7FFEFFFF`, the
+well-documented real Windows 32-bit, non-large-address-aware ceiling.
+
+`wProcessorLevel`/`wProcessorRevision`/`dwProcessorType` are not
+guessed: real CPUID leaf 1 (`std::arch::x86_64::__cpuid`, a safe,
+stable intrinsic already precedented in this workspace via
+`tequila-abi32`'s own `fsgsbase_available`), decoded with the exact
+same bit layout Wine's own `dlls/ntdll/unix/system.c` uses to fill
+`SYSTEM_CPU_INFORMATION` from real CPUID, then mapped through real
+Windows's own exact `dwProcessorType` switch (family 3/4 -> the real
+386/486 constants, everything else -> `PENTIUM`) - not collapsed to a
+single hardcoded value in advance, even though no CPU built after
+1995 will ever hit the first two branches. `dwNumberOfProcessors`/
+`dwActiveProcessorMask` come from the real host via `std::thread::
+available_parallelism`, not an invented fixed count.
+
+New fixture `entry_getsysteminfo32.c`, confirming `sizeof(SYSTEM_INFO)
+== 36` on this loader's own 32-bit struct layout first, then every
+field above. Sanity-checked the hard way twice: moved
+`lpMaximumApplicationAddress` by one bit (failed at exactly the
+predicted check); zeroed the active-processor mask (failed at exactly
+the predicted check too). Both reverted after confirming.
+
+`tequila-loader32` gained 1 more test (38, was 37). `cargo test
+--workspace`, debug and release, serial and parallel: 583 passed, 1
+ignored (up from 582), every run. `cargo clippy -p tequila-loader32
+--all-targets`: no new warnings (one caught and fixed along the way -
+an unnecessary `unsafe` block around `__cpuid`, which is itself a
+safe intrinsic).
+
+Not done: `VirtualQuery`/`VirtualQueryEx`; the ten SID/token/
+security-descriptor `ADVAPI32.dll` imports; `user32.dll`'s sixteen
+imports; the rest of `kernel32.dll`'s own still-unbound imports
+(`CreateProcessW`, real `CreateThread`, dynamic loading via
+`LoadLibrary*`, the locale/calendar cluster, file/volume info,
+`GetCommandLineW`/`GetStartupInfoW` - both need a real decision about
+what this loader's own "command line"/"startup info" honestly is,
+since nothing currently threads guest argv through
+`load_and_run_with_imports` at all); the still-unresolved mmap/munmap-
+volume SIGSEGV root cause; everything else this log's own running
+"not done" list already names.

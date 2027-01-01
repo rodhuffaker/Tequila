@@ -1909,9 +1909,17 @@ impl Imports {
     /// 10,000,000 Hz, 100ns-tick convention, backed here by a real
     /// monotonic clock), `GetACP` (the same `1252` default code page
     /// `bind_standard_text_conversion` already treats as this
-    /// loader's own ANSI code page), and `GetLocalTime` (a real
+    /// loader's own ANSI code page), `GetLocalTime` (a real
     /// `localtime_r`-backed `SYSTEMTIME`, genuinely timezone-aware,
-    /// not UTC pretending to be local).
+    /// not UTC pretending to be local), and `GetSystemInfo` (real
+    /// CPUID leaf 1, decoded into `wProcessorLevel`/
+    /// `wProcessorRevision` via the exact real bit layout confirmed
+    /// against Wine's own `dlls/ntdll/unix/system.c`; the real host's
+    /// own processor count via `std::thread::available_parallelism`;
+    /// `lpMinimumApplicationAddress`/`dwAllocationGranularity`
+    /// confirmed against Wine's `virtual.c`, and
+    /// `lpMaximumApplicationAddress` the well-documented real
+    /// Windows 32-bit, non-large-address-aware ceiling).
     pub fn bind_standard_system_info(&mut self) {
         const GENERIC_HANDLE_MINUS_1: u32 = 0xFFFF_FFFF; // GetCurrentProcess.
         const GENERIC_HANDLE_MINUS_2: u32 = 0xFFFF_FFFE; // GetCurrentThread.
@@ -2074,6 +2082,74 @@ impl Imports {
         });
 
         self.bind("KERNEL32.dll", "GetACP", 0, move |_args| ACP_DEFAULT);
+
+        self.bind("KERNEL32.dll", "GetSystemInfo", 1, |args| {
+            let ptr = args[0];
+            if ptr == 0 {
+                return 0;
+            }
+            const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
+            const PROCESSOR_INTEL_386: u32 = 386;
+            const PROCESSOR_INTEL_486: u32 = 486;
+            const PROCESSOR_INTEL_PENTIUM: u32 = 586;
+            const ALLOCATION_GRANULARITY: u32 = 0x10000;
+            const MIN_APP_ADDRESS: u32 = 0x10000;
+            const MAX_APP_ADDRESS: u32 = 0x7FFE_FFFF;
+
+            // A safe, stable, always-available x86 intrinsic; leaf 1
+            // is supported by every CPU this loader could possibly be
+            // running on at all (it already requires `call32`'s own
+            // real 32-bit compatibility-mode CPU transition).
+            let regs = std::arch::x86_64::__cpuid(1);
+            let eax = regs.eax;
+            let family = (eax >> 8) & 0xF;
+            let ext_family = (eax >> 20) & 0xFF;
+            let level = (family + ext_family) as u16;
+            let ext_model = (eax >> 16) & 0xF;
+            let model = (eax >> 4) & 0xF;
+            let stepping = eax & 0xF;
+            let revision = ((ext_model << 12) | (model << 8) | stepping) as u16;
+            // Real Windows's own exact switch, confirmed against
+            // Wine's kernelbase/memory.c `fill_system_info`: family
+            // 3/4 map to the real 386/486 constants, everything else
+            // (every CPU this loader could plausibly run on today)
+            // maps to `PENTIUM` - not a guess collapsed in advance,
+            // the same real mapping, just never hitting its other
+            // two branches on any host built after 1995.
+            let processor_type = match level {
+                3 => PROCESSOR_INTEL_386,
+                4 => PROCESSOR_INTEL_486,
+                _ => PROCESSOR_INTEL_PENTIUM,
+            };
+
+            let num_cpus = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1);
+            let active_mask: u32 = if num_cpus >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << num_cpus) - 1
+            };
+
+            let mut info = [0u8; 36];
+            info[0..2].copy_from_slice(&PROCESSOR_ARCHITECTURE_INTEL.to_le_bytes());
+            info[4..8].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+            info[8..12].copy_from_slice(&MIN_APP_ADDRESS.to_le_bytes());
+            info[12..16].copy_from_slice(&MAX_APP_ADDRESS.to_le_bytes());
+            info[16..20].copy_from_slice(&active_mask.to_le_bytes());
+            info[20..24].copy_from_slice(&num_cpus.to_le_bytes());
+            info[24..28].copy_from_slice(&processor_type.to_le_bytes());
+            info[28..32].copy_from_slice(&ALLOCATION_GRANULARITY.to_le_bytes());
+            info[32..34].copy_from_slice(&level.to_le_bytes());
+            info[34..36].copy_from_slice(&revision.to_le_bytes());
+            // Safety: guest pointer, 36 bytes, this loader's usual
+            // trusted-pointer contract.
+            unsafe {
+                std::slice::from_raw_parts_mut(ptr as usize as *mut u8, 36)
+                    .copy_from_slice(&info);
+            }
+            0
+        });
 
         self.bind("KERNEL32.dll", "GetLocalTime", 1, |args| {
             if args[0] == 0 {
@@ -3875,6 +3951,30 @@ mod tests {
         // sentinel), and SwitchToThread always honestly reports it
         // yielded to nothing.
         let exe = include_bytes!("../../../tests/pe32/entry_threadprio32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_system_info_getsysteminfo_reports_real_constants() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_getsysteminfo32.exe's own entry() checks the real,
+        // well-documented Windows 32-bit constants this binding
+        // commits to (processor architecture, page size, min/max
+        // application address, allocation granularity, processor
+        // type), plus sanity bounds on the real host-derived fields
+        // (processor count, active-processor mask, CPUID-derived
+        // processor level).
+        let exe = include_bytes!("../../../tests/pe32/entry_getsysteminfo32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_system_info();
 
