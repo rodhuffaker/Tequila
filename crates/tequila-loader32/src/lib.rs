@@ -89,7 +89,8 @@ use tequila_abi32::{
     USER_DS_FLAT,
 };
 use tequila_pe::{
-    PeError, PeImage32, Relocation, RelocationType, ResourceDirectory, ResourceId, ResourceNode,
+    ExportedFunction, PeError, PeImage32, Relocation, RelocationType, ResourceDirectory,
+    ResourceId, ResourceNode,
 };
 
 extern "C" {
@@ -142,6 +143,15 @@ struct ResourceContext {
     sizes: HashMap<u32, u32>,
 }
 
+/// This image's own already-parsed export table, plus the `base` a
+/// leaf's `rva` needs to become a real guest address —
+/// [`Imports::bind_standard_self_module`]'s own `GetProcAddress`
+/// binding has nothing else to resolve a lookup against.
+struct ExportContext {
+    base: u32,
+    exports: Vec<ExportedFunction>,
+}
+
 /// A set of real Win32 imports to bind, by (module, function name), each
 /// to a Rust closure: what [`load_and_run_with_imports`] resolves a
 /// guest's IAT slots against, through [`tequila_abi32::Gate`].
@@ -161,6 +171,11 @@ pub struct Imports {
     /// cell, the same way [`Imports::bind_standard_last_error`]'s
     /// `GetLastError`/`SetLastError` pair already shares one.
     resources: Arc<Mutex<Option<ResourceContext>>>,
+    /// As `resources` above, but for [`Imports::set_exports`]/
+    /// [`Imports::bind_standard_self_module`] — a separate cell, not a
+    /// shared one, since the two are set (and read) independently and
+    /// nothing requires them to move together.
+    exports: Arc<Mutex<Option<ExportContext>>>,
 }
 
 impl Imports {
@@ -777,6 +792,89 @@ impl Imports {
 
         self.bind("KERNEL32.dll", "LockResource", 1, |args| args[0]);
     }
+
+    /// Makes this image's own already-parsed export table available to
+    /// every [`Imports::bind_standard_self_module`] call this same
+    /// table bound — called once, by [`load_and_run_with_imports`],
+    /// alongside [`Imports::set_resources`] and for the same reason: an
+    /// export's `rva` means nothing as a guest address before this
+    /// image's real mapped `base` is known.
+    fn set_exports(&self, base: u32, exports: Vec<ExportedFunction>) {
+        *self.exports.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(ExportContext { base, exports });
+    }
+
+    /// Binds `KERNEL32.dll`'s `GetModuleHandleA`/`GetModuleHandleW`/
+    /// `GetProcAddress` — but only ever against *this* loader's own
+    /// single running module, since there is no `LoadLibrary` yet to
+    /// ever produce a second one to hand a handle to.
+    ///
+    /// `GetModuleHandleA`/`GetModuleHandleW` resume with this image's
+    /// real mapped base — a real `HMODULE` *is* its module's load
+    /// address, the same fact `load_and_run_with_imports` itself
+    /// already relies on when applying base relocations — when
+    /// `lpModuleName` is `NULL`, the only case this loader has
+    /// anything to answer for; any other value resumes with `NULL`
+    /// rather than guess at a module name this loader was never told
+    /// about.
+    ///
+    /// `GetProcAddress` honors real Windows's own `hModule == NULL`
+    /// rule too — confirmed against Wine's own `kernel32.dll` source
+    /// rather than guessed: `get_proc_address`
+    /// (`dlls/kernel32/module.c`) defaults a null `hModule` straight to
+    /// `NtCurrentTeb()->Peb->ImageBaseAddress` — so a guest never
+    /// strictly needs `GetModuleHandleA` first, though a real one
+    /// commonly still calls it; any *other* `hModule` value is refused,
+    /// since the only real `HMODULE` this loader can ever hand out is
+    /// its own. `lpProcName` follows the same real `MAKEINTRESOURCE`
+    /// convention `FindResourceA` already does — an integer ordinal if
+    /// its high 16 bits are zero, a real guest ASCII string otherwise —
+    /// but the name match itself is case-*sensitive*, real Windows's
+    /// own `strcmp`-based export lookup (`find_named_export`,
+    /// `dlls/ntdll/loader.c`), not `FindResourceA`'s own
+    /// case-*insensitive* resource-name rule: the two really do
+    /// differ, not an inconsistency introduced here. A forwarder export
+    /// (`ExportedFunction::forwarder: Some(..)`, "really call
+    /// `OtherDll.Function` instead") cannot be resolved without a real
+    /// second module to forward into — the same honest
+    /// `LoadLibrary`-shaped gap this whole method already has — and is
+    /// treated as a lookup miss rather than guessed at.
+    pub fn bind_standard_self_module(&mut self) {
+        fn module_handle(exports: &Mutex<Option<ExportContext>>, module_name: u32) -> u32 {
+            if module_name != 0 {
+                return 0; // No LoadLibrary: no second module to name.
+            }
+            exports
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .map_or(0, |ctx| ctx.base)
+        }
+
+        let exports = Arc::clone(&self.exports);
+        self.bind("KERNEL32.dll", "GetModuleHandleA", 1, move |args| {
+            module_handle(&exports, args[0])
+        });
+        let exports = Arc::clone(&self.exports);
+        self.bind("KERNEL32.dll", "GetModuleHandleW", 1, move |args| {
+            module_handle(&exports, args[0])
+        });
+
+        let exports = Arc::clone(&self.exports);
+        self.bind("KERNEL32.dll", "GetProcAddress", 2, move |args| {
+            let guard = exports.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ctx) = guard.as_ref() else {
+                return 0;
+            };
+            if args[0] != 0 && args[0] != ctx.base {
+                return 0; // Only this loader's own module has a real HMODULE.
+            }
+            // Safety: `args[1]` is the guest's own MAKEINTRESOURCE-style
+            // argument, the same trust this loader already places in
+            // every other string-taking import's own pointer argument.
+            unsafe { find_export(&ctx.exports, ctx.base, args[1]) }.unwrap_or(0)
+        });
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -926,6 +1024,34 @@ unsafe fn find_resource(tree: &ResourceDirectory, base: u32, kind: u32, name: u3
     }
 }
 
+/// Looks `guest_value` up in `exports` the same real way Windows's own
+/// `GetProcAddress` does — an integer ordinal if its high 16 bits are
+/// zero (the real `MAKEINTRESOURCE` convention, same test as
+/// [`resource_id_matches`]'s own), else a real pointer to a guest ASCII
+/// string, matched case-*sensitively* (see
+/// [`Imports::bind_standard_self_module`]'s own doc for why, and why
+/// that differs from [`resource_id_matches`]). A forwarder export (no
+/// real `rva`, only a `forwarder` string naming another module's own
+/// export) is not resolvable here and comes back `None`, the same as
+/// any other miss.
+///
+/// # Safety
+/// `guest_value`, when not an integer ordinal, must be a valid pointer
+/// to a real NUL-terminated guest string — the same contract
+/// [`resource_id_matches`] itself documents for its own `guest_value`.
+unsafe fn find_export(exports: &[ExportedFunction], base: u32, guest_value: u32) -> Option<u32> {
+    const IS_INTRESOURCE_LIMIT: u32 = 0x1_0000;
+    let entry = if guest_value < IS_INTRESOURCE_LIMIT {
+        exports.iter().find(|e| e.ordinal == guest_value)?
+    } else {
+        // Safety: forwarded from this function's own contract.
+        let name = unsafe { std::ffi::CStr::from_ptr(guest_value as usize as *const i8) };
+        let name = name.to_str().ok()?;
+        exports.iter().find(|e| e.name.as_deref() == Some(name))?
+    };
+    entry.rva.map(|rva| base.wrapping_add(rva))
+}
+
 /// Frees a `mmap32bit`-family mapping when dropped, success or error
 /// alike — see [`load_and_run_with_imports`]'s own use of it for why
 /// that matters for a function with several fallible steps in between
@@ -1060,6 +1186,7 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     // resource's `data_rva` means nothing as a guest address before
     // this runs.
     imports.set_resources(base as u32, image.resources()?);
+    imports.set_exports(base as u32, image.exports()?);
 
     // Allocated before TLS setup (which needs real stack bounds for the
     // TEB's StackBase/StackLimit) and before section protections lock
@@ -2216,6 +2343,31 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_resources32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_resources();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_self_module_finds_and_actually_calls_a_real_own_export() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_getprocaddress32.exe exports two real functions of its
+        // own; entry() looks each up through GetModuleHandleA/
+        // GetProcAddress (by name, by ordinal, and via hModule == NULL's
+        // own "defaults to this module" rule) and actually *calls*
+        // each resulting pointer, not just checks it for non-NULL -
+        // plus three lookups that must come back NULL. Returns one of
+        // several distinct sentinels so a failure here points at
+        // exactly which step misbehaved.
+        let exe = include_bytes!("../../../tests/pe32/entry_getprocaddress32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_self_module();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

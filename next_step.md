@@ -2838,3 +2838,82 @@ calling while the outer excursion is active, the real gap); CRT-level
 termination; `LoadLibrary`/`GetProcAddress` (no real second-module
 files to load); and everything else a real application beyond this
 handful of fixtures would actually call.
+
+## `GetModuleHandleA`/`GetModuleHandleW`/`GetProcAddress`, self-targeted only
+
+Picks up a real, correctly-scoped slice of `LoadLibrary`/
+`GetProcAddress` from the last entry's own "not done" list - not the
+whole thing (still needs real second-module files this loader has no
+way to supply, the same gap that item has had all along), but a guest
+looking up one of its *own* module's exports needs no second module at
+all: `tequila-pe` already parses a real export directory
+(`PeImage32::exports`), and every exported byte already lives inside
+the same mapped image section every other import here already trusts
+- the exact same shape of "picks up the item without the part that
+actually needs `LoadLibrary`" as resources' own entry did for
+`FindResourceA`.
+
+`Imports` gained a second shared cell alongside `ResourceContext`
+(`ExportContext`: `base` and the parsed `Vec<ExportedFunction>`),
+set by `Imports::set_exports`, called from `load_and_run_with_imports`
+right next to `Imports::set_resources` - same timing, same reason
+(`rva` means nothing as a guest address before `base` is known), kept
+as its own separate field rather than folded into `ResourceContext`
+since the two are read independently by different imports and nothing
+requires them to move together.
+
+`GetModuleHandleA`/`GetModuleHandleW` resume with this image's own real
+`base` (a real `HMODULE` *is* its module's load address) only when
+`lpModuleName` is `NULL`; `GetProcAddress` honors real Windows's own
+`hModule == NULL` rule too - checked against Wine's own
+`dlls/kernel32/module.c` rather than guessed: a null `hModule`
+defaults straight to the current module's own image base there, the
+same as this binding does - and refuses any *other* `hModule` value,
+since the only real `HMODULE` this loader can ever hand out is its
+own. `lpProcName` follows the same `MAKEINTRESOURCE` convention
+`FindResourceA` already does (ordinal if the high 16 bits are zero,
+else a real guest string), but the name match is case-*sensitive* -
+real Windows's own `strcmp`-based export lookup
+(`find_named_export`, `dlls/ntdll/loader.c`), genuinely different from
+`FindResourceA`'s own case-*insensitive* resource-name rule, confirmed
+against Wine's source rather than assumed consistent with it. A
+forwarder export (`ExportedFunction::forwarder: Some(..)`) is an
+honest miss, not a guess - there is no real second module to forward
+into.
+
+New fixture `entry_getprocaddress32.c`: exports two real functions of
+its own (`ExportedFunction`/`AnotherExport`), found and *actually
+called* through the real resulting guest pointer - not just checked
+for non-`NULL` - by name (once via `GetModuleHandleA(NULL)`'s own
+handle, once via `GetProcAddress(NULL, ...)`'s "defaults to this
+module" rule) and by ordinal, plus three lookups that must come back
+`NULL`: an unknown name, a non-existent module name, and a bogus
+`HMODULE` that is neither `NULL` nor this module's own.
+
+Checked the hard way before writing the fixture's own ordinal
+constant: a throwaway `tequila-pe`-based probe against the real linked
+`.exe` showed the linker assigns ordinals alphabetically by each
+export's own *decorated* stdcall name (`AnotherExport@4` got ordinal
+1, `ExportedFunction@0` got ordinal 2), not declaration order - an
+earlier guess (declaration order, ordinal 1 for `ExportedFunction`)
+would have been simply wrong, not a near-miss.
+
+Sanity-checked the hard way, twice: (1) disabled the `hModule`
+self-check entirely and confirmed the bogus-`HMODULE` lookup came back
+non-`NULL`, failing with exactly its predicted `0xDEAD000A` sentinel
+rather than silently passing; (2) shifted the ordinal comparison by
+one and confirmed the ordinal lookup failed with exactly its predicted
+`0xDEAD0006`. Both reverted after confirming.
+
+`tequila-loader32` gained 1 test (26, was 25). `cargo test --workspace`,
+debug and release, repeated, serial and parallel: 566 passed, 1
+ignored, every run. `cargo clippy -p tequila-loader32 --all-targets`:
+no new warnings (the only 3 are pre-existing, in `tequila-pe`,
+unrelated to any of this).
+
+Not done: no two-pass `__finally` unwind semantics (see the last
+entry's own note - still needs a new CPU primitive); CRT-level
+termination; real `LoadLibrary` (a second module's own real file to
+load - still the one piece of the "LoadLibrary/GetProcAddress" item
+this loader cannot do at all); and everything else a real application
+beyond this handful of fixtures would actually call.
