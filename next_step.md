@@ -3152,3 +3152,89 @@ import list, to be the overwhelming majority of what it actually
 calls - a strong candidate for the next increment); and everything
 else a real application beyond this handful of fixtures would
 actually call.
+
+## First W import: FindResourceW, confirmed directly against the real installer's own import table
+
+Picked up the "not done" list's own top candidate: re-ran `objdump -p`
+against `~/rootsmagic-wine-test/RootsMagic-12-Setup.exe` itself (not
+just recalled from memory) and extracted its full, real 150-entry
+import list across all four DLLs it actually links
+(`kernel32.dll`/`user32.dll`/`advapi32.dll`/`oleaut32.dll`). Confirms
+the earlier "W variants dominate" note directly: only
+`GetModuleHandleW` (already bound) and `FindResourceW` among this
+loader's own already-bound `A` imports' `W` counterparts are in that
+real list at all; everything else it imports is new ground entirely
+(`CreateFileA`/`CreateFileW` — neither is even in the real installer's
+own list, so that candidate pairing, considered and passed over, was
+never actually real). `FindResourceW` stood out as the one concrete,
+real, already-half-built next step: `FindResourceA` already has a
+fully real, tested implementation, only the guest string's own
+encoding differs.
+
+Real Windows's own `FindResourceW` is not a separate matching rule
+from `FindResourceA` — confirmed against Wine's own
+`dlls/kernel32/resource.c`, not assumed: `find_entry_by_name`
+internally converts an `A` name to wide and runs *both* through the
+very same case-insensitive `RtlEqualUnicodeString` comparison. A PE
+resource directory's own `Name` entries are, separately, always stored
+as real UTF-16 regardless of which of the two calls is used to look
+one up later — already true of `tequila-pe`'s own `ResourceId::Name`,
+which was already a decoded `String`, not raw bytes, before this
+entry. Put those two facts together and `FindResourceW` needed no
+different resource-tree walk at all, only a different guest-string
+read for its own `lpName`/`lpType` arguments.
+
+Refactored `find_resource` to take its own name-matching function as a
+parameter (`resource_id_matches` or the new `resource_id_matches_wide`)
+instead of hard-coding the ASCII one — the exact same three-level
+Type/Name/Language walk, shared rather than duplicated.
+`resource_id_matches_wide` reads a NUL-terminated UTF-16LE string by
+hand (no `CStr`/wide-string helper already existed in this crate for
+it) the same way `resource_id_matches`'s own `CStr::from_ptr` reads an
+ASCII one, then compares with the same `eq_ignore_ascii_case` rule.
+Bound `KERNEL32.dll`'s `FindResourceW` (3 args, same shape as
+`FindResourceA`) right alongside it in `bind_standard_resources`.
+
+New fixture `entry_resources_w32.c`, with its own `entry_resources_w32.rc`
+— byte-for-byte the same `.rsrc` source `entry_resources32.rc` already
+has (confirming directly, not just asserting, that the resource data
+itself needs nothing different for `W`), but calling `FindResourceW`
+with real wide-string literals instead of `FindResourceA`'s ASCII
+ones, covering the same cases entry_resources32 already proved for the
+`A` side: a numeric id, a string name matched case-insensitively
+(looked up once in each case), and a miss that must come back `NULL`.
+
+Sanity-checked the hard way, twice: (1) changed the match back to an
+exact `==` (case-sensitive) comparison — the differently-cased lookup
+failed with exactly `0xDEAD0007`, the fixture's own sentinel for that
+exact step, confirming the case-insensitive comparison is genuinely
+what's running, not an accident of the fixture's own strings already
+matching exactly; (2) zeroed `resource_id_matches_wide`'s own
+`IS_INTRESOURCE_LIMIT`, forcing even the numeric-id lookup through the
+string-match arm — failed immediately with exactly `0xDEAD0001`, the
+very first step, confirming `FindResourceW`'s own integer-id branch
+is actually load-bearing rather than something the fixture's
+string-based cases alone already cover. Both reverted after
+confirming.
+
+`tequila-loader32` gained 1 more test (28, was 27). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 572
+passed, 1 ignored, every run. `cargo clippy -p tequila-loader32 -p
+tequila-abi32 --all-targets`: no new warnings (the same three
+pre-existing ones, in `tequila-pe`, untouched).
+
+Not done, still: every other `W` import the real installer's own list
+names — `GetModuleFileNameW`, `GetSystemDirectoryW`,
+`GetTempPathW`, `CreateFileW`/`CreateDirectoryW`/`DeleteFileW`,
+`MultiByteToWideChar`/`WideCharToMultiByte` (no `A`/`W` pair of their
+own, but the real, single most load-bearing pair for *any* of the
+above, since almost every wide-string-consuming import needs a guest's
+own narrow strings converted to call them at all — a strong next
+candidate precisely because it unblocks several others at once,
+confirmed from the list, not guessed), `LoadLibraryA`/`LoadLibraryW`/
+`LoadLibraryExW` (a real second module — the same `LoadLibrary` gap
+already named), the whole `user32.dll`/`advapi32.dll`/`oleaut32.dll`
+surface (no binding of any kind exists yet for any of the three — this
+loader has so far only ever bound `KERNEL32.dll` imports); and
+everything else a real application beyond this handful of fixtures
+would actually call.

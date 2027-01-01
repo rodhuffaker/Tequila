@@ -734,9 +734,21 @@ impl Imports {
     /// convention: a value whose high 16 bits are all zero is an
     /// integer resource ID, compared directly against a
     /// [`ResourceId::Id`]; anything else is a real pointer to a guest
-    /// ASCII string, compared case-insensitively against a
+    /// string — ASCII for `FindResourceA`, real UTF-16LE for
+    /// `FindResourceW` — compared case-insensitively against a
     /// [`ResourceId::Name`] - real Windows resource name matching is
-    /// always case-insensitive, not a simplification made here.
+    /// always case-insensitive, not a simplification made here (Wine's
+    /// own `dlls/kernel32/resource.c` `find_entry_by_name` converts an
+    /// `A` name to wide and runs both through the very same
+    /// case-insensitive `RtlEqualUnicodeString` comparison, confirming
+    /// the two calls really do share one matching rule, not two that
+    /// merely happen to agree here). A resource directory's own `Name`
+    /// entries are always stored as real UTF-16 regardless of which of
+    /// the two a caller used to look one up — [`ResourceId::Name`] is
+    /// already a decoded `String` for exactly that reason, so
+    /// `FindResourceW` needs no different tree-walk, only a
+    /// different guest-string read for its own `lpName`/`lpType`
+    /// arguments (see [`resource_id_matches_wide`]).
     ///
     /// A real resource directory has a third level (language) this
     /// walk does not pick by locale at all: [`find_resource`] always
@@ -772,7 +784,29 @@ impl Imports {
                 // MAKEINTRESOURCE-style arguments, the same trust
                 // this loader already places in every other
                 // string-taking import's own pointer argument.
-                Some(ctx) => unsafe { find_resource(&ctx.tree, ctx.base, kind, name) }.unwrap_or(0),
+                Some(ctx) => {
+                    unsafe { find_resource(&ctx.tree, ctx.base, kind, name, resource_id_matches) }
+                        .unwrap_or(0)
+                }
+                None => 0,
+            }
+        });
+
+        let resources = Arc::clone(&self.resources);
+        self.bind("KERNEL32.dll", "FindResourceW", 3, move |args| {
+            if args[0] != 0 {
+                return 0; // hModule: only NULL ("this module") is supported.
+            }
+            let (kind, name) = (args[2], args[1]);
+            match resources.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                // Safety: as `FindResourceA`'s own call above, except
+                // `kind`/`name`, when not an integer id, name a real
+                // UTF-16LE guest string rather than an ASCII one —
+                // `resource_id_matches_wide`'s own contract.
+                Some(ctx) => unsafe {
+                    find_resource(&ctx.tree, ctx.base, kind, name, resource_id_matches_wide)
+                }
+                .unwrap_or(0),
                 None => 0,
             }
         });
@@ -1142,26 +1176,64 @@ unsafe fn resource_id_matches(id: &ResourceId, guest_value: u32) -> bool {
     got.to_str().is_ok_and(|s| s.eq_ignore_ascii_case(want))
 }
 
+/// The real `FindResourceW` counterpart of [`resource_id_matches`] —
+/// same `MAKEINTRESOURCE` convention, same case-insensitive match, only
+/// reading `guest_value`'s string (when it is one) as real
+/// NUL-terminated UTF-16LE, `FindResourceW`'s own real string encoding,
+/// rather than [`resource_id_matches`]'s ASCII.
+///
+/// # Safety
+/// `guest_value`, when not an integer id, must be a valid pointer to a
+/// real NUL-terminated UTF-16LE guest string.
+unsafe fn resource_id_matches_wide(id: &ResourceId, guest_value: u32) -> bool {
+    const IS_INTRESOURCE_LIMIT: u32 = 0x1_0000;
+    if guest_value < IS_INTRESOURCE_LIMIT {
+        return matches!(id, ResourceId::Id(i) if *i == guest_value);
+    }
+    let ResourceId::Name(want) = id else {
+        return false;
+    };
+    let mut units = Vec::new();
+    let mut p = guest_value as usize as *const u16;
+    loop {
+        // Safety: forwarded from this function's own contract — a real
+        // NUL-terminated UTF-16LE string has a real `u16` 0 somewhere
+        // at or after `guest_value`, so this walk does eventually stop
+        // within the caller's own valid mapping.
+        let unit = unsafe { p.read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        p = p.wrapping_add(1);
+    }
+    String::from_utf16_lossy(&units).eq_ignore_ascii_case(want)
+}
+
 /// Walks a resource directory tree's three real levels — Type, Name,
 /// Language, exactly as `IMAGE_RESOURCE_DIRECTORY`'s own real nesting
 /// always has — matching `kind` against a top-level `Type` entry and
-/// `name` against that entry's own `Name` level (see
-/// [`resource_id_matches`] for how), then always taking the first
-/// language entry a match has (see
+/// `name` against that entry's own `Name` level via `matches` (either
+/// [`resource_id_matches`] or [`resource_id_matches_wide`], depending on
+/// which of `FindResourceA`/`FindResourceW` is calling), then always
+/// taking the first language entry a match has (see
 /// [`Imports::bind_standard_resources`]'s own doc for why). Returns the
 /// matching leaf's real, final guest address (`base + data_rva`), or
 /// `None` if nothing at any level matched.
 ///
 /// # Safety
-/// `kind`/`name` must each be either a real `MAKEINTRESOURCE` integer
-/// or a valid pointer to a real NUL-terminated guest string — the same
-/// contract [`resource_id_matches`] itself documents.
-unsafe fn find_resource(tree: &ResourceDirectory, base: u32, kind: u32, name: u32) -> Option<u32> {
+/// `kind`/`name` must each be either a real `MAKEINTRESOURCE` integer or
+/// a valid pointer to a real NUL-terminated guest string in whichever
+/// encoding `matches` itself expects.
+unsafe fn find_resource(
+    tree: &ResourceDirectory,
+    base: u32,
+    kind: u32,
+    name: u32,
+    matches: unsafe fn(&ResourceId, u32) -> bool,
+) -> Option<u32> {
     // Safety: forwarded from this function's own contract.
-    let type_entry = tree
-        .entries
-        .iter()
-        .find(|e| unsafe { resource_id_matches(&e.id, kind) })?;
+    let type_entry = tree.entries.iter().find(|e| unsafe { matches(&e.id, kind) })?;
     let ResourceNode::Directory(name_dir) = &type_entry.node else {
         return None;
     };
@@ -1169,7 +1241,7 @@ unsafe fn find_resource(tree: &ResourceDirectory, base: u32, kind: u32, name: u3
     let name_entry = name_dir
         .entries
         .iter()
-        .find(|e| unsafe { resource_id_matches(&e.id, name) })?;
+        .find(|e| unsafe { matches(&e.id, name) })?;
     let leaf = match &name_entry.node {
         ResourceNode::Directory(lang_dir) => &lang_dir.entries.first()?.node,
         data @ ResourceNode::Data(_) => data, // tolerate a 2-level tree too.
@@ -2633,6 +2705,33 @@ mod tests {
         // written, returning one of several distinct sentinels so a
         // failure here points at exactly which import misbehaved.
         let exe = include_bytes!("../../../tests/pe32/entry_resources32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_resources();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_resources_finds_and_reads_back_a_real_rsrc_section_via_find_resource_w() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_resources_w32.exe's own .rsrc section (entry_resources_w32.rc,
+        // embedded by windres, identical in content to entry_resources32.rc -
+        // a resource directory's own Name entries are always real UTF-16
+        // regardless of which of FindResourceA/FindResourceW looks one up
+        // later) holds the same two real RT_RCDATA resources, looked up
+        // through FindResourceW with real wide (UTF-16LE) name/type
+        // arguments instead of ASCII ones, proving this loader's
+        // `resource_id_matches_wide` - not just `resource_id_matches` -
+        // really is exercised, and that the match is case-insensitive
+        // there too.
+        let exe = include_bytes!("../../../tests/pe32/entry_resources_w32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_resources();
 

@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x0000303c
+  FindResourceW hint=426
+  LoadResource hint=1011
+  LockResource hint=1031
+  SizeofResource hint=1421

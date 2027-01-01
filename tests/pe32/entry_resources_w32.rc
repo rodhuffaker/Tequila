@@ -1,0 +1,9 @@
+/* Real `.rsrc` data for tests/pe32/entry_resources_w32.c, embedded by
+ * i686-w64-mingw32-windres - identical content to entry_resources32.rc:
+ * a resource directory's own Name entries are always stored as real
+ * UTF-16 regardless of whether FindResourceA or FindResourceW is used
+ * to look one up later, so this fixture needs no different .rsrc data,
+ * only its own .exe (FindResourceW's own resource_id_matches_wide, in
+ * tequila-loader32, is what actually differs). */
+101 RCDATA { "Payload by numeric id and type" }
+"MYNAMED" RCDATA { "Payload by string name" }
