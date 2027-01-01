@@ -423,6 +423,63 @@ impl Imports {
         self.bind("COMCTL32.dll", "InitCommonControls", 0, |_args| 0);
     }
 
+    /// Binds `KERNEL32.dll`'s `TlsGetValue`/`TlsSetValue` - dynamic
+    /// thread-local storage, addressed by a flat slot index rather
+    /// than a real pointer, backed here by one shared table rather
+    /// than a real per-thread `TEB`, since this loader only ever runs
+    /// one simulated thread at a time (the same reasoning
+    /// `bind_standard_last_error`'s own single shared cell already
+    /// relies on for `GetLastError`/`SetLastError`).
+    ///
+    /// Real Windows itself splits TLS storage into two tiers - a
+    /// fixed `TEB.TlsSlots[64]` array (`TLS_MINIMUM_AVAILABLE`), plus
+    /// a dynamically grown `TEB.TlsExpansionSlots` array covering
+    /// `8 * sizeof(PEB.TlsExpansionBitmapBits)` = `8 * 32 * 4` = 1024
+    /// more indices (confirmed against Wine's `winnt.h`/
+    /// `winternl.h`) - but nothing observable here depends on which
+    /// tier an index falls in, so both are modeled as one flat table,
+    /// bounded by the same real total (`64 + 1024` = 1088) rather
+    /// than an unbounded one: an index at or past that real boundary
+    /// genuinely fails on real Windows too (`ERROR_INVALID_PARAMETER`,
+    /// not tracked here, matching this loader's existing choice not
+    /// to wire every binding into `bind_standard_last_error`'s own
+    /// cell).
+    ///
+    /// Notably, the real installer's own import table names
+    /// `TlsGetValue`/`TlsSetValue` but never `TlsAlloc`/`TlsFree` -
+    /// consistent with this real two-tier design, where low slot
+    /// indices are always valid to read or write even without ever
+    /// calling `TlsAlloc` first, since the TEB's own fixed array
+    /// already exists and starts zeroed.
+    pub fn bind_standard_tls(&mut self) {
+        const TLS_TOTAL_SLOTS: u32 = 64 + 1024;
+        let slots: Arc<Mutex<HashMap<u32, u32>>> = Arc::new(Mutex::new(HashMap::new()));
+        let for_get = Arc::clone(&slots);
+        self.bind("KERNEL32.dll", "TlsGetValue", 1, move |args| {
+            let index = args[0];
+            if index >= TLS_TOTAL_SLOTS {
+                return 0;
+            }
+            for_get
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&index)
+                .copied()
+                .unwrap_or(0)
+        });
+        self.bind("KERNEL32.dll", "TlsSetValue", 2, move |args| {
+            let index = args[0];
+            if index >= TLS_TOTAL_SLOTS {
+                return 0;
+            }
+            slots
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(index, args[1]);
+            1
+        });
+    }
+
     /// Binds `KERNEL32.dll`'s `VirtualAlloc`/`VirtualFree`/
     /// `VirtualProtect` and `GetProcessHeap`/`HeapAlloc`/`HeapFree` —
     /// the first imports a real guest's own CRT allocator (`malloc`/
@@ -1830,7 +1887,16 @@ impl Imports {
     /// pseudo handle, the one case this loader can answer honestly at
     /// all, since it still *is* running whenever this binding itself
     /// runs; any other handle fails, a genuine gap - this loader
-    /// tracks no other real process), `lstrlenW` (a
+    /// tracks no other real process), `GetThreadPriority`/
+    /// `SetThreadPriority` (one real scalar tracked for
+    /// `GetCurrentThread`'s own pseudo handle, the only thread this
+    /// loader has any concept of; `THREAD_PRIORITY_NORMAL` = `0` and
+    /// `THREAD_PRIORITY_ERROR_RETURN` = `0x7FFFFFFF` are real
+    /// constants, confirmed against Wine's `winbase.h`),
+    /// `SwitchToThread` (a real host yield, honestly reporting
+    /// `STATUS_NO_YIELD_PERFORMED`'s own real `BOOL` meaning every
+    /// time - there is never another guest thread here to yield to,
+    /// a true fact rather than a guess), `lstrlenW` (a
     /// real `wcslen`), `LocalAlloc`/`LocalFree` (the same
     /// `mmap32bit`-per-allocation approach `bind_standard_heap`
     /// already takes; `LMEM_MOVEABLE` is not supported - every block
@@ -1897,6 +1963,42 @@ impl Imports {
                 unsafe { (args[1] as usize as *mut u32).write(STILL_ACTIVE) };
             }
             1
+        });
+
+        // `GetThreadPriority`/`SetThreadPriority` track one real
+        // scalar for `GetCurrentThread`'s own pseudo handle - the
+        // only thread this loader has any concept of at all
+        // (`CreateThread` is not bound). Default `THREAD_PRIORITY_
+        // NORMAL` (`0`) and `THREAD_PRIORITY_ERROR_RETURN`
+        // (`0x7FFFFFFF`) are real constants, confirmed against Wine's
+        // own `winbase.h`.
+        const THREAD_PRIORITY_NORMAL: i32 = 0;
+        const THREAD_PRIORITY_ERROR_RETURN: u32 = 0x7FFF_FFFF;
+        let priority = Arc::new(std::sync::atomic::AtomicI32::new(THREAD_PRIORITY_NORMAL));
+        let for_get_prio = Arc::clone(&priority);
+        self.bind("KERNEL32.dll", "GetThreadPriority", 1, move |args| {
+            if args[0] != GENERIC_HANDLE_MINUS_2 {
+                return THREAD_PRIORITY_ERROR_RETURN; // No other real thread this loader tracks.
+            }
+            for_get_prio.load(std::sync::atomic::Ordering::Relaxed) as u32
+        });
+        self.bind("KERNEL32.dll", "SetThreadPriority", 2, move |args| {
+            if args[0] != GENERIC_HANDLE_MINUS_2 {
+                return 0;
+            }
+            priority.store(args[1] as i32, std::sync::atomic::Ordering::Relaxed);
+            1
+        });
+
+        // `SwitchToThread` really does call the host's own yield
+        // (matching real `NtYieldExecution`), but honestly reports
+        // `0` (`STATUS_NO_YIELD_PERFORMED`'s own real BOOL meaning)
+        // every time rather than guessing: this loader has no other
+        // guest thread to ever yield *to* at all, a true fact, not a
+        // simplification standing in for one this loader can't check.
+        self.bind("KERNEL32.dll", "SwitchToThread", 0, |_args| {
+            std::thread::yield_now();
+            0
         });
 
         self.bind("KERNEL32.dll", "lstrlenW", 1, |args| {
@@ -3739,6 +3841,51 @@ mod tests {
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
             .expect("fixture should load and run");
         assert_eq!(result, 0x600D_F00D);
+    }
+
+    #[test]
+    fn bind_standard_tls_round_trips_flat_slots_and_refuses_the_real_boundary() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_tlsapi32.exe's own entry() checks an unset low slot
+        // reads back NULL, setting and getting a slot round-trips,
+        // two distinct slots don't collide, and an index at the real
+        // 1088-slot boundary (TLS_MINIMUM_AVAILABLE plus the real
+        // expansion-bitmap capacity) fails both get and set.
+        let exe = include_bytes!("../../../tests/pe32/entry_tlsapi32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_tls();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_system_info_thread_priority_and_switchtothread_match_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_threadprio32.exe's own entry() checks the default
+        // priority is THREAD_PRIORITY_NORMAL, setting and getting a
+        // new priority round-trips, any other handle fails
+        // (GetThreadPriority's own real THREAD_PRIORITY_ERROR_RETURN
+        // sentinel), and SwitchToThread always honestly reports it
+        // yielded to nothing.
+        let exe = include_bytes!("../../../tests/pe32/entry_threadprio32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
     }
 
     #[test]

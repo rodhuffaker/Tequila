@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x0000303c
+  GetCurrentThread hint=563
+  GetThreadPriority hint=804
+  SetThreadPriority hint=1391
+  SwitchToThread hint=1433

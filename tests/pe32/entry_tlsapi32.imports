@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00003034
+  TlsGetValue hint=1459
+  TlsSetValue hint=1460

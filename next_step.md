@@ -3820,3 +3820,57 @@ still-unbound imports (`CreateProcessW`, dynamic loading via
 `LoadLibrary*`, the locale/calendar cluster, file/volume info); the
 still-unresolved mmap/munmap-volume SIGSEGV root cause; everything
 else this log's own running "not done" list already names.
+
+## TlsGetValue/TlsSetValue and a no-real-threading-to-speak-of cluster: GetThreadPriority/SetThreadPriority/SwitchToThread
+
+Picked two more small, self-contained `kernel32.dll` clusters: dynamic
+TLS (`TlsGetValue`/`TlsSetValue`), and a "thread APIs that need no
+real second thread" cluster (`GetThreadPriority`/`SetThreadPriority`/
+`SwitchToThread`) - both avoid the bigger, still-deferred questions
+(`CreateProcessW`, real `CreateThread`, file/volume namespace design).
+
+TLS: modeled as one flat `index -> u32` table rather than real
+Windows's own two-tier `TEB.TlsSlots[64]` + dynamically-grown
+`TlsExpansionSlots` design, since nothing observable here depends on
+which tier an index falls in - but bounded by the *same real total*
+(`64 + 1024` = 1088, confirmed against Wine's own `winnt.h`/
+`winternl.h`: `TLS_MINIMUM_AVAILABLE` plus `8 * sizeof(PEB.
+TlsExpansionBitmapBits)`), not an unbounded table, since an index at
+or past that real boundary genuinely fails on real Windows too.
+Noticed, while confirming this: the real installer's own import
+table names `TlsGetValue`/`TlsSetValue` but never `TlsAlloc`/
+`TlsFree` - consistent with the real design, where low slot indices
+are always valid even without ever allocating them, since the TEB's
+fixed array already exists and starts zeroed.
+
+Thread priority: one real scalar tracked for `GetCurrentThread`'s own
+pseudo handle - the only thread this loader has any concept of at
+all (`CreateThread` is not bound) - with real `THREAD_PRIORITY_
+NORMAL` (`0`) and `THREAD_PRIORITY_ERROR_RETURN` (`0x7FFFFFFF`)
+confirmed against Wine's `winbase.h`. `SwitchToThread` genuinely
+calls the host's own yield, but always honestly reports `0`
+(`STATUS_NO_YIELD_PERFORMED`'s own real meaning): there is never
+another guest thread here to yield to, a true fact about this
+loader's own execution model, not a guessed simplification standing
+in for one it can't actually check.
+
+Two new fixtures, `entry_tlsapi32.c` and `entry_threadprio32.c`.
+Sanity-checked the hard way twice: moved the TLS boundary by one slot
+(failed at exactly the predicted check); made `SwitchToThread` claim
+success (failed at exactly the predicted check too, on the one
+assertion this loader's own honest "never yields to anything" fact
+makes checkable at all). Both reverted after confirming.
+
+`tequila-loader32` gained 2 more tests (37, was 35). `cargo test
+--workspace`, debug and release, serial and parallel: 582 passed, 1
+ignored (up from 580), every run. `cargo clippy -p tequila-loader32
+--all-targets`: no new warnings (one new one of this entry's own,
+another doc-comment markdown-list misread, fixed by rewording).
+
+Not done: `VirtualQuery`/`VirtualQueryEx`; the ten SID/token/
+security-descriptor `ADVAPI32.dll` imports; `user32.dll`'s sixteen
+imports; the rest of `kernel32.dll`'s own still-unbound imports
+(`CreateProcessW`, real `CreateThread`, dynamic loading via
+`LoadLibrary*`, the locale/calendar cluster, file/volume info); the
+still-unresolved mmap/munmap-volume SIGSEGV root cause; everything
+else this log's own running "not done" list already names.
