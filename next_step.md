@@ -3874,3 +3874,43 @@ imports; the rest of `kernel32.dll`'s own still-unbound imports
 `LoadLibrary*`, the locale/calendar cluster, file/volume info); the
 still-unresolved mmap/munmap-volume SIGSEGV root cause; everything
 else this log's own running "not done" list already names.
+
+## Versioning now tracks the development plan's own phases (docs/VERSIONING.md)
+
+At the user's request: releases now track `TEQUILA_DEVELOPMENT_
+PLAN_v0.1.md`'s own 22 numbered phases (0 through 21), not API-count or
+commit history. Minor version `N` means phases `0` through `N-1` have
+each met their own documented Exit Criteria; `1.0.0` means all 22 have
+- the whole plan realized. Bugs and regressions after that point are
+what `1.0.1`, `1.0.2`, etc. are for, same as any other project's patch
+releases, not new phase-level capability.
+
+Wrote `docs/VERSIONING.md`, which records the policy and this first
+baseline assessment: phases 0-10 (repository/lab through Basic GUI) are
+judged done, on the evidence `docs/ARCHITECTURE.md` and the crates/tests
+it describes already give - real PE execution, the Win64 ABI, the
+import/behavior resolver pattern, a real core runtime (memory, heaps,
+handles, TLS, critical sections, CRT), host abstraction, a real
+filesystem namespace and registry interface, and real independently-
+developed Win32 GUI applications (Wine's own Minesweeper and clock, a
+MinGW-built drawing program) running correctly. Phase 11 (Windows
+Behavioral Oracle) is explicitly *not* credited: `lab/oracle/README.md`
+itself says "There is no Windows column yet," and `tests/differential/
+README.md` is a placeholder - no automatic, CI-capable Windows-vs-
+Tequila comparison exists yet. Phases 12-13 have real partial progress
+(RootsMagic's own documented generic root-cause fixes come close to
+Phase 13's bar) but are deliberately left uncredited in this first pass,
+rather than guessed generously, pending a more careful future
+reassessment.
+
+Bumped the workspace version from `0.2.2` straight to `0.11.0` to match
+- not a gradual climb through nine releases this session, since the
+underlying capability those phases describe was already real, just
+not numbered this way before now. `cargo build --workspace`/`cargo test
+--workspace`: 582 passed, 1 ignored, same 3 pre-existing warnings,
+confirming the bump itself changed nothing behaviorally.
+
+Not done: reassessing phases 11-13 more carefully once there is reason
+to (a real Windows-VM oracle wired up, or a deliberate audit of the
+application corpus's own breadth); everything else this log's own
+running "not done" list already names.
