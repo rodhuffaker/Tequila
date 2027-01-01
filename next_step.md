@@ -3433,3 +3433,50 @@ excursion finding above, flagged for its own dedicated investigation;
 `LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW`; the whole `user32.dll`/
 `advapi32.dll` surface (still entirely unbound); and everything else a
 real application beyond this handful of fixtures would actually call.
+
+## Follow-up on the mmap/munmap-volume SIGSEGV finding: narrowed further, not yet root-caused
+
+Spent real time trying to actually reproduce the previous entry's
+finding at the `tequila-abi32` layer in isolation, rather than leave
+it as a guess. Built a throwaway test (in `tequila-abi32`'s own
+`tests.rs`, never committed) doing the *exact* same shape: a `Gate`
+whose handler performs 8 raw `mmap(MAP_32BIT)`/`munmap` cycles, called
+through a real `call32_catching_faults` excursion, followed by a
+deliberately-wrong assertion on an otherwise-correct result — the
+same recipe that reliably crashes in `tequila-loader32`. It did
+**not** crash, not even once, run standalone or as part of that
+crate's whole suite (so "leaked state from other tests sharing the
+process" isn't the trigger either, since `tequila-loader32`'s own
+reproduction already happens with a test-name filter limiting the
+process to that one test alone).
+
+So the bug needs more than "`call32_catching_faults` plus enough
+`mmap`/`munmap` churn" by itself — it needs something specific to
+`tequila-loader32`'s own, larger compiled test binary, or to
+`load_and_run_with_imports`'s own fuller setup (a real image mapping,
+a real stack mapping, relocations, section-protection changes, six
+registered gates whether called or not) that this smaller, standalone
+`tequila-abi32` probe never replicated. `tequila-abi32`'s own
+`trampoline.rs` (`test_support` module, predates this investigation)
+already documents a closely-related, previously-discovered fact worth
+connecting here: real `MAP_32BIT` address space availability was
+"observed directly: a few dozen kilobytes in some release-mode test
+runs, over a gigabyte in others, on the same machine" — already
+layout-sensitive enough that `tequila-abi32`'s own tests needed a
+tracked-allocation-plus-cleanup scheme to stop leaking into each
+other. `tequila-loader32`'s tests have no equivalent safeguard at all
+today. Whether constrained/fragmented low address space is really
+this crash's own mechanism (as opposed to, say, something in the
+`backtrace`/`libunwind` crate's own behavior under an unusual map
+layout) is still not proven — only strongly suggested by everything
+ruled out so far plus this one, real, pre-existing precedent.
+
+Not done: actually reproducing this with a debugger or `strace`
+attached to see the last few syscalls and the real faulting address
+before the crash; deciding whether `tequila-loader32`'s tests need
+`tequila-abi32`'s own tracked-allocation-and-cleanup pattern regardless
+of this specific bug (arguably a good idea either way, independent of
+ever fully explaining this); actually fixing whatever the root cause
+turns out to be. Still flagged as real, still not blocking anything
+shipped so far, since it is only ever reachable by a test that is
+already failing.
