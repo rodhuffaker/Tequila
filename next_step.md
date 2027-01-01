@@ -3040,3 +3040,115 @@ walk (the actual chain-walking logic, the new fixture with real
 primitive it depends on is built and proven, not a new open question;
 CRT-level termination; real `LoadLibrary`; and everything else a real
 application beyond this handful of fixtures would actually call.
+
+## RtlUnwind itself: the real two-pass unwind walk, wired into tequila-loader32
+
+Used the primitive the last entry built: `KERNEL32.dll::RtlUnwind`
+(confirmed, via a throwaway MinGW probe in the scratchpad, that
+`libkernel32.a`'s own import library really does provide it, matching
+the real installer's own import list from two entries ago) is now
+bound to its own real two-pass-unwind semantics, not a guessed or
+simplified stand-in.
+
+A new field on `Imports` (`teb: Arc<Mutex<Option<u32>>>`, set by
+`Imports::set_teb`, called from `load_and_run_with_imports` right
+after `build_teb` - the same pattern `set_resources`/`set_exports`
+already established, for the same reason: nothing before that point
+has a real guest TEB address to give `RtlUnwind`'s own `fs:[0]` walk)
+makes the running image's real TEB reachable from `RtlUnwind`'s own
+closure, built at `bind_imports` time, well before any TEB exists.
+
+The walk itself (`UnwindState`/`unwind_step`, plus
+`Imports::bind_standard_rtlunwind`) calls each intervening frame's
+real handler in turn via `GateOutcome::Jump`, landing each one's own
+return value back in Rust via a single shared `Continuation` - exactly
+the shape the primitive exists for - never touching
+`call32_with_fs32_catching_faults`/`CALL_LOCK` at all, since this walk
+is the *same* already-active excursion the guest's own call into
+`RtlUnwind` started, merely redirected. `UnwindState` carries
+`target_frame`/`return_value`/`finish_eip`/`finish_esp` (the last two
+captured via `tequila_abi32::current_frame()` - a new, small, purely
+additive piece of `tequila-abi32` this entry also needed: a
+`thread_local!` recording `(guest_esp, return_addr)` for whichever
+gate handler is currently running, since `RtlUnwind`'s own handler has
+no other way to learn its own real call site once it must finish via
+`Jump` rather than an ordinary `Return`) between one frame's handler
+call and the next, since no single waiting Rust stack frame survives
+across the whole walk.
+
+Found, and fixed, one real bug the hard way before ever getting a
+clean pass: the first attempt wrote each handler's 4 real cdecl
+arguments starting at `call_esp + 0`, copying `dispatch_seh`'s own
+layout verbatim - but `dispatch_seh` gets away with that only because
+it calls through `call32_with_fs32_catching_faults`, which pushes its
+own fake return address onto the guest stack automatically (the same
+thing any `call32` entry does - confirmed directly from the `current_
+frame` primitive's own test, which had to account for exactly this
+extra, easy-to-forget push when computing its own expected values).
+`GateOutcome::Jump` does no such thing, so the handler's first real
+argument landed where its *return address* needed to be, and the
+actual return address (this walk's own shared `Continuation`) never
+got written at all. Running the fixture surfaced this immediately, as
+a real `SIGSEGV` inside the host process's own signal-based fault
+catching (`eip` pointing at an unmapped address, not a crash inside
+Tequila itself) - fixed by writing the 4 arguments at `call_esp + 4`
+through `+ 16` instead, and reserving 4 extra bytes of `call_esp`'s
+own headroom for the return-address slot this convention (unlike
+`dispatch_seh`'s own) needs but never gets automatically.
+
+The real fixture (`entry_rtlunwind32.c`, `tests/pe32/README.md`'s own
+entry explains it fully) installs two real `EXCEPTION_REGISTRATION_
+RECORD`s by hand (the same real push-based mechanism `entry_seh32.s`
+uses, but from inside one atomic GCC inline-asm block this time - the
+whole install/call/restore sequence has to balance its own net `ESP`
+effect to zero by the time it ends, since this loader's fixtures have
+no real compiler-level SEH support to keep the C compiler's own idea
+of `ESP` in step with frames installed by hand any other way), then
+calls the real import with `TargetFrame` naming the *second* (lower)
+frame, checking: the first frame's handler actually ran with a real
+`EXCEPTION_UNWINDING` flag set (not a zeroed/default record); the
+second frame's own handler (`TargetFrame` itself) never ran at all
+(real `RtlUnwind` unwinds everything *before* `TargetFrame`, never
+`TargetFrame`'s own handler - the same real `pEndFrame` semantics);
+`ReturnValue` came back in `EAX` once the call "returns" (confirmed by
+declaring this fixture's own `RtlUnwind` extern as returning a value,
+not `VOID` as MSDN's own simplified declaration does - a deliberate,
+documented choice, not an error: the real ABI already puts a value in
+`EAX` there regardless of what the declared type claims); and `fs:[0]`
+ends up pointing at exactly the second frame, with the first
+genuinely unlinked.
+
+Sanity-checked the hard way, twice more, beyond the bug already found
+above: (1) zeroed the `EXCEPTION_UNWINDING` flag this binding sets and
+confirmed the fixture failed with exactly `0xDEAD0002` (the first
+frame's handler no longer saw it); (2) removed the `target_frame`
+check from `unwind_step`'s own stop condition and confirmed the walk
+unwound one frame too many, failing with exactly `0xDEAD0001`
+(`TargetFrame`'s own handler ran, which real `RtlUnwind` must never
+do); (3) shifted `finish_esp` by 4 bytes and got a real `SIGSEGV`
+(`LoadError::GuestFault`) rather than a silent pass, confirming that
+value is genuinely load-bearing. All three reverted after confirming.
+
+`tequila-abi32` gained 1 more test (32, was 31 - `current_frame`'s
+own); `tequila-loader32` gained 1 (27, was 26). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 571
+passed, 1 ignored, every run. `cargo clippy -p tequila-loader32 -p
+tequila-abi32 --all-targets`: no new warnings (the three remaining are
+pre-existing, in `tequila-pe`, untouched this session).
+
+Not done, still: only a `NULL` `ExceptionRecord` argument is supported
+(this binding always builds its own minimal one rather than
+forwarding a real caller-supplied record); any handler disposition
+other than `ExceptionContinueSearch` ends the walk early rather than
+implementing a real nested-exception/collided-unwind second pass (the
+same honest limit `dispatch_seh`'s own single-pass dispatch already
+carries); no `CONTEXT` is built for the unwind pass at all (an honest
+gap - nothing about a normal local unwind needs a handler to inspect
+real register state, and this loader's own fixture so far confirms
+that rather than assuming it); CRT-level termination; real
+`LoadLibrary`; `W` (wide-string) variants of nearly every `A` import
+this loader has bound so far (confirmed, from the real installer's own
+import list, to be the overwhelming majority of what it actually
+calls - a strong candidate for the next increment); and everything
+else a real application beyond this handful of fixtures would
+actually call.

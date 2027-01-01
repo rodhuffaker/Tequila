@@ -83,10 +83,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tequila_abi32::{
-    call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available, mmap32bit,
-    mmap32bit_at, mprotect32, munmap32, resume32_with_fs32_catching_faults, FaultFrame32,
-    FaultKind32, Gate, GateOutcome, GuestContext32, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32,
-    USER_DS_FLAT,
+    call32_catching_faults, call32_with_fs32_catching_faults, current_frame, fsgsbase_available,
+    mmap32bit, mmap32bit_at, mprotect32, munmap32, resume32_with_fs32_catching_faults,
+    Continuation, FaultFrame32, FaultKind32, Gate, GateOutcome, GuestContext32, PROT_EXEC,
+    PROT_READ, PROT_WRITE, USER_CS32, USER_DS_FLAT,
 };
 use tequila_pe::{
     ExportedFunction, PeError, PeImage32, Relocation, RelocationType, ResourceDirectory,
@@ -176,6 +176,13 @@ pub struct Imports {
     /// shared one, since the two are set (and read) independently and
     /// nothing requires them to move together.
     exports: Arc<Mutex<Option<ExportContext>>>,
+    /// As `resources`/`exports` above, but for [`Imports::set_teb`]/
+    /// [`Imports::bind_standard_rtlunwind`] — `RtlUnwind`'s own `fs:[0]`
+    /// chain walk needs the running image's real TEB address, which
+    /// [`load_and_run_with_imports`] only learns once [`build_teb`] has
+    /// run, well after every `Gate` (`RtlUnwind`'s included) is already
+    /// built and bound.
+    teb: Arc<Mutex<Option<u32>>>,
 }
 
 impl Imports {
@@ -804,6 +811,16 @@ impl Imports {
             Some(ExportContext { base, exports });
     }
 
+    /// Makes this run's real TEB address available to every
+    /// [`Imports::bind_standard_rtlunwind`] call this same table bound —
+    /// called once, by [`load_and_run_with_imports`], right after
+    /// [`build_teb`] runs, for the same reason `set_resources`/
+    /// `set_exports` are: nothing before that point has a real guest
+    /// address to give `RtlUnwind`'s own `fs:[0]` chain walk at all.
+    fn set_teb(&self, teb_addr: u32) {
+        *self.teb.lock().unwrap_or_else(|p| p.into_inner()) = Some(teb_addr);
+    }
+
     /// Binds `KERNEL32.dll`'s `GetModuleHandleA`/`GetModuleHandleW`/
     /// `GetProcAddress` — but only ever against *this* loader's own
     /// single running module, since there is no `LoadLibrary` yet to
@@ -873,6 +890,145 @@ impl Imports {
             // argument, the same trust this loader already places in
             // every other string-taking import's own pointer argument.
             unsafe { find_export(&ctx.exports, ctx.base, args[1]) }.unwrap_or(0)
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `RtlUnwind(TargetFrame, TargetIp,
+    /// ExceptionRecord, ReturnValue)` to its own real two-pass-unwind
+    /// semantics — confirmed against Wine's own
+    /// `dlls/ntdll/signal_i386.c` rather than assumed: real `RtlUnwind`
+    /// never itself jumps to `TargetIp` (real compiler-generated code
+    /// does that, right after `call RtlUnwind` returns there). It
+    /// calls each intervening `fs:[0]` frame's own handler in turn,
+    /// with `EXCEPTION_UNWINDING` set in a real `EXCEPTION_RECORD`,
+    /// unlinking each from the chain once its own handler returns
+    /// `ExceptionContinueSearch`, then — once `TargetFrame` is reached —
+    /// resumes exactly where it was itself called from, with
+    /// `EAX = ReturnValue`.
+    ///
+    /// Calling each intervening handler this way — without ever truly
+    /// returning to a single waiting Rust stack frame in between —
+    /// uses [`GateOutcome::Jump`]/[`Continuation`] throughout
+    /// ([`UnwindState`]/[`unwind_step`] carry the walk between calls),
+    /// never [`call32_with_fs32_catching_faults`] or any other fresh
+    /// excursion: this is still the *same* already-active excursion
+    /// the guest's own call into `RtlUnwind` started, merely
+    /// redirected, so `CALL_LOCK` (held for a fresh excursion's whole
+    /// duration) is never touched at all — reusing
+    /// `call32_with_fs32_catching_faults` here instead, from *inside*
+    /// an already-active excursion, would deadlock on that same,
+    /// non-reentrant lock.
+    ///
+    /// `call_esp` — this whole walk's one reserved patch of stack for
+    /// every frame's own handler call — is `ARG_SLACK` below the real
+    /// guest `ESP` [`current_frame`] reports at the moment `RtlUnwind`
+    /// is itself called: free for exactly the reason [`dispatch_seh`]'s
+    /// own `call_esp` already is (anything below the guest's real,
+    /// current stack pointer is unused by anything still live).
+    ///
+    /// Honest, documented gaps: only a `NULL` `ExceptionRecord`
+    /// argument is supported (this loader always builds its own
+    /// minimal one, with no `CONTEXT` built alongside it at all —
+    /// see [`UnwindState::record_addr`]'s own doc — rather than
+    /// forwarding a real caller-supplied record; `NULL` is what real
+    /// compiler-generated code actually passes for the ordinary case
+    /// this exists for, a local unwind out of a `__try` with an
+    /// enclosing `__finally`); any handler disposition other than
+    /// `ExceptionContinueSearch` ends the walk early rather than
+    /// implementing a real nested-exception/collided-unwind second
+    /// pass — the same honest limit [`dispatch_seh`]'s own single-pass
+    /// dispatch already carries, for the same reason.
+    pub fn bind_standard_rtlunwind(&mut self) {
+        let teb = Arc::clone(&self.teb);
+        let unwind_state: Arc<Mutex<Option<UnwindState>>> = Arc::new(Mutex::new(None));
+        let for_continuation = Arc::clone(&unwind_state);
+
+        let continuation = Continuation::new(move |disposition| {
+            let mut guard = for_continuation.lock().unwrap_or_else(|p| p.into_inner());
+            let state = guard
+                .as_mut()
+                .expect("a Continuation only ever fires mid-walk, with state already set");
+            if disposition != EXCEPTION_CONTINUE_SEARCH {
+                return GateOutcome::Jump {
+                    eip: state.finish_eip,
+                    esp: state.finish_esp,
+                    eax: state.return_value,
+                };
+            }
+            // Safety: `teb_addr` is this run's own real, valid TEB;
+            // unlinking this frame now mirrors exactly what a real
+            // `__wine_pop_frame` does once a frame's own unwind-pass
+            // handler call has returned.
+            unsafe { (state.teb_addr as *mut u32).write(state.current_next) };
+            unwind_step(state)
+        });
+
+        self.bind_with_outcome("KERNEL32.dll", "RtlUnwind", 4, move |args| {
+            let target_frame = args[0];
+            let return_value = args[3];
+            let teb_addr = teb
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .expect("RtlUnwind is only ever called once a real TEB exists");
+
+            let (guest_esp, return_addr) = current_frame();
+            let finish_eip = return_addr;
+            let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4 * 4);
+            // Unlike `ARG_SLACK`'s own 16 bytes (just `dispatch_seh`'s 4
+            // real cdecl arguments - see `unwind_step`'s own doc for
+            // why), this walk's own reserved headroom also needs a
+            // slot for a real "return address" each handler's own
+            // `ret` will find, since nothing here pushes one
+            // automatically the way a genuine `call32` entry does.
+            let call_esp = guest_esp - ARG_SLACK - 4;
+
+            let scratch_len = EXCEPTION_RECORD_SIZE.next_multiple_of(PAGE_SIZE);
+            let scratch_base = mmap32bit_at(0, scratch_len, PROT_READ | PROT_WRITE);
+            // Deliberately leaked, not wrapped in a local `Mapping32`
+            // guard: this walk's own scratch must outlive the Rust
+            // call that allocates it (by this mechanism's whole
+            // design, no Rust frame survives until the walk finishes),
+            // the same single-image, single-call process model every
+            // other scratch mapping in this loader already relies on
+            // to make leaking it harmless (see `dispatch_seh`'s own
+            // `_scratch_mapping` for the *can* free it immediately
+            // case this one cannot be).
+            let record_addr = scratch_base as u32;
+            let flags = if target_frame == SEH_END_OF_CHAIN {
+                EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND
+            } else {
+                EXCEPTION_UNWINDING
+            };
+            // Safety: `scratch_base` is a fresh mapping, `scratch_len`
+            // bytes long, just allocated above with read/write
+            // permission - `EXCEPTION_RECORD_SIZE` fits well within it.
+            unsafe {
+                let scratch = std::slice::from_raw_parts_mut(scratch_base as *mut u8, scratch_len);
+                scratch[0..4].copy_from_slice(&0u32.to_le_bytes()); // ExceptionCode
+                scratch[4..8].copy_from_slice(&flags.to_le_bytes()); // ExceptionFlags
+            }
+
+            // Safety: `call_esp` is real headroom below the guest's
+            // own current stack pointer, just read via
+            // `current_frame()` - the same convention `dispatch_seh`'s
+            // own `call_esp` already relies on.
+            unsafe { (call_esp as *mut u32).write(continuation.entry()) };
+
+            let mut state = UnwindState {
+                target_frame,
+                return_value,
+                finish_eip,
+                finish_esp,
+                teb_addr,
+                record_addr,
+                call_esp,
+                current_rec: 0,
+                current_next: 0,
+                steps: 0,
+            };
+            let outcome = unwind_step(&mut state);
+            *unwind_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+            outcome
         });
     }
 }
@@ -1209,6 +1365,12 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
         }
         None => (None, None),
     };
+    // Same reasoning as `set_resources`/`set_exports` above: nothing
+    // bound through `Imports::bind_standard_rtlunwind` has a real TEB
+    // address to give `RtlUnwind`'s own `fs:[0]` chain walk before now.
+    if let Some(teb_addr) = teb {
+        imports.set_teb(teb_addr);
+    }
 
     if let Some(teb_addr) = teb {
         run_tls_callbacks(&image, mem, base, delta, teb_addr, esp32)?;
@@ -1320,6 +1482,136 @@ fn exception_code_for(kind: FaultKind32) -> u32 {
         FaultKind32::FloatException => 0xC000_008E,
         FaultKind32::Breakpoint => 0x8000_0003,
         FaultKind32::SingleStep => 0x8000_0004,
+    }
+}
+
+/// Bounds [`Imports::bind_standard_rtlunwind`]'s own chain walk —
+/// structurally the same reasoning as [`MAX_SEH_CHAIN_LENGTH`]'s own
+/// doc, a separate constant since the two loops, while similar, are
+/// not the same call and have no reason to share one.
+const MAX_UNWIND_CHAIN_LENGTH: usize = 64;
+
+/// Real Windows's own `EXCEPTION_RECORD.ExceptionFlags` bits
+/// [`Imports::bind_standard_rtlunwind`] sets, not placeholders:
+/// `EXCEPTION_UNWINDING` on every call a frame's handler gets during
+/// the unwind pass, with `EXCEPTION_EXIT_UNWIND` also set only when
+/// `TargetFrame` is [`SEH_END_OF_CHAIN`] (a real `NULL` "unwind to the
+/// very end" call, not just a particular frame).
+const EXCEPTION_UNWINDING: u32 = 0x2;
+const EXCEPTION_EXIT_UNWIND: u32 = 0x4;
+
+/// What [`Imports::bind_standard_rtlunwind`]'s own chain walk carries
+/// from one frame handler's call to the next. There is no single,
+/// waiting Rust stack frame to hold this in the way an ordinary
+/// function's local variables would: each handler call happens through
+/// a [`GateOutcome::Jump`]/[`Continuation`] detour that never truly
+/// returns to Rust until the whole walk is finished, so this lives in
+/// a `Mutex` shared between `RtlUnwind`'s own gate handler (which
+/// builds one and makes the walk's first call) and the single shared
+/// [`Continuation`] every later call in the same walk lands back
+/// through.
+struct UnwindState {
+    /// Real Windows's own `TargetFrame` — the frame to stop *at*, never
+    /// called itself; the walk finishes the moment this is reached,
+    /// exactly as real `RtlUnwind` reaching `pEndFrame` does.
+    target_frame: u32,
+    /// Real Windows's own `ReturnValue` — becomes `EAX` once the walk
+    /// finishes.
+    return_value: u32,
+    /// Where, and with what real guest `ESP`, to resume once the walk
+    /// finishes — real `RtlUnwind`'s own call site, captured via
+    /// [`tequila_abi32::current_frame`] the moment this walk began
+    /// (nothing later can recover it: by the time any of this runs
+    /// again, the handler call that could have read it has already
+    /// returned).
+    finish_eip: u32,
+    finish_esp: u32,
+    teb_addr: u32,
+    /// This whole walk's one shared scratch `EXCEPTION_RECORD` (a
+    /// `CONTEXT` is deliberately not built alongside it here, unlike
+    /// [`dispatch_seh`]'s own scratch layout — an honest gap: nothing
+    /// about a normal local unwind needs a frame's handler to inspect
+    /// real register state, and every fixture this loader has for
+    /// `RtlUnwind` confirms that, rather than assuming it) — built
+    /// once, reused for every frame's own handler call.
+    record_addr: u32,
+    /// This walk's one reserved patch of free guest stack, below the
+    /// real `ESP` `RtlUnwind` was itself called with — see
+    /// [`Imports::bind_standard_rtlunwind`]'s own doc for why that
+    /// space is free, and [`ARG_SLACK`] for how much of it this uses.
+    /// Fixed for the whole walk: each frame's handler call reuses it
+    /// in turn, never overlapping (handler calls are always strictly
+    /// sequential here), the same discipline `dispatch_seh`'s own
+    /// `call_esp` already relies on across its own chain's calls.
+    call_esp: u32,
+    /// The `EXCEPTION_REGISTRATION_RECORD` whose handler call is
+    /// currently in flight, and that handler's own `Next` — needed
+    /// only once that handler returns, to unlink `current_rec` from
+    /// `fs:[0]` and move on to `current_next`.
+    current_rec: u32,
+    current_next: u32,
+    /// How many frames this walk has visited so far — bounded by
+    /// [`MAX_UNWIND_CHAIN_LENGTH`], the same real-world bug this
+    /// guards against as [`MAX_SEH_CHAIN_LENGTH`] does.
+    steps: usize,
+}
+
+/// Calls `state`'s own current chain head's handler, or finishes the
+/// walk (with [`GateOutcome::Jump`], to `state.finish_eip`/
+/// `finish_esp`, with `state.return_value` in `EAX`) if `state.target_frame`
+/// has already been reached, the chain has run out
+/// ([`SEH_END_OF_CHAIN`] — an honest gap: `target_frame` was never
+/// actually found, so this finishes anyway rather than loop forever or
+/// leave `fs:[0]` corrupted), or this walk has visited implausibly many
+/// frames already ([`MAX_UNWIND_CHAIN_LENGTH`]). Shared by
+/// [`Imports::bind_standard_rtlunwind`]'s own gate handler (the walk's
+/// first call) and the [`Continuation`] every later call in the same
+/// walk lands back through.
+fn unwind_step(state: &mut UnwindState) -> GateOutcome {
+    state.steps += 1;
+    // Safety: `teb_addr` is this run's own real, valid TEB — the same
+    // trust `dispatch_seh` already places in reading `fs:[0]` from it.
+    let rec = unsafe { (state.teb_addr as *const u32).read() };
+    if rec == state.target_frame || rec == SEH_END_OF_CHAIN || state.steps > MAX_UNWIND_CHAIN_LENGTH {
+        return GateOutcome::Jump {
+            eip: state.finish_eip,
+            esp: state.finish_esp,
+            eax: state.return_value,
+        };
+    }
+
+    // Safety: `rec` is a real record from the guest's own chain, the
+    // same trust `dispatch_seh` already places in it.
+    let next = unsafe { (rec as *const u32).read() };
+    let handler = unsafe { ((rec + 4) as *const u32).read() };
+    state.current_rec = rec;
+    state.current_next = next;
+
+    // Safety: `call_esp`/`+ 16` is this walk's own reserved headroom,
+    // computed once (see `bind_standard_rtlunwind`'s own doc) from the
+    // real guest stack `RtlUnwind` was itself called with. Unlike
+    // `dispatch_seh`'s own call through `call32_with_fs32_catching_
+    // faults` (which pushes its own fake return address onto the
+    // guest stack automatically, the same way any `call32` entry
+    // does), a `GateOutcome::Jump` does no such thing — `call_esp`
+    // itself already holds this walk's shared `Continuation`'s own
+    // entry, planted once in `bind_standard_rtlunwind` and never
+    // touched again, so this handler's own cdecl "return address"
+    // slot is already correct by the time it runs. These are its 4
+    // real cdecl arguments, written just above that, `DispatcherContext`
+    // always `0` (this loader never nests exceptions, the same honest
+    // gap `dispatch_seh`'s own dispatch already carries).
+    unsafe {
+        ((state.call_esp + 4) as *mut u32).write(state.record_addr);
+        ((state.call_esp + 8) as *mut u32).write(rec);
+        ((state.call_esp + 12) as *mut u32).write(0);
+        ((state.call_esp + 16) as *mut u32).write(0);
+    }
+
+    GateOutcome::Jump {
+        eip: handler,
+        esp: state.call_esp,
+        eax: 0,
     }
 }
 
@@ -2376,6 +2668,37 @@ mod tests {
             result, 0x600D_F00D,
             "expected the fixture's own all-steps-succeeded sentinel, \
              not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_rtlunwind_unwinds_exactly_one_real_frame_and_resumes_at_its_own_call_site() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_rtlunwind32.exe installs two real EXCEPTION_REGISTRATION_
+        // RECORDs, then calls RtlUnwind with TargetFrame = the second
+        // (lower) one - asking to unwind exactly the first (head)
+        // frame's handler, and no further. It checks, itself: that
+        // frame's handler actually ran with a real EXCEPTION_UNWINDING
+        // flag set (not a zeroed record), that the second frame's own
+        // handler never ran at all (real RtlUnwind never calls
+        // TargetFrame's own handler), that RtlUnwind's own ReturnValue
+        // came back in EAX, and that fs:[0] ends up pointing at exactly
+        // the second frame once the first is unlinked - then confirms
+        // all of that by actually resuming normally afterward (real
+        // RtlUnwind resumes at its own call site, never jumping
+        // anywhere else itself) and returning its own all-steps-
+        // succeeded sentinel.
+        let exe = include_bytes!("../../../tests/pe32/entry_rtlunwind32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_rtlunwind();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which check failed"
         );
     }
 

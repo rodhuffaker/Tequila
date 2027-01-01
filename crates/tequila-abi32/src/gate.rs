@@ -254,6 +254,35 @@ impl Continuation {
     }
 }
 
+thread_local! {
+    /// `(guest_esp, return_addr)` for whichever [`Gate`] handler is
+    /// currently running, set by [`tequila_gate_dispatch`] immediately
+    /// before calling it. Tequila runs exactly one guest thread, and
+    /// every nested [`GateOutcome::Jump`]/[`Continuation`] call this
+    /// handler itself goes on to make happens synchronously, on this
+    /// same host thread, before this handler's own call returns - so a
+    /// later overwrite (from such a nested call) can never race with,
+    /// or retroactively corrupt, a value this handler already read and
+    /// saved for itself before making one.
+    static CURRENT_FRAME: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The real stdcall calling-convention state — `(guest_esp, return_addr)` —
+/// for whichever [`Gate`] handler is currently running. Ordinary
+/// handlers never need this ([`GateOutcome::Return`] already derives
+/// the same values on their behalf); it exists for a handler that must
+/// eventually resume at *its own* real call site rather than an
+/// ordinary stdcall return — real x86 `RtlUnwind` is exactly this: it
+/// "returns" to the context captured at its own call site, which this
+/// loader's own binding can only reach, once at least one intervening
+/// frame needs calling first, through a `Jump`/[`Continuation`] detour
+/// built long after this handler's own call has already returned, with
+/// no other way left to recover what its own `guest_esp`/return address
+/// ever were.
+pub fn current_frame() -> (u32, u32) {
+    CURRENT_FRAME.with(|f| f.get())
+}
+
 /// Called from `tequila_gate_glue` (`asm.rs`) once it has switched to a
 /// safe host stack and saved `r8`/`r9`/`r10`. Reads this gate's
 /// arguments directly out of guest memory at `guest_esp` (valid: Tequila
@@ -308,6 +337,7 @@ unsafe extern "C" fn tequila_gate_dispatch(
         })
         .collect();
 
+    CURRENT_FRAME.with(|f| f.set((guest_esp, return_addr)));
     let outcome = (entry.handler)(&args);
     drop(gates); // nothing below touches GATES; no reason to hold the lock
 

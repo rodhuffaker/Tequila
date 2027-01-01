@@ -51,7 +51,7 @@ pub use fault32::{
     call32_catching_faults, call32_with_fs32_catching_faults, resume32_with_fs32_catching_faults,
     FaultFrame32, FaultKind32, GuestContext32,
 };
-pub use gate::{Continuation, Gate, GateOutcome};
+pub use gate::{current_frame, Continuation, Gate, GateOutcome};
 pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,

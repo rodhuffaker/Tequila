@@ -128,7 +128,7 @@ mod gate {
     use crate::call32;
     use crate::gate::test_guest_page;
     use crate::trampoline::test_support::Cleanup;
-    use crate::{Continuation, Gate, GateOutcome};
+    use crate::{current_frame, Continuation, Gate, GateOutcome};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
@@ -435,6 +435,54 @@ mod gate {
         // Safety: as in `call_gate`.
         let result = unsafe { call32(page, esp) };
         assert_eq!(result, 7, "the second gate's Exit must still abandon the guest");
+    }
+
+    #[test]
+    fn current_frame_reports_the_real_guest_esp_and_return_address() {
+        let _cleanup = Cleanup::new();
+        let seen_esp = Arc::new(AtomicU32::new(0));
+        let seen_ret = Arc::new(AtomicU32::new(0));
+        let (seen_esp2, seen_ret2) = (Arc::clone(&seen_esp), Arc::clone(&seen_ret));
+        let gate = Gate::new(
+            1,
+            Box::new(move |args: &[u32]| {
+                let (esp, ret) = current_frame();
+                seen_esp2.store(esp, Ordering::SeqCst);
+                seen_ret2.store(ret, Ordering::SeqCst);
+                GateOutcome::Return(args[0])
+            }),
+        );
+
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh `page`.
+        unsafe { (iat_slot as *mut u32).write(gate.entry()) };
+        // push 42 (5 bytes); call dword ptr [iat_slot] (6 bytes); ret -
+        // the real return address the `call` itself pushes is right
+        // after it, `page + 11`.
+        let mut bytes = vec![0x68];
+        bytes.extend_from_slice(&42u32.to_le_bytes());
+        bytes.push(0xFF);
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.push(0xC3);
+        assert_eq!(bytes.len(), 12, "the expected return address below assumes this exact length");
+        // Safety: `page` is a fresh mapping at least `bytes.len()` long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as above.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(result, 42, "sanity: the call itself must still behave normally");
+
+        // `esp` already falls by 4 before this code's first instruction
+        // even runs: `call32` itself pushes its own exit-trampoline
+        // return address onto the guest stack first. Then 4 more for
+        // `push 42`, then 4 more for `call`'s own return-address push,
+        // before the gate ever sees it.
+        assert_eq!(seen_esp.load(Ordering::SeqCst), esp - 12);
+        assert_eq!(seen_ret.load(Ordering::SeqCst), page + 11);
     }
 
     #[test]
