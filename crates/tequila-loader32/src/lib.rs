@@ -1259,6 +1259,256 @@ impl Imports {
             bytes.len() as u32
         });
     }
+
+    /// Binds `OLEAUT32.dll`'s `SysAllocStringLen`/`SysFreeString`/
+    /// `SysReAllocStringLen` (real `BSTR` management) and
+    /// `VariantInit`/`VariantClear`/`VariantCopy` (the three of the
+    /// real installer's own `VARIANT`-family imports that need no real
+    /// COM object model at all) — six of the real installer's own
+    /// fifteen `OLEAUT32.dll` imports (confirmed from its own import
+    /// table), this loader's first binding of any kind for a module
+    /// other than `KERNEL32.dll`.
+    ///
+    /// A real 32-bit `BSTR` is a pointer into the *middle* of its own
+    /// allocation — confirmed directly against Wine's own
+    /// `dlls/oleaut32/oleaut.c` (`bstr_t`, `bstr_alloc_size`,
+    /// `bstr_from_str`), not assumed: a real 4-byte byte-length prefix
+    /// (not including the `BSTR`'s own trailing NUL) sits immediately
+    /// *before* the pointer a guest is ever given, with the real wide
+    /// character data starting right at it — `bstr as u32 - 4` is
+    /// always this binding's own allocation's real base address, not a
+    /// separate handle lookup. Each `BSTR` gets its own fresh
+    /// [`mmap32bit`] mapping (rounded up to a whole page, the same
+    /// per-allocation cost `bind_standard_heap`'s own
+    /// `HeapAlloc`/`VirtualAlloc` already accept, not Wine's own
+    /// small-allocation bucket cache — a real performance difference,
+    /// not a correctness one, since nothing here is performance
+    /// sensitive yet) tracked by real base address in its own `sizes`
+    /// table, the same `HashMap<u32, usize>`-by-address technique
+    /// `bind_standard_heap` already established, so `SysFreeString`
+    /// can give [`munmap32`] the exact length it requires.
+    ///
+    /// `SysAllocStringLen(str, len)` copies `len` real wide characters
+    /// from `str` (zero-filling instead when `str` is `NULL` — real
+    /// Windows's own documented behavior, not a guess), always
+    /// NUL-terminating the result regardless — `len` itself need not
+    /// count any NUL a caller's own source had. `SysReAllocStringLen`
+    /// is implemented as a real free-and-reallocate rather than an
+    /// in-place resize (real Windows's own doc already allows the
+    /// pointer to change under a caller), preserving up to `len` wide
+    /// characters of the old content when `str` is `NULL` rather than
+    /// genuinely growing the old allocation in place — an honest
+    /// simplification, not a real `realloc`, sufficient since nothing
+    /// backing a `BSTR` here is ever anything but a fresh mapping to
+    /// begin with. `SysFreeString` is a real no-op on `NULL`, matching
+    /// real Windows.
+    ///
+    /// `VariantInit` is a real 16-byte zero-fill — confirmed against
+    /// Wine's own `variant.c` (`memset(pVarg, 0, sizeof(*pVarg))`) and
+    /// the real 32-bit `VARIANT` layout MinGW's own `oaidl.h` declares
+    /// (`vt` at offset `0`, three reserved `WORD`s, then an 8-byte
+    /// value union starting at offset `8` — confirmed directly from
+    /// that header, not assumed, since nothing in this crate already
+    /// had a reason to know a real `VARIANT`'s own layout before this
+    /// entry). `VariantClear` only really has cleanup work to do for
+    /// `VT_BSTR` (`8`) among the types a real RootsMagic-12-Setup-shaped
+    /// caller plausibly hands this loader — frees the `BSTR` at the
+    /// value union's own offset `8`, exactly as real `VariantClear`
+    /// does — then sets `vt` back to `VT_EMPTY` (`0`) either way,
+    /// matching real `VariantClear`'s own documented effect for every
+    /// other type this loader does not separately model (`VT_DISPATCH`/
+    /// `VT_UNKNOWN` reference counting, `VT_SAFEARRAY`/`VT_ARRAY`
+    /// destruction, `VT_RECORD`) — an honest, named gap, not a correct
+    /// implementation of those. `VariantCopy` shallow-copies every
+    /// other field (the real 16 bytes verbatim — correct by itself for
+    /// every primitive numeric `VARTYPE`) but deep-copies a `VT_BSTR`
+    /// value into a fresh allocation of its own, matching real
+    /// `VariantCopy`'s own documented "by-value non-intrinsic types get
+    /// a deep copy" rule for the one non-intrinsic type this loader
+    /// actually models; `pvargSrc == pvargDest` is a real, documented
+    /// no-op, not an error. Every one of the six always "succeeds"
+    /// (`VariantClear`/`VariantCopy` return `0` — real `S_OK` — always,
+    /// never `DISP_E_BADVARTYPE`, since this loader does not implement
+    /// `VARIANT_ValidateType`'s own real type-validity check at all) —
+    /// another named, honest gap, not an attempt at full fidelity.
+    pub fn bind_standard_oleaut_strings(&mut self) {
+        const VT_EMPTY: u16 = 0;
+        const VT_BSTR: u16 = 8;
+
+        // Every live BSTR allocation's own real mmap length, by its
+        // real base address (`bstr_ptr - 4`, never the `BSTR` pointer
+        // a guest actually holds) - the same by-address technique
+        // `bind_standard_heap`'s own `sizes` table already uses, kept
+        // separate from that one since these two tables are never
+        // queried with each other's addresses.
+        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        fn alloc_bstr(sizes: &Mutex<HashMap<u32, usize>>, content: Option<&[u16]>, len: u32) -> u32 {
+            let byte_len = (len as usize) * 2;
+            let total = 4 + byte_len + 2; // length prefix + data + NUL terminator
+            let mmap_len = total.next_multiple_of(PAGE_SIZE);
+            let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
+            // Safety: `base` is a fresh mapping, `mmap_len` bytes long,
+            // just allocated above with read/write permission -
+            // `total` fits well within it, and `content`, when given,
+            // is always exactly `len` real guest `u16` units per this
+            // function's own every caller.
+            unsafe {
+                (base as *mut u32).write(byte_len as u32);
+                let data = base.wrapping_add(4) as *mut u16;
+                match content {
+                    Some(src) => std::ptr::copy_nonoverlapping(src.as_ptr(), data, len as usize),
+                    None => std::ptr::write_bytes(data as *mut u8, 0, byte_len),
+                }
+                data.add(len as usize).write(0);
+            }
+            sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
+            base.wrapping_add(4) as u32
+        }
+
+        fn free_bstr(sizes: &Mutex<HashMap<u32, usize>>, bstr: u32) {
+            if bstr == 0 {
+                return; // SysFreeString(NULL): a real, documented no-op.
+            }
+            let base = bstr.wrapping_sub(4);
+            if let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&base) {
+                // Safety: `len` is the exact length this same table
+                // recorded when this `BSTR` was allocated - the same
+                // trust `bind_standard_heap`'s own `VirtualFree`/
+                // `HeapFree` already place in their own `sizes` table.
+                unsafe {
+                    munmap32(base as usize, len);
+                }
+            }
+        }
+
+        let for_alloc = Arc::clone(&sizes);
+        self.bind("OLEAUT32.dll", "SysAllocStringLen", 2, move |args| {
+            let str_ptr = args[0];
+            let len = args[1];
+            if len >= (u32::MAX - 6) / 2 {
+                return 0; // Real SysAllocStringLen's own overflow guard.
+            }
+            let content = (str_ptr != 0).then(|| {
+                // Safety: `str_ptr..str_ptr + len * 2` is this loader's
+                // own trusted guest-memory contract, the same trust
+                // already placed in every other pointer argument -
+                // real SysAllocStringLen copies exactly `len` units
+                // regardless of any NUL within them.
+                unsafe { std::slice::from_raw_parts(str_ptr as usize as *const u16, len as usize) }
+            });
+            alloc_bstr(&for_alloc, content, len)
+        });
+
+        let for_free = Arc::clone(&sizes);
+        self.bind("OLEAUT32.dll", "SysFreeString", 1, move |args| {
+            free_bstr(&for_free, args[0]);
+            0 // SysFreeString returns void; no caller reads EAX after it.
+        });
+
+        let for_realloc = Arc::clone(&sizes);
+        self.bind("OLEAUT32.dll", "SysReAllocStringLen", 3, move |args| {
+            let old_ptr_addr = args[0];
+            let str_ptr = args[1];
+            let len = args[2];
+            if len >= (u32::MAX - 6) / 2 {
+                return 0;
+            }
+            // Safety: `old_ptr_addr` is a guest pointer to a real
+            // `BSTR` variable - this function's own `*old` argument.
+            let old_bstr = unsafe { (old_ptr_addr as usize as *const u32).read() };
+            let mut data = vec![0u16; len as usize];
+            if str_ptr != 0 {
+                // Safety: as `SysAllocStringLen`'s own `str_ptr` above.
+                let src =
+                    unsafe { std::slice::from_raw_parts(str_ptr as usize as *const u16, len as usize) };
+                data.copy_from_slice(src);
+            } else if old_bstr != 0 {
+                // No new source given: preserve up to `len` real wide
+                // characters of the old content - see this method's
+                // own doc for why this is an honest approximation of a
+                // real in-place resize, not a genuine `realloc`.
+                // Safety: `old_bstr - 4` is this table's own real
+                // allocation base, recorded by an earlier
+                // `SysAllocStringLen`/`SysReAllocStringLen` call.
+                let old_len_bytes = unsafe { (old_bstr.wrapping_sub(4) as *const u32).read() };
+                let old_units = ((old_len_bytes as usize) / 2).min(len as usize);
+                // Safety: `old_bstr..old_bstr + old_units * 2` is real,
+                // already-live guest memory this same table allocated.
+                let src = unsafe { std::slice::from_raw_parts(old_bstr as usize as *const u16, old_units) };
+                data[..old_units].copy_from_slice(src);
+            }
+            let new_bstr = alloc_bstr(&for_realloc, Some(&data), len);
+            free_bstr(&for_realloc, old_bstr);
+            // Safety: as `old_ptr_addr` above - the same pointer,
+            // written back with the real new `BSTR` value.
+            unsafe { (old_ptr_addr as usize as *mut u32).write(new_bstr) };
+            1 // Real SysReAllocStringLen's own TRUE.
+        });
+
+        self.bind("OLEAUT32.dll", "VariantInit", 1, |args| {
+            // Safety: `args[0]..args[0] + 16` is a real guest VARIANT,
+            // the same trust already placed in every other pointer
+            // argument - 16 is the real, confirmed size of a 32-bit
+            // VARIANT (see this method's own doc).
+            unsafe { std::ptr::write_bytes(args[0] as usize as *mut u8, 0, 16) };
+            0
+        });
+
+        let for_clear = Arc::clone(&sizes);
+        self.bind("OLEAUT32.dll", "VariantClear", 1, move |args| {
+            let p = args[0] as usize;
+            // Safety: as `VariantInit` above - `p` is a real guest
+            // VARIANT; `vt` is its own real offset-0 field.
+            let vt = unsafe { (p as *const u16).read() };
+            if vt == VT_BSTR {
+                // Safety: offset 8 is the real value union's own
+                // offset in a 32-bit VARIANT (see this method's own
+                // doc); a VT_BSTR variant's value there is a real
+                // BSTR this table may itself have allocated.
+                let bstr = unsafe { ((p + 8) as *const u32).read() };
+                free_bstr(&for_clear, bstr);
+            }
+            // Safety: as above.
+            unsafe { (p as *mut u16).write(VT_EMPTY) };
+            0 // Real S_OK.
+        });
+
+        let for_copy = Arc::clone(&sizes);
+        self.bind("OLEAUT32.dll", "VariantCopy", 2, move |args| {
+            let dest = args[0] as usize;
+            let src = args[1] as usize;
+            if dest == src {
+                return 0; // Real, documented no-op.
+            }
+            // Safety: `dest`/`src` are real guest VARIANTs, 16 bytes
+            // each, the same trust already placed throughout this
+            // method; clearing `dest` first mirrors real VariantCopy's
+            // own documented "pvargDest is always cleared" step.
+            let dest_vt = unsafe { (dest as *const u16).read() };
+            if dest_vt == VT_BSTR {
+                let old = unsafe { ((dest + 8) as *const u32).read() };
+                free_bstr(&for_copy, old);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, 16);
+            }
+            let src_vt = unsafe { (dest as *const u16).read() }; // == src's own vt, just copied.
+            if src_vt == VT_BSTR {
+                let src_bstr = unsafe { (dest.wrapping_add(8) as *const u16 as *const u32).read() };
+                let content = (src_bstr != 0).then(|| {
+                    let len_bytes = unsafe { (src_bstr.wrapping_sub(4) as *const u32).read() };
+                    unsafe {
+                        std::slice::from_raw_parts(src_bstr as usize as *const u16, (len_bytes / 2) as usize)
+                    }
+                });
+                let len_units = content.map_or(0, <[u16]>::len) as u32;
+                let copied = alloc_bstr(&for_copy, content, len_units);
+                unsafe { ((dest + 8) as *mut u32).write(copied) };
+            }
+            0 // Real S_OK.
+        });
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -2954,6 +3204,33 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_textconv32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_text_conversion();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_oleaut_strings_manages_real_bstrs_and_variants() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_oleaut32.exe exercises SysAllocStringLen/SysFreeString/
+        // SysReAllocStringLen (a real BSTR's own 4-byte length prefix,
+        // a NULL-source zero-fill, growing and shrinking a BSTR in
+        // place) and VariantInit/VariantClear/VariantCopy (a real
+        // 16-byte zero-fill, freeing a BSTR and resetting to
+        // VT_EMPTY, deep-copying a BSTR into a distinct allocation,
+        // shallow-copying a plain numeric VARTYPE, and a real,
+        // documented no-op when source and destination are the same
+        // VARIANT). Returns one of several distinct sentinels naming
+        // exactly which step failed.
+        let exe = include_bytes!("../../../tests/pe32/entry_oleaut32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_oleaut_strings();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

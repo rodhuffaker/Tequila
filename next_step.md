@@ -3327,3 +3327,109 @@ unfixed, in `tequila-runtime`'s own sibling binding; `LoadLibraryA`/
 `user32.dll`/`advapi32.dll`/`oleaut32.dll` surface (still entirely
 unbound); and everything else a real application beyond this handful
 of fixtures would actually call.
+
+## OLEAUT32.dll: the first binding for a module other than KERNEL32, plus a genuinely interesting, separately-flagged infrastructure finding
+
+Picked `SysAllocStringLen`/`SysFreeString`/`SysReAllocStringLen` (real
+`BSTR` management) and `VariantInit`/`VariantClear`/`VariantCopy` (the
+three `VARIANT` imports needing no real COM object model) — six of the
+real installer's own fifteen `OLEAUT32.dll` imports, this loader's
+first binding of any kind for a module other than `KERNEL32.dll`.
+
+A real 32-bit `BSTR`'s own layout (a 4-byte byte-length prefix
+immediately *before* the pointer a guest is ever given) and a real
+32-bit `VARIANT`'s own layout (`vt` at offset `0`, a real 8-byte value
+union starting at offset `8`) were both confirmed directly, not
+assumed: the first against Wine's own `dlls/oleaut32/oleaut.c`
+(`bstr_t`, `bstr_alloc_size`, `bstr_from_str`), the second against
+MinGW's own `oaidl.h` (`struct tagVARIANT`) — both real Wine/MinGW
+source trees already present on this machine outside the repo. Each
+`BSTR` gets its own fresh page-rounded `mmap32bit` mapping, tracked by
+real base address in its own `HashMap<u32, usize>` table, the same
+by-address technique `bind_standard_heap` already established, so
+`SysFreeString` can give `munmap32` the exact length it requires.
+`VariantClear`/`VariantCopy` only really have cleanup/deep-copy work
+to do for `VT_BSTR` among the types a real RootsMagic-12-Setup-shaped
+caller plausibly hands this loader — `VT_DISPATCH`/`VT_UNKNOWN`
+reference counting, `VT_SAFEARRAY`/`VT_ARRAY` destruction, and
+`VT_RECORD` are honest, named gaps, not a correct implementation of
+those.
+
+New fixture `entry_oleaut32.c` covers a real `BSTR`'s own length
+prefix, a `NULL`-source zero-fill, growing and shrinking a `BSTR` in
+place (a new source given, and none given - preserving old content),
+`VariantInit`'s real 16-byte zero-fill, `VariantClear` freeing a
+`BSTR` and resetting to `VT_EMPTY`, `VariantCopy` deep-copying a
+`BSTR` into a distinct allocation, shallow-copying a plain numeric
+`VARTYPE`, and its own real, documented no-op when source and
+destination are the same `VARIANT`.
+
+Verified the implementation itself three independent ways before
+trusting it: (1) the real guest-executed fixture, which passes
+reliably (confirmed 5 repeats); (2) a throwaway pure-Rust probe that
+calls every bound closure directly with hand-built guest buffers,
+bypassing `call32`/`Gate` entirely - also clean; (3) the two hard-way
+sanity checks below, each of which printed exactly its predicted
+failure sentinel before anything else happened.
+
+**A genuinely separate, real, reproducible finding, surfaced by the
+hard-way process itself rather than by the feature's own logic:** once
+a guest run through this binding performs roughly a dozen or more
+total `mmap`/`munmap` calls within one `call32_catching_faults`
+excursion (confirmed by bisection: fewer than that, through several
+different reduced fixtures each exercising a different subset of the
+six imports, never reproduced it; the full fixture's real sequence
+does), a *later, unrelated* Rust panic in the same test process
+(proven unrelated to the guest run itself: an already-succeeding run,
+failed only by comparing its own correct `0x600DF00D` result against a
+deliberately wrong expected constant, reproduces it identically) is
+followed by a real process-ending `SIGSEGV`, in Rust's own
+backtrace-printing machinery, well after the guest excursion itself
+has already returned. Bisection (documented above) rules out the
+binding's own logic as the cause — confirmed independently correct in
+isolation — and rules out "any test that calls `load_and_run_with_
+imports`" too: the exact same deliberately-wrong-assertion probe,
+run against `bind_standard_resources`'s own already-shipped
+`FindResourceW` test and against `bind_standard_heap`'s own
+`HeapAlloc`/`VirtualAlloc` test (which *also* calls `mmap32bit`/
+`munmap32` from inside a Gate handler, just far fewer times per run),
+fails cleanly both times, with no crash. This points at `tequila-
+abi32`'s own `call32_catching_faults`/signal-handling machinery having
+some real, volume-dependent limit around many `mmap`/`munmap` syscalls
+happening while a guest excursion is active, not yet understood - a
+real item for a future, dedicated investigation in that crate, out of
+scope for this one. It does **not** affect this binding's own
+correctness: the shipped test only ever takes this path if it is
+actually failing, never on a genuine pass, so it changes nothing about
+what a developer sees today, only what they would see if a real future
+regression broke this feature (a `SIGSEGV` instead of a clean failure
+message) - worth fixing, but a `tequila-abi32` problem, not a
+`tequila-loader32` one.
+
+Sanity-checked the hard way, twice (both printed their predicted
+sentinel correctly before the separate, unrelated crash described
+above, and were reverted): (1) removed `VariantClear`'s own real
+`VT_EMPTY` reset entirely — failed with exactly `0xDEAD0009`, the
+fixture's own sentinel for that exact step; (2) corrupted a
+freshly-allocated `BSTR`'s own length-prefix write (`byte_len as u32 +
+1`) — failed with exactly `0xDEAD0002`, the fixture's own sentinel for
+the first length-prefix check. Both reverted after confirming.
+
+`tequila-loader32` gained 1 more test (30, was 29). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 574
+passed, 1 ignored, every run (5 repeats of this specific test alone,
+also clean). `cargo clippy -p tequila-loader32 --all-targets`: no new
+warnings (the same three pre-existing ones, in `tequila-pe`,
+untouched).
+
+Not done, still: `VT_DISPATCH`/`VT_UNKNOWN` reference counting,
+`VT_SAFEARRAY`/`VT_ARRAY` destruction, and `VT_RECORD` in `VariantClear`/
+`VariantCopy`; `VariantChangeType` (real type coercion rules, not
+attempted); the eight real `SafeArray*` imports the installer's own
+list also names; `VARIANT_ValidateType`'s own real type-validity check
+(every one of these six always "succeeds"); no last-error integration
+on any failure path; the `tequila-abi32` mmap/munmap-volume-during-
+excursion finding above, flagged for its own dedicated investigation;
+`LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW`; the whole `user32.dll`/
+`advapi32.dll` surface (still entirely unbound); and everything else a
+real application beyond this handful of fixtures would actually call.

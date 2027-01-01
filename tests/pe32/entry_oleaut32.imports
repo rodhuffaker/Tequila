@@ -1,0 +1,7 @@
+OLEAUT32.dll iat=0x00003044
+  SysAllocStringLen hint=92
+  SysFreeString hint=93
+  SysReAllocStringLen hint=95
+  VariantClear hint=412
+  VariantCopy hint=413
+  VariantInit hint=415
