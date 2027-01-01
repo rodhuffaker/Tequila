@@ -1065,6 +1065,200 @@ impl Imports {
             outcome
         });
     }
+
+    /// Binds `KERNEL32.dll`'s `MultiByteToWideChar`/`WideCharToMultiByte`
+    /// — confirmed, via a fresh `objdump -p` of the real
+    /// `RootsMagic-12-Setup.exe` installer's own import table, to be
+    /// the single most load-bearing pair among everything this loader
+    /// had not yet bound: almost every other wide-string-consuming
+    /// import that real installer calls needs a guest's own narrow
+    /// strings converted to call at all.
+    ///
+    /// Both accept only a real, honest subset of code pages a guest
+    /// could name — `CP_ACP` (`0`), `437`/`1252` (`437` only for
+    /// `MultiByteToWideChar`; real Windows's own `WideCharToMultiByte`
+    /// never accepted `437` as a valid *target* either, not an
+    /// asymmetry invented here), and `CP_UTF8` (`65001`) — the same
+    /// handful `tequila-runtime`'s own already-field-tested
+    /// `TEXT.ANSI_TO_WIDE`/`TEXT.WIDE_TO_ANSI` bindings
+    /// (`crates/tequila-runtime/src/behaviors/version.rs`) accept,
+    /// this loader's first pair whose accepted-codepage *list* is
+    /// deliberately ported from there rather than independently
+    /// re-derived, for the same reason this whole project avoids
+    /// guessing real behavior twice. Any other `CodePage` value, a
+    /// NULL source pointer, or a zero count resumes with `0` and sets
+    /// no last-error value — the same "correctness over completeness"
+    /// choice `FindResourceA`/`FindResourceW` already make for an
+    /// unresolvable lookup rather than a real Win32 error code.
+    ///
+    /// `CP_UTF8` is decoded/encoded as real UTF-8 both ways — genuine
+    /// `str::from_utf8_lossy`/`String::as_bytes`, not a byte-for-byte
+    /// approximation — deliberately *more* correct here than
+    /// `tequila-runtime`'s own `MultiByteToWideChar` binding, which
+    /// treats every code page's source bytes identically
+    /// (`char::from(byte)`, a real one-byte-per-character mapping) even
+    /// under `CP_UTF8`, silently mis-decoding any real multi-byte UTF-8
+    /// sequence rather than genuinely decoding it — harmless there only
+    /// because nothing yet calls it with non-ASCII UTF-8 content; worth
+    /// back-porting, not repeated here. The other three code pages —
+    /// `0`/`437`/`1252` — are still only a real one-byte-per-character
+    /// Latin-1-shaped approximation in both directions (`char::from(byte)`
+    /// one way, `ch as u32 <= 0xff` the other) with no genuine per-code-page
+    /// table behind any of them — the same honest simplification
+    /// `tequila-runtime`'s own binding already made, not improved on
+    /// here since no real fixture needs more.
+    ///
+    /// `WideCharToMultiByte` substitutes `'?'` for any character a
+    /// non-`UTF8` target code page can't represent (above `0xFF`),
+    /// reporting that through `lpUsedDefaultChar` when given — real
+    /// Windows's own documented fallback, not invented here — and
+    /// refuses `lpDefaultChar`/`lpUsedDefaultChar` outright under
+    /// `CP_UTF8`, also real Windows's own documented restriction.
+    ///
+    /// `cbMultiByte`/`cchWideChar == -1` is the real Win32 convention
+    /// for "the source is NUL-terminated; measure it", and, for
+    /// `MultiByteToWideChar`, means the resumed count includes a
+    /// trailing NUL too — real Windows's own documented behavior; an
+    /// explicit positive count converts exactly that many units, NUL
+    /// or not. A `0`-or-NULL destination buffer on either asks only
+    /// for the required size, also real Windows's own documented
+    /// convention for both. A real, too-small destination buffer
+    /// resumes with `0` without writing anything — real Windows would
+    /// also set `ERROR_INSUFFICIENT_BUFFER`; this loader does not, the
+    /// same no-last-error-integration gap already named above.
+    pub fn bind_standard_text_conversion(&mut self) {
+        self.bind("KERNEL32.dll", "MultiByteToWideChar", 6, |args| {
+            let code_page = args[0];
+            let source = args[2];
+            let count = args[3] as i32;
+            let dest = args[4];
+            let capacity = args[5] as i32;
+            if !matches!(code_page, 0 | 437 | 1252 | 65001) || source == 0 || count == 0 {
+                return 0;
+            }
+            // Safety: `source` is the guest's own pointer, the same
+            // trust this loader already places in every other
+            // string-taking import's own pointer argument; a real
+            // NUL-terminated multibyte string has a real 0 byte
+            // somewhere at or after it.
+            let raw: Vec<u8> = if count == -1 {
+                unsafe { std::ffi::CStr::from_ptr(source as usize as *const i8) }
+                    .to_bytes()
+                    .to_vec()
+            } else if count > 0 {
+                unsafe { std::slice::from_raw_parts(source as usize as *const u8, count as usize) }
+                    .to_vec()
+            } else {
+                return 0;
+            };
+            let text = if code_page == 65001 {
+                String::from_utf8_lossy(&raw).into_owned()
+            } else {
+                raw.iter().map(|&b| char::from(b)).collect::<String>()
+            };
+            let mut units: Vec<u16> = text.encode_utf16().collect();
+            if count == -1 {
+                units.push(0);
+            }
+            let needed = units.len() as u32;
+            if dest == 0 || capacity == 0 {
+                return needed;
+            }
+            if (capacity as u32) < needed {
+                return 0;
+            }
+            // Safety: `dest..dest + needed * 2` is this loader's own
+            // trusted guest-memory contract, the same trust already
+            // placed in every other pointer argument.
+            unsafe {
+                let out = std::slice::from_raw_parts_mut(dest as usize as *mut u16, needed as usize);
+                out.copy_from_slice(&units);
+            }
+            needed
+        });
+
+        self.bind("KERNEL32.dll", "WideCharToMultiByte", 8, |args| {
+            let code_page = args[0];
+            let source = args[2];
+            let count = args[3] as i32;
+            let dest = args[4];
+            let capacity = args[5];
+            let default_char = args[6];
+            let used_default = args[7];
+            if source == 0 || !matches!(code_page, 0 | 1252 | 65001) {
+                return 0;
+            }
+            if code_page == 65001 && (default_char != 0 || used_default != 0) {
+                return 0;
+            }
+            let wide: Vec<u16> = if count == -1 {
+                let mut units = Vec::new();
+                let mut p = source as usize as *const u16;
+                loop {
+                    // Safety: a real NUL-terminated UTF-16LE guest
+                    // string has a real `u16` 0 somewhere at or after
+                    // `source`, the same contract
+                    // `resource_id_matches_wide` already relies on.
+                    let unit = unsafe { p.read_unaligned() };
+                    if unit == 0 {
+                        break;
+                    }
+                    units.push(unit);
+                    p = p.wrapping_add(1);
+                }
+                units
+            } else if count > 0 {
+                // Safety: as above - `source..source + count * 2` is
+                // this loader's own trusted guest-memory contract.
+                unsafe { std::slice::from_raw_parts(source as usize as *const u16, count as usize) }
+                    .to_vec()
+            } else {
+                return 0;
+            };
+            let text = String::from_utf16_lossy(&wide);
+            let includes_nul = count == -1;
+            let (mut bytes, used_substitution) = if code_page == 65001 {
+                (text.as_bytes().to_vec(), false)
+            } else {
+                let mut substituted = false;
+                let bytes = text
+                    .chars()
+                    .map(|ch| {
+                        if ch as u32 <= 0xff {
+                            ch as u8
+                        } else {
+                            substituted = true;
+                            b'?'
+                        }
+                    })
+                    .collect();
+                (bytes, substituted)
+            };
+            if includes_nul {
+                bytes.push(0);
+            }
+            if used_default != 0 {
+                // Safety: guest pointer, the same trust already placed
+                // in every other pointer argument.
+                unsafe {
+                    (used_default as usize as *mut u32).write(u32::from(used_substitution));
+                }
+            }
+            if dest == 0 || capacity == 0 {
+                return bytes.len() as u32;
+            }
+            if capacity < bytes.len() as u32 {
+                return 0;
+            }
+            // Safety: guest pointer, the same trust already placed in
+            // every other pointer argument.
+            unsafe {
+                let out = std::slice::from_raw_parts_mut(dest as usize as *mut u8, bytes.len());
+                out.copy_from_slice(&bytes);
+            }
+            bytes.len() as u32
+        });
+    }
 }
 
 /// 64 KiB: generous for a guest that does not call back into anything
@@ -2734,6 +2928,32 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_resources_w32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_resources();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_text_conversion_round_trips_real_utf8_and_substitutes_above_0xff() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_textconv32.exe exercises MultiByteToWideChar/
+        // WideCharToMultiByte against a real multi-byte UTF-8 sequence
+        // (e-acute), a required-size query, an explicit byte count
+        // under CP_ACP, a full UTF-8 round trip, a too-small
+        // destination buffer, a code point above 0xFF that must
+        // substitute '?' under a non-UTF8 target code page, CP_UTF8's
+        // own refusal of lpDefaultChar/lpUsedDefaultChar, and an
+        // unsupported code page. Returns one of several distinct
+        // sentinels naming exactly which step failed.
+        let exe = include_bytes!("../../../tests/pe32/entry_textconv32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_text_conversion();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

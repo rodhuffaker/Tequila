@@ -3238,3 +3238,92 @@ surface (no binding of any kind exists yet for any of the three — this
 loader has so far only ever bound `KERNEL32.dll` imports); and
 everything else a real application beyond this handful of fixtures
 would actually call.
+
+## MultiByteToWideChar/WideCharToMultiByte: the pair the real installer's own import table named as most load-bearing
+
+Picked up the previous entry's own named next candidate directly:
+`next_step.md` had already confirmed, from a fresh `objdump -p` of the
+real `RootsMagic-12-Setup.exe` installer's own import table, that
+`MultiByteToWideChar`/`WideCharToMultiByte` unblock more of the
+installer's remaining real imports than any other single pair, since
+nearly every wide-string-consuming import it calls needs a guest's own
+narrow strings converted to call at all.
+
+Ported the accepted-codepage *list* for each — `0`/`437`/`1252`/`65001`
+for `MultiByteToWideChar`, `0`/`1252`/`65001` for `WideCharToMultiByte`
+(the same real asymmetry, not introduced here) — directly from
+`tequila-runtime`'s own already-field-tested `TEXT.ANSI_TO_WIDE`/
+`TEXT.WIDE_TO_ANSI` bindings (`crates/tequila-runtime/src/behaviors/
+version.rs`), rather than re-deriving which code pages a real guest
+actually needs from scratch - the same principle this whole project
+already follows for real Win32 behavior generally, applied here to
+avoid guessing the same thing twice in two different crates.
+
+Found, while porting, a real gap in what was being ported: that
+64-bit `MultiByteToWideChar` binding decodes every code page's source
+bytes identically (`char::from(byte)`, a real one-byte-per-character
+mapping) even under `CP_UTF8` - silently wrong for any real multi-byte
+UTF-8 sequence, not merely an approximation the way the same choice is
+for the other three code pages (which have no real per-code-page table
+behind them there either, but whose *real* one-byte encoding actually
+is one byte per character). Confirmed this the straightforward way: a
+real two-byte UTF-8 sequence (e-acute, `0xC3 0xA9`) byte-decoded that
+way comes out as two separate wrong code points
+(`U+00C3`/`U+00A9`) instead of collapsing to the one real code point
+(`U+00E9`) UTF-8 actually encodes. Did not repeat that gap here:
+`MultiByteToWideChar`'s own `CP_UTF8` path genuinely decodes UTF-8
+(`String::from_utf8_lossy`), while the other three code pages keep the
+same honest Latin-1-shaped approximation already established
+elsewhere in this project. `WideCharToMultiByte`'s own `CP_UTF8` path
+was already correct either way - `String::as_bytes()` on an already-
+decoded Rust `String` is genuine UTF-8 by construction, not an
+approximation, so no equivalent gap existed on that side to begin
+with. Flagged this as worth back-porting to `tequila-runtime` itself,
+not attempted in this entry (a different crate, a real `Host::read`/
+`write`-shaped call site, not touched here).
+
+New fixture `entry_textconv32.c` covers: a real multi-byte UTF-8
+sequence converted to UTF-16 including its trailing NUL
+(`cbMultiByte == -1`); a required-size query (`NULL` destination); an
+explicit byte count under `CP_ACP` with no trailing NUL added; a full
+UTF-8 round trip back through `WideCharToMultiByte`; a too-small
+destination buffer (must fail with `0`, not truncate); a code point
+above `0xFF` (the EURO SIGN, `U+20AC`) that cannot survive a non-UTF8
+target code page and must come back substituted with a real `'?'`,
+with `lpUsedDefaultChar` reporting that; `CP_UTF8`'s own real
+documented refusal of `lpDefaultChar`/`lpUsedDefaultChar` together;
+and an unsupported code page, refused outright.
+
+Sanity-checked the hard way, twice: (1) reverted `MultiByteToWideChar`'s
+own `CP_UTF8` path back to the same byte-wise decode every other code
+page uses (deliberately reintroducing the gap just described) - failed
+with exactly `0xDEAD0001`, the fixture's own first step, with the
+real byte count confirming it (`6`, not the real `5` - one unit too
+many, the un-collapsed two-byte sequence); (2) widened
+`WideCharToMultiByte`'s own above-`0xFF` substitution threshold to
+`0xffff`, letting the EURO SIGN's low byte (`0xAC`) leak through
+untouched instead of substituting `'?'` - failed with exactly
+`0xDEAD0008`, the fixture's own sentinel for that exact step. Both
+reverted after confirming.
+
+`tequila-loader32` gained 1 more test (29, was 28). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 573
+passed, 1 ignored, every run. `cargo clippy -p tequila-loader32
+--all-targets`: no new warnings (the same three pre-existing ones, in
+`tequila-pe`, untouched).
+
+Not done, still: no genuine per-code-page table for `0`/`437`/`1252` -
+all three remain the same honest one-byte-per-character Latin-1-shaped
+approximation (real `1252` disagrees with Latin-1 in its `0x80..0x9F`
+control range; real `437` is a wholly different DOS-era table above
+`0x7F`); a real invalid/truncated UTF-8 byte sequence decodes via lossy
+replacement rather than a genuine Windows caller's own
+`ERROR_NO_UNICODE_TRANSLATION`; neither binding sets a last-error value
+on any failure path, the same no-last-error-integration gap already
+named for `FindResourceA`/`FindResourceW`; the same latent `CP_UTF8`
+byte-wise-decode gap this entry found and fixed here still lives,
+unfixed, in `tequila-runtime`'s own sibling binding; `LoadLibraryA`/
+`LoadLibraryW`/`LoadLibraryExW` (a real second module); the whole
+`user32.dll`/`advapi32.dll`/`oleaut32.dll` surface (still entirely
+unbound); and everything else a real application beyond this handful
+of fixtures would actually call.

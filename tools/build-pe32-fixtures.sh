@@ -35,7 +35,7 @@ for src in "$root"/tests/pe32/entry_*.c; do
     name="$(basename "$src" .c)"
     extra=()
     case "$name" in
-        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32|entry_lasterror32|entry_getcurrentthreadid32|entry_writefile32|entry_gettickcount32|entry_heap32|entry_fileio32|entry_criticalsection32|entry_resources32|entry_resources_w32|entry_getprocaddress32|entry_rtlunwind32) extra=(-lkernel32) ;;
+        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32|entry_lasterror32|entry_getcurrentthreadid32|entry_writefile32|entry_gettickcount32|entry_heap32|entry_fileio32|entry_criticalsection32|entry_resources32|entry_resources_w32|entry_getprocaddress32|entry_rtlunwind32|entry_textconv32) extra=(-lkernel32) ;;
     esac
     # A fixture with its own entry_NAME.rc gets a real `.rsrc` section,
     # compiled by windres into a plain COFF object and linked in
