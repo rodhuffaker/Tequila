@@ -3480,3 +3480,71 @@ ever fully explaining this); actually fixing whatever the root cause
 turns out to be. Still flagged as real, still not blocking anything
 shipped so far, since it is only ever reachable by a test that is
 already failing.
+
+## Back-ported the real MultiByteToWideChar CP_UTF8 decode to tequila-runtime's own sibling binding
+
+A prior entry found and fixed a real `CP_UTF8` multi-byte decoding gap
+while porting `tequila-loader32`'s own `MultiByteToWideChar` binding,
+but deliberately left `tequila-runtime`'s existing, already-shipped
+sibling binding (`behaviors/version.rs`'s `TEXT.ANSI_TO_WIDE`) with
+the gap, flagging it for its own increment. That binding decoded every
+code page's bytes identically - one byte, one Unicode scalar (Latin-1)
+- even under `CP_UTF8` (`65001`), silently corrupting any real
+multi-byte UTF-8 input (e.g. the two real UTF-8 bytes for "é" would
+wrongly decode as two separate code points instead of collapsing to
+one).
+
+`behaviors/guest.rs`'s own `read_ansi` is a genuinely shared, correctly
+documented utility - most of its callers have no code page of their
+own to go by, so Latin-1 is the right approximation for them, and
+touching its own definition would have quietly changed their behavior
+too. Instead, factored its raw-byte read out as `read_ansi_bytes`
+(`read_ansi` now just decodes *that* as Latin-1), and had `TEXT.ANSI_
+TO_WIDE`'s own two read paths (the NUL-terminated count-`-1` case and
+the explicit-byte-count case) call the new raw version and decode with
+real `String::from_utf8_lossy` specifically when `code_page == 65001`,
+leaving every other code page's existing Latin-1-shaped behavior
+untouched.
+
+New fixture `entry_multibyte_utf8.c`, in `tests/pe` (this crate's own,
+separate fixture directory from `tequila-loader32`'s `tests/pe32`):
+calls the real, bound `MultiByteToWideChar` with `CP_UTF8` on "caf\xC3
+\xA9" ("café"), both NUL-terminated and with an explicit byte count,
+checking the real decoded UTF-16 units. Sanity-checked the hard way:
+reverted the NUL-terminated path back to byte-wise decode and
+confirmed it failed at exactly the predicted check (the fixture's own
+`written == 5` assertion, since byte-wise decoding reads 6 units where
+real UTF-8 decoding reads 5) - then restored it.
+
+A genuinely separate, real finding surfaced while building this
+fixture: this machine's installed MinGW-w64/binutils produces
+different bytes than whatever built the fixtures already committed
+under `tests/pe` - running `tools/build-pe-fixtures.sh` as-is both
+changed several existing, unrelated fixtures' own compiled output
+(confirmed via `git diff`, then reverted - those fixtures' own C
+sources are untouched, only this machine's own toolchain differs) and
+outright failed linking `entry_crt_exit` (`-lmsvcrt`, undefined
+reference to `atexit`) partway through the whole-directory loop. Not
+investigated further or fixed here - out of scope, and risky to touch
+broadly without first confirming nothing downstream depends on the
+exact bytes of the currently-committed fixtures. Built this one new
+fixture with a standalone, equivalent compiler invocation instead of
+running the whole script, and hand-verified its own `.imports` file
+against a direct `objdump -p` rather than trust the script's own `awk`
+step (which also turned out to disagree with this objdump's own output
+format - a second, related symptom of the same toolchain drift, not
+independently chased further).
+
+`tequila-runtime` gained 1 more test (167, was 166). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 575
+passed, 1 ignored (up from 574), every run. `cargo clippy -p tequila-
+runtime --all-targets`: no new warnings near anything touched here (the
+pre-existing ones are all elsewhere, unrelated to this change).
+
+Not done: the toolchain-drift finding above, worth a dedicated look
+before anyone next needs to regenerate `tests/pe`'s fixtures in bulk;
+every other `A`-suffixed import still approximated as Latin-1
+regardless of the guest's real active code page (a far bigger,
+separate undertaking - real code-page-aware decoding, not just
+`CP_UTF8`); everything else this log's own running "not done" list
+already names.

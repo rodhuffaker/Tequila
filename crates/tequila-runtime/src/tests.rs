@@ -21,6 +21,7 @@ const ENTRY_RELOC: &[u8] = include_bytes!("../../../tests/pe/entry_reloc.exe");
 const ENTRY_STACK: &[u8] = include_bytes!("../../../tests/pe/entry_stack.exe");
 const ENTRY_IMPORTS: &[u8] = include_bytes!("../../../tests/pe/entry_imports.exe");
 const ENTRY_IMPORTS_MULTI: &[u8] = include_bytes!("../../../tests/pe/entry_imports_multi.exe");
+const ENTRY_MULTIBYTE_UTF8: &[u8] = include_bytes!("../../../tests/pe/entry_multibyte_utf8.exe");
 const ENTRY_MEMORY: &[u8] = include_bytes!("../../../tests/pe/entry_memory.exe");
 const ENTRY_HANDLES: &[u8] = include_bytes!("../../../tests/pe/entry_handles.exe");
 const ENTRY_FILES: &[u8] = include_bytes!("../../../tests/pe/entry_files.exe");
@@ -857,6 +858,19 @@ fn the_builtin_registry_also_serves_a_second_image_that_calls_exit_process() {
     let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
     assert_eq!(outcome.exit_code, 3);
     assert!(outcome.exited);
+}
+
+#[test]
+fn multi_byte_to_wide_char_decodes_real_utf8_not_one_byte_per_char() {
+    let _guard = serial();
+    let host = LinuxHostMemory::new();
+    // entry_multibyte_utf8 calls the real, bound MultiByteToWideChar with
+    // CP_UTF8 on "caf\xC3\xA9" - two genuine UTF-8 bytes that must collapse
+    // to one UTF-16 code unit (U+00E9), not the byte-wise Latin-1 decode
+    // every other code page here is approximated as.
+    let image = map(ENTRY_MULTIBYTE_UTF8, &host);
+    let outcome = run_entry_point(&image, &host, &builtin_registry(&host), None).expect("run");
+    assert_eq!(outcome.exit_code, 42, "first failed fixture check");
 }
 
 // ---------------------------------------------------------------------

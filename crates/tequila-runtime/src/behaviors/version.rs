@@ -878,12 +878,17 @@ pub(super) fn register<'h, H: Host + Sync>(
                 return call.set_return_u64(0);
             }
             let text = if count == -1 {
-                match super::guest::read_ansi(s.host, source, 32_767) {
+                let raw = match super::guest::read_ansi_bytes(s.host, source, 32_767) {
                     Ok(value) => value,
                     Err(_) => {
                         s.set_last_error(ERROR_NOACCESS);
                         return call.set_return_u64(0);
                     }
+                };
+                if code_page == 65001 {
+                    String::from_utf8_lossy(&raw).into_owned()
+                } else {
+                    raw.into_iter().map(char::from).collect()
                 }
             } else if count > 0 && count <= 32_767 {
                 let mut raw = vec![0u8; count as usize];
@@ -891,7 +896,11 @@ pub(super) fn register<'h, H: Host + Sync>(
                     s.set_last_error(ERROR_NOACCESS);
                     return call.set_return_u64(0);
                 }
-                raw.into_iter().map(char::from).collect()
+                if code_page == 65001 {
+                    String::from_utf8_lossy(&raw).into_owned()
+                } else {
+                    raw.into_iter().map(char::from).collect()
+                }
             } else {
                 s.set_last_error(ERROR_INVALID_PARAMETER);
                 return call.set_return_u64(0);

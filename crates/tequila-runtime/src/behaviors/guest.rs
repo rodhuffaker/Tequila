@@ -50,6 +50,18 @@ fn read_until_nul<H: HostMemory>(
     Err(StringError::TooLong)
 }
 
+/// The raw bytes of a NUL-terminated `char *` string, undecoded. Most
+/// callers want [`read_ansi`]'s own Latin-1 decode; a caller that
+/// already knows the real active code page (e.g. `MultiByteToWideChar`
+/// given an explicit `CP_UTF8`) decodes these bytes itself instead.
+pub(super) fn read_ansi_bytes<H: HostMemory>(
+    host: &H,
+    ptr: usize,
+    max_chars: usize,
+) -> Result<Vec<u8>, StringError> {
+    read_until_nul(host, ptr, 1, max_chars)
+}
+
 /// An ANSI (`char *`) string. Windows decodes it with the active code
 /// page; this treats each byte as the Unicode scalar of the same value
 /// (Latin-1), which agrees with Windows-1252 for ASCII and most Western
@@ -59,7 +71,7 @@ pub(super) fn read_ansi<H: HostMemory>(
     ptr: usize,
     max_chars: usize,
 ) -> Result<String, StringError> {
-    let bytes = read_until_nul(host, ptr, 1, max_chars)?;
+    let bytes = read_ansi_bytes(host, ptr, max_chars)?;
     Ok(bytes.into_iter().map(char::from).collect())
 }
 
