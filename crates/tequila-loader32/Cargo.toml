@@ -7,3 +7,9 @@ license.workspace = true
 [dependencies]
 tequila-pe = { path = "../tequila-pe" }
 tequila-abi32 = { path = "../tequila-abi32" }
+# For GetLocalTime's own real tm (localtime_r): a real struct with a
+# libc-matching layout, the same reason tequila-abi32 and
+# tequila-host-linux already trust this crate for theirs, instead of
+# hand-declaring one (a silent, hard-to-debug layout bug, not a
+# compile error, is too easy to introduce that way).
+libc = "0.2"

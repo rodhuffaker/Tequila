@@ -1694,6 +1694,188 @@ impl Imports {
 
         RegistrySeed(state)
     }
+
+    /// Binds `KERNEL32.dll`'s basic process/version/time-query surface:
+    /// `GetVersion`/`GetVersionExW` (the same reported Windows 10
+    /// 22H2 build `tequila-runtime`'s own sibling binding
+    /// (`behaviors/version.rs`) already commits to - ported, not
+    /// independently re-derived, for the same reason this whole
+    /// project avoids reporting two different "real" versions of
+    /// itself), `GetCurrentProcess`/`GetCurrentThread` (real
+    /// Windows's own documented pseudo handles, `(HANDLE)-1`/
+    /// `(HANDLE)-2` - confirmed against Wine's
+    /// `dlls/kernelbase/process.c`/`thread.c` - never real handles,
+    /// so this loader does not track them anywhere), `lstrlenW` (a
+    /// real `wcslen`), `LocalAlloc`/`LocalFree` (the same
+    /// `mmap32bit`-per-allocation approach `bind_standard_heap`
+    /// already takes; `LMEM_MOVEABLE` is not supported - every block
+    /// is really fixed, the overwhelmingly common real-world use),
+    /// `Sleep` (a real blocking sleep of the calling host thread -
+    /// correct, since a guest excursion already runs synchronously on
+    /// its caller's own thread), `QueryPerformanceCounter`/
+    /// `QueryPerformanceFrequency` (confirmed against Wine's
+    /// `dlls/ntdll/unix/sync.c`: real Windows's own fixed
+    /// 10,000,000 Hz, 100ns-tick convention, backed here by a real
+    /// monotonic clock), `GetACP` (the same `1252` default code page
+    /// `bind_standard_text_conversion` already treats as this
+    /// loader's own ANSI code page), and `GetLocalTime` (a real
+    /// `localtime_r`-backed `SYSTEMTIME`, genuinely timezone-aware,
+    /// not UTC pretending to be local).
+    pub fn bind_standard_system_info(&mut self) {
+        const GENERIC_HANDLE_MINUS_1: u32 = 0xFFFF_FFFF; // GetCurrentProcess.
+        const GENERIC_HANDLE_MINUS_2: u32 = 0xFFFF_FFFE; // GetCurrentThread.
+        const ACP_DEFAULT: u32 = 1252;
+
+        self.bind("KERNEL32.dll", "GetVersion", 0, |_args| (19045u32 << 16) | 10);
+
+        self.bind("KERNEL32.dll", "GetVersionExW", 1, |args| {
+            let ptr = args[0];
+            if ptr == 0 {
+                return 0;
+            }
+            // Safety: guest pointer, this loader's usual trusted-
+            // pointer contract; `size` is read before anything else
+            // is written.
+            let size = unsafe { (ptr as usize as *const u32).read() } as usize;
+            let (base_size, extended_size) = (276usize, 284usize);
+            if size != base_size && size != extended_size {
+                return 0;
+            }
+            let mut info = vec![0u8; size];
+            info[0..4].copy_from_slice(&(size as u32).to_le_bytes());
+            info[4..8].copy_from_slice(&10u32.to_le_bytes());
+            info[8..12].copy_from_slice(&0u32.to_le_bytes());
+            info[12..16].copy_from_slice(&19045u32.to_le_bytes());
+            info[16..20].copy_from_slice(&2u32.to_le_bytes()); // VER_PLATFORM_WIN32_NT
+            if size == extended_size {
+                info[base_size + 6] = 1; // wProductType: VER_NT_WORKSTATION
+            }
+            // Safety: guest pointer, `size` bytes, this loader's
+            // usual trusted-pointer contract.
+            unsafe {
+                std::slice::from_raw_parts_mut(ptr as usize as *mut u8, size)
+                    .copy_from_slice(&info);
+            }
+            1
+        });
+
+        self.bind("KERNEL32.dll", "GetCurrentProcess", 0, |_args| GENERIC_HANDLE_MINUS_1);
+        self.bind("KERNEL32.dll", "GetCurrentThread", 0, |_args| GENERIC_HANDLE_MINUS_2);
+
+        self.bind("KERNEL32.dll", "lstrlenW", 1, |args| {
+            if args[0] == 0 {
+                return 0;
+            }
+            let mut len = 0u32;
+            let mut p = args[0] as usize as *const u16;
+            loop {
+                // Safety: a real NUL-terminated UTF-16LE guest string
+                // has a real `u16` 0 somewhere at or after `args[0]`,
+                // the same contract every other wide-string-reading
+                // import here already relies on.
+                if unsafe { p.read_unaligned() } == 0 {
+                    break;
+                }
+                len += 1;
+                p = p.wrapping_add(1);
+            }
+            len
+        });
+
+        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let for_alloc = Arc::clone(&sizes);
+        self.bind("KERNEL32.dll", "LocalAlloc", 2, move |args| {
+            let requested = (args[1] as usize).max(1);
+            let len = requested.next_multiple_of(PAGE_SIZE);
+            let base = mmap32bit(len, PROT_READ | PROT_WRITE);
+            for_alloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, len);
+            base as u32
+        });
+        self.bind("KERNEL32.dll", "LocalFree", 1, move |args| {
+            if args[0] == 0 {
+                return 0;
+            }
+            let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[0])
+            else {
+                return args[0]; // Not an address this table ever handed out.
+            };
+            // Safety: `len` is the exact length this same table
+            // recorded when `LocalAlloc` made this mapping.
+            if unsafe { munmap32(args[0] as usize, len) } {
+                0
+            } else {
+                args[0]
+            }
+        });
+
+        self.bind("KERNEL32.dll", "Sleep", 1, |args| {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(args[0])));
+            0
+        });
+
+        let start = std::time::Instant::now();
+        self.bind("KERNEL32.dll", "QueryPerformanceCounter", 1, move |args| {
+            if args[0] == 0 {
+                return 0;
+            }
+            let ticks = (start.elapsed().as_nanos() / 100) as u64;
+            // Safety: guest pointer, this loader's usual trusted-
+            // pointer contract.
+            unsafe { (args[0] as usize as *mut u64).write(ticks) };
+            1
+        });
+        self.bind("KERNEL32.dll", "QueryPerformanceFrequency", 1, |args| {
+            if args[0] == 0 {
+                return 0;
+            }
+            // Safety: guest pointer, this loader's usual trusted-
+            // pointer contract.
+            unsafe { (args[0] as usize as *mut u64).write(10_000_000) };
+            1
+        });
+
+        self.bind("KERNEL32.dll", "GetACP", 0, move |_args| ACP_DEFAULT);
+
+        self.bind("KERNEL32.dll", "GetLocalTime", 1, |args| {
+            if args[0] == 0 {
+                return 0;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let millis = now.subsec_millis() as u16;
+            // Safety: `tm` is zero-initialized before `localtime_r`
+            // ever reads it; `localtime_r` writes only the `tm` it is
+            // given, and reads the time zone the C library already
+            // loaded - the same real, confirmed behavior
+            // `tequila-host-linux`'s own `utc_offset_seconds` already
+            // relies on `localtime_r` for.
+            let tm = unsafe {
+                let t: libc::time_t = now.as_secs() as libc::time_t;
+                let mut tm: libc::tm = std::mem::zeroed();
+                libc::localtime_r(&t, &mut tm);
+                tm
+            };
+            let units: [u16; 8] = [
+                (tm.tm_year + 1900) as u16,
+                (tm.tm_mon + 1) as u16,
+                tm.tm_wday as u16,
+                tm.tm_mday as u16,
+                tm.tm_hour as u16,
+                tm.tm_min as u16,
+                tm.tm_sec as u16,
+                millis,
+            ];
+            let bytes: Vec<u8> = units.iter().copied().flat_map(u16::to_le_bytes).collect();
+            // Safety: guest pointer, 16 bytes, this loader's usual
+            // trusted-pointer contract.
+            unsafe {
+                std::slice::from_raw_parts_mut(args[0] as usize as *mut u8, 16)
+                    .copy_from_slice(&bytes);
+            }
+            0
+        });
+    }
 }
 
 /// Real Windows's five predefined registry roots this loader
@@ -3511,6 +3693,33 @@ mod tests {
             1, // REG_SZ
             "1.0\0".encode_utf16().flat_map(u16::to_le_bytes).collect(),
         );
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_system_info_reports_real_version_time_and_memory() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_sysinfo32.exe exercises GetVersion/GetVersionExW (the
+        // same reported Windows 10 22H2 build tequila-runtime's own
+        // sibling binding commits to); GetCurrentProcess/
+        // GetCurrentThread's real pseudo handles; lstrlenW; LocalAlloc/
+        // LocalFree giving back real, distinct, writable memory and a
+        // double free failing rather than crashing; Sleep plus
+        // QueryPerformanceCounter advancing monotonically across it,
+        // and QueryPerformanceFrequency's own fixed 10,000,000 Hz;
+        // GetACP's 1252; and GetLocalTime filling a real, plausible
+        // current wall-clock SYSTEMTIME.
+        let exe = include_bytes!("../../../tests/pe32/entry_sysinfo32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

@@ -1,0 +1,13 @@
+KERNEL32.dll iat=0x0000305c
+  GetACP hint=456
+  GetCurrentProcess hint=559
+  GetCurrentThread hint=563
+  GetLocalTime hint=636
+  GetVersion hint=829
+  GetVersionExW hint=831
+  LocalAlloc hint=1014
+  LocalFree hint=1019
+  QueryPerformanceCounter hint=1147
+  QueryPerformanceFrequency hint=1148
+  Sleep hint=1422
+  lstrlenW hint=1626

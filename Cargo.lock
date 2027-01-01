@@ -1768,6 +1768,7 @@ dependencies = [
 name = "tequila-loader32"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "tequila-abi32",
  "tequila-pe",
 ]

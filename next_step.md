@@ -3619,3 +3619,85 @@ string paths, no real hierarchy walk); `comctl32.dll`'s
 module; `user32.dll`'s sixteen imports (a real message-loop-shaped
 module, a much bigger undertaking); everything else this log's own
 running "not done" list already names.
+
+## A dozen of `kernel32.dll`'s remaining real imports: basic process/version/time queries
+
+Picked a coherent cluster of the real installer's own still-unbound
+`kernel32.dll` imports - the plain, self-contained, no-real-OS-
+resource kind, as opposed to the much bigger undertakings this log
+already flags separately (`CreateProcessW`, `LoadLibrary*`, the
+locale/calendar cluster, `CreateThread` and its kin, `VirtualProtect`/
+`VirtualQuery*`). `GetVersion`/`GetCurrentProcess`/`GetCurrentThread`/
+`lstrlenW`/`LocalAlloc`/`LocalFree`/`Sleep`/`QueryPerformanceCounter`/
+`QueryPerformanceFrequency`/`GetACP`/`GetLocalTime` - eleven of the
+real installer's own imports, plus `GetVersionExW`, which the real
+installer's own import table does not actually name but which is the
+obvious, immediately-useful companion to `GetVersion` real code
+commonly calls instead or as well.
+
+`GetVersion` reports the exact same encoded Windows 10 22H2 build
+(`10.0.19045`) `tequila-runtime`'s own, already-shipped sibling
+binding (`behaviors/version.rs`) already committed to - ported, not
+re-derived, so this loader never reports a different "real" Windows
+version of itself than the 64-bit runtime does. `GetVersionExW`'s own
+`OSVERSIONINFOEXW` field layout (the same for both its base and
+extended sizes, `276`/`284` bytes) is ported the same way. Confirmed
+directly in Wine's source, not assumed: `GetCurrentProcess`/
+`GetCurrentThread` are real, documented pseudo handles -
+`(HANDLE)~(ULONG_PTR)0`/`(HANDLE)~(ULONG_PTR)1` (`dlls/kernelbase/
+process.c`/`thread.c`) - never real handles, so this loader does not
+track them anywhere; `QueryPerformanceFrequency`'s fixed `10,000,000`
+Hz, 100ns-tick convention (`dlls/ntdll/unix/sync.c`'s own
+`TICKSPERSEC`), backed here by a real monotonic clock
+(`std::time::Instant`). `LocalAlloc`/`LocalFree` reuse
+`bind_standard_heap`'s own `mmap32bit`-per-allocation, by-address
+`sizes` table approach - `LMEM_MOVEABLE` is not supported, every
+block is really fixed, the overwhelmingly common real-world use (the
+same simplification `tequila-runtime`'s own `LocalAlloc` binding
+effectively makes by always going through its own fixed process
+heap). `GetLocalTime` is this loader's first genuinely timezone-aware
+binding - a real `libc::localtime_r` call, not UTC pretending to be
+local - which needed adding `libc` as a real dependency of this
+crate for the first time (previously avoided in favor of hand-
+declared `extern "C"` one-liners for `gettid`/`write`/`read`/`open`;
+`struct tm`'s own real layout has glibc-specific tail fields
+(`tm_gmtoff`/`tm_zone`) not worth hand-declaring and risking a silent
+layout bug, the same reasoning `tequila-abi32`'s own `Cargo.toml`
+already gives for trusting this crate with `sigaction`/`siginfo_t`/
+`ucontext_t`).
+
+New fixture `entry_sysinfo32.c` covers all twelve functions,
+including `GetVersionExW`'s own real rejection of a wrong
+`dwOSVersionInfoSize`, `LocalAlloc`/`LocalFree` giving back real,
+distinct, writable memory and a double free failing by returning the
+pointer itself rather than crashing, and `QueryPerformanceCounter`
+genuinely advancing across a real `Sleep`. `GetLocalTime`'s own check
+is a real, honest range check (year/month/day/hour/minute/second
+bounds) rather than an exact expected value, since this really is
+asking the real clock what time it is right now. Sanity-checked the
+hard way, twice: made `LocalFree` stop distinguishing a real free
+from an unknown address (failed at exactly the predicted double-free
+check); corrupted `GetVersionExW`'s own `wProductType` write (failed
+at exactly the predicted check). Both reverted after confirming.
+
+`tequila-loader32` gained 1 more test (32, was 31). `cargo test
+--workspace`, debug and release, repeated, serial and parallel: 577
+passed, 1 ignored (up from 576), every run; the new test alone
+repeated 5 more times standalone to rule out any timing flakiness
+from the real `Sleep`/`QueryPerformanceCounter` check, all clean.
+`cargo clippy -p tequila-loader32 --all-targets`: no new warnings
+(the same three pre-existing ones, in `tequila-pe`, untouched).
+
+Not done: the rest of `kernel32.dll`'s own still-unbound real
+imports - file/volume info (`GetFullPathNameW`, `GetFileAttributesW`,
+`FindFirstFileW`/`FindClose`, `GetVolumeInformationW`, ...), process/
+thread creation and control (`CreateProcessW`, `CreateThread`, `Tls*`,
+`CreateEventW`/`SetEvent`/`WaitForSingleObject`, ...), dynamic loading
+(`LoadLibraryA`/`W`/`ExW`/`FreeLibrary`), exception plumbing
+(`RaiseException`, `UnhandledExceptionFilter`), and a large locale/
+calendar/version-comparison cluster (`CompareStringW`/
+`CompareStringOrdinal`, `LCMapStringW`, `GetLocaleInfoW`,
+`VerifyVersionInfoW`/`VerSetConditionMask`, `GetDateFormatW`, ...) -
+every one of these is a materially bigger undertaking than this
+entry's own cluster, each worth its own increment; everything else
+this log's own running "not done" list already names.
