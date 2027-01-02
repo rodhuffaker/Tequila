@@ -1,15 +1,188 @@
-# Next step: real per-monitor DPI awareness and the D3D9 leak are fixed
-# and committed; the pedigree click-routing bug is now proven to live
-# inside RootsMagic.exe itself, and a related crash is disassembled down
-# to the exact faulting instruction
+# Next step: tequila-abi32/tequila-loader32 are now thread-safe for
+# real concurrent 32-bit guest threads, with real CreateThread/
+# SuspendThread/ResumeThread, CRITICAL_SECTION, thread-attach TLS
+# callbacks, per-thread priority, event-wait wake, and real
+# cross-thread ExitProcess/unhandled-exception teardown
 
-This session picked up all three bugs the previous live-desktop session
-found (see `last_completed_step.md`'s "Three real bugs" entry) and, in
-two commits (`176877f`, `5e1318f`), shipped the real-DPI-awareness
-feature that was explicitly scoped out before, plus a real fix for the
-D3D9 resource leak. The third bug (the pedigree view's click/double-click
-misfire) is still open, but is now characterized far more precisely than
-before: it is conclusively **not** a Tequila input-routing bug.
+Across several commits (`0435ed3` through `d88851b`), made the guest
+thread story real end to end: a guest can now genuinely create,
+suspend, resume, and synchronize more than one 32-bit thread at once,
+and the handful of Win32 primitives that only ever made sense once
+more than one thread existed (`CRITICAL_SECTION`, `WaitForSingleObject`
+on an event, `ExitProcess`'s own process-wide teardown) are real rather
+than single-thread stand-ins. None of this touched `next_step.md` as
+it went — this entry catches that up in one pass, after the fact,
+rather than reconstructing several sessions' worth of individual
+entries after the fact with invented blow-by-blow detail this log
+does not actually have for them.
+
+## Made tequila-abi32 thread-safe for real concurrent 32-bit calls
+
+The crate's own `CALL_LOCK`, which had serialized every `call32`
+excursion across the whole process, is gone. Three genuinely shared
+resources each needed their own per-thread (or kernel-synchronized)
+fix, each with its own concurrency test: the exit trampoline
+(`trampoline::singleton_stub`, now one page per host thread, not one
+shared resume-address slot two threads could race on), the guest `FS`
+base's LDT entry (`tls32::install_ldt_entry`, now one entry per host
+thread via `modify_ldt(2)`, not the single fixed entry every thread
+used to fight over), and a hardware fault's own asynchronous `FS`
+fixup (`fault32::FsExcursionState`, found per-thread via a pointer
+carried through `R13` for the excursion's whole duration, not a single
+process-wide flag and stashed value). Also fixed a real, separate
+RBX/RBP/RDI/RSI save/restore bug in `asm.rs` that register-pressure
+changes elsewhere in this same change finally exposed.
+
+## Added real per-thread suspend/resume to tequila-abi32
+
+The obvious `SIGSTOP`/`SIGCONT` design does not work on Linux:
+stop/continue signals are always process-wide "group-stop" even when
+sent to one specific thread via `pthread_kill` — discovered via a
+real, reproduced deadlock in `SuspendThread`'s own first test
+(suspending a worker thread hung the entire test process, this same
+one included, with nothing left running to send the matching
+`SIGCONT`). The real mechanism instead: a new `suspend32` module,
+using an ordinary catchable signal (`SIGUSR1`) whose handler blocks
+the *interrupted thread itself* on a private POSIX semaphore
+(`sem_wait`/`sem_post`, the two operations POSIX actually documents as
+async-signal-safe, unlike `Mutex`/`Condvar`) until a matching
+`SuspendToken::resume`.
+
+Fixing this also surfaced a second, real, previously-undiscovered
+latent bug in the *existing* fault-handling code: both the new
+suspend entry trampoline and the pre-existing `tequila_fault32_entry`
+blindly trusted `R13` as a valid `FsExcursionState` pointer whenever
+reached at all — true for a hardware fault, which can only ever land
+mid-excursion, but not for this new signal, which can land at any
+point in a thread's life. A real, reproduced `SIGSEGV` (root-caused via
+`coredumpctl`/`gdb` core-dump analysis) proved it. Fixed by checking
+`CS` (via a new `CSGSFS_GREG_OFFSET`) in both trampolines before ever
+reading `R13` at all — the one field the kernel's signal delivery
+always reports accurately regardless of what else is in flight.
+
+## Bound CreateThread/SuspendThread/ResumeThread/GetExitCodeThread
+
+`tequila-loader32`'s `CreateThread` spawns a real second host thread
+per guest thread, replicating what `load_and_run_with_imports` already
+does for the main one (fresh guest stack, TEB/TLS block, real
+`lpThreadId`/suspend-token registration before the guest ever sees the
+handle). `SuspendThread`/`ResumeThread` use the new suspend primitive
+directly; `CREATE_SUSPENDED` reuses the exact same token for its own
+pre-start gate rather than a second mechanism. Also fixed two bugs
+along the way: an early test design passed raw host stack addresses
+truncated to `u32` as guest out-parameters (silently corrupting 64-bit
+pointers into garbage 32-bit ones, causing a real `SIGSEGV`), and
+`ResumeThread` calling `resume()` unconditionally would have
+incorrectly pre-charged the semaphore for a future suspend rather than
+only undoing a real outstanding one.
+
+## Made CRITICAL_SECTION real: blocking, recursive, cross-thread
+
+Now that real guest threads exist, the old no-op
+`EnterCriticalSection`/`LeaveCriticalSection` (safe only because
+nothing could ever actually contend) was a real, dangerous gap.
+`RealCriticalSection` (a `Mutex`+`Condvar`, keyed by the guest's own
+`lpCriticalSection` address) gives real recursive, blocking,
+cross-thread mutual exclusion, verified with a `std::thread::scope`
+test proving genuine blocking — not polling — across two real host
+threads.
+
+## Ran DLL_THREAD_ATTACH TLS callbacks for each CreateThread, and made GetThreadPriority/SetThreadPriority real per-thread state
+
+Two more gaps only visible once more than one thread existed.
+`run_tls_callbacks` split into a thin wrapper plus a `reason`-
+parameterized core (mirroring the existing `build_teb`/
+`build_teb_with_tls` split), so `CreateThread` now runs every TLS
+callback with `Reason = DLL_THREAD_ATTACH` before a new thread's entry
+point, not just once for the main thread.
+
+`GetThreadPriority`/`SetThreadPriority` turned out to be not just
+incomplete but actually wrong: a single shared `AtomicI32` meant one
+thread's own `SetThreadPriority(-2, ...)` ("my own thread") would leak
+into a *different* thread's own `GetThreadPriority(-2)` read. Fixed
+with a per-`ThreadRecord` scalar resolved through a new
+`MY_THREAD_RECORD` thread-local, set once when a created thread's own
+closure starts.
+
+## Made WaitForSingleObject on an event really block and really wake
+
+An unsignaled event's wait used to return `WAIT_TIMEOUT` immediately,
+ignoring `dwMilliseconds` entirely — honest while nothing else could
+ever signal it, a real, fixable gap once a different thread's
+`SetEvent` could. `EventState` gives every event a real `Mutex<bool>` +
+`Condvar`; `SetEvent` notifies it; an unsignaled wait genuinely blocks
+up to the real timeout (or forever for `INFINITE`). `entry_syncevents32.c`'s
+own `INFINITE` wait on a never-signaled event (relying on the old
+immediate-timeout behavior) would now hang forever, so it was changed
+to a real, bounded 50ms wait instead; real cross-thread wake is proved
+at the Rust test level, where a real second thread exists to prove it
+with.
+
+## Added real cross-thread excursion termination, and used it to make ExitProcess/TerminateProcess/unhandled exceptions stop every thread
+
+The last, and largest, gap: `GateOutcome::Exit` (`ExitProcess`'s own
+mechanism) only ever abandons the excursion the gate call itself was
+reached through — never a *different* thread's. A new `tequila-abi32`
+module, `terminate32`, gives one real host thread a way to stop a
+different one's excursion from outside: a new signal (`SIGUSR2`)
+reuses `fault32`'s own redirect-to-`exit32_addr` trick when the target
+is genuinely mid-excursion (filing a new `FaultKind32::Terminated`
+frame first, so the existing `*_catching_faults` wrappers pick it up
+with no change of their own), or, when it is not, sets a persistent
+per-thread mark that every later `*_catching_faults` call checks
+before ever starting a new excursion.
+
+`tequila-loader32`'s `terminate_other_threads` walks the threads table
+and calls this against every other thread; `ExitProcess`/
+`TerminateProcess` call it before returning their own `GateOutcome::
+Exit` (`ExitThread` correctly does not — it really does only end its
+own caller), and so does every place that already handles an unhandled
+fault (`CreateThread`'s own entry-point/TLS-callback fault paths, and
+`load_and_run_with_imports`'s own main-thread path), once `dispatch_seh`
+has failed to resolve it — the same real "an unhandled exception ends
+the whole process" contract real Windows documents for both. Two new
+tests prove the real effect: a worker thread's own infinite loop
+genuinely stops, with a dedicated exit code, when a different thread
+calls `ExitProcess` or hits its own unhandled exception.
+
+Known, honest gap, named in `terminate32`'s own module doc: a thread
+parked in `CREATE_SUSPENDED`'s pre-start gate, or already suspended,
+is blocked in an ordinary `sem_wait` that retries on `EINTR` by
+design — this signal marks it terminated but does not wake it, so it
+can outlive process teardown rather than unwind promptly. Costs
+nothing beyond one lingering real host thread, since
+`tequila-loader32`'s own image memory is already unconditionally
+leaked once any thread has ever been created.
+
+Every commit in this whole arc was verified the same way: `cargo
+build`/`cargo test`/`cargo clippy --all-targets` on each touched
+crate, debug and release, repeated (5+ times for anything
+signal/timing-sensitive) with no flakiness observed, plus a full
+`cargo build --workspace`/`cargo test --workspace` pass at the end
+with no regressions and the same three pre-existing, unrelated
+`tequila-pe` clippy warnings throughout.
+
+Not done: a thread parked in `CREATE_SUSPENDED`/already suspended at
+the exact moment of a real process teardown (named above); the
+still-unresolved `tequila-abi32` mmap/munmap-volume-during-excursion
+`SIGSEGV` finding from several entries ago (only ever reachable by a
+test that is already failing, so still not blocking anything shipped);
+`GetCommandLineW`/`GetStartupInfoW`'s own still-open design question
+(nothing threads guest argv through `load_and_run_with_imports` yet);
+`LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW`; `CreateProcessW`; the
+whole `user32.dll` surface; `VirtualQuery`/`VirtualQueryEx`; and
+everything else a real application beyond this handful of fixtures
+would actually call.
+
+## Previous session: real per-monitor DPI awareness, the D3D9 leak, and the pedigree click-routing investigation
+
+Picked up all three bugs the previous live-desktop session found (see
+`last_completed_step.md`'s "Three real bugs" entry) and, in two
+commits (`176877f`, `5e1318f`), shipped the real-DPI-awareness feature
+that was explicitly scoped out before, plus a real fix for the D3D9
+resource leak. The third bug (the pedigree view's click/double-click
+misfire) is still open, but is now characterized far more precisely
+than before: it is conclusively **not** a Tequila input-routing bug.
 
 ## Fixed and committed: font/UI size (former "Bug 1")
 
