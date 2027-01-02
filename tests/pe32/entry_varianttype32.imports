@@ -1,0 +1,5 @@
+OLEAUT32.dll iat=0x0000303c
+  SysAllocStringLen hint=92
+  VariantChangeType hint=410
+  VariantClear hint=412
+  VariantInit hint=415

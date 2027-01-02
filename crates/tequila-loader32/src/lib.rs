@@ -4523,6 +4523,161 @@ impl Imports {
             variant_copy(&for_copy, args[0] as usize, args[1] as usize);
             0 // Real S_OK.
         });
+
+        // `VariantChangeType(pvargDest, pvarSrc, wFlags, vt)` - the
+        // real installer's own fifteenth and last `OLEAUT32.dll`
+        // import, converting a real `VARIANT` to a different `VARTYPE`
+        // rather than merely copying one verbatim (`VariantCopy`) or
+        // discarding one (`VariantClear`). Scoped to exactly the four
+        // `VARTYPE`s this method's own doc already names as the ones a
+        // real RootsMagic-12-Setup-shaped caller plausibly hands this
+        // loader - `VT_I4`, `VT_R8`, `VT_BOOL`, `VT_BSTR` - plus
+        // `VT_EMPTY` as a source (real Windows converts it to each
+        // target's own zero/empty value, confirmed against Wine's own
+        // `variant.c` dispatch table). Every conversion routes through
+        // a real `f64` as its common currency - the same "promote,
+        // then narrow" shape real `VariantChangeType`'s own internal
+        // dispatch uses (`VarI4FromR8`, `VarR8FromStr`, ...), not a
+        // shortcut - except `VT_BOOL`<->`VT_BSTR`, which (confirmed
+        // against Wine's `VarBstrFromBool`/`VarBoolFromStr`) real
+        // Windows renders as the literal English words `"True"`/
+        // `"False"` rather than `"-1"`/`"0"` whenever `VAR_LOCALBOOL`
+        // is not explicitly requested - this loader's own `wFlags`
+        // argument is read only to check that one bit, never otherwise
+        // honored, another named, narrow gap. A target/source pair
+        // outside this set - `VT_DISPATCH`, `VT_DATE`, `VT_CY`, a
+        // `VT_ARRAY`, ... - resumes real `DISP_E_TYPEMISMATCH`
+        // (`0x80020005`, confirmed against Wine's own `oleauto.h`)
+        // rather than guessing a conversion, the same honest-failure
+        // precedent `bind_standard_oleaut_safearray`'s own
+        // out-of-bounds index check already sets for this loader's
+        // `OLEAUT32.dll` surface generally. Numeric-to-string and
+        // string-to-numeric formatting/parsing go through Rust's own
+        // `{}`/`str::parse`, not real Windows's own locale-aware
+        // `VarBstrFromR8`/`VarR8FromStr` number formatting - close
+        // enough for an ordinary version/flag check, but not a
+        // byte-for-byte match for every real floating-point value's
+        // own textual form, an accepted, named imprecision.
+        let for_change = Arc::clone(&sizes);
+        self.bind("OLEAUT32.dll", "VariantChangeType", 4, move |args| {
+            const DISP_E_TYPEMISMATCH: u32 = 0x8002_0005;
+            const VT_I4: u16 = 3;
+            const VT_R8: u16 = 5;
+            const VT_BOOL: u16 = 11;
+
+            let (dest, src, target_vt) = (args[0] as usize, args[1] as usize, args[3] as u16);
+            // `args[2]` (`wFlags`) is read by nothing below - see this
+            // method's own doc on `VAR_LOCALBOOL` for why neither path
+            // it could select is observably different here.
+            // Safety: `dest`/`src` are real guest VARIANTs, 16 bytes
+            // each, the same trust already placed throughout this
+            // module.
+            let src_vt = unsafe { (src as *const u16).read() };
+
+            if src_vt == target_vt {
+                variant_copy(&for_change, dest, src);
+                return 0;
+            }
+
+            enum Value {
+                Num(f64),
+                Bool(bool),
+                Str(String),
+                Empty,
+            }
+            let value = match src_vt {
+                VT_EMPTY => Value::Empty,
+                VT_I4 => Value::Num(f64::from(unsafe { ((src + 8) as *const i32).read() })),
+                VT_R8 => Value::Num(unsafe { ((src + 8) as *const f64).read() }),
+                VT_BOOL => Value::Bool(unsafe { ((src + 8) as *const i16).read() } != 0),
+                VT_BSTR => {
+                    let bstr = unsafe { ((src + 8) as *const u32).read() };
+                    if bstr == 0 {
+                        Value::Str(String::new())
+                    } else {
+                        Value::Str(read_wide_string(bstr))
+                    }
+                }
+                _ => return DISP_E_TYPEMISMATCH,
+            };
+
+            let as_f64 = match &value {
+                Value::Empty => Some(0.0),
+                Value::Num(n) => Some(*n),
+                Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+                Value::Str(s) => s.trim().parse::<f64>().ok(),
+            };
+            let as_bool = match &value {
+                Value::Empty => Some(false),
+                Value::Num(n) => Some(*n != 0.0),
+                Value::Bool(b) => Some(*b),
+                Value::Str(s) => {
+                    if s.eq_ignore_ascii_case("true") {
+                        Some(true)
+                    } else if s.eq_ignore_ascii_case("false") {
+                        Some(false)
+                    } else {
+                        s.trim().parse::<f64>().ok().map(|n| n != 0.0)
+                    }
+                }
+            };
+
+            // Real VariantChangeType always clears the destination
+            // first (its own documented contract - see variant_clear's
+            // own doc), matching VariantCopy's own precedent above.
+            variant_clear(&for_change, dest);
+            // Safety: `dest` is a real guest VARIANT, 16 bytes -
+            // cleared just above, about to have its real new value
+            // written.
+            match target_vt {
+                VT_I4 => {
+                    let Some(n) = as_f64 else { return DISP_E_TYPEMISMATCH };
+                    unsafe {
+                        (dest as *mut u16).write(VT_I4);
+                        ((dest + 8) as *mut i32).write(n as i32);
+                    }
+                }
+                VT_R8 => {
+                    let Some(n) = as_f64 else { return DISP_E_TYPEMISMATCH };
+                    unsafe {
+                        (dest as *mut u16).write(VT_R8);
+                        ((dest + 8) as *mut f64).write(n);
+                    }
+                }
+                VT_BOOL => {
+                    let Some(b) = as_bool else { return DISP_E_TYPEMISMATCH };
+                    unsafe {
+                        (dest as *mut u16).write(VT_BOOL);
+                        ((dest + 8) as *mut i16).write(if b { -1 } else { 0 });
+                    }
+                }
+                VT_BSTR => {
+                    let text = match &value {
+                        Value::Empty => String::new(),
+                        Value::Num(n) => n.to_string(),
+                        Value::Bool(b) => {
+                            // Real Windows's own VarBstrFromBool:
+                            // localized "True"/"False" unless
+                            // VAR_LOCALBOOL (0x40) is explicitly
+                            // requested - this loader has only one
+                            // real locale anyway, so both paths give
+                            // the identical English text.
+                            if *b { "True".to_string() } else { "False".to_string() }
+                        }
+                        Value::Str(s) => s.clone(),
+                    };
+                    let wide: Vec<u16> = text.encode_utf16().collect();
+                    let len = wide.len() as u32;
+                    let bstr = alloc_bstr(&for_change, Some(&wide), len);
+                    unsafe {
+                        (dest as *mut u16).write(VT_BSTR);
+                        ((dest + 8) as *mut u32).write(bstr);
+                    }
+                }
+                _ => return DISP_E_TYPEMISMATCH,
+            }
+            0 // Real S_OK.
+        });
     }
 
     /// Binds `OLEAUT32.dll`'s `SafeArrayCreate`/`SafeArrayPtrOfIndex`/
@@ -8569,6 +8724,31 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_volumeinfo32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_oleaut_strings_varianttype_converts_among_the_four_real_vartypes() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_varianttype32.exe exercises VariantChangeType: real
+        // numeric conversions (I4<->R8), numeric<->BSTR formatting/
+        // parsing, BOOL<->BSTR using the real English "True"/"False"
+        // words (not "-1"/"0"), a plain numeric BSTR parsing to BOOL,
+        // VT_EMPTY converting to each target's own zero/empty value, a
+        // same-VARTYPE "conversion" behaving as a real copy, and an
+        // unsupported target VARTYPE failing with
+        // DISP_E_TYPEMISMATCH rather than guessing.
+        let exe = include_bytes!("../../../tests/pe32/entry_varianttype32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_oleaut_strings();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
