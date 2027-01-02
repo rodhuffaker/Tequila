@@ -1667,9 +1667,10 @@ impl Imports {
     /// Binds `KERNEL32.dll`'s UI-language/locale-identity cluster:
     /// `GetUserDefaultUILanguage`/`GetSystemDefaultUILanguage`/
     /// `GetUserDefaultLangID`/`GetThreadLocale`/`SetThreadLocale`/
-    /// `IsValidLocale` - the real installer's own "decide which
-    /// language to show" boilerplate (confirmed from its own
-    /// `objdump -p` import table).
+    /// `IsValidLocale`/`GetCPInfo`/`GetCPInfoExW` - the real
+    /// installer's own "decide which language and code page to use"
+    /// boilerplate (confirmed from its own `objdump -p` import
+    /// table).
     ///
     /// This loader models exactly one real locale throughout - real
     /// Windows's own documented `0x0409` (English - United States),
@@ -1702,6 +1703,20 @@ impl Imports {
     /// themselves - real Windows's own documented rule for those
     /// three (confirmed against the same `locale.c`), not a
     /// simplification.
+    ///
+    /// Also binds `GetCPInfo`/`GetCPInfoExW`, reporting the real,
+    /// well-known facts about code page `1252` every single-byte ANSI
+    /// code page shares (`MaxCharSize` `1`; `DefaultChar`/
+    /// `UnicodeDefaultChar` `'?'` - real Windows's own universal SBCS
+    /// replacement character; an all-zero `LeadByte` table, since a
+    /// single-byte code page has no lead-byte ranges at all), plus
+    /// the real code page name Wine's own `dlls/kernelbase/locale.c`
+    /// reports for it (`"ANSI Latin 1"`) - not independently guessed.
+    /// Both genuinely fail with a real `FALSE` for any code page
+    /// other than `CP_ACP`/`1252` - an honest, named gap, since this
+    /// loader never really had more than the one code page to report
+    /// in the first place ([`Self::bind_standard_text_conversion`]'s
+    /// own doc).
     pub fn bind_standard_locale_identity(&mut self) {
         const LCID_EN_US: u32 = 0x0409;
         const LOCALE_USER_DEFAULT: u32 = 0x0400;
@@ -1727,6 +1742,45 @@ impl Imports {
         });
 
         self.bind("KERNEL32.dll", "IsValidLocale", 2, |args| u32::from(args[0] == LCID_EN_US));
+
+        const CP_ACP: u32 = 0;
+        const CODE_PAGE_1252: u32 = 1252;
+
+        self.bind("KERNEL32.dll", "GetCPInfo", 2, |args| {
+            let code_page = args[0];
+            let out = args[1];
+            if out == 0 || (code_page != CP_ACP && code_page != CODE_PAGE_1252) {
+                return 0; // Real ERROR_INVALID_PARAMETER path.
+            }
+            // Safety: `out` is the caller's own real guest `LPCPINFO`.
+            unsafe {
+                (out as usize as *mut u32).write(1); // MaxCharSize.
+                ((out as usize + 4) as *mut u8).write(b'?'); // DefaultChar[0].
+                ((out as usize + 5) as *mut u8).write(0); // DefaultChar[1].
+                std::ptr::write_bytes((out as usize + 6) as *mut u8, 0, 12); // LeadByte.
+            }
+            1
+        });
+
+        self.bind("KERNEL32.dll", "GetCPInfoExW", 3, |args| {
+            let code_page = args[0];
+            let out = args[2];
+            if out == 0 || (code_page != CP_ACP && code_page != CODE_PAGE_1252) {
+                return 0; // Real ERROR_INVALID_PARAMETER path.
+            }
+            let name: Vec<u16> = "ANSI Latin 1\0".encode_utf16().collect();
+            // Safety: `out` is the caller's own real guest `LPCPINFOEXW`.
+            unsafe {
+                (out as usize as *mut u32).write(1); // MaxCharSize.
+                ((out as usize + 4) as *mut u8).write(b'?'); // DefaultChar[0].
+                ((out as usize + 5) as *mut u8).write(0); // DefaultChar[1].
+                std::ptr::write_bytes((out as usize + 6) as *mut u8, 0, 12); // LeadByte.
+                ((out as usize + 18) as *mut u16).write(u16::from(b'?')); // UnicodeDefaultChar.
+                ((out as usize + 20) as *mut u32).write(CODE_PAGE_1252);
+                std::ptr::copy_nonoverlapping(name.as_ptr(), (out as usize + 24) as *mut u16, name.len());
+            }
+            1
+        });
     }
 
     /// Binds `OLEAUT32.dll`'s `SysAllocStringLen`/`SysFreeString`/
@@ -5200,9 +5254,11 @@ mod tests {
         // rejecting a made-up LCID while leaving the real state
         // untouched, then accepting the real LOCALE_USER_DEFAULT
         // meta-value and a later GetThreadLocale call seeing the
-        // change; and IsValidLocale being TRUE only for the one real
-        // LCID this loader models, FALSE for the real meta-values and
-        // a made-up value alike.
+        // change; IsValidLocale being TRUE only for the one real LCID
+        // this loader models, FALSE for the real meta-values and a
+        // made-up value alike; and GetCPInfo/GetCPInfoExW reporting
+        // the real facts about code page 1252 (including its real
+        // "ANSI Latin 1" name), failing for a made-up code page.
         let exe = include_bytes!("../../../tests/pe32/entry_localeidentity32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_locale_identity();
