@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003058
+  LCMapStringW hint=989
+USER32.dll iat=0x00003060
+  CharLowerBuffW hint=49
+  CharNextW hint=53
+  CharUpperBuffW hint=63
+  CharUpperW hint=64

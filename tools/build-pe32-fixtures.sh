@@ -40,6 +40,7 @@ for src in "$root"/tests/pe32/entry_*.c; do
         entry_registry32) extra=(-ladvapi32) ;;
         entry_tokenadmin32) extra=(-ladvapi32 -lkernel32) ;;
         entry_comctl32) extra=(-lcomctl32) ;;
+        entry_charutil32) extra=(-luser32 -lkernel32) ;;
     esac
     # A fixture with its own entry_NAME.rc gets a real `.rsrc` section,
     # compiled by windres into a plain COFF object and linked in

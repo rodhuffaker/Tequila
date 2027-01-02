@@ -1693,6 +1693,47 @@ impl Imports {
     /// loader's own situation of having no real per-codepoint
     /// Unicode case-folding table at all, not a simplification of a
     /// table this loader chose not to build.
+    ///
+    /// Also binds `USER32.dll`'s `CharNextW`/`CharUpperW`/
+    /// `CharUpperBuffW`/`CharLowerBuffW` and `KERNEL32.dll`'s
+    /// `LCMapStringW` — none of these five need a real window or
+    /// message queue at all, unlike the rest of `USER32.dll`'s own
+    /// still-unbound surface, so they are bound here rather than
+    /// waiting on that later, separate phase.
+    ///
+    /// `CharNextW` is real Windows's own actual implementation
+    /// (confirmed against Wine's `dlls/kernelbase/string.c`): just
+    /// `if (*x) x++; return x;` — no real surrogate-pair handling at
+    /// all, so this is a faithful port, not a simplification of one.
+    /// `CharUpperW`/`CharUpperBuffW` real Windows's own
+    /// `CharUpperBuffW` is documented as a thin wrapper over
+    /// `LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, ...)`
+    /// (confirmed against the same source) — the same real function
+    /// this binds separately below, so `CharUpperW`'s own real
+    /// dual-mode contract (`IS_INTRESOURCE` — confirmed against
+    /// MinGW's own `winuser.h`: a "pointer" whose high 16 bits are
+    /// zero is really a single `WCHAR` passed by value, not a real
+    /// pointer at all, a real Win32 convention also used for
+    /// resource ids) is this binding's own real job, not a
+    /// fabrication. `CharLowerBuffW` is `CharUpperBuffW`'s own real
+    /// mirror. Every one of these, like `CompareStringOrdinal`
+    /// above, folds only real ASCII `a`-`z`/`A`-`Z` — the same
+    /// named, honest limit, not a full Unicode case table.
+    ///
+    /// `LCMapStringW` itself is bound only for `LCMAP_LOWERCASE`/
+    /// `LCMAP_UPPERCASE` exactly (no other flag, alone or combined) —
+    /// every other real flag (`LCMAP_SORTKEY`, `LCMAP_HIRAGANA`, …)
+    /// needs real locale/Unicode tables this loader has none of, so
+    /// it genuinely fails for them rather than guess — an honest,
+    /// named gap, the same shape `GetTokenInformation`'s own
+    /// single-supported-class limit already has. A negative
+    /// `cchSrc` is the real Win32 "NUL-terminated; measure it"
+    /// convention, here *including* the terminator in the resumed
+    /// count — confirmed against Wine's own `LCMapStringEx`
+    /// (`srclen = lstrlenW(src) + 1`), the same convention
+    /// `MultiByteToWideChar` above already follows; a `0`-or-NULL
+    /// destination asks only for the required size, also already
+    /// established above.
     pub fn bind_standard_text_conversion(&mut self) {
         self.bind("KERNEL32.dll", "MultiByteToWideChar", 6, |args| {
             let code_page = args[0];
@@ -1891,6 +1932,141 @@ impl Imports {
             } else {
                 CSTR_EQUAL
             }
+        });
+
+        fn is_ascii_lower(u: u16) -> bool {
+            (u16::from(b'a')..=u16::from(b'z')).contains(&u)
+        }
+        fn is_ascii_upper(u: u16) -> bool {
+            (u16::from(b'A')..=u16::from(b'Z')).contains(&u)
+        }
+        const ASCII_CASE_DELTA: u16 = (b'a' - b'A') as u16;
+
+        self.bind("USER32.dll", "CharNextW", 1, |args| {
+            let ptr = args[0];
+            if ptr == 0 {
+                return 0;
+            }
+            // Safety: a real guest pointer, the same NUL-terminated contract every wide-string reader here relies on.
+            let ch = unsafe { (ptr as usize as *const u16).read_unaligned() };
+            if ch == 0 { ptr } else { ptr + 2 }
+        });
+
+        self.bind("USER32.dll", "CharUpperBuffW", 2, |args| {
+            let ptr = args[0];
+            let len = args[1] as usize;
+            if ptr == 0 {
+                return 0;
+            }
+            // Safety: `ptr` is the caller's own real guest buffer, `len` real `u16` code units long.
+            let buf = unsafe { std::slice::from_raw_parts_mut(ptr as usize as *mut u16, len) };
+            for u in buf.iter_mut() {
+                if is_ascii_lower(*u) {
+                    *u -= ASCII_CASE_DELTA;
+                }
+            }
+            len as u32
+        });
+
+        self.bind("USER32.dll", "CharLowerBuffW", 2, |args| {
+            let ptr = args[0];
+            let len = args[1] as usize;
+            if ptr == 0 {
+                return 0;
+            }
+            // Safety: as `CharUpperBuffW` above.
+            let buf = unsafe { std::slice::from_raw_parts_mut(ptr as usize as *mut u16, len) };
+            for u in buf.iter_mut() {
+                if is_ascii_upper(*u) {
+                    *u += ASCII_CASE_DELTA;
+                }
+            }
+            len as u32
+        });
+
+        self.bind("USER32.dll", "CharUpperW", 1, |args| {
+            let val = args[0];
+            if val >> 16 == 0 {
+                let ch = val as u16;
+                let upper = if is_ascii_lower(ch) { ch - ASCII_CASE_DELTA } else { ch };
+                u32::from(upper)
+            } else {
+                let mut p = val as usize as *mut u16;
+                loop {
+                    // Safety: a real NUL-terminated guest string, the
+                    // same contract every wide-string reader here relies on.
+                    let ch = unsafe { p.read_unaligned() };
+                    if ch == 0 {
+                        break;
+                    }
+                    if is_ascii_lower(ch) {
+                        // Safety: as above - writing back in place.
+                        unsafe { p.write_unaligned(ch - ASCII_CASE_DELTA) };
+                    }
+                    p = p.wrapping_add(1);
+                }
+                val
+            }
+        });
+
+        self.bind("KERNEL32.dll", "LCMapStringW", 6, move |args| {
+            const LCMAP_LOWERCASE: u32 = 0x0000_0100;
+            const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+
+            let flags = args[1];
+            let src = args[2];
+            let src_len = args[3] as i32;
+            let dst = args[4];
+            let dst_len = args[5] as i32;
+            if flags != LCMAP_LOWERCASE && flags != LCMAP_UPPERCASE {
+                return 0; // An honest, named gap - see this method's own doc.
+            }
+            if src == 0 || src_len == 0 || dst_len < 0 {
+                return 0;
+            }
+
+            let units: Vec<u16> = if src_len < 0 {
+                let mut v = Vec::new();
+                let mut p = src as usize as *const u16;
+                loop {
+                    // Safety: a real NUL-terminated guest string, the
+                    // same contract every wide-string reader here relies on.
+                    let u = unsafe { p.read_unaligned() };
+                    v.push(u);
+                    if u == 0 {
+                        break;
+                    }
+                    p = p.wrapping_add(1);
+                }
+                v
+            } else {
+                // Safety: a real guest buffer, `src_len` real `u16` code units long.
+                unsafe { std::slice::from_raw_parts(src as usize as *const u16, src_len as usize).to_vec() }
+            };
+
+            let mapped: Vec<u16> = units
+                .iter()
+                .map(|&u| {
+                    if flags == LCMAP_UPPERCASE {
+                        if is_ascii_lower(u) { u - ASCII_CASE_DELTA } else { u }
+                    } else if is_ascii_upper(u) {
+                        u + ASCII_CASE_DELTA
+                    } else {
+                        u
+                    }
+                })
+                .collect();
+
+            if dst == 0 || dst_len == 0 {
+                return mapped.len() as u32;
+            }
+            if (dst_len as usize) < mapped.len() {
+                return 0; // Real ERROR_INSUFFICIENT_BUFFER path.
+            }
+            // Safety: `dst` is the caller's own real guest buffer,
+            // already confirmed large enough above.
+            unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), dst as usize as *mut u16, mapped.len()) };
+            mapped.len() as u32
         });
     }
 
@@ -5540,6 +5716,34 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_localeidentity32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_locale_identity();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_text_conversion_char_util_cluster_matches_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_charutil32.exe exercises CharNextW (advances one real
+        // code unit, never past a real NUL), CharUpperBuffW/
+        // CharLowerBuffW (real ASCII-only folding over an exact
+        // length), CharUpperW's real dual-mode contract (a real
+        // string pointer is folded in place and returned, a value
+        // whose high 16 bits are zero is a single WCHAR whose
+        // uppercase *value* comes back, not a pointer), and
+        // LCMapStringW's LCMAP_UPPERCASE/LCMAP_LOWERCASE real
+        // buffer-size-query convention, including a negative
+        // length's own real NUL-inclusive count and a genuine
+        // failure for an unsupported flag.
+        let exe = include_bytes!("../../../tests/pe32/entry_charutil32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_text_conversion();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
