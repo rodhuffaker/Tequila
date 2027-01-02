@@ -1,3 +1,152 @@
+# Next step: seven more real RootsMagic-12-Setup.exe imports bound
+# (GetModuleFileNameW, CompareStringW, GetVolumeInformationW,
+# VariantChangeType, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+# GetLocaleInfoW, GetDateFormatW, FormatMessageW); the real installer's
+# complete remaining import gap now fully enumerated, including a
+# delay-import cluster objdump never showed
+
+## Ground truth via a throwaway probe against the real installer, not a guess
+
+Asked which way to spend a session aimed at moving the project from
+50% (phase 0-10 of 22 done, per `docs/VERSIONING.md`) toward 75%;
+chose to grind the kernel32/user32/ADVAPI32 import backlog rather than
+guess at phase credit or attempt Phase 11's Windows-VM-dependent work.
+
+Rather than guess which import to bind next from a static read of the
+code, built a throwaway `#[ignore]`d test that wires up every
+currently-bound cluster and runs the real
+`~/rootsmagic-wine-test/RootsMagic-12-Setup.exe` through
+`load_and_run_with_imports`, reading its path from an env var (no
+guest-providable path to it exists, the same reason
+`bind_standard_dynamic_loading`'s own test drives `LoadLibraryA`
+directly from Rust instead). First run surfaced `UnresolvedImport {
+module: "kernel32.dll", function: "CreateProcessW" }` - confirming
+`bind_imports` resolves the *entire* import table strictly and eagerly
+at load time (any single unresolved import anywhere fails the whole
+load, regardless of whether the guest ever calls it), so the real
+remaining gap is everything still unbound across all five imported
+DLLs, not just whichever one is reported first.
+
+Enumerated that complete gap two ways: `objdump -p` plus a
+name-extraction pass against every `self.bind`/`self.bind_with_outcome`
+call in `lib.rs`, and - after the ordinary import table was fully
+stubbed and the *next* `UnresolvedImport` named a function
+(`GetLogicalProcessorInformation`) that objdump's own dump never
+listed at all - Python's `pefile`, which showed why: this installer
+also carries a **Delay Import Directory** (`kernel32.dll!
+GetLogicalProcessorInformation`, `kernel32.dll!GetNativeSystemInfo`,
+`user32.dll!MessageBoxA`), a second, separate import cluster objdump's
+installed binutils version doesn't decode at all. Confirmed the full,
+final gap is real by stubbing every single name in the probe test
+(real signature, argc, and a `|_| 0` body) and rerunning: the image
+then resolved completely and actually *ran*, reaching a genuine guest
+`AccessViolation` at `eip: 0` - i.e. import resolution is no longer
+the blocker at all once every name below is bound to *something*, even
+a wrong stub. (Probe reverted immediately after each finding, per this
+project's own standing practice of never committing throwaway
+diagnostics.)
+
+## Bound this session, each with a real fixture + test, Wine-source-verified
+
+- **`GetModuleFileNameW`** - the placeholder `"C:\a.exe"` path for the
+  self module (matching `GetCommandLineA/W`'s own `"a.exe"`
+  precedent); reverse-scans `library_names` for other handles; real
+  Vista+ truncation (always NUL-terminates, returns `nSize` itself on
+  a too-small buffer, not the needed length).
+- **`CompareStringW`** - ASCII-only `NORM_IGNORECASE` folding, sharing
+  `read_units`/`casemap_ascii` (hoisted out of `CompareStringOrdinal`'s
+  closure to reach both); a named gap for real locale collation.
+- **`GetVolumeInformationW`** - plausible NTFS-shaped values (empty
+  label, `"NTFS"`, 255 max component length, the real
+  `FILE_CASE_SENSITIVE_SEARCH|FILE_CASE_PRESERVED_NAMES|
+  FILE_UNICODE_ON_DISK|FILE_PERSISTENT_ACLS` flags), following
+  `GetDriveTypeW`'s own "report what a guest expects" precedent.
+- **`VariantChangeType`** - `VT_I4`/`VT_R8`/`VT_BOOL`/`VT_BSTR`/
+  `VT_EMPTY` conversions through an internal numeric/bool/string union,
+  confirmed against Wine's `variant.c`/`vartype.c` - `VT_BOOL<->VT_BSTR`
+  renders the real `"True"`/`"False"` text, not `"-1"`/`"0"`;
+  unsupported targets return real `DISP_E_TYPEMISMATCH`.
+- **`ConvertStringSecurityDescriptorToSecurityDescriptorW`** - no real
+  SDDL grammar at all (a named, deliberate gap - this loader enforces
+  no ACLs anywhere); validates `SDDL_REVISION_1`; returns a minimal,
+  structurally real 20-byte self-relative `SECURITY_DESCRIPTOR`
+  (`Control=SE_SELF_RELATIVE`, every offset zero), reusing
+  `ConvertSidToStringSidW`'s own `local_alloc_sizes` pattern.
+- **`GetLocaleInfoW`** - a fixed table of ~17 common `LCTYPE`s (decimal/
+  thousands separators and grouping, short/long date patterns, list/
+  date/time separators, AM/PM designators, country/language names in
+  English and ISO form, the real ANSI code page 1252), every constant
+  confirmed against Wine's `winnls.h`; only the one real `LCID_EN_US`
+  this loader commits to everywhere else; `LOCALE_RETURN_NUMBER` always
+  fails (a named gap); `cchData == 0` reports the required size.
+- **`GetDateFormatW`** - exactly the two real patterns
+  `GetLocaleInfoW` above already commits to (`DATE_LONGDATE` ->
+  `"dddd, MMMM d, yyyy"`, otherwise -> `"M/d/yyyy"`); `lpDate == NULL`
+  reuses `GetLocalTime`'s own `localtime_r` call; a non-NULL
+  `lpFormat` (a custom picture string) always fails - no general
+  date-picture formatter exists in this crate (that logic lives in
+  `tequila-runtime`'s `behaviors::time::picture`, a dependency this
+  crate should not take on just for this one binding).
+- **`FormatMessageW`** (new `bind_standard_error_messages` cluster) -
+  `FORMAT_MESSAGE_FROM_SYSTEM` only, a fixed table of real, long-stable
+  Windows system error strings (each ending in the real `"\r\n"`); a
+  code outside the table fails rather than fabricating text;
+  `FORMAT_MESSAGE_ALLOCATE_BUFFER` is honored for real, allocating
+  through the same `local_alloc_sizes` table `LocalAlloc` itself
+  shares. `FORMAT_MESSAGE_FROM_HMODULE`/`FROM_STRING` are a named gap.
+
+Each landed as its own commit: real fixture (`tests/pe32/entry_*32.c`,
+built via `tools/build-pe32-fixtures.sh`), a `#[test]` asserting the
+fixture's own `0x600DF00D` success sentinel (never a partial check),
+`cargo clippy --all-targets` showing only the same 3 pre-existing,
+unrelated `tequila-pe` warnings throughout, and `cargo test --workspace
+--release` climbing from 618 to 624 passed (1 ignored throughout).
+
+## What's still missing, named rather than guessed around
+
+Even with every import above bound, the real installer does **not**
+fully load yet. The full remaining gap, confirmed by the stub-probe
+above:
+
+- **`CreateProcessW`** (kernel32) - real child-process spawning; a
+  large, separate feature, not "grind" work.
+- **`user32.dll`'s entire GUI surface** (`CreateWindowExW`,
+  `TranslateMessage`, `CallWindowProcW`, `PeekMessageW`,
+  `GetSystemMetrics`, `SetWindowLongW`, `MessageBoxW`,
+  `DestroyWindow`, `MsgWaitForMultipleObjects`, `LoadStringW`,
+  `ExitWindowsEx`, `DispatchMessageW`, plus the delay-imported
+  `MessageBoxA`) - real window/message-pump integration; this crate
+  has zero dependency on `tequila-runtime`/`tequila-window` by design,
+  so this is a real architectural decision to make, not a binding to
+  grind out.
+- **`RaiseException`** - dispatching a *software*-raised exception
+  into the existing `dispatch_seh`/`FaultFrame32` SEH machinery needs
+  the caller's full register state (`eax`/`ebx`/`ecx`/`edx`/`esi`/
+  `edi`/`ebp`) at the raise point, which nothing in `Gate`'s dispatch
+  currently captures (only `esp`/the return address, via
+  `current_frame()`) - a real, new capability, not a quick add.
+- **`VerSetConditionMask`/`VerifyVersionInfoW`** - confirmed against
+  Wine's `ntdll/version.c`: every real `VER_*` condition packs into
+  bits 0-23 of the 64-bit mask, so the true value always fits in EAX
+  alone - but `tequila-abi32`'s own `resume32_addr` stub
+  (`mov esp, edx; jmp ecx`) always clobbers EDX with the resumed
+  guest's new ESP, which is exactly the register a real
+  `ULONGLONG`-returning `__stdcall` function's caller reads as the
+  *high* dword immediately after the call - the ordinary, ubiquitous
+  real calling convention for this return type, not a rare corner.
+  Shipping this without fixing that would be a real, known-wrong
+  result for the single most common use of its return value;
+  deliberately left unbound rather than silently wrong. Fixing it
+  needs `Gate`'s resume path to stop carrying ESP through EDX (its
+  glue assembly has already had two real register-preservation bugs
+  in exactly this area per earlier entries in this file) - a genuine
+  architecture task for its own session.
+- **`EnumCalendarInfoW`** - needs calling *back* into 32-bit guest
+  code from a native Gate handler (the callback function pointer a
+  real caller supplies); no nested/reentrant `call32` invocation
+  exists anywhere in this codebase yet - confirmed by grep, not
+  assumed.
+
 # Next step: LoadLibraryA/W/ExW and FreeLibrary bound, extending
 # GetProcAddress/GetModuleHandleA/W past this loader's own single
 # module; found and fixed a real Gate-dispatch self-deadlock along the
