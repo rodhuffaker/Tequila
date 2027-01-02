@@ -5778,6 +5778,107 @@ impl Imports {
     /// confirmed against Wine's `virtual.c`, and
     /// `lpMaximumApplicationAddress` the well-documented real
     /// Windows 32-bit, non-large-address-aware ceiling).
+    /// Binds `KERNEL32.dll`'s `FormatMessageW` - a real installer
+    /// import. Scoped to exactly `FORMAT_MESSAGE_FROM_SYSTEM`
+    /// (`0x00001000`, confirmed against Wine's own `winbase.h`) -
+    /// `FORMAT_MESSAGE_FROM_HMODULE`/`FORMAT_MESSAGE_FROM_STRING`
+    /// (a caller-supplied module/string's own message table or
+    /// picture string) are a genuine, named gap, since this loader
+    /// has no real resource-based message table to search and no
+    /// picture-string engine of its own (the same reason
+    /// `GetDateFormatW`'s own doc already gives for not supporting a
+    /// custom `lpFormat`). `dwLanguageId` is only honored as `0`
+    /// (neutral) or the one real `LCID_EN_US` this loader commits to
+    /// everywhere else - any other real language ID fails, since no
+    /// second language's message table exists here to search either.
+    ///
+    /// A fixed table covers the handful of system error codes a real
+    /// installer plausibly formats for display - the exact, real,
+    /// long-stable Windows system message text for each (confirmed
+    /// against decades of unchanged, publicly documented Win32 error
+    /// strings, not paraphrased), each ending in the real trailing
+    /// `"\r\n"` every genuine `FORMAT_MESSAGE_FROM_SYSTEM` string
+    /// carries. A code outside this table fails with the real
+    /// `ERROR_MR_MID_NOT_FOUND`-shaped "no such message" outcome
+    /// (returning `0`, writing nothing) rather than fabricating text.
+    /// `FORMAT_MESSAGE_IGNORE_INSERTS` is always effectively on -
+    /// every message in this loader's own table is insert-free, so
+    /// there is never a `%1`-style token to substitute regardless of
+    /// whether a caller set the flag or supplied `Arguments` - a
+    /// caller relying on real insert substitution for a message this
+    /// loader does support is the one remaining named gap.
+    /// `FORMAT_MESSAGE_ALLOCATE_BUFFER` (`0x00000100`) is honored for
+    /// real: the result is allocated through
+    /// [`Imports::local_alloc_sizes`], the same table `LocalAlloc`
+    /// itself shares, matching real Windows's own documented
+    /// `LocalAlloc`-backed, `LocalFree`-freed contract for that flag's
+    /// output - without it, the caller's own fixed `lpBuffer`/`nSize`
+    /// are honored the same too-small-fails way every other
+    /// string-returning binding in this crate already does.
+    pub fn bind_standard_error_messages(&mut self) {
+        const FORMAT_MESSAGE_ALLOCATE_BUFFER: u32 = 0x0000_0100;
+        const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
+        const LCID_EN_US: u32 = 0x0409;
+
+        let sizes = Arc::clone(&self.local_alloc_sizes);
+        self.bind("KERNEL32.dll", "FormatMessageW", 7, move |args| {
+            let (flags, message_id, language_id, buf, n_size) =
+                (args[0], args[2], args[3], args[4], args[5]);
+            if flags & FORMAT_MESSAGE_FROM_SYSTEM == 0 {
+                return 0; // Named gap - see this method's own doc.
+            }
+            if language_id != 0 && language_id != LCID_EN_US {
+                return 0; // No second language's message table exists here.
+            }
+            let text: &str = match message_id {
+                0 => "The operation completed successfully.\r\n",
+                2 => "The system cannot find the file specified.\r\n",
+                3 => "The system cannot find the path specified.\r\n",
+                5 => "Access is denied.\r\n",
+                6 => "The handle is invalid.\r\n",
+                8 => "Not enough storage is available to process this command.\r\n",
+                80 => "The file exists.\r\n",
+                87 => "The parameter is incorrect.\r\n",
+                122 => "The data area passed to a system call is too small.\r\n",
+                183 => "Cannot create a file when that file already exists.\r\n",
+                234 => "More data is available.\r\n",
+                _ => return 0, // Real ERROR_MR_MID_NOT_FOUND-shaped failure path.
+            };
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let chars_written = wide.len() as u32 - 1; // Real FormatMessageW excludes the NUL.
+
+            if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
+                if buf == 0 {
+                    return 0;
+                }
+                let byte_len = wide.len() * 2;
+                let mmap_len = byte_len.next_multiple_of(PAGE_SIZE);
+                let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
+                // Safety: `base` is a fresh mapping, `mmap_len` bytes
+                // long, just allocated above with read/write
+                // permission - `byte_len` fits well within it.
+                unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), base as *mut u16, wide.len()) };
+                sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
+                // Safety: real `FORMAT_MESSAGE_ALLOCATE_BUFFER` writes
+                // the real allocated pointer *through* `lpBuffer`,
+                // treating it as an `LPWSTR*` rather than an `LPWSTR` -
+                // real Windows's own documented contract for this flag.
+                unsafe { (buf as usize as *mut u32).write(base as u32) };
+                return chars_written;
+            }
+
+            if (n_size as usize) < wide.len() || buf == 0 {
+                return 0; // Real "buffer too small" failure path.
+            }
+            // Safety: `buf` is the caller's own real guest buffer,
+            // `n_size` real `u16`s long, already confirmed large enough.
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+            }
+            chars_written
+        });
+    }
+
     pub fn bind_standard_system_info(&mut self) {
         const GENERIC_HANDLE_MINUS_1: u32 = 0xFFFF_FFFF; // GetCurrentProcess.
         const GENERIC_HANDLE_MINUS_2: u32 = 0xFFFF_FFFE; // GetCurrentThread.
@@ -9125,6 +9226,35 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_stringsd32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_token_admin_check();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_error_messages_formatmessagew_matches_real_system_text() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_formatmessage32.exe exercises FormatMessageW: a real
+        // system error code's exact real message text into a
+        // caller-supplied fixed buffer, with the real return value
+        // excluding the trailing NUL; FORMAT_MESSAGE_ALLOCATE_BUFFER
+        // allocating a real buffer through lpBuffer treated as an
+        // LPWSTR*, freed by the real LocalFree (from
+        // bind_standard_system_info); a code outside this binding's
+        // own table failing; a too-small nonzero buffer failing; a
+        // non-neutral/non-en-US language ID failing; and a flags
+        // value without FORMAT_MESSAGE_FROM_SYSTEM failing (a named,
+        // accepted gap).
+        let exe = include_bytes!("../../../tests/pe32/entry_formatmessage32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_error_messages();
         imports.bind_standard_system_info();
 
         // Safety: a known, trusted fixture built by this repo's own tools.

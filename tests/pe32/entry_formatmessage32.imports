@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00003034
+  FormatMessageW hint=444
+  LocalFree hint=1019
