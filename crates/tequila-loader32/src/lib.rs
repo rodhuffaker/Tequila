@@ -1571,6 +1571,107 @@ impl Imports {
         self.bind("KERNEL32.dll", "DeleteCriticalSection", 1, |_args| 0);
     }
 
+    /// Binds `KERNEL32.dll`'s `CreateEventW`/`SetEvent`/`ResetEvent`/
+    /// `WaitForSingleObject` — real Win32 event-object semantics
+    /// (confirmed against Wine's own `dlls/kernelbase/sync.c`
+    /// `CreateEventW`, which itself just folds `manual_reset`/
+    /// `initial_state` into real `CREATE_EVENT_MANUAL_RESET`/
+    /// `CREATE_EVENT_INITIAL_SET` flags), not invented ones, but
+    /// genuinely scoped by this loader's own already-established fact
+    /// (see `bind_standard_critical_section` above): it runs exactly
+    /// one real guest thread. `lpEventAttributes` (real Windows
+    /// documents these as purely advisory) and `lpName` (a named
+    /// event only matters for *sharing* one with another real
+    /// process, and no second real process sharing this loader's own
+    /// address space ever exists) are both real, honestly ignored
+    /// gaps, not overlooked arguments — every `CreateEventW` call
+    /// always makes a genuinely fresh object.
+    ///
+    /// `SetEvent`/`ResetEvent` set this object's own real signaled
+    /// state directly; a handle neither one ever created is a real,
+    /// honest failure (`FALSE`), the documented real
+    /// `ERROR_INVALID_HANDLE` shape. `WaitForSingleObject` on a
+    /// signaled object resumes immediately with real `WAIT_OBJECT_0`
+    /// — clearing it first for a real auto-reset event, real
+    /// Windows's own documented "a wait on an auto-reset event resets
+    /// it" contract, confirmed against the same source. On an
+    /// *unsignaled* one, or any handle this table never created at
+    /// all (this loader has no real thread or process object either,
+    /// with neither `CreateThread` nor `CreateProcessW` bound, so no
+    /// other real waitable kind can even exist here), it resumes
+    /// immediately too — a real, named, single-thread-only gap, not a
+    /// fabricated wait outcome: with exactly one real guest thread,
+    /// nothing could ever signal an object this same thread is itself
+    /// blocked waiting on, so genuinely blocking here, even for a
+    /// real `INFINITE` wait, would only ever hang this loader, never
+    /// resolve the way real Windows's own multi-threaded wait would.
+    /// An unknown handle resumes with real `WAIT_FAILED`; a known,
+    /// still-unsignaled one with real `WAIT_TIMEOUT` — the same real
+    /// return real Windows itself uses for an ordinary, genuine
+    /// timeout, which is the closest honest real shape for "this
+    /// loader cannot actually wait."
+    pub fn bind_standard_sync_events(&mut self) {
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 258;
+        const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+        // Keyed by this table's own fake handle: (manual_reset, signaled).
+        let events: Arc<Mutex<HashMap<u32, (bool, bool)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let next_handle = Arc::new(Mutex::new(0xE000_0000u32));
+
+        let for_create = Arc::clone(&events);
+        let handle_src = Arc::clone(&next_handle);
+        self.bind("KERNEL32.dll", "CreateEventW", 4, move |args| {
+            let manual_reset = args[1] != 0;
+            let initial_state = args[2] != 0;
+            let mut n = handle_src.lock().unwrap_or_else(|p| p.into_inner());
+            let handle = *n;
+            *n += 0x10;
+            for_create
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(handle, (manual_reset, initial_state));
+            handle
+        });
+
+        let for_set = Arc::clone(&events);
+        self.bind("KERNEL32.dll", "SetEvent", 1, move |args| {
+            match for_set.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&args[0]) {
+                Some((_, signaled)) => {
+                    *signaled = true;
+                    1
+                }
+                None => 0,
+            }
+        });
+
+        let for_reset = Arc::clone(&events);
+        self.bind("KERNEL32.dll", "ResetEvent", 1, move |args| {
+            match for_reset.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&args[0]) {
+                Some((_, signaled)) => {
+                    *signaled = false;
+                    1
+                }
+                None => 0,
+            }
+        });
+
+        self.bind("KERNEL32.dll", "WaitForSingleObject", 2, move |args| {
+            let mut table = events.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((manual_reset, signaled)) = table.get_mut(&args[0]) else {
+                return WAIT_FAILED;
+            };
+            if *signaled {
+                if !*manual_reset {
+                    *signaled = false;
+                }
+                WAIT_OBJECT_0
+            } else {
+                WAIT_TIMEOUT // An honest, named gap - see this method's own doc.
+            }
+        });
+    }
+
     /// Makes this image's own already-parsed `.rsrc` tree available to
     /// every [`Imports::bind_standard_resources`] call this same table
     /// bound - called once, by [`load_and_run_with_imports`], only once
@@ -6434,6 +6535,30 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_criticalsection32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_critical_section();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_sync_events_matches_real_windows_single_thread_semantics() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_syncevents32.exe exercises a manual-reset event
+        // created already-signaled (stays signaled across a wait,
+        // then genuinely clears via ResetEvent), an auto-reset event
+        // created unsignaled (a genuine WAIT_TIMEOUT until SetEvent,
+        // then a successful wait that itself clears the event again),
+        // and an unknown handle failing both SetEvent and
+        // WaitForSingleObject.
+        let exe = include_bytes!("../../../tests/pe32/entry_syncevents32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_sync_events();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

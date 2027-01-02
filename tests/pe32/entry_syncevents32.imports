@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x0000303c
+  CreateEventW hint=206
+  ResetEvent hint=1232
+  SetEvent hint=1314
+  WaitForSingleObject hint=1521
