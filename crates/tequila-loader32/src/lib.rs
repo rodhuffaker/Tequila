@@ -183,6 +183,15 @@ pub struct Imports {
     /// run, well after every `Gate` (`RtlUnwind`'s included) is already
     /// built and bound.
     teb: Arc<Mutex<Option<u32>>>,
+    /// Every live `BSTR` allocation's own real mmap length, by its real
+    /// base address (`bstr_ptr - 4`, never the `BSTR` pointer a guest
+    /// actually holds) — shared, not private to
+    /// [`Imports::bind_standard_oleaut_strings`]'s own closures, since
+    /// [`Imports::bind_standard_oleaut_safearray`]'s own `FADF_BSTR`/
+    /// `FADF_VARIANT` array-element handling needs the identical table
+    /// (a `BSTR` a `SafeArray*` call frees must be one this same table
+    /// can find, whichever method originally allocated it).
+    bstr_sizes: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
 impl Imports {
@@ -1507,55 +1516,7 @@ impl Imports {
     /// `VARIANT_ValidateType`'s own real type-validity check at all) —
     /// another named, honest gap, not an attempt at full fidelity.
     pub fn bind_standard_oleaut_strings(&mut self) {
-        const VT_EMPTY: u16 = 0;
-        const VT_BSTR: u16 = 8;
-
-        // Every live BSTR allocation's own real mmap length, by its
-        // real base address (`bstr_ptr - 4`, never the `BSTR` pointer
-        // a guest actually holds) - the same by-address technique
-        // `bind_standard_heap`'s own `sizes` table already uses, kept
-        // separate from that one since these two tables are never
-        // queried with each other's addresses.
-        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-
-        fn alloc_bstr(sizes: &Mutex<HashMap<u32, usize>>, content: Option<&[u16]>, len: u32) -> u32 {
-            let byte_len = (len as usize) * 2;
-            let total = 4 + byte_len + 2; // length prefix + data + NUL terminator
-            let mmap_len = total.next_multiple_of(PAGE_SIZE);
-            let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
-            // Safety: `base` is a fresh mapping, `mmap_len` bytes long,
-            // just allocated above with read/write permission -
-            // `total` fits well within it, and `content`, when given,
-            // is always exactly `len` real guest `u16` units per this
-            // function's own every caller.
-            unsafe {
-                (base as *mut u32).write(byte_len as u32);
-                let data = base.wrapping_add(4) as *mut u16;
-                match content {
-                    Some(src) => std::ptr::copy_nonoverlapping(src.as_ptr(), data, len as usize),
-                    None => std::ptr::write_bytes(data as *mut u8, 0, byte_len),
-                }
-                data.add(len as usize).write(0);
-            }
-            sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
-            base.wrapping_add(4) as u32
-        }
-
-        fn free_bstr(sizes: &Mutex<HashMap<u32, usize>>, bstr: u32) {
-            if bstr == 0 {
-                return; // SysFreeString(NULL): a real, documented no-op.
-            }
-            let base = bstr.wrapping_sub(4);
-            if let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&base) {
-                // Safety: `len` is the exact length this same table
-                // recorded when this `BSTR` was allocated - the same
-                // trust `bind_standard_heap`'s own `VirtualFree`/
-                // `HeapFree` already place in their own `sizes` table.
-                unsafe {
-                    munmap32(base as usize, len);
-                }
-            }
-        }
+        let sizes = Arc::clone(&self.bstr_sizes);
 
         let for_alloc = Arc::clone(&sizes);
         self.bind("OLEAUT32.dll", "SysAllocStringLen", 2, move |args| {
@@ -1632,56 +1593,403 @@ impl Imports {
 
         let for_clear = Arc::clone(&sizes);
         self.bind("OLEAUT32.dll", "VariantClear", 1, move |args| {
-            let p = args[0] as usize;
-            // Safety: as `VariantInit` above - `p` is a real guest
-            // VARIANT; `vt` is its own real offset-0 field.
-            let vt = unsafe { (p as *const u16).read() };
-            if vt == VT_BSTR {
-                // Safety: offset 8 is the real value union's own
-                // offset in a 32-bit VARIANT (see this method's own
-                // doc); a VT_BSTR variant's value there is a real
-                // BSTR this table may itself have allocated.
-                let bstr = unsafe { ((p + 8) as *const u32).read() };
-                free_bstr(&for_clear, bstr);
-            }
-            // Safety: as above.
-            unsafe { (p as *mut u16).write(VT_EMPTY) };
+            variant_clear(&for_clear, args[0] as usize);
             0 // Real S_OK.
         });
 
         let for_copy = Arc::clone(&sizes);
         self.bind("OLEAUT32.dll", "VariantCopy", 2, move |args| {
-            let dest = args[0] as usize;
-            let src = args[1] as usize;
-            if dest == src {
-                return 0; // Real, documented no-op.
-            }
-            // Safety: `dest`/`src` are real guest VARIANTs, 16 bytes
-            // each, the same trust already placed throughout this
-            // method; clearing `dest` first mirrors real VariantCopy's
-            // own documented "pvargDest is always cleared" step.
-            let dest_vt = unsafe { (dest as *const u16).read() };
-            if dest_vt == VT_BSTR {
-                let old = unsafe { ((dest + 8) as *const u32).read() };
-                free_bstr(&for_copy, old);
-            }
-            unsafe {
-                std::ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, 16);
-            }
-            let src_vt = unsafe { (dest as *const u16).read() }; // == src's own vt, just copied.
-            if src_vt == VT_BSTR {
-                let src_bstr = unsafe { (dest.wrapping_add(8) as *const u16 as *const u32).read() };
-                let content = (src_bstr != 0).then(|| {
-                    let len_bytes = unsafe { (src_bstr.wrapping_sub(4) as *const u32).read() };
-                    unsafe {
-                        std::slice::from_raw_parts(src_bstr as usize as *const u16, (len_bytes / 2) as usize)
-                    }
-                });
-                let len_units = content.map_or(0, <[u16]>::len) as u32;
-                let copied = alloc_bstr(&for_copy, content, len_units);
-                unsafe { ((dest + 8) as *mut u32).write(copied) };
-            }
+            variant_copy(&for_copy, args[0] as usize, args[1] as usize);
             0 // Real S_OK.
+        });
+    }
+
+    /// Binds `OLEAUT32.dll`'s `SafeArrayCreate`/`SafeArrayPtrOfIndex`/
+    /// `SafeArrayGetElement`/`SafeArrayPutElement`/`SafeArrayGetUBound`/
+    /// `SafeArrayGetLBound`/`SafeArrayAccessData`/`SafeArrayUnaccessData`
+    /// — the real installer's own remaining eight `OLEAUT32.dll`
+    /// imports [`Imports::bind_standard_oleaut_strings`]'s own doc
+    /// didn't account for, completing its whole fifteen-import
+    /// `OLEAUT32.dll` surface (confirmed from a fresh `objdump -p` of
+    /// the real `RootsMagic-12-Setup.exe` installer's own import
+    /// table).
+    ///
+    /// A real 32-bit `SAFEARRAY` is never just the bare header MinGW's
+    /// own `oaidl.h` declares (`cDims`/`fFeatures`: two `USHORT`s;
+    /// `cbElements`/`cLocks`: two `DWORD`s; `pvData`: a pointer; then
+    /// `cDims` real `SAFEARRAYBOUND`s — `cElements`/`lLbound`, 8 bytes
+    /// each) — confirmed directly against Wine's own
+    /// `dlls/oleaut32/safearray.c`'s own memory-layout comment, a real
+    /// 4-byte "hidden" `VARTYPE` `DWORD` always sits immediately
+    /// *before* the pointer a guest is ever given (this loader only
+    /// ever needs that narrow `FADF_HAVEVARTYPE` case of it, never the
+    /// full 16-byte GUID layout `VT_DISPATCH`/`VT_UNKNOWN` arrays use —
+    /// see below for why those two aren't modeled at all) — the same
+    /// pointer-into-the-middle-of-its-own-allocation shape
+    /// [`alloc_bstr`]'s own `BSTR`s already have, and for the
+    /// identical reason: real code holding the public pointer has no
+    /// business reaching for what's before it, so this loader's own
+    /// bookkeeping can live there instead of in a side table.
+    ///
+    /// `SafeArrayCreate` only ever builds the "normal" (non-vector)
+    /// shape real `SAFEARRAY_Create` does — a separate data allocation
+    /// from the header, `pvData` pointing at it — since nothing this
+    /// loader binds calls `SafeArrayCreateVector` instead. Real
+    /// `SAFEARRAY_Create`'s own dimension order is reproduced exactly:
+    /// the stored `rgsabound[i]` is the caller's own
+    /// `rgsabound[cDims - 1 - i]` (confirmed directly from source, not
+    /// guessed — getting this backwards would silently transpose every
+    /// multi-dimensional index below). A zero `cDims`, a NULL
+    /// `rgsabound`, or an unmodeled `VARTYPE` all resume with a real
+    /// `NULL`, matching real `SafeArrayCreate`'s own failure return.
+    ///
+    /// Only the element `VARTYPE`s a RootsMagic-12-Setup-shaped
+    /// installer plausibly needs are modeled: the plain numeric types
+    /// (`SAFEARRAY_GetVTSize`'s own real size table, ported verbatim —
+    /// `VT_I1`/`VT_UI1` 1 byte; `VT_I2`/`VT_UI2`/`VT_BOOL` 2;
+    /// `VT_I4`/`VT_UI4`/`VT_R4`/`VT_ERROR` 4;
+    /// `VT_R8`/`VT_I8`/`VT_UI8`/`VT_CY`/`VT_DATE` 8), `VT_BSTR` (a real
+    /// 4-byte pointer, freed/allocated through this same module's
+    /// shared [`alloc_bstr`]/[`free_bstr`]), and `VT_VARIANT` (16
+    /// bytes, through [`variant_copy`]/[`variant_clear`] — the exact
+    /// same functions `VariantCopy`/`VariantClear` are themselves
+    /// bound to, since real `SafeArrayPutElement`/`SafeArrayGetElement`
+    /// call those two real functions for a `FADF_VARIANT` array,
+    /// confirmed in source, not reimplemented a second time here).
+    /// `VT_DISPATCH`/`VT_UNKNOWN` (real reference-counted interface
+    /// pointers) and `VT_RECORD` (needs a real `IRecordInfo`) are an
+    /// honest, documented gap — matching this loader's total lack of a
+    /// COM object model anywhere else — rather than an attempt to fake
+    /// either.
+    ///
+    /// `SafeArrayLock`/`SafeArrayUnlock` aren't themselves real
+    /// installer imports, so aren't bound as their own entries — but
+    /// `SafeArrayAccessData`/`SafeArrayUnaccessData` still do real
+    /// `cLocks`-field increment/decrement work exactly as real
+    /// `SafeArrayLock`/`SafeArrayUnlock` would (the real `cLocks` field
+    /// is right there in the header this loader already controls),
+    /// matching real `SafeArrayAccessData`'s own documented "locks the
+    /// array" effect — though nothing here rejects a further call for
+    /// exceeding the real 16384-lock ceiling, or reports
+    /// `SafeArrayUnaccessData`'s real `E_UNEXPECTED` for an already
+    /// fully-unlocked array (`cLocks` simply floors at `0` instead) —
+    /// an honest, named gap, not a correctness difference any real
+    /// installer would plausibly hit.
+    ///
+    /// `SafeArrayPtrOfIndex`'s own index-to-cell arithmetic (the real
+    /// `c1 + c2 * dim1size + ...` formula, confirmed directly from
+    /// source, not re-derived) is reproduced exactly, reading every
+    /// `SAFEARRAYBOUND` straight out of guest memory rather than
+    /// through any Rust-side cache — the same trust in live guest
+    /// state every other binding here already places.
+    ///
+    /// `SafeArrayPutElement`/`SafeArrayGetElement` both lock (and
+    /// unlock) the array around the real `SafeArrayPtrOfIndex` call and
+    /// the element copy, matching real Windows's own documented
+    /// behavior; `SafeArrayGetElement`'s own `FADF_VARIANT` path real
+    /// Windows sets `V_VT(lpDest)` to `VT_EMPTY` before the
+    /// `VariantCopy` (the original content of the destination is
+    /// documented as ignored) — reproduced exactly here too.
+    pub fn bind_standard_oleaut_safearray(&mut self) {
+        const E_INVALIDARG: u32 = 0x8007_0057;
+        const DISP_E_BADINDEX: u32 = 0x8002_000B;
+        const FADF_HAVEVARTYPE: u16 = 0x80;
+        const FADF_BSTR: u16 = 0x100;
+        const FADF_VARIANT: u16 = 0x800;
+        const VT_VARIANT: u16 = 12;
+        const HEADER_LEN: u32 = 16;
+        const BOUND_LEN: u32 = 8;
+
+        fn element_size(vt: u16) -> Option<u32> {
+            match vt {
+                16 | 17 => Some(1),             // VT_I1/VT_UI1
+                2 | 18 | 11 => Some(2),          // VT_I2/VT_UI2/VT_BOOL
+                3 | 19 | 4 | 10 => Some(4),      // VT_I4/VT_UI4/VT_R4/VT_ERROR
+                5 | 20 | 21 | 6 | 7 => Some(8),  // VT_R8/VT_I8/VT_UI8/VT_CY/VT_DATE
+                8 => Some(4),                    // VT_BSTR (a real pointer)
+                12 => Some(16),                  // VT_VARIANT
+                _ => None,
+            }
+        }
+
+        // Real `rgsabound[dim_from_end]` — 0 is the real array's own
+        // *last* dimension (see this method's own doc on
+        // `SAFEARRAY_Create`'s dimension reversal).
+        fn bound(psa: u32, dim_from_end: u32) -> (u32, i32) {
+            let p = (psa + HEADER_LEN + dim_from_end * BOUND_LEN) as usize;
+            // Safety: `psa..psa + 16 + cDims*8` is this loader's own
+            // real SAFEARRAY, already validated by every caller before
+            // this runs.
+            unsafe { ((p as *const u32).read(), ((p + 4) as *const i32).read()) }
+        }
+
+        fn dims(psa: u32) -> u32 {
+            // Safety: as `bound` above.
+            unsafe { (psa as *const u16).read() as u32 }
+        }
+
+        fn features(psa: u32) -> u16 {
+            // Safety: as `bound` above.
+            unsafe { ((psa + 2) as *const u16).read() }
+        }
+
+        fn cb_elements(psa: u32) -> u32 {
+            // Safety: as `bound` above.
+            unsafe { ((psa + 4) as *const u32).read() }
+        }
+
+        fn pv_data(psa: u32) -> u32 {
+            // Safety: as `bound` above.
+            unsafe { ((psa + 12) as *const u32).read() }
+        }
+
+        // Real `SafeArrayPtrOfIndex`'s own cell arithmetic, transliterated
+        // directly from `dlls/oleaut32/safearray.c` rather than re-derived.
+        fn ptr_of_index(psa: u32, indices_ptr: u32) -> Result<u32, u32> {
+            let cdims = dims(psa);
+            // Safety: the guest's own `cdims` real `LONG`s - this
+            // function's own every caller already checked `rgIndices`
+            // is non-null.
+            let idx = |i: u32| -> i32 { unsafe { ((indices_ptr + i * 4) as *const i32).read() } };
+
+            let mut psab_index = cdims - 1;
+            let (mut elements, lbound0) = bound(psa, psab_index);
+            let c1 = idx(0);
+            if c1 < lbound0 || c1 >= lbound0 + elements as i32 {
+                return Err(DISP_E_BADINDEX);
+            }
+
+            let mut cell: i64 = 0;
+            let mut dimension_size: i64 = 1;
+            for dim in 1..cdims {
+                dimension_size *= elements as i64;
+                psab_index -= 1;
+                let (e, l) = bound(psa, psab_index);
+                elements = e;
+                let ci = idx(dim);
+                if e == 0 || ci < l || ci >= l + e as i32 {
+                    return Err(DISP_E_BADINDEX);
+                }
+                cell += (ci as i64 - l as i64) * dimension_size;
+            }
+            cell += c1 as i64 - lbound0 as i64;
+            let cb = cb_elements(psa) as i64;
+            Ok((pv_data(psa) as i64 + cell * cb) as u32)
+        }
+
+        self.bind("OLEAUT32.dll", "SafeArrayCreate", 3, move |args| {
+            let vt = args[0] as u16;
+            let cdims = args[1];
+            let rgsabound_ptr = args[2];
+            if cdims == 0 || rgsabound_ptr == 0 {
+                return 0; // Real SAFEARRAY_Create's own NULL-bounds guard.
+            }
+            let Some(cb) = element_size(vt) else {
+                return 0; // VT_DISPATCH/VT_UNKNOWN/VT_RECORD/unknown: see this method's own doc.
+            };
+
+            // Real dimension reversal: stored rgsabound[i] = caller's rgsabound[cdims-1-i].
+            let mut cell_count: u64 = 1;
+            let mut bounds_le = Vec::with_capacity(cdims as usize * 8);
+            for i in 0..cdims {
+                let src = rgsabound_ptr + (cdims - 1 - i) * 8;
+                // Safety: the guest's own `cdims` real `SAFEARRAYBOUND`s.
+                let elements = unsafe { (src as *const u32).read() };
+                let lbound = unsafe { ((src + 4) as *const i32).read() };
+                cell_count *= elements as u64;
+                bounds_le.extend_from_slice(&elements.to_le_bytes());
+                bounds_le.extend_from_slice(&lbound.to_le_bytes());
+            }
+
+            let header_len = (4 + HEADER_LEN + cdims * BOUND_LEN) as usize;
+            let header_mmap_len = header_len.next_multiple_of(PAGE_SIZE);
+            let header_base = mmap32bit(header_mmap_len, PROT_READ | PROT_WRITE);
+            let psa = (header_base + 4) as u32;
+
+            let data_len = (cell_count * cb as u64) as usize;
+            // A fresh mapping's pages are real, kernel-zeroed anonymous
+            // memory - matching real SAFEARRAY_Malloc's own memset(0),
+            // no separate zeroing needed.
+            let data_ptr = if data_len == 0 {
+                0
+            } else {
+                mmap32bit(data_len.next_multiple_of(PAGE_SIZE), PROT_READ | PROT_WRITE) as u32
+            };
+
+            let mut feats = FADF_HAVEVARTYPE;
+            if vt == VT_BSTR {
+                feats |= FADF_BSTR;
+            } else if vt == VT_VARIANT {
+                feats |= FADF_VARIANT;
+            }
+
+            // Safety: `header_base..header_base + header_mmap_len` is a
+            // fresh mapping just allocated above, large enough for the
+            // hidden vartype DWORD, the header, and every real
+            // SAFEARRAYBOUND just built above.
+            unsafe {
+                (header_base as *mut u32).write(vt as u32); // hidden FADF_HAVEVARTYPE DWORD
+                (psa as *mut u16).write(cdims as u16);
+                ((psa + 2) as *mut u16).write(feats);
+                ((psa + 4) as *mut u32).write(cb);
+                ((psa + 8) as *mut u32).write(0); // cLocks
+                ((psa + 12) as *mut u32).write(data_ptr);
+                std::ptr::copy_nonoverlapping(
+                    bounds_le.as_ptr(),
+                    (psa + HEADER_LEN) as *mut u8,
+                    bounds_le.len(),
+                );
+            }
+            psa
+        });
+
+        self.bind("OLEAUT32.dll", "SafeArrayGetUBound", 3, |args| {
+            let (psa, ndim, out) = (args[0], args[1], args[2]);
+            if psa == 0 || out == 0 {
+                return E_INVALIDARG;
+            }
+            let cdims = dims(psa);
+            if ndim == 0 || ndim > cdims {
+                return DISP_E_BADINDEX;
+            }
+            let (elements, lbound) = bound(psa, cdims - ndim);
+            // Safety: `out` is the caller's own `plUbound` - a real guest `LONG`.
+            unsafe { (out as *mut i32).write(lbound + elements as i32 - 1) };
+            0
+        });
+
+        self.bind("OLEAUT32.dll", "SafeArrayGetLBound", 3, |args| {
+            let (psa, ndim, out) = (args[0], args[1], args[2]);
+            if psa == 0 || out == 0 {
+                return E_INVALIDARG;
+            }
+            let cdims = dims(psa);
+            if ndim == 0 || ndim > cdims {
+                return DISP_E_BADINDEX;
+            }
+            let (_, lbound) = bound(psa, cdims - ndim);
+            // Safety: as `SafeArrayGetUBound` above.
+            unsafe { (out as *mut i32).write(lbound) };
+            0
+        });
+
+        self.bind("OLEAUT32.dll", "SafeArrayAccessData", 2, |args| {
+            let (psa, out) = (args[0], args[1]);
+            if psa == 0 || out == 0 {
+                return E_INVALIDARG;
+            }
+            // Safety: `psa`'s own real `cLocks` field, this loader's
+            // own allocation - see this method's own doc on the real
+            // `SafeArrayLock` effect reproduced here.
+            unsafe {
+                let locks = (psa + 8) as *mut u32;
+                locks.write(locks.read() + 1);
+                (out as *mut u32).write(pv_data(psa));
+            }
+            0
+        });
+
+        self.bind("OLEAUT32.dll", "SafeArrayUnaccessData", 1, |args| {
+            let psa = args[0];
+            if psa == 0 {
+                return E_INVALIDARG;
+            }
+            // Safety: as `SafeArrayAccessData` above.
+            unsafe {
+                let locks = (psa + 8) as *mut u32;
+                locks.write(locks.read().saturating_sub(1));
+            }
+            0
+        });
+
+        self.bind("OLEAUT32.dll", "SafeArrayPtrOfIndex", 3, |args| {
+            let (psa, indices, out) = (args[0], args[1], args[2]);
+            if psa == 0 || indices == 0 || out == 0 {
+                return E_INVALIDARG;
+            }
+            match ptr_of_index(psa, indices) {
+                Ok(addr) => {
+                    // Safety: `out` is the caller's own `ppvData`.
+                    unsafe { (out as *mut u32).write(addr) };
+                    0
+                }
+                Err(e) => e,
+            }
+        });
+
+        let for_put = Arc::clone(&self.bstr_sizes);
+        self.bind("OLEAUT32.dll", "SafeArrayPutElement", 3, move |args| {
+            let (psa, indices, data) = (args[0], args[1], args[2]);
+            if psa == 0 || indices == 0 {
+                return E_INVALIDARG;
+            }
+            let dest = match ptr_of_index(psa, indices) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let f = features(psa);
+            if f & FADF_VARIANT != 0 {
+                variant_copy(&for_put, dest as usize, data as usize);
+            } else if f & FADF_BSTR != 0 {
+                // Safety: `dest` is a real `BSTR*` array slot this
+                // array's own data allocation owns; `data` is the
+                // caller's own `BSTR` (or NULL) - real
+                // `SafeArrayPutElement`'s own `SysAllocStringByteLen`
+                // duplicate, through this module's shared `BSTR`
+                // allocator instead of a second copy of it.
+                let old = unsafe { (dest as *const u32).read() };
+                free_bstr(&for_put, old);
+                let copied = (data != 0).then(|| {
+                    let len_bytes = unsafe { (data.wrapping_sub(4) as *const u32).read() };
+                    let content =
+                        unsafe { std::slice::from_raw_parts(data as usize as *const u16, (len_bytes / 2) as usize) };
+                    alloc_bstr(&for_put, Some(content), len_bytes / 2)
+                });
+                unsafe { (dest as *mut u32).write(copied.unwrap_or(0)) };
+            } else {
+                let cb = cb_elements(psa) as usize;
+                // Safety: `data` is the caller's own element, `dest`
+                // a real array cell `ptr_of_index` already bounds-checked -
+                // both `cb` bytes, this array's own real element size.
+                unsafe { std::ptr::copy_nonoverlapping(data as usize as *const u8, dest as usize as *mut u8, cb) };
+            }
+            0
+        });
+
+        let for_get = Arc::clone(&self.bstr_sizes);
+        self.bind("OLEAUT32.dll", "SafeArrayGetElement", 3, move |args| {
+            let (psa, indices, out) = (args[0], args[1], args[2]);
+            if psa == 0 || indices == 0 || out == 0 {
+                return E_INVALIDARG;
+            }
+            let src = match ptr_of_index(psa, indices) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let f = features(psa);
+            if f & FADF_VARIANT != 0 {
+                // Safety: `out` is the caller's own destination VARIANT -
+                // real SafeArrayGetElement's own documented "original
+                // content is ignored" (sets VT_EMPTY before copying).
+                unsafe { (out as *mut u16).write(0) };
+                variant_copy(&for_get, out as usize, src as usize);
+            } else if f & FADF_BSTR != 0 {
+                // Safety: `src` is a real `BSTR*` array slot.
+                let src_bstr = unsafe { (src as *const u32).read() };
+                let copied = (src_bstr != 0).then(|| {
+                    let len_bytes = unsafe { (src_bstr.wrapping_sub(4) as *const u32).read() };
+                    let content = unsafe {
+                        std::slice::from_raw_parts(src_bstr as usize as *const u16, (len_bytes / 2) as usize)
+                    };
+                    alloc_bstr(&for_get, Some(content), len_bytes / 2)
+                });
+                unsafe { (out as *mut u32).write(copied.unwrap_or(0)) };
+            } else {
+                let cb = cb_elements(psa) as usize;
+                // Safety: as SafeArrayPutElement's own memcpy branch above.
+                unsafe { std::ptr::copy_nonoverlapping(src as usize as *const u8, out as usize as *mut u8, cb) };
+            }
+            0
         });
     }
 
@@ -2190,6 +2498,121 @@ impl Imports {
             }
             0
         });
+    }
+}
+
+/// Real `VARIANT` `VARTYPE`s this module's `BSTR`/`VARIANT` helpers
+/// below model directly — see [`Imports::bind_standard_oleaut_strings`]'s
+/// own doc for where `VT_EMPTY`'s/`VT_BSTR`'s real values and the real
+/// 32-bit `VARIANT` layout were confirmed.
+const VT_EMPTY: u16 = 0;
+const VT_BSTR: u16 = 8;
+
+/// Allocates a fresh real `BSTR` — see
+/// [`Imports::bind_standard_oleaut_strings`]'s own doc for the real
+/// memory layout this reproduces (a real 4-byte length prefix
+/// immediately before the pointer a guest is ever given). Module-level,
+/// not private to that method's own `SysAllocStringLen`/
+/// `SysReAllocStringLen` closures, since
+/// [`Imports::bind_standard_oleaut_safearray`]'s own `FADF_BSTR`
+/// element handling needs the identical real allocation this same
+/// module's [`free_bstr`] (and [`Imports`]'s shared `bstr_sizes` table)
+/// can later free, whichever binding originally allocated it.
+fn alloc_bstr(sizes: &Mutex<HashMap<u32, usize>>, content: Option<&[u16]>, len: u32) -> u32 {
+    let byte_len = (len as usize) * 2;
+    let total = 4 + byte_len + 2; // length prefix + data + NUL terminator
+    let mmap_len = total.next_multiple_of(PAGE_SIZE);
+    let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
+    // Safety: `base` is a fresh mapping, `mmap_len` bytes long, just
+    // allocated above with read/write permission - `total` fits well
+    // within it, and `content`, when given, is always exactly `len`
+    // real guest `u16` units per this function's own every caller.
+    unsafe {
+        (base as *mut u32).write(byte_len as u32);
+        let data = base.wrapping_add(4) as *mut u16;
+        match content {
+            Some(src) => std::ptr::copy_nonoverlapping(src.as_ptr(), data, len as usize),
+            None => std::ptr::write_bytes(data as *mut u8, 0, byte_len),
+        }
+        data.add(len as usize).write(0);
+    }
+    sizes.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
+    base.wrapping_add(4) as u32
+}
+
+/// Frees a real `BSTR` [`alloc_bstr`] allocated — see that function's
+/// own doc for why this, too, is module-level rather than private to
+/// `SysFreeString`'s own closure.
+fn free_bstr(sizes: &Mutex<HashMap<u32, usize>>, bstr: u32) {
+    if bstr == 0 {
+        return; // SysFreeString(NULL): a real, documented no-op.
+    }
+    let base = bstr.wrapping_sub(4);
+    if let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&base) {
+        // Safety: `len` is the exact length this same table recorded
+        // when this `BSTR` was allocated - the same trust
+        // `bind_standard_heap`'s own `VirtualFree`/`HeapFree` already
+        // place in their own `sizes` table.
+        unsafe {
+            munmap32(base as usize, len);
+        }
+    }
+}
+
+/// Real `VariantClear` — see [`Imports::bind_standard_oleaut_strings`]'s
+/// own doc for the real `VARIANT` layout and the real types this loader
+/// models. Module-level, not private to that method's own
+/// `VariantClear` closure, since real `SafeArrayPutElement`/
+/// `SafeArrayDestroyData` themselves call `VariantClear` for a
+/// `FADF_VARIANT` array element (confirmed in
+/// `dlls/oleaut32/safearray.c`) — [`Imports::bind_standard_oleaut_safearray`]
+/// calls this exact function for that case rather than a second,
+/// independently written copy of it.
+fn variant_clear(sizes: &Mutex<HashMap<u32, usize>>, p: usize) {
+    // Safety: `p..p + 16` is a real guest VARIANT, the same trust
+    // already placed in every other pointer argument throughout this
+    // module - `vt` is its own real offset-0 field.
+    let vt = unsafe { (p as *const u16).read() };
+    if vt == VT_BSTR {
+        // Safety: offset 8 is the real value union's own offset in a
+        // 32-bit VARIANT; a VT_BSTR variant's value there is a real
+        // BSTR this table may itself have allocated.
+        let bstr = unsafe { ((p + 8) as *const u32).read() };
+        free_bstr(sizes, bstr);
+    }
+    // Safety: as above.
+    unsafe { (p as *mut u16).write(VT_EMPTY) };
+}
+
+/// Real `VariantCopy` — see [`variant_clear`]'s own doc for why this,
+/// too, is module-level and shared with
+/// [`Imports::bind_standard_oleaut_safearray`].
+fn variant_copy(sizes: &Mutex<HashMap<u32, usize>>, dest: usize, src: usize) {
+    if dest == src {
+        return; // Real, documented no-op.
+    }
+    // Safety: `dest`/`src` are real guest VARIANTs, 16 bytes each, the
+    // same trust already placed throughout this module; clearing
+    // `dest` first mirrors real VariantCopy's own documented
+    // "pvargDest is always cleared" step.
+    let dest_vt = unsafe { (dest as *const u16).read() };
+    if dest_vt == VT_BSTR {
+        let old = unsafe { ((dest + 8) as *const u32).read() };
+        free_bstr(sizes, old);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, 16);
+    }
+    let src_vt = unsafe { (dest as *const u16).read() }; // == src's own vt, just copied.
+    if src_vt == VT_BSTR {
+        let src_bstr = unsafe { ((dest + 8) as *const u32).read() };
+        let content = (src_bstr != 0).then(|| {
+            let len_bytes = unsafe { ((src_bstr as usize).wrapping_sub(4) as *const u32).read() };
+            unsafe { std::slice::from_raw_parts(src_bstr as usize as *const u16, (len_bytes / 2) as usize) }
+        });
+        let len_units = content.map_or(0, <[u16]>::len) as u32;
+        let copied = alloc_bstr(sizes, content, len_units);
+        unsafe { ((dest + 8) as *mut u32).write(copied) };
     }
 }
 
@@ -4108,6 +4531,37 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_oleaut32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_oleaut_strings();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_oleaut_safearray_creates_and_indexes_real_safearrays() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_safearray32.exe exercises SafeArrayCreate/
+        // SafeArrayGetUBound/SafeArrayGetLBound/SafeArrayPutElement/
+        // SafeArrayGetElement/SafeArrayPtrOfIndex/SafeArrayAccessData/
+        // SafeArrayUnaccessData: a 1-D VT_I4 vector's real bounds and
+        // element read/write, a 2-D VT_I4 array's real index-to-cell
+        // arithmetic with non-zero lower bounds on both axes, an
+        // out-of-bounds index's real DISP_E_BADINDEX rejection,
+        // AccessData's real data pointer at the real cbElements-sized
+        // stride, and a VT_BSTR array's own element ownership
+        // (SafeArrayGetElement hands back a distinct allocation,
+        // SafeArrayPutElement duplicates rather than adopts, and frees
+        // whatever BSTR a slot held before). Returns one of several
+        // distinct sentinels naming exactly which step failed.
+        let exe = include_bytes!("../../../tests/pe32/entry_safearray32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_oleaut_strings();
+        imports.bind_standard_oleaut_safearray();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

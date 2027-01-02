@@ -1,0 +1,10 @@
+OLEAUT32.dll iat=0x00003050
+  SafeArrayAccessData hint=58
+  SafeArrayCreate hint=64
+  SafeArrayGetElement hint=72
+  SafeArrayGetLBound hint=75
+  SafeArrayGetUBound hint=77
+  SafeArrayPtrOfIndex hint=80
+  SafeArrayPutElement hint=81
+  SafeArrayUnaccessData hint=85
+  SysAllocStringLen hint=92
