@@ -1949,6 +1949,78 @@ impl Imports {
             1
         });
 
+        // `GetVolumeInformationW` - a real installer import. Reports
+        // the volume as unlabeled (an empty name - no real label
+        // exists to report), `NTFS` as its filesystem name - the same
+        // plausible-Windows-typical answer `GetDriveTypeW`'s own
+        // `DRIVE_FIXED` already commits to over this host's real
+        // mount's own filesystem, since a guest that branches on
+        // filesystem *name* (vs. the real capability queries
+        // `GetDiskFreeSpaceW` above already answers honestly) is
+        // almost always checking for NTFS-typical behavior, not
+        // literally introspecting this host - and the matching real
+        // `FILE_CASE_SENSITIVE_SEARCH`/`FILE_CASE_PRESERVED_NAMES`/
+        // `FILE_UNICODE_ON_DISK`/`FILE_PERSISTENT_ACLS` flag set NTFS
+        // itself reports (confirmed against MinGW's own `winnt.h`),
+        // a genuine maximum component length of `255` (also this
+        // host's own real `ext4`/most-Linux-filesystem `NAME_MAX`, not
+        // only an NTFS fact), and a fixed, openly synthetic volume
+        // serial number — the same named-fiction precedent
+        // `bind_standard_process_info`'s own `GetCommandLineA`/`W`
+        // placeholder already establishes, since no real Windows
+        // volume was ever formatted here to have a real one.
+        self.bind("KERNEL32.dll", "GetVolumeInformationW", 8, |args| {
+            const SYNTHETIC_VOLUME_SERIAL: u32 = 0x1234_5678;
+            const MAX_COMPONENT_LENGTH: u32 = 255;
+            const FILE_CASE_SENSITIVE_SEARCH: u32 = 0x0000_0001;
+            const FILE_CASE_PRESERVED_NAMES: u32 = 0x0000_0002;
+            const FILE_UNICODE_ON_DISK: u32 = 0x0000_0004;
+            const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+
+            let (vol_buf, vol_len, serial, max_component, fs_flags, fs_buf, fs_len) =
+                (args[1], args[2], args[3], args[4], args[5], args[6], args[7]);
+
+            if vol_buf != 0 {
+                if vol_len == 0 {
+                    return 0; // No real room for even a lone NUL.
+                }
+                // Safety: the caller's own real guest buffer, `vol_len`
+                // real `u16`s long - an empty label always fits.
+                unsafe { (vol_buf as usize as *mut u16).write(0) };
+            }
+            // Safety: every output pointer below is the caller's own
+            // real guest `LPDWORD`, 4 bytes, or `NULL` (real Windows
+            // allows each to be omitted).
+            unsafe {
+                if serial != 0 {
+                    (serial as usize as *mut u32).write(SYNTHETIC_VOLUME_SERIAL);
+                }
+                if max_component != 0 {
+                    (max_component as usize as *mut u32).write(MAX_COMPONENT_LENGTH);
+                }
+                if fs_flags != 0 {
+                    (fs_flags as usize as *mut u32).write(
+                        FILE_CASE_SENSITIVE_SEARCH
+                            | FILE_CASE_PRESERVED_NAMES
+                            | FILE_UNICODE_ON_DISK
+                            | FILE_PERSISTENT_ACLS,
+                    );
+                }
+            }
+            if fs_buf != 0 {
+                let name: Vec<u16> = "NTFS\0".encode_utf16().collect();
+                if (fs_len as usize) < name.len() {
+                    return 0; // Real "buffer too small" failure path.
+                }
+                // Safety: the caller's own real guest buffer, `fs_len`
+                // real `u16`s long, already confirmed large enough.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(name.as_ptr(), fs_buf as usize as *mut u16, name.len());
+                }
+            }
+            1
+        });
+
         self.bind("KERNEL32.dll", "GetFullPathNameW", 4, |args| {
             let name_ptr = args[0];
             let buflen = args[1];
@@ -8470,6 +8542,31 @@ mod tests {
         // the real current directory, and pointing lpFilePart just
         // past the result's own last real separator.
         let exe = include_bytes!("../../../tests/pe32/entry_diskpath32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_file_io_getvolumeinformationw_matches_real_ntfs() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_volumeinfo32.exe exercises GetVolumeInformationW: an
+        // empty, NUL-terminated volume label; "NTFS" as the reported
+        // filesystem name; the real NTFS maximum component length
+        // (255); the real NTFS-typical filesystem flag set
+        // (FILE_CASE_SENSITIVE_SEARCH/FILE_CASE_PRESERVED_NAMES/
+        // FILE_UNICODE_ON_DISK/FILE_PERSISTENT_ACLS); a nonzero
+        // synthetic volume serial; every output pointer genuinely
+        // optional; and a too-small filesystem-name buffer failing.
+        let exe = include_bytes!("../../../tests/pe32/entry_volumeinfo32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_file_io();
 
