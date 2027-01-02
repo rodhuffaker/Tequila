@@ -333,6 +333,42 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Real, cross-thread process teardown - stops every currently
+/// created guest thread other than the one calling this, for good,
+/// via [`tequila_abi32::request_terminate`] against each one's own
+/// real `pthread_t` (`ThreadRecord::join`'s own `JoinHandle`, once it
+/// exists - see that field's own assignment for the narrow window
+/// before it does, the same already-accepted race `ThreadRecord`'s
+/// own doc names elsewhere). Called by `Imports::bind_standard_exits`'s
+/// own `ExitProcess`/`TerminateProcess` (never `ExitThread`, which
+/// really does only end its own caller), and by every real unhandled-
+/// exception path (`Imports::bind_standard_threads`'s own `CreateThread`
+/// closure, and [`load_and_run_with_imports`] itself) once `dispatch_
+/// seh` has already failed to resolve it - real Windows's own
+/// documented "either one ends the whole process" contract for all
+/// three, not just the thread that reached it.
+///
+/// Excludes the calling real host thread itself (`gettid()`, the same
+/// ground truth `GetCurrentThreadId` already uses) purely to avoid a
+/// pointless self-signal - asking a thread to terminate itself through
+/// this same mechanism while it is already unwinding through its own,
+/// unrelated `GateOutcome::Exit`/`LoadError::GuestFault` path would be
+/// harmless, never actually wrong, just wasted work.
+fn terminate_other_threads(threads: &Mutex<HashMap<u32, Arc<ThreadRecord>>>) {
+    // Safety: `gettid()` takes no arguments, returns a plain integer,
+    // and cannot fail - the same call `GetCurrentThreadId`'s own
+    // binding already makes.
+    let my_tid = unsafe { gettid() };
+    for record in threads.lock().unwrap_or_else(|p| p.into_inner()).values() {
+        if *record.tid.lock().unwrap_or_else(|p| p.into_inner()) == Some(my_tid) {
+            continue;
+        }
+        if let Some(join) = &*record.join.lock().unwrap_or_else(|p| p.into_inner()) {
+            tequila_abi32::request_terminate(join.as_pthread_t());
+        }
+    }
+}
+
 /// One real `CRITICAL_SECTION`'s own lock state -
 /// [`Imports::bind_standard_critical_section`]'s own real, recursive,
 /// blocking mutual exclusion, keyed by the guest's own
@@ -578,6 +614,17 @@ impl Imports {
     /// this loader has no other) is a real simplification, but a
     /// different one.
     ///
+    /// `ExitProcess`/`TerminateProcess` — unlike `ExitThread` — also
+    /// call [`terminate_other_threads`] first: real Windows's own
+    /// documented contract for either is that the whole *process*
+    /// ends, every thread it ever created included, not just the one
+    /// that asked - the same real contract an unhandled exception's
+    /// own default top-level filter has, and which `Imports::
+    /// bind_standard_threads`'s own `CreateThread` closure, and
+    /// [`load_and_run_with_imports`] itself, also reach this same way
+    /// on that path. See [`tequila_abi32::request_terminate`]'s own
+    /// module doc for the real mechanism and its one named gap.
+    ///
     /// Deliberately not included: CRT-level termination (`exit`,
     /// `_exit`, `abort`, `quick_exit`) — real Windows binds those
     /// through the C runtime, which this loader does not implement at
@@ -585,10 +632,14 @@ impl Imports {
     /// them correctly here would overstate what this loader actually
     /// does.
     pub fn bind_standard_exits(&mut self) {
-        self.bind_with_outcome("KERNEL32.dll", "ExitProcess", 1, |args| {
+        let threads = Arc::clone(&self.threads);
+        self.bind_with_outcome("KERNEL32.dll", "ExitProcess", 1, move |args| {
+            terminate_other_threads(&threads);
             GateOutcome::Exit(args[0])
         });
-        self.bind_with_outcome("KERNEL32.dll", "TerminateProcess", 2, |args| {
+        let threads = Arc::clone(&self.threads);
+        self.bind_with_outcome("KERNEL32.dll", "TerminateProcess", 2, move |args| {
+            terminate_other_threads(&threads);
             GateOutcome::Exit(args[1])
         });
         self.bind_with_outcome("KERNEL32.dll", "ExitThread", 1, |args| {
@@ -2249,6 +2300,7 @@ impl Imports {
                 .insert(handle, Waitable::Thread { exit });
 
             let body_record = Arc::clone(&record);
+            let threads = Arc::clone(&threads);
             let join = std::thread::Builder::new()
                 .spawn(move || {
                     // Safety: gettid() takes no arguments, returns a
@@ -2327,10 +2379,34 @@ impl Imports {
                             };
                             match result {
                                 Ok(value) => value,
+                                // A different thread's own `ExitProcess`/
+                                // unhandled exception reached
+                                // `terminate_other_threads` and stopped
+                                // this one - not a real guest exception
+                                // at all, so never worth trying this
+                                // thread's own SEH chain over, and
+                                // nothing to re-terminate everyone else
+                                // for either (whoever got there first
+                                // already did).
+                                Err(fault) if fault.kind == FaultKind32::Terminated => {
+                                    TERMINATED_THREAD_EXIT_CODE
+                                }
+                                // A real, unhandled exception - real
+                                // Windows's own default top-level filter
+                                // would end the whole process here, not
+                                // just this thread.
                                 Err(fault) => match teb_addr {
-                                    Some(teb_addr) => dispatch_seh(teb_addr, &fault)
-                                        .unwrap_or(UNHANDLED_THREAD_FAULT_EXIT_CODE),
-                                    None => UNHANDLED_THREAD_FAULT_EXIT_CODE,
+                                    Some(teb_addr) => match dispatch_seh(teb_addr, &fault) {
+                                        Ok(value) => value,
+                                        Err(_) => {
+                                            terminate_other_threads(&threads);
+                                            UNHANDLED_THREAD_FAULT_EXIT_CODE
+                                        }
+                                    },
+                                    None => {
+                                        terminate_other_threads(&threads);
+                                        UNHANDLED_THREAD_FAULT_EXIT_CODE
+                                    }
                                 },
                             }
                         }
@@ -2340,10 +2416,21 @@ impl Imports {
                         // entry point at all, the same real-exit-code
                         // fallback an entry-point fault with no SEH
                         // frame to try already uses.
+                        Err(LoadError::GuestFault(fault)) if fault.kind == FaultKind32::Terminated => {
+                            TERMINATED_THREAD_EXIT_CODE
+                        }
                         Err(LoadError::GuestFault(fault)) => match teb_addr {
-                            Some(teb_addr) => dispatch_seh(teb_addr, &fault)
-                                .unwrap_or(UNHANDLED_THREAD_FAULT_EXIT_CODE),
-                            None => UNHANDLED_THREAD_FAULT_EXIT_CODE,
+                            Some(teb_addr) => match dispatch_seh(teb_addr, &fault) {
+                                Ok(value) => value,
+                                _ => {
+                                    terminate_other_threads(&threads);
+                                    UNHANDLED_THREAD_FAULT_EXIT_CODE
+                                }
+                            },
+                            None => {
+                                terminate_other_threads(&threads);
+                                UNHANDLED_THREAD_FAULT_EXIT_CODE
+                            }
                         },
                         Err(_) => UNHANDLED_THREAD_FAULT_EXIT_CODE,
                     };
@@ -5072,6 +5159,18 @@ const PAGE_SIZE: usize = 0x1000;
 /// does not (yet) tear down every other created thread to match that.
 const UNHANDLED_THREAD_FAULT_EXIT_CODE: u32 = 0xFFFF_FFFF;
 
+/// [`Imports::bind_standard_threads`]'s own `CreateThread` gives a
+/// created thread this exit code when a *different* thread's own
+/// `ExitProcess`/`TerminateProcess`, or its own unhandled exception,
+/// reaches [`terminate_other_threads`] and stops this one before it
+/// could ever reach (or finish) its own entry point -
+/// `GetExitCodeThread` on a thread stopped this way is, in practice,
+/// never actually observable: the real process itself is already
+/// exiting, via the other thread's own `GateOutcome::Exit`, by the
+/// time this value could ever be reported back to anyone that still
+/// exists to ask.
+const TERMINATED_THREAD_EXIT_CODE: u32 = 0xFFFF_FFFE;
+
 /// Real Windows's own `THREAD_PRIORITY_NORMAL` - a created thread's
 /// own [`ThreadRecord::priority`] starts here, the same default
 /// [`Imports::bind_standard_system_info`]'s own `GetThreadPriority`/
@@ -5495,10 +5594,30 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
     };
     let outcome = match result {
         Ok(value) => Ok(value),
-        Err(fault) => match teb {
-            Some(teb_addr) => dispatch_seh(teb_addr, &fault),
-            None => Err(LoadError::GuestFault(fault)),
-        },
+        // A different thread's own `ExitProcess`/unhandled exception
+        // reached `terminate_other_threads` and stopped the main
+        // thread too - not a real guest exception, so never worth
+        // trying this thread's own SEH chain over. In practice this
+        // main-thread path should never actually see one: nothing
+        // currently calls `request_terminate` against the main
+        // thread itself, only against every *other* one - but the
+        // type still demands an answer regardless.
+        Err(fault) if fault.kind == FaultKind32::Terminated => Err(LoadError::GuestFault(fault)),
+        // A real, unhandled exception on the main thread - real
+        // Windows's own default top-level filter would end the whole
+        // process here, not just this thread, so every other created
+        // thread is stopped too before this surfaces to this
+        // function's own caller.
+        Err(fault) => {
+            let outcome = match teb {
+                Some(teb_addr) => dispatch_seh(teb_addr, &fault),
+                None => Err(LoadError::GuestFault(fault)),
+            };
+            if outcome.is_err() {
+                terminate_other_threads(&imports.threads);
+            }
+            outcome
+        }
     };
 
     // This loader frees every mapping here — `_image_mapping`/
@@ -5591,6 +5710,14 @@ fn exception_code_for(kind: FaultKind32) -> u32 {
         FaultKind32::FloatException => 0xC000_008E,
         FaultKind32::Breakpoint => 0x8000_0003,
         FaultKind32::SingleStep => 0x8000_0004,
+        // Every real call site above checks for this kind and skips
+        // `dispatch_seh` (hence this function) entirely before it
+        // ever reaches here - a different thread's own termination
+        // request is not a real guest exception code to report at
+        // all. `STATUS_UNSUCCESSFUL`, the closest real NTSTATUS has
+        // to "not applicable," stands in only for this match's own
+        // exhaustiveness.
+        FaultKind32::Terminated => 0xC000_0001,
     }
 }
 
@@ -6656,6 +6783,162 @@ mod tests {
         assert_eq!(
             result, 7,
             "TerminateProcess's code is its *second* argument, not its first"
+        );
+    }
+
+    #[test]
+    fn exit_process_really_stops_every_other_created_thread_too() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        let mut imports = Imports::new();
+        imports.bind_standard_threads();
+        imports.bind_standard_exits();
+        imports.set_thread_image_context(bare_thread_image_context());
+
+        // A worker that never exits on its own: mov eax, [esp+4] ;
+        // loop: inc dword ptr [eax] ; jmp loop - only a real
+        // ExitProcess-driven termination ever stops it.
+        let code = thread_proc_code(&[
+            0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0xFF, 0x00, // inc dword ptr [eax]
+            0xEB, 0xFC, // jmp loop
+        ]);
+        let counter = guest_u32_slot();
+        let handle =
+            call_import(&imports, "KERNEL32.dll", "CreateThread", &[0, 0, code, counter, 0, 0]);
+        assert_ne!(handle, 0);
+        // Real headroom for the worker to actually be looping.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(read_guest_u32(counter) > 0, "the worker thread must really be running");
+
+        // The real ExitProcess closure itself, not `call_import` -
+        // that helper panics on `GateOutcome::Exit` by design, since
+        // none of the imports it was built for ever return one.
+        let key = ("kernel32.dll".to_string(), "exitprocess".to_string());
+        let (_, handler) = imports.table.get(&key).expect("ExitProcess must be bound");
+        match handler(&[77]) {
+            GateOutcome::Exit(code) => assert_eq!(code, 77),
+            _ => panic!("ExitProcess must return GateOutcome::Exit"),
+        }
+
+        // The worker thread must really have stopped - not still
+        // climbing its own counter forever in the background.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let after = read_guest_u32(counter);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            after,
+            read_guest_u32(counter),
+            "ExitProcess must really stop every other created thread too, not just the caller"
+        );
+
+        // And it actually finished (a real exit code, not a hang) -
+        // GetExitCodeThread must eventually stop reporting STILL_ACTIVE.
+        const STILL_ACTIVE: u32 = 0x0000_0103;
+        let exit_code_slot = guest_u32_slot();
+        let mut exit_code = STILL_ACTIVE;
+        for _ in 0..200 {
+            call_import(&imports, "KERNEL32.dll", "GetExitCodeThread", &[handle, exit_code_slot]);
+            let reported = read_guest_u32(exit_code_slot);
+            if reported != STILL_ACTIVE {
+                exit_code = reported;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_ne!(exit_code, STILL_ACTIVE, "the worker thread must actually finish, not hang");
+    }
+
+    #[test]
+    fn an_unhandled_exception_on_one_created_thread_stops_a_different_one_too() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        let mut imports = Imports::new();
+        imports.bind_standard_threads();
+        imports.set_thread_image_context(bare_thread_image_context());
+
+        // A worker that never exits on its own - the same loop as
+        // above.
+        let looping_code = thread_proc_code(&[
+            0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0xFF, 0x00, // inc dword ptr [eax]
+            0xEB, 0xFC, // jmp loop
+        ]);
+        let counter = guest_u32_slot();
+        let looping_handle = call_import(
+            &imports,
+            "KERNEL32.dll",
+            "CreateThread",
+            &[0, 0, looping_code, counter, 0, 0],
+        );
+        assert_ne!(looping_handle, 0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(read_guest_u32(counter) > 0, "the looping thread must really be running");
+
+        // A second thread whose own entry point faults immediately -
+        // a real null-pointer write: mov dword ptr [0], 0xDEADDEAD.
+        let faulting_code =
+            thread_proc_code(&[0xC7, 0x05, 0x00, 0x00, 0x00, 0x00, 0xAD, 0xDE, 0xAD, 0xDE]);
+        let faulting_handle = call_import(
+            &imports,
+            "KERNEL32.dll",
+            "CreateThread",
+            &[0, 0, faulting_code, 0, 0, 0],
+        );
+        assert_ne!(faulting_handle, 0);
+
+        const STILL_ACTIVE: u32 = 0x0000_0103;
+        let exit_code_slot = guest_u32_slot();
+        let mut faulting_exit_code = STILL_ACTIVE;
+        for _ in 0..200 {
+            call_import(&imports, "KERNEL32.dll", "GetExitCodeThread", &[
+                faulting_handle,
+                exit_code_slot
+            ]);
+            let reported = read_guest_u32(exit_code_slot);
+            if reported != STILL_ACTIVE {
+                faulting_exit_code = reported;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            faulting_exit_code, UNHANDLED_THREAD_FAULT_EXIT_CODE,
+            "the faulting thread's own unhandled exception must surface as such"
+        );
+
+        // The looping thread must really have stopped too - the same
+        // real cross-thread teardown `ExitProcess` itself uses.
+        let before = read_guest_u32(counter);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            before,
+            read_guest_u32(counter),
+            "an unhandled exception on one thread must stop every other created thread too"
+        );
+
+        let mut looping_exit_code = STILL_ACTIVE;
+        for _ in 0..200 {
+            call_import(&imports, "KERNEL32.dll", "GetExitCodeThread", &[
+                looping_handle,
+                exit_code_slot
+            ]);
+            let reported = read_guest_u32(exit_code_slot);
+            if reported != STILL_ACTIVE {
+                looping_exit_code = reported;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            looping_exit_code, TERMINATED_THREAD_EXIT_CODE,
+            "the stopped-from-outside thread's own exit code must say so, not look like its own fault"
         );
     }
 
