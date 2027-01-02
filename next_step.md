@@ -1,6 +1,29 @@
-# Next step: VirtualQuery/VirtualQueryEx report a real
-# MEMORY_BASIC_INFORMATION, backed by /proc/self/maps and confirmed
-# field-by-field against Wine's own virtual.c
+# Next step: GetCommandLineA/GetCommandLineW answer with a fixed,
+# openly synthetic placeholder after a user check-in; VirtualQuery/
+# VirtualQueryEx report a real MEMORY_BASIC_INFORMATION, backed by
+# /proc/self/maps and confirmed field-by-field against Wine's own
+# virtual.c
+
+## Bound GetCommandLineA/GetCommandLineW - a real design fork, checked in on first
+
+This loader has never had to answer "what is my own command line" at
+all - `load_and_run`/`load_and_run_with_imports` take raw PE bytes,
+never a path, and nothing anywhere threads real argv through either.
+Rather than quietly invent a fictional real-looking path, asked the
+user directly: fabricate a placeholder (no API change), thread a real
+path through this crate's own public API (a real, larger change), or
+skip it. Chose the placeholder - a fixed, openly synthetic `"a.exe"`,
+no arguments, documented as a named fiction rather than ground truth,
+since a real command line genuinely does not exist here to report.
+
+Both variants share one real backing page per `Imports` table,
+allocated once the first time `bind_standard_process_info` runs, not
+a fresh allocation leaked on every call - matching real Windows's own
+documented process-lifetime-scoped pointer contract. New fixture
+`entry_getcommandline32.c`: both variants report the same five real
+characters, NUL-terminated, and the same pointer on a second call.
+`tequila-loader32` gained 1 more test (62, was 61); full workspace
+build/test, debug and release, clean.
 
 ## Bound VirtualQuery/VirtualQueryEx to a real MEMORY_BASIC_INFORMATION
 
