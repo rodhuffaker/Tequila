@@ -1,8 +1,64 @@
-# Next step: tequila-abi32/tequila-loader32 are now thread-safe for
-# real concurrent 32-bit guest threads, with real CreateThread/
-# SuspendThread/ResumeThread, CRITICAL_SECTION, thread-attach TLS
-# callbacks, per-thread priority, event-wait wake, and real
-# cross-thread ExitProcess/unhandled-exception teardown
+# Next step: VirtualQuery/VirtualQueryEx report a real
+# MEMORY_BASIC_INFORMATION, backed by /proc/self/maps and confirmed
+# field-by-field against Wine's own virtual.c
+
+## Bound VirtualQuery/VirtualQueryEx to a real MEMORY_BASIC_INFORMATION
+
+Fetched and read the real Wine source (`dlls/ntdll/unix/virtual.c`'s
+`fill_basic_memory_info`/`get_basic_memory_info`) rather than guess at
+the MEM_FREE case's own field values — confirmed `Protect ==
+PAGE_NOACCESS`, `AllocationBase`/`AllocationProtect`/`Type` all `0`,
+and `RegionSize` running to the next real mapped view (or the address
+space's own ceiling) before writing a line of the binding itself.
+
+For an address inside `bind_standard_heap`'s own tracked
+`VirtualAlloc`/`HeapAlloc` table, `BaseAddress`/`AllocationBase` and
+`Protect`/`AllocationProtect` all come from that table's own single
+stored value — correct, not a coincidence, since that same table's
+`VirtualProtect` only ever re-protects a tracked region as a whole,
+never splits it, so a tracked allocation's creation-time and current
+protection are always identical here. For any other real address
+(image sections, stack, TEB, trampoline — everything `VirtualAlloc`
+never touched), `/proc/self/maps` — the same real, kernel-ground-truth
+parse this crate's own `perms_at` test helper already trusted —
+supplies the real region's own base, size, and protection directly;
+`State`/`Type` are always `MEM_COMMIT`/`MEM_PRIVATE`, since every real
+mapping this whole loader ever makes already is (confirmed in
+`tequila_abi32::trampoline`'s own doc). `VirtualQueryEx` only honors
+`GetCurrentProcess`'s own pseudo handle — this loader tracks no other
+real process, the same genuine gap `GetExitCodeProcess`'s own doc
+already names.
+
+One named, accepted gap: real Windows reports one common
+`AllocationBase` across an image's several separately re-protected
+sections (one original `mmap`, several later sub-range `mprotect`
+calls for each section's own protection); this loader keeps no record
+of that original, larger mapping by the time `VirtualQuery` runs, so
+each section is reported as if it were its own separate allocation —
+wrong only for `AllocationBase`/`AllocationProtect`, never for the
+fields a real "is this address accessible" probe actually needs
+(`BaseAddress`/`RegionSize`/`Protect`/`State`/`Type`), and a field no
+fixture this loader ships depends on.
+
+New fixture `entry_virtualquery32.c`: a tracked region's own base and
+middle (both report the same region base/size, not the queried
+address), after a real `VirtualProtect` change, a genuinely unmapped
+address (`MEM_FREE`/`PAGE_NOACCESS`), `VirtualQueryEx` on
+`GetCurrentProcess`'s own pseudo handle and on any other handle
+(fails), and a `dwLength` too small for the real struct (fails too).
+`tequila-loader32` gained 1 more test (61, was 60); full workspace
+build/test, debug and release, clean; `cargo clippy -p
+tequila-loader32 --all-targets`: no new warnings.
+
+Not done: the `AllocationBase` gap just named; `GetCommandLineW`'s own
+still-open design question (nothing threads guest argv through
+`load_and_run_with_imports` yet); `LoadLibraryA`/`LoadLibraryW`/
+`LoadLibraryExW`; `CreateProcessW`; the whole `user32.dll` surface; the
+still-unresolved `tequila-abi32` mmap/munmap-volume-during-excursion
+`SIGSEGV` finding from several entries ago; and everything else a real
+application beyond this handful of fixtures would actually call.
+
+## Previous entry: made tequila-abi32/tequila-loader32 thread-safe for real concurrent 32-bit guest threads
 
 Across several commits (`0435ed3` through `d88851b`), made the guest
 thread story real end to end: a guest can now genuinely create,
@@ -11,10 +67,9 @@ and the handful of Win32 primitives that only ever made sense once
 more than one thread existed (`CRITICAL_SECTION`, `WaitForSingleObject`
 on an event, `ExitProcess`'s own process-wide teardown) are real rather
 than single-thread stand-ins. None of this touched `next_step.md` as
-it went — this entry catches that up in one pass, after the fact,
-rather than reconstructing several sessions' worth of individual
-entries after the fact with invented blow-by-blow detail this log
-does not actually have for them.
+it went — that entry caught it up in one pass, after the fact, rather
+than reconstructing several sessions' worth of individual entries with
+invented blow-by-blow detail this log does not actually have for them.
 
 ## Made tequila-abi32 thread-safe for real concurrent 32-bit calls
 
