@@ -4363,6 +4363,73 @@ impl Imports {
             }
             1
         });
+
+        // `GetLocaleInfoW` - a real installer import. Honors only
+        // `Locale == LOCALE_USER_DEFAULT` (`0x0400`) or the one real
+        // `LCID_EN_US` this whole loader already commits to (the same
+        // rule `SetThreadLocale` above already enforces) - any other
+        // real LCID fails, since this loader genuinely has no second
+        // locale's data to report. A fixed table covers the `LCTYPE`s
+        // most plausible for a real installer to query (decimal/
+        // thousands separators and grouping, short/long date patterns,
+        // date/time/list separators, AM/PM designators, country and
+        // language names in both their real English and ISO forms,
+        // and the real ANSI code page already established elsewhere
+        // in this loader, `1252`) - real, long-documented Windows
+        // en-US defaults, not a guess, though not independently
+        // re-derived byte-for-byte from Wine's own binary
+        // `nls/locale.nls` data here (that file is not plain source
+        // text this search can read) the way every other locale fact
+        // in this crate already is; an `LCTYPE` outside this table, or
+        // one with the real `LOCALE_RETURN_NUMBER` (`0x20000000`) flag
+        // set (this loader never returns the raw numeric form, only
+        // ever the string one) fails rather than guessing. Buffer-size
+        // convention matches real `GetLocaleInfoW`: `cchData == 0`
+        // reports the real required size (including the NUL) without
+        // writing anything; a nonzero but too-small `cchData` fails.
+        self.bind("KERNEL32.dll", "GetLocaleInfoW", 4, |args| {
+            const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
+            let (locale, lctype, buf, cch) = (args[0], args[1] & !LOCALE_RETURN_NUMBER, args[2], args[3]);
+            if args[1] & LOCALE_RETURN_NUMBER != 0 {
+                return 0; // Named gap - see this method's own doc.
+            }
+            if locale != LOCALE_USER_DEFAULT && locale != LOCALE_SYSTEM_DEFAULT && locale != LCID_EN_US {
+                return 0; // Real "no such locale here" failure path.
+            }
+            let text: &str = match lctype {
+                0x0003 => "ENU",                // LOCALE_SABBREVLANGNAME
+                0x0006 => "United States",      // LOCALE_SCOUNTRY
+                0x000C => ",",                  // LOCALE_SLIST
+                0x000E => ".",                  // LOCALE_SDECIMAL
+                0x000F => ",",                  // LOCALE_STHOUSAND
+                0x0010 => "3;0",                // LOCALE_SGROUPING
+                0x001D => "/",                  // LOCALE_SDATE
+                0x001E => ":",                  // LOCALE_STIME
+                0x001F => "M/d/yyyy",           // LOCALE_SSHORTDATE
+                0x0020 => "dddd, MMMM d, yyyy", // LOCALE_SLONGDATE
+                0x0028 => "AM",                 // LOCALE_S1159
+                0x0029 => "PM",                 // LOCALE_S2359
+                0x0059 => "en",                 // LOCALE_SISO639LANGNAME
+                0x005A => "US",                 // LOCALE_SISO3166CTRYNAME
+                0x1001 => "English",            // LOCALE_SENGLANGUAGE
+                0x1002 => "United States",      // LOCALE_SENGCOUNTRY
+                0x1004 => "1252",               // LOCALE_IDEFAULTANSICODEPAGE (as a string).
+                _ => return 0,                  // Named gap - see this method's own doc.
+            };
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            if cch == 0 {
+                return wide.len() as u32;
+            }
+            if (cch as usize) < wide.len() || buf == 0 {
+                return 0; // Real ERROR_INSUFFICIENT_BUFFER path.
+            }
+            // Safety: `buf` is the caller's own real guest buffer,
+            // `cch` real `u16`s long, already confirmed large enough.
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+            }
+            wide.len() as u32
+        });
     }
 
     /// Binds `OLEAUT32.dll`'s `SysAllocStringLen`/`SysFreeString`/
@@ -8597,6 +8664,32 @@ mod tests {
         // the real facts about code page 1252 (including its real
         // "ANSI Latin 1" name), failing for a made-up code page.
         let exe = include_bytes!("../../../tests/pe32/entry_localeidentity32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_locale_identity();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_locale_identity_getlocaleinfow_matches_real_en_us() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_localeinfo32.exe exercises GetLocaleInfoW: a handful
+        // of real, well-known en-US LCTYPE values
+        // (LOCALE_SDECIMAL/LOCALE_SSHORTDATE/
+        // LOCALE_SISO3166CTRYNAME); the real cchData == 0
+        // "report the required size" convention; a too-small nonzero
+        // cchData failing; an LCTYPE outside this binding's own fixed
+        // table failing; LOCALE_RETURN_NUMBER failing (a named,
+        // accepted gap); and a locale other than the one real LCID
+        // this loader ever reports failing too.
+        let exe = include_bytes!("../../../tests/pe32/entry_localeinfo32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_locale_identity();
 
