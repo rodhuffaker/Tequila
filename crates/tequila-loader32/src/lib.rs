@@ -149,6 +149,10 @@ const O_RDWR: i32 = 0x0002;
 /// times, by any number of loaded images sharing this table.
 type ImportHandler = Arc<dyn Fn(&[u32]) -> GateOutcome + Send + Sync>;
 
+/// [`Imports::table`] itself, shared by reference rather than cloned -
+/// see that field's own doc, and [`bind_imports`]/[`load_library_image`].
+type ImportTable = Mutex<HashMap<(String, String), (u32, ImportHandler)>>;
+
 /// This image's own already-parsed `.rsrc` tree, plus what
 /// [`Imports::bind_standard_resources`]'s four imports need that the
 /// tree alone does not give back: `base`, so a leaf's `data_rva` can
@@ -171,6 +175,34 @@ struct ResourceContext {
 struct ExportContext {
     base: u32,
     exports: Vec<ExportedFunction>,
+}
+
+/// One library [`Imports::bind_standard_dynamic_loading`]'s own
+/// `LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW` has resolved, keyed
+/// by its own real `HMODULE` in [`Imports::libraries`] - see that
+/// method's own doc for the real design: either a genuinely mapped
+/// and relocated second PE32 image this loader read from a real host
+/// file, or a DLL name this loader already natively reimplements as
+/// Rust closures (an `Imports::table` entry already exists under
+/// this exact module name) with no real file behind it at all.
+/// `refcount` is real `LoadLibrary`/`FreeLibrary` reference counting -
+/// a second `LoadLibraryA` call for an already-loaded name returns
+/// this same record's own handle and increments it rather than
+/// loading a fresh copy, and `FreeLibrary` only actually unmaps a
+/// `Real` record once it reaches zero.
+struct LoadedLibraryRecord {
+    kind: LoadedLibraryKind,
+    refcount: std::sync::atomic::AtomicU32,
+}
+
+enum LoadedLibraryKind {
+    Real {
+        image_len: usize,
+        exports: Vec<ExportedFunction>,
+    },
+    Native {
+        module_name: String,
+    },
 }
 
 /// Everything [`Imports::bind_standard_threads`]'s own `CreateThread`
@@ -474,7 +506,14 @@ impl RealCriticalSection {
 /// pointing at garbage.
 #[derive(Default)]
 pub struct Imports {
-    table: HashMap<(String, String), (u32, ImportHandler)>,
+    /// Shared, not a plain field, since
+    /// [`Imports::bind_standard_dynamic_loading`]'s own `GetProcAddress`
+    /// extension needs to look a native binding up live, from inside a
+    /// running `Gate` handler, long after every `self.bind(...)` setup
+    /// call is done - the same already-established "every other piece
+    /// of real, readable-while-running state on this struct is an
+    /// `Arc<Mutex<..>>`" pattern, not a new one introduced for this.
+    table: Arc<ImportTable>,
     /// `None` until [`Imports::set_resources`] runs - which
     /// [`load_and_run_with_imports`] only does once this image's real
     /// mapped base is known, since a resource's `data_rva` means
@@ -553,6 +592,21 @@ pub struct Imports {
     /// doc, and [`Imports::bind_standard_critical_section`] for why
     /// this table exists at all.
     critical_sections: Arc<Mutex<HashMap<u32, Arc<RealCriticalSection>>>>,
+    /// Every library [`Imports::bind_standard_dynamic_loading`]'s own
+    /// `LoadLibraryA`/`LoadLibraryW`/`LoadLibraryExW` has ever
+    /// resolved, by its own real `HMODULE` - shared with
+    /// `GetModuleHandleA`/`W`/`GetProcAddress`/`FreeLibrary`
+    /// ([`Imports::bind_standard_self_module`], which this table's
+    /// own doc extends past "only ever this loader's own running
+    /// module"). See [`LoadedLibraryRecord`]'s own doc.
+    libraries: Arc<Mutex<HashMap<u32, LoadedLibraryRecord>>>,
+    /// The same table's own name index, lower-cased exactly the way
+    /// `Imports::table`'s own module names already are - real
+    /// `LoadLibraryA`/`W`'s own reference-counting rule (a second
+    /// call for an already-loaded name returns the exact same handle
+    /// rather than loading a fresh copy) needs a lookup by name, not
+    /// by handle.
+    library_names: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 impl Imports {
@@ -588,7 +642,7 @@ impl Imports {
         arity: u32,
         handler: impl Fn(&[u32]) -> GateOutcome + Send + Sync + 'static,
     ) {
-        self.table.insert(
+        self.table.lock().unwrap_or_else(|p| p.into_inner()).insert(
             (module.to_ascii_lowercase(), function.to_ascii_lowercase()),
             (arity, Arc::new(handler)),
         );
@@ -3006,18 +3060,24 @@ impl Imports {
     }
 
     /// Binds `KERNEL32.dll`'s `GetModuleHandleA`/`GetModuleHandleW`/
-    /// `GetProcAddress` — but only ever against *this* loader's own
-    /// single running module, since there is no `LoadLibrary` yet to
-    /// ever produce a second one to hand a handle to.
+    /// `GetProcAddress` — against *this* loader's own single running
+    /// module, and, once [`Imports::bind_standard_dynamic_loading`]
+    /// has been bound too, against anything it has loaded as well
+    /// (that method's own doc has the real design `LoadedLibraryKind`
+    /// adds here).
     ///
     /// `GetModuleHandleA`/`GetModuleHandleW` resume with this image's
     /// real mapped base — a real `HMODULE` *is* its module's load
     /// address, the same fact `load_and_run_with_imports` itself
     /// already relies on when applying base relocations — when
-    /// `lpModuleName` is `NULL`, the only case this loader has
-    /// anything to answer for; any other value resumes with `NULL`
-    /// rather than guess at a module name this loader was never told
-    /// about.
+    /// `lpModuleName` is `NULL`; otherwise the real, decoded module
+    /// name (case-insensitively, real Windows's own documented
+    /// `GetModuleHandle` rule, confirmed against Wine's
+    /// `dlls/kernelbase/module.c`) is looked up in
+    /// [`Imports::library_names`], the exact same table
+    /// `LoadLibraryA`/`W` themselves populate — a name this loader was
+    /// never told about (never loaded, and not this module's own)
+    /// resumes `NULL` rather than guess.
     ///
     /// `GetProcAddress` honors real Windows's own `hModule == NULL`
     /// rule too — confirmed against Wine's own `kernel32.dll` source
@@ -3025,55 +3085,333 @@ impl Imports {
     /// (`dlls/kernel32/module.c`) defaults a null `hModule` straight to
     /// `NtCurrentTeb()->Peb->ImageBaseAddress` — so a guest never
     /// strictly needs `GetModuleHandleA` first, though a real one
-    /// commonly still calls it; any *other* `hModule` value is refused,
-    /// since the only real `HMODULE` this loader can ever hand out is
-    /// its own. `lpProcName` follows the same real `MAKEINTRESOURCE`
-    /// convention `FindResourceA` already does — an integer ordinal if
-    /// its high 16 bits are zero, a real guest ASCII string otherwise —
-    /// but the name match itself is case-*sensitive*, real Windows's
-    /// own `strcmp`-based export lookup (`find_named_export`,
-    /// `dlls/ntdll/loader.c`), not `FindResourceA`'s own
-    /// case-*insensitive* resource-name rule: the two really do
-    /// differ, not an inconsistency introduced here. A forwarder export
-    /// (`ExportedFunction::forwarder: Some(..)`, "really call
-    /// `OtherDll.Function` instead") cannot be resolved without a real
-    /// second module to forward into — the same honest
-    /// `LoadLibrary`-shaped gap this whole method already has — and is
-    /// treated as a lookup miss rather than guessed at.
+    /// commonly still calls it. Any other `hModule` is first checked
+    /// against this loader's own module, then against
+    /// [`Imports::libraries`]; a `LoadedLibraryKind::Real` entry is
+    /// searched exactly like the self-module's own real export table,
+    /// while a `LoadedLibraryKind::Native` entry resolves through
+    /// [`Imports::table`] instead — the exact same `(module, function)`
+    /// lookup `bind_imports` already does for an ordinary static
+    /// import, just building its own fresh [`Gate`] on demand rather
+    /// than one already sitting in some image's own IAT slot, since a
+    /// native binding has no real memory address of its own to have
+    /// handed out in advance. A native lookup is therefore also
+    /// case-*insensitive* (this loader's own `Imports::table` keys
+    /// are themselves always lower-cased at `bind` time, the identical
+    /// limitation `bind_imports`'s own IAT resolution already has, not
+    /// a new one introduced here) and never by ordinal (nothing this
+    /// loader natively binds is ever registered under one) - both
+    /// honest, pre-existing shapes of this loader's own native-binding
+    /// table, not guesses.
+    ///
+    /// `lpProcName` follows the same real `MAKEINTRESOURCE` convention
+    /// `FindResourceA` already does — an integer ordinal if its high
+    /// 16 bits are zero, a real guest ASCII string otherwise — but for
+    /// a *real* export table, the name match itself is case-*sensitive*,
+    /// real Windows's own `strcmp`-based export lookup
+    /// (`find_named_export`, `dlls/ntdll/loader.c`), not
+    /// `FindResourceA`'s own case-*insensitive* resource-name rule: the
+    /// two really do differ, not an inconsistency introduced here. A
+    /// forwarder export (`ExportedFunction::forwarder: Some(..)`,
+    /// "really call `OtherDll.Function` instead") cannot be resolved
+    /// without a real way to recognize *that* other module by name
+    /// too — a genuine, still-open gap, since nothing here re-enters
+    /// this same lookup against a second real module for a
+    /// forwarder's own target — and is treated as a lookup miss
+    /// rather than guessed at.
     pub fn bind_standard_self_module(&mut self) {
-        fn module_handle(exports: &Mutex<Option<ExportContext>>, module_name: u32) -> u32 {
-            if module_name != 0 {
-                return 0; // No LoadLibrary: no second module to name.
+        fn module_handle(
+            exports: &Mutex<Option<ExportContext>>,
+            library_names: &Mutex<HashMap<String, u32>>,
+            module_name: u32,
+            read_name: impl Fn(u32) -> String,
+        ) -> u32 {
+            if module_name == 0 {
+                return exports
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map_or(0, |ctx| ctx.base);
             }
-            exports
+            let name = read_name(module_name).to_ascii_lowercase();
+            library_names
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
-                .map_or(0, |ctx| ctx.base)
+                .get(&name)
+                .copied()
+                .unwrap_or(0)
         }
 
         let exports = Arc::clone(&self.exports);
+        let library_names = Arc::clone(&self.library_names);
         self.bind("KERNEL32.dll", "GetModuleHandleA", 1, move |args| {
-            module_handle(&exports, args[0])
+            module_handle(&exports, &library_names, args[0], read_ansi_string)
         });
         let exports = Arc::clone(&self.exports);
+        let library_names = Arc::clone(&self.library_names);
         self.bind("KERNEL32.dll", "GetModuleHandleW", 1, move |args| {
-            module_handle(&exports, args[0])
+            module_handle(&exports, &library_names, args[0], read_wide_string)
         });
 
         let exports = Arc::clone(&self.exports);
+        let libraries = Arc::clone(&self.libraries);
+        let table = Arc::clone(&self.table);
         self.bind("KERNEL32.dll", "GetProcAddress", 2, move |args| {
-            let guard = exports.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(ctx) = guard.as_ref() else {
+            let hmodule = args[0];
+            let proc_name = args[1];
+
+            let self_ctx = exports.lock().unwrap_or_else(|p| p.into_inner());
+            if hmodule == 0 || self_ctx.as_ref().is_some_and(|ctx| ctx.base == hmodule) {
+                let Some(ctx) = self_ctx.as_ref() else {
+                    return 0;
+                };
+                // Safety: `proc_name` is the guest's own
+                // MAKEINTRESOURCE-style argument, the same trust this
+                // loader already places in every other string-taking
+                // import's own pointer argument.
+                return unsafe { find_export(&ctx.exports, ctx.base, proc_name) }.unwrap_or(0);
+            }
+            drop(self_ctx);
+
+            let libs = libraries.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = libs.get(&hmodule) else {
+                return 0; // No real HMODULE this loader ever handed out.
+            };
+            match &record.kind {
+                LoadedLibraryKind::Real { exports, .. } => {
+                    // Safety: as the self-module case above.
+                    unsafe { find_export(exports, hmodule, proc_name) }.unwrap_or(0)
+                }
+                LoadedLibraryKind::Native { module_name } => {
+                    if proc_name >> 16 == 0 {
+                        return 0; // Ordinal: never how a native binding is registered.
+                    }
+                    // Safety: as the self-module case above - a real
+                    // ASCII name, not an ordinal, confirmed just above.
+                    let name = read_ansi_string(proc_name).to_ascii_lowercase();
+                    let key = (module_name.clone(), name);
+                    let Some((arity, handler)) =
+                        table.lock().unwrap_or_else(|p| p.into_inner()).get(&key).cloned()
+                    else {
+                        return 0;
+                    };
+                    Gate::new(arity, Box::new(move |args: &[u32]| handler(args))).entry()
+                }
+            }
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `LoadLibraryA`/`LoadLibraryW`/
+    /// `LoadLibraryExW`/`FreeLibrary` - the first imports able to hand
+    /// out a genuinely *second* `HMODULE`,
+    /// [`Imports::bind_standard_self_module`]'s own `GetModuleHandleA`/
+    /// `W`/`GetProcAddress` extended to recognize alongside this
+    /// loader's own running module.
+    ///
+    /// A requested name resolves one of two real ways, never a guess:
+    ///
+    /// - If it already names a `KERNEL32.dll`/`ADVAPI32.dll`/... module
+    ///   this table has at least one native Rust binding registered
+    ///   under (a real, live check against [`Imports::table`] itself,
+    ///   not a hard-coded list that could drift from it), there is no
+    ///   real file to load at all — this whole project's own design is
+    ///   to *reimplement* a real Windows system DLL's API surface
+    ///   natively, never to execute Microsoft's own real binary for
+    ///   it (which this project does not ship and has no license to).
+    ///   A small, real, inert page (`mmap32bit`, `PROT_READ`, never
+    ///   written to or executed) is allocated once per such name,
+    ///   purely so its own real address makes an honest, unique,
+    ///   never-colliding `HMODULE` — not a guessed sentinel that might
+    ///   collide with a real one elsewhere. `GetProcAddress` against
+    ///   this handle resolves through that same native table instead
+    ///   of a real export list — see `bind_standard_self_module`'s own
+    ///   doc for exactly how.
+    /// - Otherwise, the name is a real path on the real host
+    ///   filesystem, read verbatim (`std::fs::read`) — the same
+    ///   no-path-translation-layer precedent `CreateFileW`'s own doc
+    ///   already established (a guest path reaches a real syscall as-
+    ///   is) — parsed as a real PE32 DLL, mapped, relocated, its own
+    ///   imports resolved against this same `Imports::table` (so a
+    ///   real guest DLL that itself calls back into `KERNEL32.dll`
+    ///   works exactly as if it had been statically imported by the
+    ///   original EXE), and locked down to its own real section
+    ///   protections — reusing [`load_library_image`], the same real
+    ///   function this crate's own test of `apply_section_protections`
+    ///   already exercises, not a second, divergent copy of that
+    ///   logic. The real mapped base becomes the `HMODULE`, the same
+    ///   real fact `GetModuleHandleA`'s own doc already relies on.
+    ///
+    /// Either way, a name already loaded (by either path, looked up in
+    /// [`Imports::library_names`] case-insensitively, the exact string
+    /// the guest gave - no further normalization of a real path vs. a
+    /// bare name is attempted, an honest limit of this loader's own
+    /// total lack of a path-translation layer) resumes with that same
+    /// real handle again, [`LoadedLibraryRecord::refcount`] incremented
+    /// — real `LoadLibrary`'s own documented reference-counting
+    /// contract, not a fresh copy loaded every call.
+    ///
+    /// `LoadLibraryExW`'s own `hFile`/`dwFlags` are not honored at all
+    /// (always treated as an ordinary `LoadLibraryW` call) — a real,
+    /// named gap, not a guess: `LOAD_LIBRARY_AS_DATAFILE`,
+    /// `DONT_RESOLVE_DLL_REFERENCES`, and friends each change real
+    /// Windows's own loading behavior in ways this loader does not
+    /// model.
+    ///
+    /// Real `DllMain` is never called for a freshly mapped `Real`
+    /// library — see [`load_library_image`]'s own doc for exactly why
+    /// (a nested 32-bit excursion on the same real host thread that is
+    /// still inside this very `LoadLibraryA`/`W` call, which this
+    /// loader's `FS`-excursion state cannot support) and why that is
+    /// an accepted, deliberate gap rather than an oversight: a guest
+    /// that only calls `GetProcAddress` against the result and invokes
+    /// what it finds directly — overwhelmingly the common real-world
+    /// shape for a plugin-style DLL — needs no `DllMain` at all.
+    ///
+    /// `FreeLibrary` decrements the real handle's own refcount,
+    /// resuming `0` (real Windows's own documented `FALSE`) for a
+    /// handle this table never handed out at all; reaching zero really
+    /// unmaps a `Real` library's own memory (`munmap32`, the same
+    /// trust `VirtualFree` already places in a tracked mapping's own
+    /// recorded length) but does nothing further for a `Native`
+    /// one — there is no real memory of its own to free, and real
+    /// Windows itself never actually unloads `kernel32.dll` either,
+    /// whatever its own refcount says.
+    pub fn bind_standard_dynamic_loading(&mut self) {
+        fn load_library(
+            table: &ImportTable,
+            libraries: &Mutex<HashMap<u32, LoadedLibraryRecord>>,
+            library_names: &Mutex<HashMap<String, u32>>,
+            requested_name: &str,
+        ) -> u32 {
+            let key = requested_name.to_ascii_lowercase();
+
+            if let Some(&handle) = library_names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+            {
+                if let Some(record) = libraries.lock().unwrap_or_else(|p| p.into_inner()).get(&handle)
+                {
+                    record
+                        .refcount
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return handle;
+            }
+
+            let is_native = table
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .any(|(module, _)| *module == key);
+            if is_native {
+                let placeholder = mmap32bit(PAGE_SIZE, PROT_READ) as u32;
+                libraries.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                    placeholder,
+                    LoadedLibraryRecord {
+                        kind: LoadedLibraryKind::Native {
+                            module_name: key.clone(),
+                        },
+                        refcount: std::sync::atomic::AtomicU32::new(1),
+                    },
+                );
+                library_names
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, placeholder);
+                return placeholder;
+            }
+
+            let Ok(data) = std::fs::read(requested_name) else {
+                return 0; // No such real file - real LoadLibrary's own documented failure.
+            };
+            let Ok((image, base, image_len)) = load_library_image(&data, table) else {
+                return 0; // Malformed, or an import this table cannot resolve.
+            };
+            let Ok(exports) = image.exports() else {
+                // Safety: `base`/`image_len` are the mapping
+                // `load_library_image` just made, not yet handed to
+                // anything else.
+                unsafe {
+                    munmap32(base, image_len);
+                }
                 return 0;
             };
-            if args[0] != 0 && args[0] != ctx.base {
-                return 0; // Only this loader's own module has a real HMODULE.
+
+            let base = base as u32;
+            libraries.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                base,
+                LoadedLibraryRecord {
+                    kind: LoadedLibraryKind::Real { image_len, exports },
+                    refcount: std::sync::atomic::AtomicU32::new(1),
+                },
+            );
+            library_names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, base);
+            base
+        }
+
+        let table = Arc::clone(&self.table);
+        let libraries = Arc::clone(&self.libraries);
+        let library_names = Arc::clone(&self.library_names);
+        self.bind("KERNEL32.dll", "LoadLibraryA", 1, move |args| {
+            load_library(&table, &libraries, &library_names, &read_ansi_string(args[0]))
+        });
+        let table = Arc::clone(&self.table);
+        let libraries = Arc::clone(&self.libraries);
+        let library_names = Arc::clone(&self.library_names);
+        self.bind("KERNEL32.dll", "LoadLibraryW", 1, move |args| {
+            load_library(&table, &libraries, &library_names, &read_wide_string(args[0]))
+        });
+        let table = Arc::clone(&self.table);
+        let libraries = Arc::clone(&self.libraries);
+        let library_names = Arc::clone(&self.library_names);
+        self.bind("KERNEL32.dll", "LoadLibraryExW", 3, move |args| {
+            // `args[1]` (hFile) / `args[2]` (dwFlags) - see this
+            // method's own doc for why neither is honored.
+            load_library(&table, &libraries, &library_names, &read_wide_string(args[0]))
+        });
+
+        let libraries = Arc::clone(&self.libraries);
+        let library_names = Arc::clone(&self.library_names);
+        self.bind("KERNEL32.dll", "FreeLibrary", 1, move |args| {
+            let hmodule = args[0];
+            let mut libs = libraries.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = libs.get(&hmodule) else {
+                return 0; // Not a real HMODULE this table ever handed out.
+            };
+            if record
+                .refcount
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                != 1
+            {
+                return 1; // Still referenced elsewhere - real Windows keeps it mapped too.
             }
-            // Safety: `args[1]` is the guest's own MAKEINTRESOURCE-style
-            // argument, the same trust this loader already places in
-            // every other string-taking import's own pointer argument.
-            unsafe { find_export(&ctx.exports, ctx.base, args[1]) }.unwrap_or(0)
+            // Reaching zero retires this handle for good - removed
+            // from `library_names` too, not just `libraries`, so a
+            // later `LoadLibraryA`/`W` call for the same name does not
+            // find a stale name->handle entry pointing at memory this
+            // same call is about to unmap.
+            library_names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|_, v| *v != hmodule);
+            if let LoadedLibraryRecord {
+                kind: LoadedLibraryKind::Real { image_len, .. },
+                ..
+            } = libs.remove(&hmodule).expect("just looked up above")
+            {
+                // Safety: `hmodule`/`image_len` are this table's own
+                // still-live `Real` mapping, now removed from every
+                // table that could still reach it, with this real
+                // refcount having just reached zero.
+                unsafe {
+                    munmap32(hmodule as usize, image_len);
+                }
+            }
+            1
         });
     }
 
@@ -5377,6 +5715,27 @@ fn read_wide_string(ptr: u32) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// As [`read_wide_string`], but for a real, NUL-terminated ANSI guest
+/// string (`""` for a NULL `ptr`, the same convenience) - decoded as
+/// Latin-1, the same established approximation this loader's other
+/// ANSI-reading bindings already use where a real code page is not
+/// otherwise known (see `tequila-runtime`'s own sibling `read_ansi`,
+/// ported from; this loader's own module/library *names* are never
+/// run through `CP_UTF8` decoding the way `MultiByteToWideChar`'s own
+/// text-conversion bindings are, since a real file or module name is
+/// never genuinely multi-byte UTF-8 in the cases this loader's own
+/// fixtures exercise).
+fn read_ansi_string(ptr: u32) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
+    // Safety: a real NUL-terminated ANSI guest string has a real `0`
+    // byte somewhere at or after `ptr`, the same trust this loader
+    // already places in every other ANSI-string-taking import.
+    let bytes = unsafe { std::ffi::CStr::from_ptr(ptr as usize as *const i8) }.to_bytes();
+    bytes.iter().map(|&b| b as char).collect()
+}
+
 /// Real Windows's five predefined registry roots this loader
 /// recognizes - fixed constants, never real handles (confirmed against
 /// Wine's `dlls/kernelbase/registry.c`).
@@ -5806,7 +6165,7 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
         }
     }
 
-    bind_imports(&image, mem, imports)?;
+    bind_imports(&image, mem, &imports.table)?;
     // `base` is already final at this point (the mapping above never
     // moves) - see `Imports::set_resources`'s own doc for why a
     // resource's `data_rva` means nothing as a guest address before
@@ -6640,11 +6999,15 @@ fn run_tls_callbacks_with_tls(
 /// `tequila-loader`'s `HostMemory`-generic `apply_relocations`, since
 /// this loader has no `MappedRegion` to hand it — a raw slice is enough
 /// for what a relocation site actually needs.
-/// Resolves every import `image` declares against `imports`, writing
-/// each one's real entry point — a fresh [`Gate`] per function — into
-/// its IAT slot in `mem`. An import `imports` has no handler for, named
-/// or (since this loader does not yet support binding by ordinal)
-/// ordinal-only, is [`LoadError::UnresolvedImport`].
+/// Resolves every import `image` declares against `table`
+/// ([`Imports::table`] itself - taken directly, not the whole
+/// [`Imports`], so [`load_library_image`] can call this for a second,
+/// dynamically loaded image with nothing more than the one piece it
+/// actually needs), writing each one's real entry point — a fresh
+/// [`Gate`] per function — into its IAT slot in `mem`. An import
+/// `table` has no handler for, named or (since this loader does not
+/// yet support binding by ordinal) ordinal-only, is
+/// [`LoadError::UnresolvedImport`].
 ///
 /// The `Gate`s created here are never dropped by this loader (their
 /// stub page and dispatch closure, like any `Gate`'s, live for the rest
@@ -6652,7 +7015,11 @@ fn run_tls_callbacks_with_tls(
 /// entry address is written into the IAT slot the image's own code will
 /// call through, there is nothing further for this function to hold on
 /// to.
-fn bind_imports(image: &PeImage32, mem: &mut [u8], imports: &Imports) -> Result<(), LoadError> {
+fn bind_imports(
+    image: &PeImage32,
+    mem: &mut [u8],
+    table: &ImportTable,
+) -> Result<(), LoadError> {
     for module in image.imports()? {
         for function in &module.functions {
             let name = function.name.as_deref().ok_or_else(|| LoadError::UnresolvedImport {
@@ -6663,15 +7030,17 @@ fn bind_imports(image: &PeImage32, mem: &mut [u8], imports: &Imports) -> Result<
                 },
             })?;
             let key = (module.name.to_ascii_lowercase(), name.to_ascii_lowercase());
-            let (arity, handler) = imports.table.get(&key).ok_or_else(|| {
-                LoadError::UnresolvedImport {
+            let (arity, handler) = table
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| LoadError::UnresolvedImport {
                     module: module.name.clone(),
                     function: name.to_string(),
-                }
-            })?;
+                })?;
 
-            let handler = handler.clone();
-            let gate = Gate::new(*arity, Box::new(move |args: &[u32]| handler(args)));
+            let gate = Gate::new(arity, Box::new(move |args: &[u32]| handler(args)));
             let entry = gate.entry();
 
             let rva = function.iat_rva as usize;
@@ -6829,14 +7198,36 @@ fn apply_relocation(mem: &mut [u8], reloc: &Relocation, delta: i64) -> Result<()
 
 /// As [`load_and_run_with_imports`], but stopping right after sections
 /// are locked down to their real protections, instead of running the
-/// entry point and freeing the mapping — so a test can inspect the
-/// live mapping's real, kernel-enforced permissions before anything
-/// else touches it. Mirrors that function's own steps up to that point
-/// rather than sharing code with it, so a test using this one can
-/// never accidentally pass because this loader's main path happens to
-/// skip the very thing being tested.
-#[cfg(test)]
-fn load_without_running(data: &[u8], imports: &Imports) -> Result<(usize, usize), LoadError> {
+/// entry point and freeing the mapping, and handing the parsed
+/// [`PeImage32`] back too (its own exports, in particular - neither
+/// the main EXE path nor this function's own original, test-only
+/// purpose ever needed that, but
+/// [`Imports::bind_standard_dynamic_loading`]'s own `LoadLibraryA`/`W`
+/// do). Shared by that real production path and by this module's own
+/// `sections_and_the_header_are_locked_down_to_their_real_protection`
+/// test, which mirrors `load_and_run_with_imports`'s own steps up to
+/// this same point rather than sharing code with *that* function, so
+/// it can never accidentally pass because the main EXE path happens
+/// to skip the very thing it is testing.
+///
+/// Deliberately does not run a real `DllMain` - doing so from inside
+/// this same call's own, already-active `LoadLibraryA`/`W` excursion
+/// would mean a *second*, nested `call32_with_fs32_catching_faults` on
+/// the very same real host thread, which `tequila_abi32::fault32`'s
+/// own `FsExcursionState` cannot support (one single slot per thread,
+/// not a stack - a nested excursion's own teardown would mark the
+/// *outer* one inactive too, the same hazard `Imports::
+/// bind_standard_rtlunwind`'s own `RtlUnwind` binding already avoids,
+/// by using `GateOutcome::Jump`/`Continuation` instead of a fresh
+/// excursion call). A real `DllMain` invocation would need that same
+/// `Jump`/`Continuation` machinery; this is a real, named, deliberate
+/// gap, not an oversight - most loaded libraries this loader can ever
+/// usefully run are looked up via `GetProcAddress` and called
+/// directly, which needs no `DllMain` at all.
+fn load_library_image<'a>(
+    data: &'a [u8],
+    table: &ImportTable,
+) -> Result<(PeImage32<'a>, usize, usize), LoadError> {
     let image = PeImage32::parse(data)?;
     let opt = &image.optional_header;
 
@@ -6900,10 +7291,10 @@ fn load_without_running(data: &[u8], imports: &Imports) -> Result<(usize, usize)
         }
     }
 
-    bind_imports(&image, mem, imports)?;
+    bind_imports(&image, mem, table)?;
     apply_section_protections(&image, base, mem.len(), opt.size_of_headers as usize)?;
 
-    Ok((base, image_len))
+    Ok((image, base, image_len))
 }
 
 #[cfg(test)]
@@ -6970,8 +7361,8 @@ mod tests {
 
         let mut imports = Imports::new();
         imports.bind_standard_exits();
-        let (base, image_len) =
-            load_without_running(exe, &imports).expect("fixture should load");
+        let (_image, base, image_len) =
+            load_library_image(exe, &imports.table).expect("fixture should load");
 
         let text_perms = perms_at(base + text_rva);
         let idata_perms = perms_at(base + idata_rva);
@@ -7111,7 +7502,13 @@ mod tests {
         // that helper panics on `GateOutcome::Exit` by design, since
         // none of the imports it was built for ever return one.
         let key = ("kernel32.dll".to_string(), "exitprocess".to_string());
-        let (_, handler) = imports.table.get(&key).expect("ExitProcess must be bound");
+        let (_, handler) = imports
+            .table
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+            .expect("ExitProcess must be bound");
         match handler(&[77]) {
             GateOutcome::Exit(code) => assert_eq!(code, 77),
             _ => panic!("ExitProcess must return GateOutcome::Exit"),
@@ -8022,6 +8419,97 @@ mod tests {
     }
 
     #[test]
+    fn bind_standard_dynamic_loading_loads_a_real_second_file_from_disk() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // There is no guest-providable path to a second fixture: a
+        // guest compiled ahead of time cannot know this host's real
+        // checkout location, and this loader has no argv/file-origin
+        // concept a fixture could discover at run time either (see
+        // bind_standard_process_info's own GetCommandLineA/W doc).
+        // So this drives LoadLibraryA/GetProcAddress/FreeLibrary
+        // directly from Rust, the same call_import pattern used
+        // elsewhere in this file for imports that do not need a whole
+        // guest image around them to prove real - with a real,
+        // host-absolute path (env!("CARGO_MANIFEST_DIR"), not a
+        // guessed one) to entry_getprocaddress32.exe, an ordinary
+        // fixture this loader has never needed to treat as a DLL
+        // before: load_library_image never checks the IMAGE_FILE_DLL
+        // characteristic bit, and an EXE-shaped image with real
+        // exports (see the test above) maps/relocates/protects no
+        // differently than a DLL-shaped one would.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/pe32/entry_getprocaddress32.exe");
+        let real_bytes = std::fs::read(path).expect("fixture file must exist on disk");
+
+        let mut imports = Imports::new();
+        imports.bind_standard_self_module();
+        imports.bind_standard_dynamic_loading();
+
+        let path_ptr = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+        // Safety: a fresh 4096-byte guest page, `path` is far shorter.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                path.as_bytes().as_ptr(),
+                path_ptr as usize as *mut u8,
+                path.len(),
+            );
+            (path_ptr as usize as *mut u8).add(path.len()).write(0);
+        }
+
+        let h1 = call_import(&imports, "KERNEL32.dll", "LoadLibraryA", &[path_ptr]);
+        assert_ne!(h1, 0, "a real file on disk should really map");
+
+        let h2 = call_import(&imports, "KERNEL32.dll", "LoadLibraryA", &[path_ptr]);
+        assert_eq!(h1, h2, "the same path loaded twice must reuse the same mapping");
+
+        let h3 = call_import(&imports, "KERNEL32.dll", "GetModuleHandleA", &[path_ptr]);
+        assert_eq!(h1, h3, "GetModuleHandleA must find the same real mapping by name");
+
+        // Independently re-derive the two real exports' own addresses
+        // (not trusting GetProcAddress's own arithmetic to check
+        // itself) by re-parsing the same bytes and reusing
+        // find_export, exactly as a correct GetProcAddress must.
+        let image = PeImage32::parse(&real_bytes).expect("a known-good fixture must parse");
+        let real_exports = image.exports().expect("the fixture really exports two functions");
+
+        let write_name = |name: &[u8]| -> u32 {
+            let ptr = mmap32bit(4096, PROT_READ | PROT_WRITE) as u32;
+            // Safety: a fresh 4096-byte guest page, `name` is far shorter.
+            unsafe {
+                std::ptr::copy_nonoverlapping(name.as_ptr(), ptr as usize as *mut u8, name.len());
+                (ptr as usize as *mut u8).add(name.len()).write(0);
+            }
+            ptr
+        };
+
+        let exported_fn_name = write_name(b"ExportedFunction@0");
+        let expected_exported_fn =
+            unsafe { find_export(&real_exports, h1, exported_fn_name) }.expect("real export");
+        let got_exported_fn =
+            call_import(&imports, "KERNEL32.dll", "GetProcAddress", &[h1, exported_fn_name]);
+        assert_eq!(got_exported_fn, expected_exported_fn);
+
+        let another_export_name = write_name(b"AnotherExport@4");
+        let expected_another_export =
+            unsafe { find_export(&real_exports, h1, another_export_name) }.expect("real export");
+        let got_another_export =
+            call_import(&imports, "KERNEL32.dll", "GetProcAddress", &[h1, another_export_name]);
+        assert_eq!(got_another_export, expected_another_export);
+
+        let unknown_name = write_name(b"ThisFunctionDoesNotExist");
+        assert_eq!(
+            call_import(&imports, "KERNEL32.dll", "GetProcAddress", &[h1, unknown_name]),
+            0
+        );
+
+        let r1 = call_import(&imports, "KERNEL32.dll", "FreeLibrary", &[h1]);
+        assert_eq!(r1, 1, "2 -> 1: still referenced by h2's own LoadLibraryA call");
+        let r2 = call_import(&imports, "KERNEL32.dll", "FreeLibrary", &[h1]);
+        assert_eq!(r2, 1, "1 -> 0: really retired, and really unmapped, now");
+        let r3 = call_import(&imports, "KERNEL32.dll", "FreeLibrary", &[h1]);
+        assert_eq!(r3, 0, "already gone; nothing real left to free");
+    }
+
+    #[test]
     fn bind_standard_self_module_finds_and_actually_calls_a_real_own_export() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         // entry_getprocaddress32.exe exports two real functions of its
@@ -8035,6 +8523,37 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_getprocaddress32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_self_module();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_dynamic_loading_resolves_a_native_module_by_name() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_loadlibrary_native32.exe's own entry() LoadLibraryA's
+        // "KERNEL32.dll" itself - a name this table already natively
+        // reimplements, with no real file behind it at all - twice
+        // (case-insensitively, checking the exact same real handle
+        // both times), confirms GetModuleHandleA finds that same
+        // handle with no refcount of its own, resolves
+        // GetCurrentProcessId through GetProcAddress and actually
+        // *calls* it, matching a real, direct call to the same
+        // import, checks two real misses (an unknown name, and an
+        // ordinal - never how a native binding is registered), and
+        // unwinds FreeLibrary's own real refcount exactly as many
+        // times as this handle was really retained.
+        let exe = include_bytes!("../../../tests/pe32/entry_loadlibrary_native32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_self_module();
+        imports.bind_standard_dynamic_loading();
+        imports.bind_standard_process_info();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
@@ -8114,7 +8633,13 @@ mod tests {
     /// the four imports this exercises ever produce either.
     fn call_import(imports: &Imports, module: &str, name: &str, args: &[u32]) -> u32 {
         let key = (module.to_ascii_lowercase(), name.to_ascii_lowercase());
-        let (_, handler) = imports.table.get(&key).expect("import must be bound");
+        let (_, handler) = imports
+            .table
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+            .expect("import must be bound");
         match handler(args) {
             GateOutcome::Return(value) => value,
             GateOutcome::Exit(_) => panic!("{module}::{name} returned Exit, expected Return"),

@@ -1,0 +1,6 @@
+KERNEL32.dll iat=0x00003040
+  FreeLibrary hint=448
+  GetCurrentProcessId hint=560
+  GetModuleHandleA hint=656
+  GetProcAddress hint=714
+  LoadLibraryA hint=1005
