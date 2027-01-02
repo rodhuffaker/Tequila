@@ -4471,10 +4471,15 @@ impl Imports {
     /// in `threads` directly, the same storage - `THREAD_PRIORITY_
     /// NORMAL` = `0` and `THREAD_PRIORITY_ERROR_RETURN` = `0x7FFFFFFF`
     /// are real constants, confirmed against Wine's `winbase.h`),
-    /// `SwitchToThread` (a real host yield, honestly reporting
-    /// `STATUS_NO_YIELD_PERFORMED`'s own real `BOOL` meaning every
-    /// time - there is never another guest thread here to yield to,
-    /// a true fact rather than a guess), `lstrlenW` (a
+    /// `SwitchToThread` (a real host `sched_yield()`, but always
+    /// reporting `STATUS_NO_YIELD_PERFORMED`'s own real `BOOL`
+    /// meaning regardless: Linux's own `sched_yield(2)` return value
+    /// only says the call itself succeeded, never whether it actually
+    /// switched to another ready thread, so once `Imports::
+    /// bind_standard_threads`'s own `CreateThread` exists there is no
+    /// honest way to report `TRUE` here - real Windows itself permits
+    /// `FALSE` even when other threads are ready, so this is a
+    /// legitimate, if uninformative, real answer, not a guess), `lstrlenW` (a
     /// real `wcslen`), `LocalAlloc`/`LocalFree` (the same
     /// `mmap32bit`-per-allocation approach `bind_standard_heap`
     /// already takes; `LMEM_MOVEABLE` is not supported - every block
@@ -4605,11 +4610,16 @@ impl Imports {
         });
 
         // `SwitchToThread` really does call the host's own yield
-        // (matching real `NtYieldExecution`), but honestly reports
-        // `0` (`STATUS_NO_YIELD_PERFORMED`'s own real BOOL meaning)
-        // every time rather than guessing: this loader has no other
-        // guest thread to ever yield *to* at all, a true fact, not a
-        // simplification standing in for one this loader can't check.
+        // (matching real `NtYieldExecution`), but always reports `0`
+        // (`STATUS_NO_YIELD_PERFORMED`'s own real BOOL meaning):
+        // Linux's own `sched_yield(2)` return value only says the
+        // call itself succeeded, never whether it actually switched
+        // to another ready thread, so - now that `CreateThread`
+        // exists - there genuinely is no honest way to answer `TRUE`
+        // here; real Windows itself permits `FALSE` even when other
+        // threads are ready, so this is a legitimate real answer
+        // every time, not a guess standing in for one this loader
+        // can't check.
         self.bind("KERNEL32.dll", "SwitchToThread", 0, |_args| {
             std::thread::yield_now();
             0
