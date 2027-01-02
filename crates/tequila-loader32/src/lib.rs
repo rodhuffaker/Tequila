@@ -9548,6 +9548,9 @@ mod tests {
             GateOutcome::Jump { .. } => {
                 panic!("{module}::{name} returned Jump, expected Return")
             }
+            GateOutcome::ReturnWide { .. } => {
+                panic!("{module}::{name} returned ReturnWide, expected Return")
+            }
         }
     }
 

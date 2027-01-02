@@ -16,8 +16,6 @@
 //! This module owns that low, two-instruction stub: one allocation (via
 //! `MAP_32BIT`, which guarantees the whole mapping lands under 4 GiB),
 //! written once and reused by every call.
-use std::sync::OnceLock;
-
 pub const PROT_READ: i32 = 0x1;
 pub const PROT_WRITE: i32 = 0x2;
 pub const PROT_EXEC: i32 = 0x4;
@@ -192,30 +190,83 @@ pub(crate) fn resume_slot_addr() -> u64 {
     singleton_stub().1
 }
 
-/// A single, shared, process-wide stub 32-bit code lands at (via a far
-/// return from 64-bit mode, done by [`crate::gate`]'s dispatch glue once
-/// it is ready to resume the guest) with `EDX` holding the real target
-/// `ESP`, `ECX` holding the real target `EIP`, and `EAX` already holding
-/// the guest-visible result (left alone on purpose — unlike `ESP`, this
-/// stub has no reason to touch it): `mov esp, edx; jmp ecx`. This exists
-/// so a gate's resume path never has to write a far-return frame into
-/// *guest* memory (which, for a callee with few enough stdcall
-/// arguments, could overlap memory the guest's caller is still actively
-/// using) — the far-return's own frame lives on the host stack instead,
-/// landing here first, with the real guest `EIP`/`ESP` passed through
-/// registers rather than through memory at all.
+/// A fixed, low (`MAP_32BIT`) 4-byte scratch slot, one per *host thread*
+/// (see [`resume32_stub`] for why): where [`resume32_addr`]'s own stub
+/// now reads the real target `ESP` from, instead of through `EDX` as an
+/// earlier version of this stub did. Freeing `EDX` this way is what lets
+/// a genuinely 64-bit-returning stdcall function
+/// ([`crate::gate::GateOutcome::ReturnWide`] - real Win32 functions like
+/// `VerSetConditionMask`) resume with its own real high dword in `EDX`,
+/// the value the overwhelmingly common real calling convention for that
+/// return type reads immediately after the call - not whatever
+/// `ESP`-transport value happened to be passing through that register at
+/// the time. [`crate::gate::tequila_gate_dispatch`] writes this slot
+/// fresh immediately before every resume; this stub reads it back
+/// moments later, always on the same host thread that is about to
+/// resume, since a gate call is always dispatched synchronously on the
+/// very thread whose excursion reached it.
+pub(crate) fn esp_scratch_addr() -> u32 {
+    resume32_stub().1
+}
+
+/// A stub 32-bit code lands at (via a far return from 64-bit mode, done
+/// by [`crate::gate`]'s dispatch glue once it is ready to resume the
+/// guest) with [`esp_scratch_addr`]'s slot already holding the real
+/// target `ESP`, `ECX` holding the real target `EIP`, and `EAX`/`EDX`
+/// already holding the guest-visible result (left alone on purpose —
+/// this stub has no reason to touch either): `mov esp,
+/// [esp_scratch_addr]; jmp ecx`. This exists so a gate's resume path
+/// never has to write a far-return frame into *guest* memory (which, for
+/// a callee with few enough stdcall arguments, could overlap memory the
+/// guest's caller is still actively using) — the far-return's own frame
+/// lives on the host stack instead, landing here first, with the real
+/// guest `EIP` passed through a register and `ESP` through this fixed
+/// memory slot, rather than through a register that a real 64-bit return
+/// value needs for something else.
 pub(crate) fn resume32_addr() -> u32 {
-    static STUB: OnceLock<u32> = OnceLock::new();
-    *STUB.get_or_init(|| {
+    resume32_stub().0
+}
+
+/// Built once per *host thread*, not once process-wide — a real,
+/// reproduced regression (an earlier version used one shared
+/// `OnceLock`-backed scratch slot and stub for every thread, and
+/// `tests::concurrency`'s own real-concurrent-threads tests started
+/// failing intermittently: one thread's in-flight resume legitimately
+/// raced another's write to that one shared scratch slot, each
+/// corrupting the other's real target `ESP`) found this during exactly
+/// the same session that added [`esp_scratch_addr`] - fixed the same way
+/// [`singleton_stub`] already handles the analogous case for
+/// `exit32_addr`/`resume_slot_addr`: one stub (and now one scratch slot)
+/// per host thread, built lazily and reused forever after for that
+/// thread, since a gate call is always dispatched on, and only ever
+/// resumes, the one thread whose own excursion reached it.
+fn resume32_stub() -> (u32, u32) {
+    thread_local! {
+        static STUB: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+    }
+    STUB.with(|cell| {
+        if let Some(stub) = cell.get() {
+            return stub;
+        }
+        let scratch = mmap32bit(PAGE_LEN, PROT_READ | PROT_WRITE) as u32;
         let base = mmap32bit(PAGE_LEN, PROT_READ | PROT_WRITE | PROT_EXEC);
-        // 89 D4: mov esp, edx | FF E1: jmp ecx
-        let code = [0x89u8, 0xD4, 0xFF, 0xE1];
+        let mut code = Vec::with_capacity(8);
+        // 8B 25 <imm32>: mov esp, dword ptr [scratch] (ModRM 0x25 =
+        // mod=00,reg=100(esp),rm=101 -> disp32-only addressing).
+        code.push(0x8B);
+        code.push(0x25);
+        code.extend_from_slice(&scratch.to_le_bytes());
+        code.push(0xFF); // FF E1: jmp ecx.
+        code.push(0xE1);
+        debug_assert_eq!(code.len(), 8);
         // Safety: `base` is a fresh mapping, read/write/exec, at least
         // `code.len()` bytes long.
         unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), base as *mut u8, code.len());
         }
-        base as u32
+        let stub = (base as u32, scratch);
+        cell.set(Some(stub));
+        stub
     })
 }
 

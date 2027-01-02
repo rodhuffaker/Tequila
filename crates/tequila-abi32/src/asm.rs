@@ -364,17 +364,25 @@ extern "C" {
 // memory below it is exactly as available as it would be had this
 // thread never entered 32-bit mode at all.
 //
-// tequila_gate_dispatch's three out-pointers (the scratch slots at
-// [rsp+8]/[rsp+16]/[rsp+24] below) carry one of two different things,
-// told apart by whether the [rsp+24] slot comes back zero (a value
-// resume32_addr never legitimately is — see gate.rs's own doc on
+// tequila_gate_dispatch's four out-pointers (the scratch slots at
+// [rsp+8]/[rsp+16]/[rsp+24]/[rsp+32] below) carry one of two different
+// things, told apart by whether the [rsp+24] slot comes back zero (a
+// value resume32_addr never legitimately is — see gate.rs's own doc on
 // tequila_gate_dispatch for the full reasoning): nonzero means *resume*
-// (the slots hold the guest's EIP/ESP and resume32_addr itself, as
-// before); zero means *exit* (the other two slots hold the low/high
-// halves of a 64-bit address to jump straight to, already in 64-bit
-// mode — the outermost tequila_call32's own exit continuation — with
-// R11D, not EAX, holding the exit code it expects, exactly as it
-// expects from a guest's own near `ret` reaching it for real).
+// ([rsp+8] holds the guest's real EIP, loaded into ECX below;
+// [rsp+32] holds the real EDX to resume with — 0 for an ordinary
+// GateOutcome::Return/Jump, a genuine high dword for
+// GateOutcome::ReturnWide; the real target ESP is no longer threaded
+// through this call at all — tequila_gate_dispatch itself writes it
+// straight into trampoline::esp_scratch_addr()'s own fixed slot, since
+// EDX is needed for the real result now, not as ESP-transport; [rsp+16]
+// is written but no longer read on this path, kept only so the
+// out-pointer contract stays uniform across both outcomes); zero means
+// *exit* ([rsp+8]/[rsp+16] instead hold the low/high halves of a 64-bit
+// address to jump straight to, already in 64-bit mode — the outermost
+// tequila_call32's own exit continuation — with R11D, not EAX, holding
+// the exit code it expects, exactly as it expects from a guest's own
+// near `ret` reaching it for real).
 global_asm!(
     ".text",
     ".globl tequila_gate_glue",
@@ -390,11 +398,17 @@ global_asm!(
     "push rbp",
     "push rdi",
     "push rsi",
-    "sub rsp, 32",
+    // 48, not 32: one 16-byte unit more than the four 8-byte out-slots
+    // alone need, to keep this `call`'s own alignment bit-for-bit what
+    // it was before (see this function's own module-level doc on the
+    // two real alignment crashes already found in this exact area) -
+    // [rsp+40] is reserved padding, never read or written below.
+    "sub rsp, 48",
     "mov qword ptr [rsp], rax",
     "lea rdx, [rsp + 8]",
     "lea rcx, [rsp + 16]",
     "lea r8, [rsp + 24]",
+    "lea r9, [rsp + 32]",
     "mov edi, r11d",
     "mov esi, dword ptr [rsp]",
     // If R15W is nonzero (see asm.rs's module doc: a guest FS selector
@@ -415,9 +429,15 @@ global_asm!(
     "jz 3f",
     // ---- resume path: ordinary return, as before ----
     "mov ecx, dword ptr [rsp + 8]",
-    "mov edx, dword ptr [rsp + 16]",
+    // EDX now comes from [rsp+32] (the real result's own high dword -
+    // 0 for an ordinary Return/Jump, see this function's own module
+    // doc), not [rsp+16] (the old ESP-transport value, which
+    // tequila_gate_dispatch now writes straight into
+    // trampoline::esp_scratch_addr()'s fixed slot instead, freeing EDX
+    // for this).
+    "mov edx, dword ptr [rsp + 32]",
     "mov eax, r9d",
-    "add rsp, 32",
+    "add rsp, 48",
     "pop rsi",
     "pop rdi",
     "pop rbp",
@@ -437,12 +457,15 @@ global_asm!(
     "mov fs, r15w",
     "5:",
     // Resume 32-bit execution via trampoline::resume32_addr (still in
-    // eax at this point): far-return there with the real target
-    // ESP/EIP already in EDX/ECX (not EAX, which the guest expects to
-    // hold the real stdcall result, now saved in r11d — resume32_addr
-    // leaves EAX alone, only EDX/ECX are its own inputs), rather than
-    // writing a far-return frame into guest memory (see trampoline.rs's
-    // doc on resume32_addr for why).
+    // eax at this point): far-return there with the real target EIP
+    // already in ECX, and the real EDX to resume with already in EDX
+    // (not EAX, which the guest expects to hold the real stdcall
+    // result, now saved in r11d — resume32_addr leaves EAX alone, and
+    // reads the real target ESP out of its own fixed memory slot, not
+    // a register - see trampoline.rs's doc on resume32_addr and
+    // esp_scratch_addr for why), rather than writing a far-return frame
+    // into guest memory (see that same doc for why not guest memory
+    // either).
     "sub rsp, 16",
     "mov dword ptr [rsp], eax",
     "mov dword ptr [rsp + 4], 0",
@@ -462,7 +485,7 @@ global_asm!(
     "shl rdx, 32",
     "or rax, rdx",
     "mov rcx, rax",
-    "add rsp, 32",
+    "add rsp, 48",
     "pop rsi",
     "pop rdi",
     "pop rbp",

@@ -358,6 +358,99 @@ mod gate {
     }
 
     #[test]
+    fn gate_return_leaves_edx_zero_not_the_internal_esp_transport_value() {
+        let _cleanup = Cleanup::new();
+        // The real bug this guards against: resume32_addr's stub used
+        // to carry the resumed guest's own new ESP through EDX
+        // (`mov esp, edx`), so any ordinary GateOutcome::Return left a
+        // real, nonzero, guest-visible address sitting in EDX after
+        // the call - exactly the register a real ULONGLONG-returning
+        // stdcall function's caller reads as the high dword immediately
+        // after the call, the ordinary calling convention for that
+        // return type, not a rare corner. Loads EDX with a poison
+        // marker first so a leaked ESP (itself never zero) cannot be
+        // mistaken for this test having simply not overwritten EDX.
+        let gate = Gate::new(0, Box::new(|_args: &[u32]| GateOutcome::Return(0)));
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(gate.entry());
+        }
+
+        // mov edx, 0x5A5A5A5A ; call [iat_slot] ; mov eax, edx ; ret
+        let mut bytes = vec![0xBA]; // mov edx, imm32
+        bytes.extend_from_slice(&0x5A5A_5A5Au32.to_le_bytes());
+        bytes.push(0xFF); // call dword ptr [iat_slot]
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.extend_from_slice(&[0x89, 0xD0]); // mov eax, edx
+        bytes.push(0xC3);
+
+        // Safety: as in `call_gate`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as in `call_gate`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(
+            result, 0,
+            "an ordinary GateOutcome::Return must leave EDX zeroed, not the \
+             internal ESP-transport value that used to leak through it"
+        );
+    }
+
+    #[test]
+    fn gate_return_wide_delivers_a_genuine_64_bit_result_in_edx_eax() {
+        let _cleanup = Cleanup::new();
+        // What GateOutcome::ReturnWide exists for: a real
+        // ULONGLONG-returning stdcall function (e.g. VerSetConditionMask)
+        // needs its own real high dword in EDX, not a zeroed or
+        // ESP-garbage value, immediately after the call - the ordinary
+        // real calling convention for that return type.
+        let gate = Gate::new(
+            0,
+            Box::new(|_args: &[u32]| GateOutcome::ReturnWide {
+                eax: 0x1111_1111,
+                edx: 0x2222_2222,
+            }),
+        );
+        let page = test_guest_page();
+        let iat_slot = page + 3072;
+        // Safety: `iat_slot` is inside the fresh page `page` points at.
+        unsafe {
+            (iat_slot as *mut u32).write(gate.entry());
+        }
+
+        // call [iat_slot] ; cmp edx, 0x22222222 ; jz ok ; mov eax, 0 ;
+        // ret ; ok: ret (eax already 0x11111111 from the call itself)
+        let mut bytes = vec![0xFF]; // call dword ptr [iat_slot]
+        bytes.push(0x15);
+        bytes.extend_from_slice(&iat_slot.to_le_bytes());
+        bytes.extend_from_slice(&[0x81, 0xFA]); // cmp edx, imm32
+        bytes.extend_from_slice(&0x2222_2222u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x74, 0x06]); // jz +6
+        bytes.push(0xB8); // mov eax, 0
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.push(0xC3);
+        bytes.push(0xC3); // ok: ret
+
+        // Safety: as in `call_gate`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), page as *mut u8, bytes.len());
+        }
+        let esp = guest_stack();
+        // Safety: as in `call_gate`.
+        let result = unsafe { call32(page, esp) };
+        assert_eq!(
+            result, 0x1111_1111,
+            "EAX must hold ReturnWide's own eax, and EDX must have held \
+             its own real edx for the guest's own cmp to have passed"
+        );
+    }
+
+    #[test]
     fn gate_handler_runs_on_the_host_thread_and_can_touch_rust_state() {
         let _cleanup = Cleanup::new();
         // The handler is ordinary Rust running on the real host thread

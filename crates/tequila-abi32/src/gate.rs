@@ -76,6 +76,17 @@ pub enum GateOutcome {
     /// chain's *next* handler call can land back in Rust after its own
     /// plain `ret`.
     Jump { eip: u32, esp: u32, eax: u32 },
+    /// As [`GateOutcome::Return`], but for a real `stdcall` function
+    /// whose documented return type is a genuine 64-bit value
+    /// (`ULONGLONG`, e.g. real `VerSetConditionMask`): resumes with
+    /// `eax` in `EAX` as usual, *and* `edx` in `EDX` - the high dword,
+    /// which the real, ordinary calling convention for that return type
+    /// has its caller read immediately after the call, not a rare
+    /// corner case. An ordinary [`GateOutcome::Return`]/[`GateOutcome::Jump`]
+    /// always resumes with `EDX` simply zeroed; only a handler that
+    /// actually needs a real nonzero high dword should reach for this
+    /// instead.
+    ReturnWide { eax: u32, edx: u32 },
 }
 
 /// A gate's handler: receives its stdcall arguments and decides what
@@ -294,34 +305,45 @@ pub fn current_frame() -> (u32, u32) {
 /// safe host stack and saved `r8`/`r9`/`r10`. Reads this gate's
 /// arguments directly out of guest memory at `guest_esp` (valid: Tequila
 /// runs guest code natively, so a guest address *is* a host address),
-/// calls its handler, and reports back, through the three out-pointers,
+/// calls its handler, and reports back, through the four out-pointers,
 /// what the assembly needs to do next. Returns the value the glue
-/// leaves in `EAX`/`R11D` — a guest-visible result for [`GateOutcome::Return`],
-/// or an exit code for [`GateOutcome::Exit`].
+/// leaves in `EAX`/`R11D` — a guest-visible result for [`GateOutcome::Return`]/
+/// [`GateOutcome::ReturnWide`]/[`GateOutcome::Jump`], or an exit code for
+/// [`GateOutcome::Exit`].
 ///
-/// The three out-pointers carry one of two different things, which
+/// The four out-pointers carry one of two different things, which
 /// `asm.rs`'s glue distinguishes by whether `out_resume32` comes back
 /// zero (a value [`resume32_addr`] never legitimately is):
 /// - **Resume** (`out_resume32` nonzero): the guest's own return
-///   address, the stdcall-adjusted `ESP`, and [`resume32_addr`] itself
-///   (fetched here rather than hard-coded in `asm.rs`, so the assembly
-///   need not reference it directly) — what resuming 32-bit execution
-///   needs.
+///   address in `out_eip32`, and [`resume32_addr`] itself in
+///   `out_resume32` (fetched here rather than hard-coded in `asm.rs`,
+///   so the assembly need not reference it directly). The real target
+///   `ESP` is *not* threaded through an out-pointer at all — it is
+///   written directly into [`crate::trampoline::esp_scratch_addr`]'s
+///   own fixed slot, which `resume32_addr`'s stub reads back itself;
+///   `out_esp32` is still written (for the out-pointer contract's own
+///   uniformity) but no longer read by the assembly on this path.
+///   `out_edx32` carries the real `EDX` to resume with: `0` for
+///   [`GateOutcome::Return`]/[`GateOutcome::Jump`], or a genuine high
+///   dword for [`GateOutcome::ReturnWide`] — see that variant's own
+///   doc for why `EDX`, specifically, needed a dedicated channel once
+///   it could no longer double as `ESP`-transport.
 /// - **Exit** (`out_resume32` zero): the low/high halves of the
 ///   outermost `call32`'s own resume-slot *contents* — a 64-bit address
 ///   already in 64-bit code, reachable with a plain `jmp`, no mode
-///   switch needed — in `out_eip32`/`out_esp32` instead. Reading that
-///   slot's contents (rather than its address, [`crate::trampoline::resume_slot_addr`]
-///   itself) is only valid because a gate is reachable only from a
-///   guest running under an active `call32`, which always holds a
-///   fresh, valid value there.
+///   switch needed — in `out_eip32`/`out_esp32` instead (`out_edx32` is
+///   irrelevant here; the assembly never reads it on this path).
+///   Reading that slot's contents (rather than its address,
+///   [`crate::trampoline::resume_slot_addr`] itself) is only valid
+///   because a gate is reachable only from a guest running under an
+///   active `call32`, which always holds a fresh, valid value there.
 ///
 /// # Safety
 /// `guest_esp` must be a valid, readable guest address with at least
 /// `4 + 4 * n_args` bytes available from it (the gate's own entry
 /// convention, which only a correctly built two-hop stub triggers);
-/// `out_eip32`/`out_esp32`/`out_resume32` must be valid, writable
-/// addresses.
+/// `out_eip32`/`out_esp32`/`out_resume32`/`out_edx32` must be valid,
+/// writable addresses.
 #[no_mangle]
 unsafe extern "C" fn tequila_gate_dispatch(
     gate_id: u32,
@@ -329,6 +351,7 @@ unsafe extern "C" fn tequila_gate_dispatch(
     out_eip32: *mut u32,
     out_esp32: *mut u32,
     out_resume32: *mut u32,
+    out_edx32: *mut u32,
 ) -> u32 {
     // Cloning the Arc and dropping the lock immediately (rather than
     // holding it across `entry.handler`'s own call below) is what lets a
@@ -352,16 +375,35 @@ unsafe extern "C" fn tequila_gate_dispatch(
     CURRENT_FRAME.with(|f| f.set((guest_esp, return_addr)));
     let outcome = (entry.handler)(&args); // GATES's own lock was already dropped above.
 
+    // Safety: forwarded from this function's own contract - a valid,
+    // writable, low address, fixed for the whole process.
+    let write_esp =
+        |esp: u32| unsafe { (crate::trampoline::esp_scratch_addr() as *mut u32).write(esp) };
+
     match outcome {
         GateOutcome::Return(result) => {
             let new_esp32 = guest_esp.wrapping_add(4).wrapping_add((n_args * 4) as u32);
+            write_esp(new_esp32);
             // Safety: forwarded from this function's own contract.
             unsafe {
                 out_eip32.write(return_addr);
                 out_esp32.write(new_esp32);
                 out_resume32.write(resume32_addr());
+                out_edx32.write(0);
             }
             result
+        }
+        GateOutcome::ReturnWide { eax, edx } => {
+            let new_esp32 = guest_esp.wrapping_add(4).wrapping_add((n_args * 4) as u32);
+            write_esp(new_esp32);
+            // Safety: forwarded from this function's own contract.
+            unsafe {
+                out_eip32.write(return_addr);
+                out_esp32.write(new_esp32);
+                out_resume32.write(resume32_addr());
+                out_edx32.write(edx);
+            }
+            eax
         }
         GateOutcome::Exit(code) => {
             // Safety: see this function's own doc — valid while a gate
@@ -372,10 +414,12 @@ unsafe extern "C" fn tequila_gate_dispatch(
                 out_eip32.write(label2 as u32);
                 out_esp32.write((label2 >> 32) as u32);
                 out_resume32.write(0);
+                out_edx32.write(0);
             }
             code
         }
         GateOutcome::Jump { eip, esp, eax } => {
+            write_esp(esp);
             // Safety: forwarded from this function's own contract - the
             // same "Resume" path `Return` uses above, just with `eip`/
             // `esp` the handler named outright instead of ones derived
@@ -384,6 +428,7 @@ unsafe extern "C" fn tequila_gate_dispatch(
                 out_eip32.write(eip);
                 out_esp32.write(esp);
                 out_resume32.write(resume32_addr());
+                out_edx32.write(0);
             }
             eax
         }
