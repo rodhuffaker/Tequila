@@ -1675,6 +1675,24 @@ impl Imports {
     /// resumes with `0` without writing anything — real Windows would
     /// also set `ERROR_INSUFFICIENT_BUFFER`; this loader does not, the
     /// same no-last-error-integration gap already named above.
+    ///
+    /// Also binds `CompareStringOrdinal`, porting real Windows's own
+    /// `RtlCompareUnicodeStrings` algorithm directly (confirmed
+    /// against Wine's own `dlls/ntdll/locale.c`): compare
+    /// `min(len1, len2)` real UTF-16 code units in raw ordinal order,
+    /// with ties on a common prefix broken by the real lengths
+    /// (the shorter string sorts first). A negative length is the
+    /// real Win32 "the source is NUL-terminated; measure it"
+    /// convention, same as above. `bIgnoreCase` folds only real ASCII
+    /// `a`-`z` to `A`-`Z` before comparing — not an invented
+    /// shortcut: it is real `RtlCompareUnicodeStrings`'s own
+    /// documented *other* real code path, `casemap_ascii`, the exact
+    /// fallback real Windows itself already takes "when the locale
+    /// isn't set up yet" (confirmed against the same source,
+    /// `dlls/ntdll/locale_private.h`) — genuinely correct for this
+    /// loader's own situation of having no real per-codepoint
+    /// Unicode case-folding table at all, not a simplification of a
+    /// table this loader chose not to build.
     pub fn bind_standard_text_conversion(&mut self) {
         self.bind("KERNEL32.dll", "MultiByteToWideChar", 6, |args| {
             let code_page = args[0];
@@ -1806,6 +1824,73 @@ impl Imports {
                 out.copy_from_slice(&bytes);
             }
             bytes.len() as u32
+        });
+
+        self.bind("KERNEL32.dll", "CompareStringOrdinal", 5, |args| {
+            const CSTR_LESS_THAN: u32 = 1;
+            const CSTR_EQUAL: u32 = 2;
+            const CSTR_GREATER_THAN: u32 = 3;
+
+            let (str1, len1, str2, len2, ignore_case) =
+                (args[0], args[1] as i32, args[2], args[3] as i32, args[4] != 0);
+            if str1 == 0 || str2 == 0 {
+                return 0; // Real ERROR_INVALID_PARAMETER path.
+            }
+
+            fn read_units(ptr: u32, len: i32) -> Vec<u16> {
+                if len < 0 {
+                    let mut v = Vec::new();
+                    let mut p = ptr as usize as *const u16;
+                    loop {
+                        // Safety: a real NUL-terminated guest string,
+                        // the same contract `read_wide_string` relies on.
+                        let u = unsafe { p.read_unaligned() };
+                        if u == 0 {
+                            break;
+                        }
+                        v.push(u);
+                        p = p.wrapping_add(1);
+                    }
+                    v
+                } else {
+                    // Safety: a real guest buffer, `len` real `u16` code units long.
+                    unsafe { std::slice::from_raw_parts(ptr as usize as *const u16, len as usize).to_vec() }
+                }
+            }
+            fn casemap_ascii(ch: u16) -> u16 {
+                if (u16::from(b'a')..=u16::from(b'z')).contains(&ch) {
+                    ch - (u16::from(b'a') - u16::from(b'A'))
+                } else {
+                    ch
+                }
+            }
+
+            let s1 = read_units(str1, len1);
+            let s2 = read_units(str2, len2);
+            let n = s1.len().min(s2.len());
+            let mut cmp = 0i32;
+            for i in 0..n {
+                let (a, b) = if ignore_case {
+                    (casemap_ascii(s1[i]), casemap_ascii(s2[i]))
+                } else {
+                    (s1[i], s2[i])
+                };
+                cmp = i32::from(a) - i32::from(b);
+                if cmp != 0 {
+                    break;
+                }
+            }
+            if cmp == 0 {
+                cmp = s1.len() as i32 - s2.len() as i32;
+            }
+
+            if cmp < 0 {
+                CSTR_LESS_THAN
+            } else if cmp > 0 {
+                CSTR_GREATER_THAN
+            } else {
+                CSTR_EQUAL
+            }
         });
     }
 
@@ -5400,6 +5485,29 @@ mod tests {
         // unsupported code page. Returns one of several distinct
         // sentinels naming exactly which step failed.
         let exe = include_bytes!("../../../tests/pe32/entry_textconv32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_text_conversion();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_text_conversion_comparestringordinal_matches_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_comparestring32.exe exercises CompareStringOrdinal:
+        // equal strings, ordinal (not locale-aware) ordering,
+        // shorter-prefix-sorts-first, real-ASCII-only case folding
+        // that still lets a genuine non-letter difference survive,
+        // and an explicit length correctly ignoring what follows it
+        // (vs. a negative length measuring the real NUL terminator).
+        let exe = include_bytes!("../../../tests/pe32/entry_comparestring32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_text_conversion();
 
