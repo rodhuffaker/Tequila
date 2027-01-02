@@ -1,0 +1,8 @@
+KERNEL32.dll iat=0x00003048
+  CloseHandle hint=146
+  CreateFileW hint=218
+  GetCurrentDirectoryW hint=552
+  GetFileSizeEx hint=613
+  GetSystemDirectoryW hint=768
+  GetSystemWindowsDirectoryW hint=781
+  WriteFile hint=1582

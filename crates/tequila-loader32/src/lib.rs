@@ -851,6 +851,46 @@ impl Imports {
     /// real fd's offset, then sets `FileEndOfFileInformation` to that
     /// same value) - a real `lseek(fd, 0, SEEK_CUR)` query followed by
     /// a real `ftruncate(2)` to that position, not a guess.
+    ///
+    /// `GetFileSizeEx` is a real `fstat(2)` (via the `libc` crate, the
+    /// same trusted-struct-layout precedent `GetFileAttributesW`'s
+    /// own doc already names), reporting the real `st_size` at
+    /// `lpFileSize` - a real file's own actual size, not a guess,
+    /// and a real, honest `FALSE` for a bad handle `fstat` itself
+    /// rejects.
+    ///
+    /// `GetCurrentDirectoryW` reports this whole *host* process's own
+    /// real current directory (`std::env::current_dir`), not a
+    /// fabricated Windows-shaped path - this loader has no drive-
+    /// letter/path-translation layer at all (`CreateFileW`'s own doc:
+    /// a guest path reaches a real `open(2)` verbatim), so the real
+    /// host's own current directory is the one genuinely correct
+    /// answer: it is where this same loader's own relative-path
+    /// `CreateFileW`/`CreateDirectoryW` calls already actually land,
+    /// not a separate, inconsistent fiction. The real buffer-size-
+    /// query convention (confirmed against Wine's own
+    /// `dlls/ntdll/path.c` `RtlGetCurrentDirectory_U`, which real
+    /// `GetCurrentDirectoryW` itself calls through to): a buffer
+    /// genuinely too small resumes with the real required length
+    /// *including* its NUL, without writing anything; a large enough
+    /// one gets the real path plus its NUL, and resumes with the
+    /// length *without* it.
+    ///
+    /// `GetSystemDirectoryW`/`GetSystemWindowsDirectoryW` report real
+    /// Windows's own well-known, fixed path strings
+    /// (`C:\Windows\System32`/`C:\Windows`) - not independently
+    /// guessed (confirmed against Wine's own `dlls/kernelbase/file.c`
+    /// `system_dir`/`windows_dir`, lower-cased there only as Wine's
+    /// own convention; real Windows Setup itself capitalizes both,
+    /// the form used here), through the identical real buffer-size
+    /// convention `copy_filename` in that same file already uses -
+    /// the same shape `GetCurrentDirectoryW` above already
+    /// implements, confirmed to reduce to the identical comparison
+    /// and return values in both real functions. These two report
+    /// the real, correct string regardless of whether this loader's
+    /// own total lack of a path-translation layer could actually
+    /// resolve anything under it yet - a separate, already-named gap,
+    /// not a reason to report a wrong string here.
     pub fn bind_standard_file_io(&mut self) {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_NEW: u32 = 1;
@@ -1032,6 +1072,66 @@ impl Imports {
             // fails (EBADF), the ordinary case this loader's return
             // value already distinguishes.
             u32::from(unsafe { close(fd) } == 0)
+        });
+
+        self.bind("KERNEL32.dll", "GetFileSizeEx", 2, |args| {
+            let fd = args[0] as i32;
+            let out = args[1];
+            if out == 0 {
+                return 0;
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // Safety: `st` is freshly zeroed, `fstat` fills it in on success.
+            if unsafe { libc::fstat(fd, std::ptr::addr_of_mut!(st)) } != 0 {
+                return 0;
+            }
+            // Safety: `out` is the caller's own real guest `PLARGE_INTEGER`, 8 bytes.
+            unsafe { (out as usize as *mut i64).write(st.st_size) };
+            1
+        });
+
+        self.bind("KERNEL32.dll", "GetCurrentDirectoryW", 2, |args| {
+            let buflen = args[0];
+            let buf = args[1];
+            let Ok(cwd) = std::env::current_dir() else {
+                return 0;
+            };
+            let wide: Vec<u16> = cwd.to_string_lossy().encode_utf16().collect();
+            let len = wide.len() as u32;
+            if buf != 0 && buflen > len {
+                // Safety: `buf` is the caller's own real guest buffer,
+                // `buflen` real `u16`s long, already confirmed large
+                // enough above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+                    (buf as usize as *mut u16).add(wide.len()).write(0);
+                }
+                len
+            } else {
+                len + 1 // Real "too small" path - see this method's own doc.
+            }
+        });
+
+        fn copy_fixed_path(name: &str, buf: u32, buflen: u32) -> u32 {
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            let len = wide.len() as u32;
+            if buf != 0 && buflen > len {
+                // Safety: as `GetCurrentDirectoryW` above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+                    (buf as usize as *mut u16).add(wide.len()).write(0);
+                }
+                len
+            } else {
+                len + 1
+            }
+        }
+
+        self.bind("KERNEL32.dll", "GetSystemDirectoryW", 2, |args| {
+            copy_fixed_path("C:\\Windows\\System32", args[0], args[1])
+        });
+        self.bind("KERNEL32.dll", "GetSystemWindowsDirectoryW", 2, |args| {
+            copy_fixed_path("C:\\Windows", args[0], args[1])
         });
     }
 
@@ -5317,6 +5417,35 @@ mod tests {
         // sees neither afterward. Returns one of several distinct
         // sentinels naming exactly which step failed.
         let exe = include_bytes!("../../../tests/pe32/entry_filesys_w32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_console_output();
+        imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_file_io_pathinfo_cluster_matches_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_pathinfo_w32.exe exercises GetFileSizeEx (a real
+        // file's own real size after a real write, and a genuine
+        // failure on a bad handle), GetCurrentDirectoryW's real
+        // buffer-size-query convention against this whole host
+        // process's own real current directory (not a fabricated
+        // Windows-shaped path), and GetSystemDirectoryW/
+        // GetSystemWindowsDirectoryW's real, fixed
+        // "C:\Windows\System32"/"C:\Windows" strings through the
+        // same convention, including each one's own too-small-buffer
+        // case. Returns one of several distinct sentinels naming
+        // exactly which step failed.
+        let exe = include_bytes!("../../../tests/pe32/entry_pathinfo_w32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_console_output();
         imports.bind_standard_file_io();
