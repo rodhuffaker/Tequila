@@ -45,8 +45,16 @@ unsigned entry(void) {
     if (!auto_unsignaled) {
         return 0xDEAD0006;
     }
-    if (WaitForSingleObject(auto_unsignaled, INFINITE) != WAIT_TIMEOUT) {
-        return 0xDEAD0007; /* nothing else can ever signal it - see this loader's own doc. */
+    /* A real, bounded block: nothing on this same single guest thread
+     * ever signals it, so this must genuinely wait out the real
+     * 50ms before honestly timing out - not the immediate, ignores-
+     * dwMilliseconds WAIT_TIMEOUT an earlier version of this loader
+     * gave regardless of the value passed here. Real cross-thread
+     * wake (another real host thread's own SetEvent actually waking
+     * an INFINITE wait here) is proved at the Rust test level, not in
+     * this single-threaded fixture. */
+    if (WaitForSingleObject(auto_unsignaled, 50) != WAIT_TIMEOUT) {
+        return 0xDEAD0007;
     }
     if (!SetEvent(auto_unsignaled)) {
         return 0xDEAD0008;

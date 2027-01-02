@@ -216,6 +216,24 @@ struct ExitSignal {
     cv: std::sync::Condvar,
 }
 
+/// One real `CreateEventW` object's own state - the same `Mutex` +
+/// `Condvar` pattern [`ExitSignal`] and [`RealCriticalSection`] already
+/// use, for the same reason: `SetEvent`, on a *different* real host
+/// thread than the one blocked in `WaitForSingleObject`, must actually
+/// wake it, not just flip a bit no one is watching. `cv.notify_all()`
+/// on every `SetEvent` is correct even for an auto-reset event (real
+/// Windows's own documented "wakes exactly one waiter" contract):
+/// every woken waiter re-checks `signaled` itself, exclusively, under
+/// the same mutex, so only the first to actually observe it `true`
+/// clears it again before any other even gets a look - the rest find
+/// `false` once more and simply keep waiting, the same real effect
+/// without this needing its own separate single-release mechanism.
+struct EventState {
+    manual_reset: bool,
+    signaled: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
 /// One object [`Imports::bind_standard_sync_events`]'s own
 /// `WaitForSingleObject` binding can wait on, keyed by this table's own
 /// fake handle in [`Imports::waitables`] - an ordinary event
@@ -225,10 +243,7 @@ struct ExitSignal {
 /// Windows's own handle table does, rather than `WaitForSingleObject`
 /// needing to guess which of two separate tables a handle came from.
 enum Waitable {
-    Event {
-        manual_reset: bool,
-        signaled: bool,
-    },
+    Event(Arc<EventState>),
     /// `exit` is the *same* [`ExitSignal`] `Arc`
     /// [`Imports::bind_standard_threads`] stores in its own
     /// `ThreadRecord` - see that type's own doc. A thread handle that
@@ -1914,28 +1929,28 @@ impl Imports {
     /// object.
     ///
     /// `SetEvent`/`ResetEvent` set this object's own real signaled
-    /// state directly; a handle neither one ever created is a real,
-    /// honest failure (`FALSE`), the documented real
-    /// `ERROR_INVALID_HANDLE` shape.
+    /// state directly (`SetEvent` also real-`notify_all`s
+    /// [`EventState::cv`] - see that type's own doc for why that is
+    /// correct even for an auto-reset event); a handle neither one
+    /// ever created is a real, honest failure (`FALSE`), the
+    /// documented real `ERROR_INVALID_HANDLE` shape.
     ///
     /// `WaitForSingleObject` on a *thread* handle
     /// ([`Imports::bind_standard_threads`]'s own `CreateThread`) is a
     /// real, genuine block on that thread's own completion — see
     /// [`ExitSignal`]'s own doc for why that is safe to do now. On an
-    /// *event*, it still only ever resumes immediately: signaled
-    /// resumes with real `WAIT_OBJECT_0` — clearing it first for a
-    /// real auto-reset event, real Windows's own documented "a wait on
-    /// an auto-reset event resets it" contract, confirmed against the
-    /// same source — and unsignaled resumes with real `WAIT_TIMEOUT`
-    /// regardless of `dwMilliseconds`, a real, named gap predating
-    /// `CreateThread`: nothing yet lets one real guest thread wake
-    /// another that is blocked waiting on an *event* specifically (an
-    /// event's own `signaled` flag is set directly by `SetEvent`, with
-    /// nothing to notify a waiter the way a thread's own
-    /// [`ExitSignal`] does), so genuinely blocking here would only
-    /// ever risk hanging until the timeout regardless, not resolve the
-    /// way real Windows's own signal-and-wake would. An unknown handle
-    /// resumes with real `WAIT_FAILED`, the same for either kind.
+    /// *event*, it is the same real genuine block, for the same
+    /// reason, now that [`EventState`] exists: signaled resumes with
+    /// real `WAIT_OBJECT_0` immediately — clearing it first for a real
+    /// auto-reset event, real Windows's own documented "a wait on an
+    /// auto-reset event resets it" contract, confirmed against the
+    /// same source — unsignaled genuinely blocks the calling real host
+    /// thread for up to `dwMilliseconds` (or forever, for `INFINITE`),
+    /// woken the instant another real thread's own `SetEvent` call
+    /// signals it rather than only ever discovering that on the next
+    /// poll; an honest `WAIT_TIMEOUT` past that real deadline with
+    /// still nothing. An unknown handle resumes with real
+    /// `WAIT_FAILED`, the same for either kind.
     pub fn bind_standard_sync_events(&mut self) {
         const WAIT_OBJECT_0: u32 = 0;
         const WAIT_TIMEOUT: u32 = 258;
@@ -1952,19 +1967,21 @@ impl Imports {
             let handle = *n;
             for_create.lock().unwrap_or_else(|p| p.into_inner()).insert(
                 handle,
-                Waitable::Event {
+                Waitable::Event(Arc::new(EventState {
                     manual_reset,
-                    signaled: initial_state,
-                },
+                    signaled: Mutex::new(initial_state),
+                    cv: std::sync::Condvar::new(),
+                })),
             );
             handle
         });
 
         let for_set = Arc::clone(&self.waitables);
         self.bind("KERNEL32.dll", "SetEvent", 1, move |args| {
-            match for_set.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&args[0]) {
-                Some(Waitable::Event { signaled, .. }) => {
-                    *signaled = true;
+            match for_set.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]) {
+                Some(Waitable::Event(event)) => {
+                    *event.signaled.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                    event.cv.notify_all();
                     1
                 }
                 _ => 0,
@@ -1973,9 +1990,9 @@ impl Imports {
 
         let for_reset = Arc::clone(&self.waitables);
         self.bind("KERNEL32.dll", "ResetEvent", 1, move |args| {
-            match for_reset.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&args[0]) {
-                Some(Waitable::Event { signaled, .. }) => {
-                    *signaled = false;
+            match for_reset.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]) {
+                Some(Waitable::Event(event)) => {
+                    *event.signaled.lock().unwrap_or_else(|p| p.into_inner()) = false;
                     1
                 }
                 _ => 0,
@@ -1986,52 +2003,74 @@ impl Imports {
         self.bind("KERNEL32.dll", "WaitForSingleObject", 2, move |args| {
             let handle = args[0];
             let timeout_ms = args[1];
-            // A thread handle's own wait is a real, genuine block on a
-            // *different* `ExitSignal` — see that type's own doc for
-            // why blocking here is safe now — so it is pulled out from
-            // under `waitables`'s own lock before waiting on it, the
-            // same way a real Windows wait never holds its handle
-            // table locked for the wait's whole duration either.
-            let exit = match waitables.lock().unwrap_or_else(|p| p.into_inner()).get(&handle) {
-                Some(Waitable::Thread { exit }) => Some(Arc::clone(exit)),
-                Some(Waitable::Event { .. }) => None,
+            // Either kind's own wait is a real, genuine block on a
+            // *different* `Arc` (an `ExitSignal` or an `EventState`) -
+            // see their own docs for why that is safe to do now - so
+            // it is pulled out from under `waitables`'s own lock
+            // before waiting on it, the same way a real Windows wait
+            // never holds its handle table locked for the wait's
+            // whole duration either.
+            enum Target {
+                Thread(Arc<ExitSignal>),
+                Event(Arc<EventState>),
+            }
+            let target = match waitables.lock().unwrap_or_else(|p| p.into_inner()).get(&handle) {
+                Some(Waitable::Thread { exit }) => Target::Thread(Arc::clone(exit)),
+                Some(Waitable::Event(event)) => Target::Event(Arc::clone(event)),
                 None => return WAIT_FAILED,
             };
-            if let Some(exit) = exit {
-                let guard = exit.code.lock().unwrap_or_else(|p| p.into_inner());
-                if guard.is_some() {
-                    return WAIT_OBJECT_0;
+            match target {
+                Target::Thread(exit) => {
+                    let guard = exit.code.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_some() {
+                        return WAIT_OBJECT_0;
+                    }
+                    if timeout_ms == INFINITE {
+                        drop(
+                            exit.cv
+                                .wait_while(guard, |code| code.is_none())
+                                .unwrap_or_else(|p| p.into_inner()),
+                        );
+                        return WAIT_OBJECT_0;
+                    }
+                    let (guard, _) = exit
+                        .cv
+                        .wait_timeout_while(
+                            guard,
+                            std::time::Duration::from_millis(timeout_ms as u64),
+                            |code| code.is_none(),
+                        )
+                        .unwrap_or_else(|p| p.into_inner());
+                    if guard.is_some() { WAIT_OBJECT_0 } else { WAIT_TIMEOUT }
                 }
-                if timeout_ms == INFINITE {
-                    drop(
-                        exit.cv
-                            .wait_while(guard, |code| code.is_none())
-                            .unwrap_or_else(|p| p.into_inner()),
-                    );
-                    return WAIT_OBJECT_0;
+                Target::Event(event) => {
+                    let mut guard = event.signaled.lock().unwrap_or_else(|p| p.into_inner());
+                    if !*guard {
+                        if timeout_ms == INFINITE {
+                            guard = event
+                                .cv
+                                .wait_while(guard, |signaled| !*signaled)
+                                .unwrap_or_else(|p| p.into_inner());
+                        } else {
+                            let (new_guard, _) = event
+                                .cv
+                                .wait_timeout_while(
+                                    guard,
+                                    std::time::Duration::from_millis(timeout_ms as u64),
+                                    |signaled| !*signaled,
+                                )
+                                .unwrap_or_else(|p| p.into_inner());
+                            guard = new_guard;
+                        }
+                    }
+                    if !*guard {
+                        return WAIT_TIMEOUT;
+                    }
+                    if !event.manual_reset {
+                        *guard = false;
+                    }
+                    WAIT_OBJECT_0
                 }
-                let (guard, _) = exit
-                    .cv
-                    .wait_timeout_while(
-                        guard,
-                        std::time::Duration::from_millis(timeout_ms as u64),
-                        |code| code.is_none(),
-                    )
-                    .unwrap_or_else(|p| p.into_inner());
-                return if guard.is_some() { WAIT_OBJECT_0 } else { WAIT_TIMEOUT };
-            }
-
-            let mut table = waitables.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(Waitable::Event { manual_reset, signaled }) = table.get_mut(&handle) else {
-                return WAIT_FAILED;
-            };
-            if *signaled {
-                if !*manual_reset {
-                    *signaled = false;
-                }
-                WAIT_OBJECT_0
-            } else {
-                WAIT_TIMEOUT // An honest, named gap - see this method's own doc.
             }
         });
     }
@@ -7924,15 +7963,65 @@ mod tests {
     }
 
     #[test]
-    fn bind_standard_sync_events_matches_real_windows_single_thread_semantics() {
+    fn wait_for_single_object_on_an_event_is_really_woken_by_a_different_real_thread() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut imports = Imports::new();
+        imports.bind_standard_sync_events();
+
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        let handle = call_import(&imports, "KERNEL32.dll", "CreateEventW", &[0, 0, 0, 0]);
+        assert_ne!(handle, 0);
+
+        let progress = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                // A real, blocking `WaitForSingleObject` - proves this
+                // genuinely waits rather than either busy-polling or
+                // returning the immediate, ignores-the-event
+                // `WAIT_TIMEOUT` an earlier version of this loader
+                // gave regardless of whether anything could ever
+                // signal it.
+                let result =
+                    call_import(&imports, "KERNEL32.dll", "WaitForSingleObject", &[
+                        handle, INFINITE
+                    ]);
+                progress.store(1, std::sync::atomic::Ordering::SeqCst);
+                result
+            });
+
+            // Real headroom for the waiting thread to actually reach
+            // its own blocking wait before this thread signals it -
+            // otherwise a `SetEvent` this fast could race ahead of it
+            // and this test would not really prove blocking occurred.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert_eq!(
+                progress.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the other thread must still be blocked with nothing having signaled the event yet"
+            );
+            let set_ok = call_import(&imports, "KERNEL32.dll", "SetEvent", &[handle]);
+            assert_eq!(set_ok, 1);
+            let result = waiter.join().unwrap();
+            assert_eq!(result, 0 /* WAIT_OBJECT_0 */, "the other real thread's own SetEvent must wake it");
+        });
+        assert_eq!(progress.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bind_standard_sync_events_matches_real_windows_single_guest_thread_semantics() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         // entry_syncevents32.exe exercises a manual-reset event
         // created already-signaled (stays signaled across a wait,
         // then genuinely clears via ResetEvent), an auto-reset event
-        // created unsignaled (a genuine WAIT_TIMEOUT until SetEvent,
-        // then a successful wait that itself clears the event again),
-        // and an unknown handle failing both SetEvent and
-        // WaitForSingleObject.
+        // created unsignaled (a real, bounded block for the real
+        // 50ms given before an honest WAIT_TIMEOUT, since nothing on
+        // this single guest thread ever signals it, then a successful
+        // wait that itself clears the event again), and an unknown
+        // handle failing both SetEvent and WaitForSingleObject. Real
+        // cross-thread wake - a *different* real host thread's own
+        // SetEvent genuinely waking an INFINITE wait - needs two real
+        // threads, so it is proved separately, at the Rust test level
+        // (see `wait_for_single_object_on_an_event_is_really_woken_by_a_different_real_thread`).
         let exe = include_bytes!("../../../tests/pe32/entry_syncevents32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_sync_events();
