@@ -7,6 +7,13 @@ license.workspace = true
 [dependencies]
 tequila-pe = { path = "../tequila-pe" }
 tequila-abi32 = { path = "../tequila-abi32" }
+# For Imports::bind_standard_windows: the pure, host/display-independent
+# window/message-queue model tequila-runtime's own real (64-bit-ABI)
+# window adapter already builds on - this crate's own 32-bit-ABI
+# encoding of the very same model, not a second implementation of it.
+# Brings in only tequila-gdi (a plain Rect type) transitively, nothing
+# display- or host-specific.
+tequila-window = { path = "../tequila-window" }
 # For GetLocalTime's own real tm (localtime_r): a real struct with a
 # libc-matching layout, the same reason tequila-abi32 and
 # tequila-host-linux already trust this crate for theirs, instead of

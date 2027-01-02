@@ -90,6 +90,7 @@ use tequila_abi32::{
     Gate, GateOutcome, GuestContext32, SuspendToken, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32,
     USER_DS_FLAT,
 };
+use tequila_window::{Class, ClassKey, Filter, Next, Placement, WindowSpec, WindowSystem};
 use tequila_pe::{
     ExportedFunction, PeError, PeImage32, Relocation, RelocationType, ResourceDirectory,
     ResourceId, ResourceNode, TlsDirectory32,
@@ -607,11 +608,27 @@ pub struct Imports {
     /// rather than loading a fresh copy) needs a lookup by name, not
     /// by handle.
     library_names: Arc<Mutex<HashMap<String, u32>>>,
+    /// This process's own real window/message-queue state -
+    /// [`Imports::bind_standard_windows`]'s own 32-bit-ABI encoding on
+    /// top of `tequila_window`'s pure model, the same model
+    /// `tequila-runtime`'s own real (64-bit-ABI) window adapter already
+    /// builds on. Shared, not private to that one method, for the same
+    /// reason every other piece of real process-wide state here is: a
+    /// window or message a later call inspects must be the very one an
+    /// earlier call made.
+    windows: Arc<Mutex<WindowSystem>>,
 }
 
 impl Imports {
     pub fn new() -> Self {
-        Self::default()
+        let imports = Self::default();
+        // `WindowSystem::default()` (what `#[derive(Default)]` gives
+        // `windows` above) leaves `next_atom`/`next_hwnd`/`screen`/`dpi`
+        // all zeroed - real Windows's own first real class atom is
+        // never `0`, so `WindowSystem::new()`'s own real starting
+        // values are required here, not its `Default` impl's.
+        *imports.windows.lock().unwrap_or_else(|p| p.into_inner()) = WindowSystem::new();
+        imports
     }
 
     /// Binds `module`::`function` to `handler`, which will be called with
@@ -3896,6 +3913,501 @@ impl Imports {
             *state.lock().unwrap_or_else(|p| p.into_inner()) = Some(raise_state);
             outcome
         });
+    }
+
+    /// Binds `USER32.dll`'s window/message surface a real installer's
+    /// own import table needs (`CreateWindowExW`, `TranslateMessage`,
+    /// `CallWindowProcW`, `PeekMessageW`, `GetSystemMetrics`,
+    /// `SetWindowLongW`, `MessageBoxW`/`MessageBoxA`, `DestroyWindow`,
+    /// `MsgWaitForMultipleObjects`, `LoadStringW`, `ExitWindowsEx`,
+    /// `DispatchMessageW`), plus `RegisterClassExW`/`PostQuitMessage` -
+    /// not themselves in that table, but the natural, necessary
+    /// companions any real caller of `CreateWindowExW` with a custom
+    /// window procedure needs, and the only way a fixture here can
+    /// exercise this binding's own real guest-callback dispatch at
+    /// all.
+    ///
+    /// Built entirely on [`WindowSystem`], the pure,
+    /// host/display-independent window/message-queue model
+    /// `tequila-runtime`'s own real (64-bit-ABI) window adapter
+    /// (`behaviors/window.rs`, already proven against a real app)
+    /// already builds on - this is this crate's own 32-bit-ABI
+    /// encoding of the very same model (real `WNDCLASSEXW`/`MSG`/
+    /// `CREATESTRUCT` byte layouts, `Gate`'s own
+    /// `GateOutcome::Jump`/[`Continuation`] idiom in place of that
+    /// adapter's own nested-call mechanism for calling a window
+    /// procedure), not a second implementation of the model itself.
+    ///
+    /// `CreateWindowExW` sends real `WM_NCCREATE` then `WM_CREATE` to
+    /// the new window's own procedure before returning, exactly as
+    /// real Windows does (confirmed against `tequila-runtime`'s own
+    /// adapter) - a two-step `GateOutcome::Jump`/[`Continuation`]
+    /// walk, the same structure [`raise_step`]/[`unwind_step`] already
+    /// establish, but kept on a real stack
+    /// ([`CreateWindowState`]'s own doc says why) rather than a single
+    /// shared slot. `DestroyWindow` sends only `WM_DESTROY`, not also
+    /// the real `WM_NCDESTROY` - a narrower, named gap than
+    /// `CreateWindowExW`'s own two-message sequence, since far fewer
+    /// real window procedures depend on it.
+    ///
+    /// Honest, named gaps, not fabricated behavior:
+    ///
+    /// - No class is ever pre-registered: a real system class (the
+    ///   dialog class, `"BUTTON"`, ...) a guest never itself
+    ///   registers through `RegisterClassExW` is simply not found
+    ///   (`ClassNotFound`) - the same real outcome actual Windows
+    ///   gives an unregistered name, not a degraded stand-in for one.
+    /// - `TranslateMessage` always returns `FALSE`: there is no real
+    ///   keyboard input source behind this loader to ever translate.
+    /// - `WM_PAINT`/`WindowSystem`'s own `Next::Paint` is never
+    ///   delivered - no real display exists yet, the same gap
+    ///   `tequila_window`'s own crate doc already names.
+    /// - `GetSystemMetrics` only answers `SM_CXSCREEN`/`SM_CYSCREEN`
+    ///   (from `WindowSystem::screen()`); everything else is `0`.
+    /// - `LoadStringW` always fails: no real `RT_STRING`
+    ///   resource-block parser exists yet.
+    /// - `MsgWaitForMultipleObjects` never genuinely blocks on a
+    ///   handle, only ever checks this thread's own message queue
+    ///   once (`WAIT_TIMEOUT` otherwise, regardless of
+    ///   `dwMilliseconds`) - a guest that relies on it to truly sleep
+    ///   busy-polls instead, still correctly, just busier.
+    /// - `ExitWindowsEx` answers `TRUE` without really logging off or
+    ///   restarting anything, the same honest-gap convention
+    ///   `UnhandledExceptionFilter`'s own binding already uses.
+    pub fn bind_standard_windows(&mut self) {
+        const WM_DESTROY: u32 = 0x0002;
+        const WM_QUIT: u32 = 0x0012;
+
+        let epoch = std::time::Instant::now();
+        let now_ms = move || epoch.elapsed().as_millis() as u32;
+
+        // ---- RegisterClassExW ----------------------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            self.bind("USER32.dll", "RegisterClassExW", 1, move |args| {
+                let ptr = args[0];
+                if ptr == 0 {
+                    return 0;
+                }
+                // Safety: a real guest pointer to a real WNDCLASSEXW,
+                // 48 real bytes, the same trust every other struct
+                // this file reads from guest memory already places in
+                // its caller.
+                let read_u32_at = |off: u32| unsafe { ((ptr + off) as *const u32).read() };
+                let class_name_ptr = read_u32_at(40);
+                if class_name_ptr == 0 {
+                    return 0;
+                }
+                let class = Class {
+                    name: read_wide_string(class_name_ptr),
+                    atom: 0,
+                    style: read_u32_at(4),
+                    wndproc: read_u32_at(8) as u64,
+                    class_extra: read_u32_at(12),
+                    window_extra: read_u32_at(16),
+                    instance: read_u32_at(20) as u64,
+                    icon: read_u32_at(24) as u64,
+                    cursor: read_u32_at(28) as u64,
+                    background: read_u32_at(32) as u64,
+                    menu_name: read_u32_at(36) as u64,
+                    small_icon: read_u32_at(44) as u64,
+                    extra_bytes: Vec::new(),
+                    unicode: true,
+                };
+                let mut ws = windows.lock().unwrap_or_else(|p| p.into_inner());
+                match ws.register_class(class) {
+                    Ok(atom) => atom as u32,
+                    Err(_) => 0,
+                }
+            });
+        }
+
+        // ---- CreateWindowExW -------------------------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            let stack: Arc<Mutex<Vec<CreateWindowState>>> = Arc::new(Mutex::new(Vec::new()));
+            let for_continuation = Arc::clone(&stack);
+            let continuation =
+                Continuation::new(move |reply| create_window_continue(&for_continuation, reply));
+
+            self.bind_with_outcome("USER32.dll", "CreateWindowExW", 12, move |args| {
+                let (ex_style, class_ptr, name_ptr, style) = (args[0], args[1], args[2], args[3]);
+                let (x, y, width, height) =
+                    (args[4] as i32, args[5] as i32, args[6] as i32, args[7] as i32);
+                let (parent, menu, instance, param) = (args[8], args[9], args[10], args[11]);
+
+                let class_key_name;
+                let class_key = if (class_ptr >> 16) == 0 {
+                    // MAKEINTATOM: a registered class's own atom, in
+                    // the low word, exactly as real CreateWindowExW
+                    // accepts.
+                    ClassKey::Atom(class_ptr as u16)
+                } else {
+                    class_key_name = read_wide_string(class_ptr);
+                    ClassKey::Name(&class_key_name)
+                };
+
+                let thread = unsafe { gettid() as u32 };
+                let spec = WindowSpec {
+                    class: class_key,
+                    style,
+                    ex_style,
+                    placement: Placement {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    parent: parent as u64,
+                    id: menu as u64,
+                    instance: instance as u64,
+                };
+
+                let (hwnd, proc, rect) = {
+                    let mut ws = windows.lock().unwrap_or_else(|p| p.into_inner());
+                    let hwnd = match ws.create_window(spec, thread) {
+                        Ok(hwnd) => hwnd,
+                        Err(_) => return GateOutcome::Return(0),
+                    };
+                    let window = ws.window(hwnd).expect("just created");
+                    (hwnd, window.wndproc as u32, window.rect)
+                };
+
+                // A fresh CREATESTRUCT, deliberately leaked - the same
+                // single-image, single-call process model this file's
+                // other scratch allocations already rely on (see
+                // `UnwindState::record_addr`'s own doc).
+                let cs_len = 48usize.next_multiple_of(PAGE_SIZE);
+                let cs_base = mmap32bit_at(0, cs_len, PROT_READ | PROT_WRITE);
+                let cs_addr = cs_base as u32;
+                // Safety: `cs_base` is a fresh mapping, `cs_len` bytes
+                // long, just allocated above with read/write
+                // permission - the real 48-byte CREATESTRUCT fits well
+                // within it.
+                unsafe {
+                    let scratch = std::slice::from_raw_parts_mut(cs_base as *mut u8, cs_len);
+                    scratch[0..4].copy_from_slice(&param.to_le_bytes());
+                    scratch[4..8].copy_from_slice(&instance.to_le_bytes());
+                    scratch[8..12].copy_from_slice(&menu.to_le_bytes());
+                    scratch[12..16].copy_from_slice(&parent.to_le_bytes());
+                    scratch[16..20].copy_from_slice(&rect.height().to_le_bytes());
+                    scratch[20..24].copy_from_slice(&rect.width().to_le_bytes());
+                    scratch[24..28].copy_from_slice(&rect.top.to_le_bytes());
+                    scratch[28..32].copy_from_slice(&rect.left.to_le_bytes());
+                    scratch[32..36].copy_from_slice(&style.to_le_bytes());
+                    scratch[36..40].copy_from_slice(&name_ptr.to_le_bytes());
+                    scratch[40..44].copy_from_slice(&class_ptr.to_le_bytes());
+                    scratch[44..48].copy_from_slice(&ex_style.to_le_bytes());
+                }
+
+                let (guest_esp, return_addr) = current_frame();
+                let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4 * 12);
+                let call_esp = guest_esp - ARG_SLACK - 4;
+                // Safety: `call_esp` is real headroom below the
+                // guest's own current stack pointer, the same
+                // convention every other nested-call binding in this
+                // file already relies on.
+                unsafe {
+                    write_wndproc_call(
+                        call_esp,
+                        continuation.entry(),
+                        hwnd as u32,
+                        WM_NCCREATE,
+                        0,
+                        cs_addr,
+                    );
+                }
+                stack.lock().unwrap_or_else(|p| p.into_inner()).push(CreateWindowState {
+                    hwnd,
+                    cs_addr,
+                    call_esp,
+                    continuation_entry: continuation.entry(),
+                    finish_eip: return_addr,
+                    finish_esp,
+                    stage: CreateWindowStage::NcCreate,
+                    windows: Arc::clone(&windows),
+                });
+
+                GateOutcome::Jump {
+                    eip: proc,
+                    esp: call_esp,
+                    eax: 0,
+                }
+            });
+        }
+
+        // ---- DestroyWindow ----------------------------------------------
+        // Named gap: sends real WM_DESTROY, not also WM_NCDESTROY - see
+        // this method's own doc.
+        {
+            let windows = Arc::clone(&self.windows);
+            let stack: Arc<Mutex<Vec<DestroyState>>> = Arc::new(Mutex::new(Vec::new()));
+            let for_continuation = Arc::clone(&stack);
+            let continuation = Continuation::new(move |reply| destroy_continue(&for_continuation, reply));
+
+            self.bind_with_outcome("USER32.dll", "DestroyWindow", 1, move |args| {
+                let hwnd = args[0] as u64;
+                let proc = {
+                    let ws = windows.lock().unwrap_or_else(|p| p.into_inner());
+                    match ws.window(hwnd) {
+                        Some(w) => w.wndproc as u32,
+                        None => return GateOutcome::Return(0),
+                    }
+                };
+                let (guest_esp, return_addr) = current_frame();
+                let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4);
+                let call_esp = guest_esp - ARG_SLACK - 4;
+                stack.lock().unwrap_or_else(|p| p.into_inner()).push(DestroyState {
+                    hwnd,
+                    finish_eip: return_addr,
+                    finish_esp,
+                    windows: Arc::clone(&windows),
+                });
+                // Safety: as `CreateWindowExW`'s own call above.
+                unsafe {
+                    write_wndproc_call(call_esp, continuation.entry(), hwnd as u32, WM_DESTROY, 0, 0);
+                }
+                GateOutcome::Jump {
+                    eip: proc,
+                    esp: call_esp,
+                    eax: 0,
+                }
+            });
+        }
+
+        // ---- TranslateMessage --------------------------------------------
+        // Named gap: always FALSE - no real keyboard input source
+        // exists to ever translate a WM_KEYDOWN into a WM_CHAR.
+        self.bind("USER32.dll", "TranslateMessage", 1, |_args| 0);
+
+        // ---- PeekMessageW -------------------------------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            self.bind("USER32.dll", "PeekMessageW", 5, move |args| {
+                let (msg_ptr, hwnd_filter, min, max, remove_flags) =
+                    (args[0], args[1], args[2], args[3], args[4]);
+                if msg_ptr == 0 {
+                    return 0;
+                }
+                let window = if hwnd_filter == 0 {
+                    tequila_window::WindowFilter::Any
+                } else {
+                    tequila_window::WindowFilter::Window(hwnd_filter as u64)
+                };
+                let filter = Filter { window, min, max };
+                let thread = unsafe { gettid() as u32 };
+                let remove = remove_flags & 1 != 0;
+                let next = windows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .next(thread, &filter, remove, u64::from(now_ms()));
+                match next {
+                    Some(Next::Message(m)) => {
+                        // Safety: `msg_ptr` is the guest's own real
+                        // MSG*, at least 28 bytes, the same trust
+                        // every other struct-out-parameter binding in
+                        // this file already places in its caller.
+                        unsafe {
+                            write_msg32(
+                                msg_ptr,
+                                m.hwnd as u32,
+                                m.message,
+                                m.wparam as u32,
+                                m.lparam as u32,
+                                m.time,
+                            );
+                        }
+                        1
+                    }
+                    Some(Next::Quit(code)) => {
+                        // Safety: as above.
+                        unsafe {
+                            write_msg32(msg_ptr, 0, WM_QUIT, code as u32, 0, now_ms());
+                        }
+                        1
+                    }
+                    Some(Next::Paint(_)) | None => 0,
+                }
+            });
+        }
+
+        // ---- DispatchMessageW / CallWindowProcW ---------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            let stack: Arc<Mutex<Vec<RelayState>>> = Arc::new(Mutex::new(Vec::new()));
+            let for_continuation = Arc::clone(&stack);
+            let continuation = Continuation::new(move |reply| relay_continue(&for_continuation, reply));
+
+            {
+                let windows = Arc::clone(&windows);
+                let stack = Arc::clone(&stack);
+                let continuation_entry = continuation.entry();
+                self.bind_with_outcome("USER32.dll", "DispatchMessageW", 1, move |args| {
+                    let msg_ptr = args[0];
+                    if msg_ptr == 0 {
+                        return GateOutcome::Return(0);
+                    }
+                    // Safety: as `PeekMessageW`'s own read above.
+                    let read_u32_at = |off: u32| unsafe { ((msg_ptr + off) as *const u32).read() };
+                    let hwnd = read_u32_at(0) as u64;
+                    if hwnd == 0 {
+                        return GateOutcome::Return(0);
+                    }
+                    let (message, wparam, lparam) = (read_u32_at(4), read_u32_at(8), read_u32_at(12));
+                    let proc = {
+                        let ws = windows.lock().unwrap_or_else(|p| p.into_inner());
+                        match ws.window(hwnd) {
+                            Some(w) if w.wndproc != 0 => w.wndproc as u32,
+                            _ => return GateOutcome::Return(0),
+                        }
+                    };
+                    let (guest_esp, return_addr) = current_frame();
+                    let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4);
+                    let call_esp = guest_esp - ARG_SLACK - 4;
+                    stack.lock().unwrap_or_else(|p| p.into_inner()).push(RelayState {
+                        finish_eip: return_addr,
+                        finish_esp,
+                    });
+                    // Safety: as `CreateWindowExW`'s own call above.
+                    unsafe {
+                        write_wndproc_call(call_esp, continuation_entry, hwnd as u32, message, wparam, lparam);
+                    }
+                    GateOutcome::Jump {
+                        eip: proc,
+                        esp: call_esp,
+                        eax: 0,
+                    }
+                });
+            }
+
+            {
+                let continuation_entry = continuation.entry();
+                self.bind_with_outcome("USER32.dll", "CallWindowProcW", 5, move |args| {
+                    let (proc, hwnd, message, wparam, lparam) =
+                        (args[0], args[1], args[2], args[3], args[4]);
+                    if proc == 0 {
+                        return GateOutcome::Return(0);
+                    }
+                    let (guest_esp, return_addr) = current_frame();
+                    let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4 * 5);
+                    let call_esp = guest_esp - ARG_SLACK - 4;
+                    stack.lock().unwrap_or_else(|p| p.into_inner()).push(RelayState {
+                        finish_eip: return_addr,
+                        finish_esp,
+                    });
+                    // Safety: as `CreateWindowExW`'s own call above.
+                    unsafe {
+                        write_wndproc_call(call_esp, continuation_entry, hwnd, message, wparam, lparam);
+                    }
+                    GateOutcome::Jump {
+                        eip: proc,
+                        esp: call_esp,
+                        eax: 0,
+                    }
+                });
+            }
+        }
+
+        // ---- GetSystemMetrics ----------------------------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            self.bind("USER32.dll", "GetSystemMetrics", 1, move |args| {
+                const SM_CXSCREEN: u32 = 0;
+                const SM_CYSCREEN: u32 = 1;
+                let (w, h) = windows.lock().unwrap_or_else(|p| p.into_inner()).screen();
+                match args[0] {
+                    SM_CXSCREEN => w,
+                    SM_CYSCREEN => h,
+                    _ => 0,
+                }
+            });
+        }
+
+        // ---- SetWindowLongW -------------------------------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            self.bind("USER32.dll", "SetWindowLongW", 3, move |args| {
+                const GWL_WNDPROC: u32 = 0xFFFF_FFFC; // -4
+                const GWL_STYLE: u32 = 0xFFFF_FFF0; // -16
+                const GWL_EXSTYLE: u32 = 0xFFFF_FFEC; // -20
+                const GWL_USERDATA: u32 = 0xFFFF_FFEB; // -21
+                let (hwnd, index, new_value) = (args[0] as u64, args[1], args[2]);
+                let mut ws = windows.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(w) = ws.window_mut(hwnd) else {
+                    return 0;
+                };
+                match index {
+                    GWL_WNDPROC => std::mem::replace(&mut w.wndproc, new_value as u64) as u32,
+                    GWL_STYLE => std::mem::replace(&mut w.style, new_value),
+                    GWL_EXSTYLE => std::mem::replace(&mut w.ex_style, new_value),
+                    GWL_USERDATA => std::mem::replace(&mut w.user_data, new_value as u64) as u32,
+                    _ => 0,
+                }
+            });
+        }
+
+        // ---- MessageBoxW / MessageBoxA -------------------------------------
+        // Headless: answers the real default button id for the real
+        // button-set `uType` names, without ever really showing
+        // anything - the same "no display yet" stance `tequila_window`
+        // itself already takes.
+        fn default_button_id(ty: u32) -> u32 {
+            const IDOK: u32 = 1;
+            const IDABORT: u32 = 3;
+            const IDRETRY: u32 = 4;
+            const IDYES: u32 = 6;
+            match ty & 0xF {
+                2 => IDABORT,           // MB_ABORTRETRYIGNORE
+                3 | 4 => IDYES,         // MB_YESNOCANCEL / MB_YESNO
+                5 => IDRETRY,           // MB_RETRYCANCEL
+                _ => IDOK,              // MB_OK / MB_OKCANCEL
+            }
+        }
+        self.bind("USER32.dll", "MessageBoxW", 4, |args| default_button_id(args[3]));
+        self.bind("USER32.dll", "MessageBoxA", 4, |args| default_button_id(args[3]));
+
+        // ---- MsgWaitForMultipleObjects --------------------------------------
+        // Named gap: never genuinely blocks on a handle - see this
+        // method's own doc.
+        {
+            let windows = Arc::clone(&self.windows);
+            self.bind("USER32.dll", "MsgWaitForMultipleObjects", 5, move |args| {
+                const WAIT_TIMEOUT: u32 = 0x102;
+                let count = args[0];
+                let thread = unsafe { gettid() as u32 };
+                let has_message = windows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .next(thread, &Filter::ALL, false, 0)
+                    .is_some();
+                if has_message {
+                    count
+                } else {
+                    WAIT_TIMEOUT
+                }
+            });
+        }
+
+        // ---- LoadStringW ------------------------------------------------------
+        // Named gap: always fails - no real RT_STRING resource-block
+        // parser exists yet.
+        self.bind("USER32.dll", "LoadStringW", 4, |_args| 0);
+
+        // ---- ExitWindowsEx ------------------------------------------------------
+        self.bind("USER32.dll", "ExitWindowsEx", 2, |_args| 1);
+
+        // ---- PostQuitMessage --------------------------------------------------
+        {
+            let windows = Arc::clone(&self.windows);
+            self.bind("USER32.dll", "PostQuitMessage", 1, move |args| {
+                let thread = unsafe { gettid() as u32 };
+                windows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .post_quit(thread, args[0] as i32);
+                0
+            });
+        }
     }
 
     /// Binds `KERNEL32.dll`'s `MultiByteToWideChar`/`WideCharToMultiByte`
@@ -7761,6 +8273,214 @@ fn raise_step(state: &mut RaiseState) -> GateOutcome {
     }
 }
 
+/// Writes a real stdcall window-procedure call frame at `call_esp`
+/// (`ARG_SLACK` below the guest's own current stack pointer, the same
+/// convention every other nested-call binding in this file already
+/// uses): `[call_esp]` is the real "return address" (a shared
+/// [`Continuation`]'s own entry), then the four real arguments every
+/// window procedure takes, `(hwnd, msg, wparam, lparam)`.
+///
+/// Safety: `call_esp` must be real headroom, at least 20 bytes, below
+/// the guest's own current stack pointer.
+unsafe fn write_wndproc_call(
+    call_esp: u32,
+    continuation_entry: u32,
+    hwnd: u32,
+    msg: u32,
+    wparam: u32,
+    lparam: u32,
+) {
+    (call_esp as *mut u32).write(continuation_entry);
+    ((call_esp + 4) as *mut u32).write(hwnd);
+    ((call_esp + 8) as *mut u32).write(msg);
+    ((call_esp + 12) as *mut u32).write(wparam);
+    ((call_esp + 16) as *mut u32).write(lparam);
+}
+
+/// Writes a real 32-bit `MSG` at `ptr` — `hwnd`, `message`, `wParam`,
+/// `lParam`, `time`, `pt.x`, `pt.y`, 28 bytes total. Every field is
+/// already 4 bytes wide in the 32-bit ABI (unlike 64-bit `MSG`, whose
+/// 8-byte `wParam`/`lParam` need padding after `message` to stay
+/// aligned), so this is a plain, gap-free struct.
+///
+/// Safety: `ptr` must be a real, writable guest address, at least 28
+/// bytes long.
+unsafe fn write_msg32(ptr: u32, hwnd: u32, message: u32, wparam: u32, lparam: u32, time: u32) {
+    (ptr as *mut u32).write(hwnd);
+    ((ptr + 4) as *mut u32).write(message);
+    ((ptr + 8) as *mut u32).write(wparam);
+    ((ptr + 12) as *mut u32).write(lparam);
+    ((ptr + 16) as *mut u32).write(time);
+    ((ptr + 20) as *mut u32).write(0); // pt.x: always (0, 0), no real cursor yet.
+    ((ptr + 24) as *mut u32).write(0); // pt.y
+}
+
+const WM_NCCREATE: u32 = 0x0081;
+const WM_CREATE: u32 = 0x0001;
+
+/// Which real message [`Imports::bind_standard_windows`]'s own
+/// `CreateWindowExW` has sent so far — `WM_NCCREATE` first, then
+/// `WM_CREATE`, exactly as real Windows does, each a separate real
+/// call into the new window's own procedure.
+enum CreateWindowStage {
+    NcCreate,
+    Create,
+}
+
+/// One in-flight `CreateWindowExW` call's own state, kept on a real
+/// stack (`Vec`, pushed before every `GateOutcome::Jump` into the new
+/// window's procedure, popped only once that call's own sequence
+/// terminates) rather than a single shared slot, unlike
+/// [`RaiseState`]/[`UnwindState`]: a window procedure calling
+/// `CreateWindowExW` again itself (a child window, say) is a realistic,
+/// expected case for real Win32 code in a way recursing into
+/// `RaiseException`/`RtlUnwind`/`EnumCalendarInfoW`'s own callback is
+/// not, so this walk is deliberately reentrancy-safe where those
+/// narrower, established precedents are not.
+struct CreateWindowState {
+    hwnd: u64,
+    cs_addr: u32,
+    call_esp: u32,
+    continuation_entry: u32,
+    finish_eip: u32,
+    finish_esp: u32,
+    stage: CreateWindowStage,
+    windows: Arc<Mutex<WindowSystem>>,
+}
+
+/// Advances whichever `CreateWindowExW` call is innermost (the real
+/// stack's own top) once its current stage's own real call returns -
+/// see [`CreateWindowState`]'s own doc for why this is a stack, not a
+/// single slot.
+fn create_window_continue(stack: &Arc<Mutex<Vec<CreateWindowState>>>, reply: u32) -> GateOutcome {
+    let mut stack = stack.lock().unwrap_or_else(|p| p.into_inner());
+    let top = stack
+        .last_mut()
+        .expect("a Continuation only ever fires mid-walk, with its own state already pushed");
+    match top.stage {
+        CreateWindowStage::NcCreate => {
+            if reply == 0 {
+                // WM_NCCREATE refused this window: real Windows never
+                // sends it WM_CREATE at all.
+                let finished = stack.pop().expect("just matched on it above");
+                finished
+                    .windows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove_window(finished.hwnd);
+                return GateOutcome::Jump {
+                    eip: finished.finish_eip,
+                    esp: finished.finish_esp,
+                    eax: 0,
+                };
+            }
+            top.stage = CreateWindowStage::Create;
+            // WM_NCCREATE's own procedure may have replaced the
+            // window's procedure (a real, if unusual, `SetWindowLongW`
+            // use) - re-read it rather than reuse the one this call
+            // started with.
+            let proc = top
+                .windows
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .window(top.hwnd)
+                .map(|w| w.wndproc as u32)
+                .unwrap_or(0);
+            // Safety: `call_esp` is this call's own reserved headroom,
+            // unchanged since `bind_standard_windows`'s own first Jump
+            // into `WM_NCCREATE`.
+            unsafe {
+                write_wndproc_call(top.call_esp, top.continuation_entry, top.hwnd as u32, WM_CREATE, 0, top.cs_addr);
+            }
+            GateOutcome::Jump {
+                eip: proc,
+                esp: top.call_esp,
+                eax: 0,
+            }
+        }
+        CreateWindowStage::Create => {
+            let finished = stack.pop().expect("just matched on it above");
+            if reply as i32 == -1 {
+                finished
+                    .windows
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove_window(finished.hwnd);
+                return GateOutcome::Jump {
+                    eip: finished.finish_eip,
+                    esp: finished.finish_esp,
+                    eax: 0,
+                };
+            }
+            GateOutcome::Jump {
+                eip: finished.finish_eip,
+                esp: finished.finish_esp,
+                eax: finished.hwnd as u32,
+            }
+        }
+    }
+}
+
+/// One in-flight `DispatchMessageW`/`CallWindowProcW` call's own
+/// "resume the real caller with whatever the window procedure
+/// returned" state — a real stack, shared by both (their own
+/// continuation behavior is identical: pop, then resume whoever is
+/// now on top), for the same reentrancy reason [`CreateWindowState`]'s
+/// own doc gives: a window procedure calling either of these itself
+/// (`DefWindowProc`/subclassing chains are the ordinary way real
+/// Win32 code does this) is the expected case, not a rare one, and an
+/// arbitrary interleaving between the two is still resolved correctly
+/// as long as whichever call is innermost is always the one this
+/// stack's own top names.
+struct RelayState {
+    finish_eip: u32,
+    finish_esp: u32,
+}
+
+fn relay_continue(stack: &Arc<Mutex<Vec<RelayState>>>, reply: u32) -> GateOutcome {
+    let mut stack = stack.lock().unwrap_or_else(|p| p.into_inner());
+    let finished = stack
+        .pop()
+        .expect("a Continuation only ever fires mid-walk, with its own state already pushed");
+    GateOutcome::Jump {
+        eip: finished.finish_eip,
+        esp: finished.finish_esp,
+        eax: reply,
+    }
+}
+
+/// One in-flight `DestroyWindow` call's own state - a real stack, for
+/// the same reentrancy reason [`CreateWindowState`]'s own doc gives (a
+/// window procedure destroying another window, even its own child
+/// windows, from inside its own `WM_DESTROY` handling is ordinary real
+/// Win32 code).
+struct DestroyState {
+    hwnd: u64,
+    finish_eip: u32,
+    finish_esp: u32,
+    windows: Arc<Mutex<WindowSystem>>,
+}
+
+/// `WM_DESTROY`'s own return value is ignored, as real Windows does;
+/// once it comes back, the window is really removed and
+/// `DestroyWindow`'s own real caller resumes with `TRUE`.
+fn destroy_continue(stack: &Arc<Mutex<Vec<DestroyState>>>, _reply: u32) -> GateOutcome {
+    let mut stack = stack.lock().unwrap_or_else(|p| p.into_inner());
+    let finished = stack
+        .pop()
+        .expect("a Continuation only ever fires mid-walk, with its own state already pushed");
+    finished
+        .windows
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove_window(finished.hwnd);
+    GateOutcome::Jump {
+        eip: finished.finish_eip,
+        esp: finished.finish_esp,
+        eax: 1,
+    }
+}
+
 /// Walks `teb_addr`'s own `fs:[0]` SEH chain — the guest's own
 /// singly-linked `EXCEPTION_REGISTRATION_RECORD` list, `{ Next: u32,
 /// Handler: u32 }` pairs, `Next == `[`SEH_END_OF_CHAIN`]` ending it,
@@ -10171,6 +10891,36 @@ mod tests {
             result, 0x2000_0042,
             "RaiseException's own real code should reach the host directly, \
              once both handlers decline and the real chain ends unhandled"
+        );
+    }
+
+    #[test]
+    fn bind_standard_windows_really_creates_and_calls_back_into_a_guest_window() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_windows32.exe registers a real window class (a real
+        // guest window procedure), creates a real window from it, and
+        // exercises every real guest-callback path this binding adds:
+        // CreateWindowExW's real WM_NCCREATE/WM_CREATE sequence (with
+        // the real CREATESTRUCT's own lpCreateParams checked),
+        // CallWindowProcW and DispatchMessageW (each checked for both
+        // the real return-value relay and the real wParam relay),
+        // SetWindowLongW's own real "previous value" contract, and
+        // DestroyWindow's real WM_DESTROY followed by real removal
+        // (confirmed by a second SetWindowLongW on the same now-gone
+        // hwnd failing). Also checks GetSystemMetrics, MessageBoxW's
+        // real default-button answer, PostQuitMessage/PeekMessageW's
+        // real synthesized WM_QUIT, and ExitWindowsEx.
+        let exe = include_bytes!("../../../tests/pe32/entry_windows32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_windows();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which step failed"
         );
     }
 

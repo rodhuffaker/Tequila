@@ -1,3 +1,112 @@
+# Next step: a real USER32.dll window/message surface bound, reusing
+# tequila-window (the same pure model tequila-runtime's own real
+# 64-bit-ABI window adapter already builds on) as a new dependency -
+# CreateWindowExW's real WM_NCCREATE/WM_CREATE sequence,
+# DispatchMessageW/CallWindowProcW's real guest-callback dispatch, and
+# a CreateProcessW probe that found the real installer crashes before
+# ever reaching window creation at all
+
+## CreateProcessW probe: blocked on the GUI surface, not itself
+
+Asked to scope `CreateProcessW` (one of the two items the prior entry
+named as still needing a real decision, not a grind). A throwaway
+probe - stubbing `CreateProcessW` itself plus every already-bound
+cluster - never even reached it: `bind_imports`'s own eager,
+whole-table resolution means the *entire* `user32.dll` surface (and
+the delay-imported `GetLogicalProcessorInformation`/
+`GetNativeSystemInfo` pair) has to resolve first, before the real
+installer's guest code runs at all. Stubbing those too (dummy
+closures, not real behavior), the installer's imports fully resolved
+and it started running real code - but it crashed
+(`AccessViolation` at `eip=0`, a call through a null pointer) *before
+`CreateWindowExW` was ever called*, confirmed by instrumenting that
+stub directly. So for this real installer, `CreateProcessW`'s own
+call site sits behind whatever early GUI/resource initialization
+happens first: the two "remaining items" are causally ordered, not
+just topically related.
+
+## Found: a complete, already-proven Win32 window/message-queue adapter already exists - for a different ABI
+
+Before treating the `user32.dll` surface as "from scratch" work,
+looked for prior art: `crates/tequila-runtime/src/behaviors/window.rs`
+(2973 lines) is a complete, real, already-proven Win32 window/message
+adapter, built on `crates/tequila-window` - a pure,
+host/display-independent model (window classes, the window tree,
+per-thread message queues; zero display/paint/input logic of its own)
+that depends on nothing but `tequila-gdi` (a plain `Rect` type). Its
+own crate doc says explicitly that byte layouts and guest-callback
+calling are "the adapter's job" - i.e., it was designed from the start
+to support more than one ABI adapter reusing the same model. None of
+`tequila-loader32`'s own 12 real gap functions touch painting (no
+`BeginPaint`/`InvalidateRect`), so a real display backend was never
+needed for this slice.
+
+## Bound a real USER32.dll surface: `tequila-loader32`'s first new dependency
+
+Took `tequila-window` as `tequila-loader32`'s first dependency beyond
+`tequila-pe`/`tequila-abi32`/`libc` - a small one (just `tequila-gdi`
+transitively), and consistent with `tequila-window`'s own stated
+design intent, not the larger `tequila-runtime`/`tequila-host`
+commitment its own prior "zero dependency... by design" phrasing might
+have suggested. New `Imports::bind_standard_windows` binds
+`RegisterClassExW`, `CreateWindowExW`, `DestroyWindow`,
+`TranslateMessage`, `PeekMessageW`, `DispatchMessageW`,
+`CallWindowProcW`, `GetSystemMetrics`, `SetWindowLongW`,
+`MessageBoxW`/`MessageBoxA`, `MsgWaitForMultipleObjects`,
+`LoadStringW`, `ExitWindowsEx`, `PostQuitMessage` - the real 12-function
+gap, plus `RegisterClassExW`/`PostQuitMessage` (not themselves in that
+gap, but the necessary companions any real `CreateWindowExW` caller
+needs, and the only way a fixture here can exercise real guest-callback
+dispatch at all).
+
+`CreateWindowExW` sends real `WM_NCCREATE` then `WM_CREATE` to the new
+window's own procedure before returning, exactly as real Windows does
+(confirmed against `tequila-runtime`'s own adapter) - a two-step
+`GateOutcome::Jump`/`Continuation` walk, the same structure
+`raise_step`/`unwind_step` already establish. Unlike those two
+precedents (and `EnumCalendarInfoW`'s), this walk's own state - and
+`DispatchMessageW`/`CallWindowProcW`/`DestroyWindow`'s - is kept on a
+real stack (`Vec`), not a single shared slot: a window procedure
+calling any of these itself (a child window, `DefWindowProc`/
+subclassing chains, nested message loops) is the expected case for
+real Win32 code, not a rare one the way recursing into
+`RaiseException`/`RtlUnwind`/`EnumCalendarInfoW`'s own callback is.
+
+Found and fixed a real bug along the way, not in the new binding logic
+but in `Imports::new()` itself: `#[derive(Default)]` gives `windows`
+(an `Arc<Mutex<WindowSystem>>`) `WindowSystem::default()`, which
+leaves `next_atom` zeroed - real Windows's own first class atom is
+never `0`, so every single `RegisterClassExW` call failed
+(`TooManyClasses`) immediately, on the very first real class, until
+`Imports::new()` was fixed to explicitly reset it to
+`WindowSystem::new()`'s own real starting values after construction.
+
+Honest, named gaps: no class is ever pre-registered (a real system
+class - the dialog class, `"BUTTON"` - a guest never itself registers
+is simply `ClassNotFound`, the same real outcome actual Windows gives
+an unregistered name); `TranslateMessage` always `FALSE` (no real
+keyboard input source exists); `WM_PAINT` is never delivered (no real
+display exists yet, the same gap `tequila_window`'s own crate doc
+already names); `GetSystemMetrics` only answers `SM_CXSCREEN`/
+`SM_CYSCREEN`; `LoadStringW` always fails (no real `RT_STRING`
+resource-block parser exists yet); `MsgWaitForMultipleObjects` never
+genuinely blocks on a handle; `DestroyWindow` sends `WM_DESTROY`, not
+also the real `WM_NCDESTROY`. Fixture: `entry_windows32.c`, using real
+`<windows.h>` structs throughout (not hand-rolled byte layouts), so a
+real layout mismatch in the binding itself is what a failure would
+mean.
+
+## What's left
+
+`CreateProcessW` itself is still unbound - this session's own real
+finding is that binding it alone would not be independently testable
+against the real installer without also chasing down whatever crashes
+before `CreateWindowExW` (unrelated to this new surface's own
+correctness, not yet diagnosed). The `user32.dll` surface this session
+bound is deliberately narrower than everything real Win32 GUI code
+might need (no painting, no real input, no resource-string loading) -
+real, named gaps above, not a claim of completeness.
+
 # Next step: the remaining 3 of "do the 5 remaining items" bound -
 # VerSetConditionMask/VerifyVersionInfoW (after fixing a real Gate
 # EDX/ESP architecture bug that was blocking them honestly),

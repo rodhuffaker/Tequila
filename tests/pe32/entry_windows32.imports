@@ -1,0 +1,12 @@
+USER32.dll iat=0x00004058
+  CallWindowProcW hint=34
+  CreateWindowExW hint=120
+  DestroyWindow hint=183
+  DispatchMessageW hint=192
+  ExitWindowsEx hint=276
+  GetSystemMetrics hint=458
+  MessageBoxW hint=656
+  PeekMessageW hint=687
+  PostQuitMessage hint=692
+  RegisterClassExW hint=741
+  SetWindowLongW hint=899
