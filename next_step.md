@@ -1,3 +1,137 @@
+# Next step: the remaining 3 of "do the 5 remaining items" bound -
+# VerSetConditionMask/VerifyVersionInfoW (after fixing a real Gate
+# EDX/ESP architecture bug that was blocking them honestly),
+# EnumCalendarInfoW (this loader's first real guest-callback call),
+# and RaiseException (its own real fs:[0] search-pass walk) - leaving
+# only CreateProcessW and the user32.dll GUI surface, both real
+# architectural decisions, not bindings to grind out
+
+## Fixed a real Gate architecture bug before binding VerSetConditionMask/VerifyVersionInfoW
+
+The prior entry below named the real blocker precisely:
+`VerSetConditionMask` genuinely returns a 64-bit `ULONGLONG` in
+`EDX:EAX`, but `tequila_abi32::trampoline::resume32_addr()`'s own
+resume stub used EDX as an internal transport register for the
+resumed guest's new ESP - meaning every single gate call already left
+a real nonzero address in EDX on resume, invisible for ordinary
+u32-returning stdcall functions (EDX is fully volatile there) but a
+real, wrong answer for this one genuinely 64-bit-returning case.
+
+Fixed by routing ESP through a dedicated memory scratch slot instead
+(`trampoline::esp_scratch_addr()`), freeing EDX for a new
+`GateOutcome::ReturnWide { eax, edx }` variant - extending
+`tequila_gate_dispatch`'s own contract to a 6th out-pointer (passed via
+R9, SysV's own 6th integer argument register) and growing
+`tequila_gate_glue`'s own stack frame by one 16-byte unit (`sub/add
+rsp, 48`, not 32) to carry it, the same alignment discipline this
+file's own earlier entries already establish for this exact area.
+
+The first version of this fix used a single process-wide `OnceLock`
+for the scratch slot and stub page, which reintroduced a *third* real
+register-preservation-adjacent bug in this same area: ~30% intermittent
+failures in `tequila-abi32`'s own real-concurrent-host-threads tests,
+confirmed via 20+ repeated runs and a `git stash` A/B (0/8 failures on
+the pre-fix baseline) - two host threads racing to resume through the
+*same* shared ESP slot. Fixed by making both the scratch slot and the
+stub page thread-local, built lazily per host thread, mirroring the
+pre-existing `singleton_stub()` pattern `exit32_addr`/`resume_slot_addr`
+already use. Confirmed fixed with 30 consecutive release-mode and 15
+consecutive debug-mode runs, 0 failures either way.
+
+With that fixed, bound both `VerSetConditionMask` (Wine's own real
+3-bit-per-flag packing algorithm, `dlls/ntdll/unix/version.c`) and
+`VerifyVersionInfoW` (Wine's own real per-field comparison cascade and
+its real short-circuit rule, `dlls/kernel32/version.c`), evaluated
+against this loader's own already-committed `GetVersionExW` values.
+Fixtures: `entry_verconditionmask32.c`, `entry_verifyversioninfo32.c`.
+
+## EnumCalendarInfoW: this loader's first real guest-callback call
+
+Every earlier entry in this file noted the same real gap whenever a
+bound function's own real contract needed it: nothing in
+`tequila-loader32` had ever called *back* into 32-bit guest code from a
+native Gate handler before - only ever the other way around. Built it
+using the established `GateOutcome::Jump`/`Continuation` idiom (first
+built for `RtlUnwind`): the handler validates locale/calendar, looks up
+the requested `CALTYPE`, writes the real string into a fresh guest
+page, builds a fake call frame below the guest's own stack pointer, and
+`Jump`s directly into the guest's own callback function pointer: a
+shared `Continuation` receives its real return value but always
+resumes the *original* call with `EAX = 1`, matching real
+`EnumCalendarInfoW`'s own "TRUE regardless of the callback's own
+per-entry answer" contract.
+
+Caught a real bug, but in the fixture, not the binding: it passed
+literal `0` for `Locale` in every call, which this binding correctly
+rejects (only `LOCALE_USER_DEFAULT`/`LOCALE_SYSTEM_DEFAULT`/
+`LCID_EN_US` are real, honest, supported locales) - diagnosed by
+re-reading the binding's own validation, not by doubting it. Fixture:
+`entry_enumcalendarinfo32.c`.
+
+## RaiseException: a real fs:[0] search-pass walk, reusing RtlUnwind's own established idiom
+
+Earlier sessions deferred this as needing full register capture at an
+arbitrary call site - a real gap that still exists - but closer reading
+of real SEH semantics found the walk itself does not actually need it.
+Real compiler-generated handlers (`_except_handler3`/`4`) that decide to
+*handle* an exception never return a disposition for that case at all:
+they call `RtlUnwind` themselves (already bound) and jump directly to
+their own `__except` block, so this binding's own walk - exactly like
+`dispatch_seh`'s own hardware-fault loop - only ever actually observes
+`EXCEPTION_CONTINUE_SEARCH` in practice. Built as another
+`GateOutcome::Jump`/`Continuation` walk (`raise_step`, mirroring
+`unwind_step`'s own structure), with a real `EXCEPTION_RECORD`/`CONTEXT`
+built from the call's own real arguments (code, flags, and up to 15
+real `ExceptionInformation` entries) - general-purpose registers left
+genuinely `0`, a named gap (nothing preserves them for an ordinary call;
+see the method's own doc for why this is narrow in practice, not
+common: "continuing" a software-raised exception would just re-raise
+the same code).
+
+`EXCEPTION_CONTINUE_EXECUTION` is a deliberate, named exception to that
+reuse: unlike `dispatch_seh`'s own top-level hardware-fault path (which
+*can* honor it, via a completely separate full-context resume
+mechanism), this binding treats it identically to "unhandled" - there
+is no real captured register state to resume *with* in the first
+place, and `GateOutcome` itself has no variant for an arbitrary-register
+resume. An unhandled/end-of-chain exception matches real Windows's own
+default top-level behavior as closely as `GateOutcome`'s own vocabulary
+allows: every other thread is stopped (`terminate_other_threads`) before
+`GateOutcome::Exit(code)` ends this one, the real exception code itself
+becoming the exit value - the same real, observable convention an
+actual crashed Windows process's own exit code often carries.
+
+Found one real bug while building this, in the call-frame layout
+itself (not the concept): `ContextRecord` was written to the
+`EstablisherFrame` slot (`call_esp + 8`) instead of its own
+(`call_esp + 12`), with `EstablisherFrame` itself never written at all
+for the first call - caught immediately by the fixture's own
+deliberate-fault-on-wrong-data design (the access violation's own fault
+address, not a `0xDEADxxxx` sentinel, confirmed a genuinely wrong
+`EXCEPTION_RECORD`, not a believable-looking wrong answer). Fixture:
+`entry_raiseexception32.c`.
+
+## What's left of "do the 5 remaining items"
+
+Of the 5: `VerSetConditionMask`+`VerifyVersionInfoW` (together, via the
+Gate fix), `EnumCalendarInfoW`, and now `RaiseException` are done - 3
+of 5, or counting the pair separately, 4 of 6 individual imports.
+Genuinely remaining:
+
+- **`CreateProcessW`** - a real product/architecture decision, not a
+  binding to grind out: spawn a real host process, recursively nest
+  another loader invocation, or something else entirely. Not yet
+  analyzed in depth this session.
+- **`user32.dll`'s 12-function GUI surface** (`CreateWindowExW`,
+  `TranslateMessage`, `CallWindowProcW`, `PeekMessageW`,
+  `GetSystemMetrics`, `SetWindowLongW`, `MessageBoxW`, `DestroyWindow`,
+  `MsgWaitForMultipleObjects`, `LoadStringW`, `ExitWindowsEx`,
+  `DispatchMessageW`) plus the delay-imported `MessageBoxA` - likely
+  needs a real decision on whether `tequila-loader32` should take on a
+  `tequila-window`/`tequila-runtime` dependency for genuine GUI
+  integration, rather than something this crate should decide
+  unilaterally.
+
 # Next step: seven more real RootsMagic-12-Setup.exe imports bound
 # (GetModuleFileNameW, CompareStringW, GetVolumeInformationW,
 # VariantChangeType, ConvertStringSecurityDescriptorToSecurityDescriptorW,

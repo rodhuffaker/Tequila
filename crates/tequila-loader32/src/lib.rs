@@ -3732,6 +3732,172 @@ impl Imports {
         });
     }
 
+    /// Binds `KERNEL32.dll`'s `RaiseException` - a real installer
+    /// import, and a *software*-raised counterpart to the real
+    /// hardware-fault search [`dispatch_seh`] already performs, walking
+    /// the very same real `fs:[0]` chain through the very same real
+    /// cdecl handler-call protocol, but — unlike `dispatch_seh`, called
+    /// only from [`load_and_run_with_imports`]'s own top level, once the
+    /// guest's whole excursion has already ended in a Rust-visible
+    /// error — entirely through [`GateOutcome::Jump`]/[`Continuation`],
+    /// the same idiom `bind_standard_rtlunwind`/
+    /// `bind_standard_enum_calendar_info` already use for calling back
+    /// into guest code *without* ending the calling excursion: a
+    /// `RaiseException` call still has a real guest caller waiting for
+    /// it to behave like an ordinary call, should some handler decide
+    /// `EXCEPTION_CONTINUE_SEARCH`.
+    ///
+    /// A handler that instead decides to *handle* the exception never
+    /// needs anything special from this binding at all: real compiler-
+    /// generated SEH handler code (`_except_handler3`/`4` and
+    /// equivalents) that decides to run its own `__except` block does
+    /// so by calling `RtlUnwind` itself (already bound) and jumping
+    /// there directly - it never returns through the ordinary
+    /// `EXCEPTION_DISPOSITION` channel at all for that case, so this
+    /// walk only ever actually observes `EXCEPTION_CONTINUE_SEARCH` in
+    /// practice, exactly like `dispatch_seh`'s own loop.
+    ///
+    /// The one real, deliberately named gap is `EXCEPTION_CONTINUE_EXECUTION`
+    /// itself: resuming at the exact raise point with a handler-modified
+    /// register set is not supported here (treated identically to an
+    /// unhandled exception) even though `dispatch_seh`'s own hardware-
+    /// fault path *can* honor it. Two real reasons, not one: a
+    /// `RaiseException` call site has no real captured `EBX`/`ECX`/
+    /// `EDX`/`ESI`/`EDI`/`EBP` to resume *with* in the first place (not
+    /// saved anywhere by `tequila_gate_glue` — an ordinary call's
+    /// registers are fully volatile, so nothing preserves them for a
+    /// purpose like this); and even given real values, `GateOutcome`
+    /// itself has no variant that resumes with an arbitrary register
+    /// set the way `tequila_abi32::resume32_with_fs32_catching_faults`
+    /// can (only `ReturnWide`'s own narrow `EDX` case exists). In
+    /// practice this is a narrow gap, not a common one: a software
+    /// exception's own filter logic "continuing" would just call
+    /// `RaiseException` again with the same code, so real compiled code
+    /// essentially never asks for this.
+    ///
+    /// An end-of-chain/unhandled exception real Windows's own default
+    /// top-level filter would terminate the *whole* process for, same
+    /// as [`load_and_run_with_imports`]'s own top-level fault handling
+    /// already does for a hardware fault: every other thread is stopped
+    /// first ([`terminate_other_threads`]), then [`GateOutcome::Exit`]
+    /// ends this one, with the real exception code itself as the exit
+    /// value — the same real, observable convention an actual crashed
+    /// Windows process's own exit code often carries.
+    pub fn bind_standard_raise_exception(&mut self) {
+        let teb = Arc::clone(&self.teb);
+        let threads = Arc::clone(&self.threads);
+        let state: Arc<Mutex<Option<RaiseState>>> = Arc::new(Mutex::new(None));
+        let for_continuation = Arc::clone(&state);
+
+        let continuation = Continuation::new(move |disposition| {
+            let mut guard = for_continuation.lock().unwrap_or_else(|p| p.into_inner());
+            let raise_state = guard
+                .as_mut()
+                .expect("a Continuation only ever fires mid-walk, with state already set");
+            if disposition == EXCEPTION_CONTINUE_SEARCH {
+                return raise_step(raise_state);
+            }
+            // Any other disposition, EXCEPTION_CONTINUE_EXECUTION
+            // included, is a named, deliberate gap - see this method's
+            // own doc.
+            terminate_other_threads(&raise_state.threads);
+            GateOutcome::Exit(raise_state.exception_code)
+        });
+
+        self.bind_with_outcome("KERNEL32.dll", "RaiseException", 4, move |args| {
+            let (code, flags, num_args, args_ptr) = (args[0], args[1], args[2], args[3]);
+            let teb_addr = match *teb.lock().unwrap_or_else(|p| p.into_inner()) {
+                Some(addr) => addr,
+                // No real FS/TEB exists at all for this run - nothing
+                // to search, the real "completely unhandled" outcome.
+                None => {
+                    terminate_other_threads(&threads);
+                    return GateOutcome::Exit(code);
+                }
+            };
+
+            let (guest_esp, return_addr) = current_frame();
+            let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4 * 4);
+
+            let scratch_len = EXCEPTION_RECORD_SIZE.next_multiple_of(PAGE_SIZE);
+            let scratch_base = mmap32bit_at(0, scratch_len, PROT_READ | PROT_WRITE);
+            // Deliberately leaked - the same single-image, single-call
+            // process model `bind_standard_rtlunwind`'s own scratch
+            // already relies on (see that method's own doc on
+            // `UnwindState::record_addr`).
+            let record_addr = scratch_base as u32;
+            let context_addr = record_addr + EXCEPTION_RECORD_SIZE as u32;
+            let num_params = num_args.min(15);
+            // Safety: `scratch_base` is a fresh mapping, `scratch_len`
+            // bytes long, just allocated above with read/write
+            // permission - `EXCEPTION_RECORD_SIZE` plus the CONTEXT
+            // right after it fit well within it.
+            unsafe {
+                let scratch = std::slice::from_raw_parts_mut(scratch_base as *mut u8, scratch_len);
+                scratch[0..4].copy_from_slice(&code.to_le_bytes());
+                scratch[4..8].copy_from_slice(&flags.to_le_bytes());
+                scratch[8..12].copy_from_slice(&0u32.to_le_bytes()); // ExceptionRecord: not chained.
+                scratch[12..16].copy_from_slice(&return_addr.to_le_bytes()); // ExceptionAddress.
+                scratch[16..20].copy_from_slice(&num_params.to_le_bytes());
+                if args_ptr != 0 {
+                    for i in 0..num_params as usize {
+                        let value = ((args_ptr as usize + i * 4) as *const u32).read();
+                        let off = 20 + i * 4;
+                        scratch[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                // CONTEXT, i386 subset: CONTEXT_CONTROL | CONTEXT_INTEGER
+                // | CONTEXT_SEGMENTS, the same flags `dispatch_seh` itself
+                // claims - but every general register stays genuinely
+                // `0` here, a named gap (see this method's own doc) -
+                // only `Eip`/`Esp`/`SegCs`/`SegDs`/`SegEs` (the real
+                // values this call site genuinely has) are filled in.
+                let ctx = EXCEPTION_RECORD_SIZE;
+                scratch[ctx..ctx + 4].copy_from_slice(&0x0001_0007u32.to_le_bytes());
+                scratch[ctx + 148..ctx + 152].copy_from_slice(&u32::from(USER_DS_FLAT).to_le_bytes());
+                scratch[ctx + 152..ctx + 156].copy_from_slice(&u32::from(USER_DS_FLAT).to_le_bytes());
+                scratch[ctx + 184..ctx + 188].copy_from_slice(&return_addr.to_le_bytes()); // Eip.
+                scratch[ctx + 188..ctx + 192].copy_from_slice(&u32::from(USER_CS32).to_le_bytes());
+                scratch[ctx + 196..ctx + 200].copy_from_slice(&finish_esp.to_le_bytes()); // Esp.
+                scratch[ctx + 200..ctx + 204].copy_from_slice(&u32::from(USER_DS_FLAT).to_le_bytes());
+            }
+
+            let call_esp = guest_esp - ARG_SLACK - 4;
+            // Safety: `call_esp` is real headroom below the guest's own
+            // current stack pointer, just read via `current_frame()` -
+            // the same convention `dispatch_seh`'s and
+            // `bind_standard_rtlunwind`'s own `call_esp` already rely
+            // on. `[call_esp]` is this call's fake return address (a
+            // handler's own `ret` lands on the shared `Continuation`
+            // below); the four words above it are its real cdecl
+            // arguments, `(ExceptionRecord, EstablisherFrame,
+            // ContextRecord, DispatcherContext)` - `EstablisherFrame`
+            // filled in per call by `raise_step`, `DispatcherContext`
+            // always `0` - this loader never nests exceptions, the
+            // same honest gap `dispatch_seh`'s own dispatch already
+            // carries.
+            unsafe {
+                (call_esp as *mut u32).write(continuation.entry());
+                ((call_esp + 4) as *mut u32).write(record_addr);
+                ((call_esp + 12) as *mut u32).write(context_addr);
+                ((call_esp + 16) as *mut u32).write(0);
+            }
+
+            // Safety: `teb_addr` is a real, valid TEB; `ExceptionList`
+            // is `fs:[0]`, offset 0.
+            let rec = unsafe { (teb_addr as *const u32).read() };
+            let mut raise_state = RaiseState {
+                call_esp,
+                exception_code: code,
+                next_rec: rec,
+                threads: Arc::clone(&threads),
+            };
+            let outcome = raise_step(&mut raise_state);
+            *state.lock().unwrap_or_else(|p| p.into_inner()) = Some(raise_state);
+            outcome
+        });
+    }
+
     /// Binds `KERNEL32.dll`'s `MultiByteToWideChar`/`WideCharToMultiByte`
     /// — confirmed, via a fresh `objdump -p` of the real
     /// `RootsMagic-12-Setup.exe` installer's own import table, to be
@@ -7539,6 +7705,62 @@ fn unwind_step(state: &mut UnwindState) -> GateOutcome {
     }
 }
 
+/// What [`Imports::bind_standard_raise_exception`]'s own walk carries
+/// from one handler call to the next - the same reason [`UnwindState`]
+/// exists, for a search pass with no `target_frame`/chain-unlinking of
+/// its own (see [`raise_step`]'s own doc).
+struct RaiseState {
+    /// This call's own reserved patch of free guest stack - fixed for
+    /// the whole walk, see [`Imports::bind_standard_raise_exception`]'s
+    /// own doc for why it is safe to reuse across every handler call in
+    /// turn.
+    call_esp: u32,
+    /// Real Windows's own `ExceptionCode` - becomes this excursion's
+    /// own [`GateOutcome::Exit`] value if the chain ends unhandled.
+    exception_code: u32,
+    /// The next `EXCEPTION_REGISTRATION_RECORD` to call, or
+    /// [`SEH_END_OF_CHAIN`] once the walk is finished.
+    next_rec: u32,
+    threads: Arc<Mutex<HashMap<u32, Arc<ThreadRecord>>>>,
+}
+
+/// Calls whichever record `state.next_rec` currently names, or finishes
+/// the walk (end of chain) exactly as an unhandled exception really
+/// would — every other thread stopped first, then [`GateOutcome::Exit`]
+/// with the real exception code. Shared by
+/// [`Imports::bind_standard_raise_exception`]'s own gate handler (the
+/// walk's first call) and the [`Continuation`] every later call in the
+/// same walk lands back through — the same structure
+/// [`unwind_step`]/[`Imports::bind_standard_rtlunwind`] already
+/// establish, but for a search pass with no `target_frame` and no
+/// chain-unlinking of its own (a real search pass never modifies
+/// `fs:[0]` — see this binding's own doc for why only
+/// `EXCEPTION_CONTINUE_SEARCH` is ever actually observed here).
+fn raise_step(state: &mut RaiseState) -> GateOutcome {
+    if state.next_rec == SEH_END_OF_CHAIN {
+        terminate_other_threads(&state.threads);
+        return GateOutcome::Exit(state.exception_code);
+    }
+    let rec = state.next_rec;
+    // Safety: `rec` is a real record from the guest's own chain, the
+    // same trust `dispatch_seh`'s own loop already places in it.
+    let next = unsafe { (rec as *const u32).read() };
+    let handler = unsafe { ((rec + 4) as *const u32).read() };
+    state.next_rec = next;
+
+    // Safety: `call_esp + 8` is this walk's own reserved headroom,
+    // written once per call with this record's own `EstablisherFrame`
+    // - the real cdecl argument a handler call needs, the same
+    // convention `dispatch_seh`'s own call already relies on.
+    unsafe { ((state.call_esp + 8) as *mut u32).write(rec) };
+
+    GateOutcome::Jump {
+        eip: handler,
+        esp: state.call_esp,
+        eax: 0,
+    }
+}
+
 /// Walks `teb_addr`'s own `fs:[0]` SEH chain — the guest's own
 /// singly-linked `EXCEPTION_REGISTRATION_RECORD` list, `{ Next: u32,
 /// Handler: u32 }` pairs, `Next == `[`SEH_END_OF_CHAIN`]` ending it,
@@ -9916,6 +10138,39 @@ mod tests {
             result, 0x600D_F00D,
             "expected the fixture's own all-steps-succeeded sentinel, \
              not a 0xDEAD000N failure code naming which check failed"
+        );
+    }
+
+    #[test]
+    fn bind_standard_raise_exception_walks_the_real_chain_and_ends_unhandled() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_raiseexception32.exe installs two real EXCEPTION_
+        // REGISTRATION_RECORDs, then calls RaiseException with a made-up
+        // code and two real ExceptionInformation arguments. handler1
+        // unconditionally declines (ExceptionContinueSearch); handler2
+        // inspects its own real ExceptionRecord* and deliberately
+        // faults if the code/flags/NumberParameters/ExceptionInformation
+        // don't match exactly what was passed - a wrong or missing
+        // EXCEPTION_RECORD surfaces as Err(GuestFault(..)) here, a
+        // visibly different result from the expected outcome. With
+        // correct data it also declines, reaching the real end of
+        // chain - which this binding treats as a real unhandled
+        // exception: the whole excursion ends right there
+        // (GateOutcome::Exit), so the real exception code itself comes
+        // back as this call's own overall result, never entry()'s own
+        // "return 0x600DF00D" (which textually follows the call, but is
+        // never actually reached).
+        let exe = include_bytes!("../../../tests/pe32/entry_raiseexception32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_raise_exception();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run, with its own real EXCEPTION_RECORD data intact");
+        assert_eq!(
+            result, 0x2000_0042,
+            "RaiseException's own real code should reach the host directly, \
+             once both handlers decline and the real chain ends unhandled"
         );
     }
 
