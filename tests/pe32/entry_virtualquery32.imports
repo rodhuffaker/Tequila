@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003044
+  GetCurrentProcess hint=559
+  VirtualAlloc hint=1499
+  VirtualFree hint=1504
+  VirtualProtect hint=1508
+  VirtualQuery hint=1511
+  VirtualQueryEx hint=1512

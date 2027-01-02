@@ -971,14 +971,82 @@ impl Imports {
     /// succeeds as a no-op, since no allocation is ever actually
     /// grouped under a
     /// particular heap handle here to free along with it.
+    ///
+    /// `VirtualQuery(lpAddress, lpBuffer, dwLength)`/
+    /// `VirtualQueryEx(hProcess, lpAddress, lpBuffer, dwLength)`
+    /// report a real `MEMORY_BASIC_INFORMATION` - real
+    /// `NtQueryVirtualMemory`'s own `MemoryBasicInformation` class,
+    /// confirmed field-by-field against Wine's own
+    /// `dlls/ntdll/unix/virtual.c`
+    /// (`fill_basic_memory_info`/`get_basic_memory_info`), not
+    /// guessed: for an address inside this table's own tracked
+    /// `VirtualAlloc`/`HeapAlloc` region, `BaseAddress`/
+    /// `AllocationBase` are both that region's own real tracked base
+    /// and `Protect`/`AllocationProtect` both its own real tracked
+    /// protection (the same single stored value either way, since
+    /// this loader's own `VirtualProtect` above only ever re-protects
+    /// a tracked region as a whole, never splits it, so a tracked
+    /// allocation's creation-time and current protection are always
+    /// identical here, not two drifted values to track separately);
+    /// for any other real address, `/proc/self/maps` (the real
+    /// kernel-ground-truth parse `real_vma_containing` below uses,
+    /// the same one this crate's own `perms_at` test helper already
+    /// trusts) gives the real region's own base, size, and
+    /// protection directly - `State` is always `MEM_COMMIT` and
+    /// `Type` always `MEM_PRIVATE`, since every real mapping this
+    /// whole loader ever makes already is (confirmed in
+    /// `tequila_abi32::trampoline`'s own doc: always
+    /// `mmap32bit`/`mmap32bit_at`, anonymous and private, never
+    /// reserved-without-committing, never file-backed or shared). An
+    /// address inside no real mapping at all resumes `MEM_FREE`,
+    /// `PAGE_NOACCESS`, a zero `AllocationBase`/`AllocationProtect`/
+    /// `Type` (all four confirmed against that same Wine source's own
+    /// free-region case), with `RegionSize` running to the next real
+    /// mapped address `next_real_vma_start_after` finds, or to
+    /// `lpMaximumApplicationAddress + 1`
+    /// (`bind_standard_system_info`'s own real ceiling) when there is
+    /// none.
+    ///
+    /// One real, named gap this cannot close: real Windows's own
+    /// `AllocationBase`/`AllocationProtect` for a *sub-range* of a
+    /// single larger mapping that real `VirtualProtect` later
+    /// re-protected part of (the image's own per-section protection,
+    /// set by separate `mprotect32` calls on one single `mmap32bit_at`
+    /// mapping - see `load_and_run`'s own image-mapping code) would
+    /// still report the *whole original mapping's* own base/
+    /// protection, not each section's own; this loader has no record
+    /// of that original, larger mapping left by the time
+    /// `VirtualQuery` runs, so each section here is reported as if it
+    /// were its own separate allocation instead - correct for
+    /// `BaseAddress`/`RegionSize`/`Protect`/`State`/`Type` (the
+    /// fields a real probe of "is this address accessible" actually
+    /// needs), wrong only for `AllocationBase`/`AllocationProtect`
+    /// specifically, a field no fixture this loader ships actually
+    /// depends on.
     pub fn bind_standard_heap(&mut self) {
         const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_NOACCESS: u32 = 0x01;
         const PAGE_READONLY: u32 = 0x02;
         const PAGE_READWRITE: u32 = 0x04;
         const PAGE_EXECUTE: u32 = 0x10;
         const PAGE_EXECUTE_READ: u32 = 0x20;
         const PAGE_EXECUTE_READWRITE: u32 = 0x40;
         const PROCESS_HEAP: u32 = 1;
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_FREE: u32 = 0x1_0000;
+        const MEM_PRIVATE: u32 = 0x2_0000;
+        // `GetCurrentProcess`'s own pseudo handle (`bind_standard_
+        // system_info`'s own constant of the same real value,
+        // confirmed there against Wine's `dlls/kernelbase/process.c`)
+        // - the one `hProcess` `VirtualQueryEx` can honestly answer.
+        const GENERIC_HANDLE_MINUS_1: u32 = 0xFFFF_FFFF;
+        // `lpMaximumApplicationAddress` (`bind_standard_system_info`'s
+        // own `GetSystemInfo` field) plus one - the real ceiling a
+        // `MEM_FREE` region's own ground can never run past, since no
+        // real 32-bit guest pointer can ever name anything beyond it
+        // either.
+        const MAX_APP_ADDRESS_CEILING: u32 = 0x7FFF_0000;
+        const MEMORY_BASIC_INFORMATION_SIZE: u32 = 28; // Real 32-bit sizeof.
 
         fn win_prot_to_native(flags: u32) -> i32 {
             match flags {
@@ -989,6 +1057,163 @@ impl Imports {
                 PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE | PROT_EXEC,
                 _ => 0, // PAGE_NOACCESS, and anything this loader doesn't recognize.
             }
+        }
+
+        // The exact reverse of `win_prot_to_native` above - every
+        // real mapping this whole loader ever makes was itself
+        // protected through that same table, so inverting it is a
+        // real, not guessed, answer for `VirtualQuery`/
+        // `VirtualQueryEx`'s own `Protect`/`AllocationProtect`
+        // fields, confirmed consistent with `VirtualAlloc`'s own doc
+        // (`PAGE_NOACCESS` is this loader's one real value with no
+        // native bits at all, so no native bits at all means it,
+        // unambiguously, in both directions).
+        fn native_prot_to_win(prot: i32) -> u32 {
+            let (r, w, x) = (
+                prot & PROT_READ != 0,
+                prot & PROT_WRITE != 0,
+                prot & PROT_EXEC != 0,
+            );
+            match (x, w, r) {
+                (true, true, _) => PAGE_EXECUTE_READWRITE,
+                (true, false, true) => PAGE_EXECUTE_READ,
+                (true, false, false) => PAGE_EXECUTE,
+                (false, true, _) => PAGE_READWRITE,
+                (false, false, true) => PAGE_READONLY,
+                (false, false, false) => PAGE_NOACCESS,
+            }
+        }
+
+        // The one real VMA (`/proc/self/maps` line) containing
+        // `addr`, as `(start, end, native PROT_* bits)` - real,
+        // kernel-ground-truth geometry and protection (the same
+        // parse this crate's own `perms_at` test helper already
+        // trusts), not a guess. Confined to addresses under 4 GiB,
+        // since every mapping this whole loader ever makes is an
+        // `mmap32bit`/`mmap32bit_at` mapping there (confirmed in
+        // `tequila_abi32::trampoline`'s own doc) - a 64-bit host
+        // library, heap, or stack mapping at a real address no
+        // 32-bit guest pointer could ever name is never mistaken for
+        // guest memory. `None` means nothing real is mapped there at
+        // all.
+        fn real_vma_containing(addr: u32) -> Option<(u32, u32, i32)> {
+            let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+            for line in maps.lines() {
+                let mut fields = line.split_whitespace();
+                let range = fields.next()?;
+                let perms = fields.next()?;
+                let (start, end) = range.split_once('-')?;
+                let start = u64::from_str_radix(start, 16).ok()?;
+                let end = u64::from_str_radix(end, 16).ok()?;
+                if start >= 0x1_0000_0000 || !(start..end).contains(&u64::from(addr)) {
+                    continue;
+                }
+                let bytes = perms.as_bytes();
+                let mut prot = 0;
+                if bytes.first() == Some(&b'r') {
+                    prot |= PROT_READ;
+                }
+                if bytes.get(1) == Some(&b'w') {
+                    prot |= PROT_WRITE;
+                }
+                if bytes.get(2) == Some(&b'x') {
+                    prot |= PROT_EXEC;
+                }
+                return Some((start as u32, end as u32, prot));
+            }
+            None
+        }
+
+        // The real start of the nearest mapped VMA above `addr`,
+        // under 4 GiB - the real upper bound of a `MEM_FREE` region's
+        // own `RegionSize` (confirmed against Wine's own
+        // `dlls/ntdll/unix/virtual.c`'s `get_memory_region_size`,
+        // which reports exactly this: the next real view's own base,
+        // or the address space's own ceiling when there is none).
+        // `None` means nothing real is mapped above `addr` at all
+        // below 4 GiB, so the caller falls back to that same ceiling
+        // itself (`MAX_APP_ADDRESS_CEILING`).
+        fn next_real_vma_start_after(addr: u32) -> Option<u32> {
+            let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+            let mut best: Option<u64> = None;
+            for line in maps.lines() {
+                let range = line.split_whitespace().next()?;
+                let (start, _) = range.split_once('-')?;
+                let start = u64::from_str_radix(start, 16).ok()?;
+                if start >= 0x1_0000_0000 || start <= u64::from(addr) {
+                    continue;
+                }
+                best = Some(best.map_or(start, |b| b.min(start)));
+            }
+            best.map(|b| b as u32)
+        }
+
+        // `VirtualQuery`/`VirtualQueryEx`'s own real
+        // `MEMORY_BASIC_INFORMATION` - see `bind_standard_heap`'s own
+        // doc for the real Wine source this whole shape is confirmed
+        // against, and the one named gap (`AllocationBase`/
+        // `AllocationProtect`) it could not close. Writes the real
+        // 32-bit struct layout (`BaseAddress`, `AllocationBase`,
+        // `AllocationProtect`, `RegionSize`, `State`, `Protect`,
+        // `Type` - seven `u32` words, 28 bytes total, confirmed
+        // against MinGW's own `winnt.h`) at `out`, and returns
+        // `MEMORY_BASIC_INFORMATION_SIZE`, real `VirtualQuery`'s own
+        // documented success return (the real byte count written,
+        // always this struct's own fixed size whenever it succeeds
+        // at all).
+        fn fill_memory_basic_information(
+            sizes: &Mutex<HashMap<u32, (usize, u32)>>,
+            addr: u32,
+            out: u32,
+        ) -> u32 {
+            let base = addr & !(PAGE_SIZE as u32 - 1);
+            let tracked = sizes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|(&region_base, &(len, _))| {
+                    (region_base..region_base + len as u32).contains(&base)
+                })
+                .map(|(&region_base, &(len, protect))| (region_base, len as u32, protect));
+
+            let (region_base, region_len, win_protect, state, ty) =
+                if let Some((region_base, region_len, protect)) = tracked {
+                    (region_base, region_len, protect, MEM_COMMIT, MEM_PRIVATE)
+                } else if let Some((start, end, native_prot)) = real_vma_containing(base) {
+                    (
+                        start,
+                        end - start,
+                        native_prot_to_win(native_prot),
+                        MEM_COMMIT,
+                        MEM_PRIVATE,
+                    )
+                } else {
+                    let end = next_real_vma_start_after(base).unwrap_or(MAX_APP_ADDRESS_CEILING);
+                    (base, end - base, 0, MEM_FREE, 0)
+                };
+
+            let (alloc_base, alloc_protect, protect) = if state == MEM_FREE {
+                (0u32, 0u32, PAGE_NOACCESS)
+            } else {
+                (region_base, win_protect, win_protect)
+            };
+
+            // Safety: guest pointer, `MEMORY_BASIC_INFORMATION_SIZE`
+            // bytes, this loader's usual trusted-pointer contract;
+            // `VirtualQuery`/`VirtualQueryEx` below only ever call
+            // this once `dwLength` has already been checked to cover
+            // the whole struct.
+            unsafe {
+                let p = out as usize as *mut u32;
+                p.write(region_base);
+                p.add(1).write(alloc_base);
+                p.add(2).write(alloc_protect);
+                p.add(3).write(region_len);
+                p.add(4).write(state);
+                p.add(5).write(protect);
+                p.add(6).write(ty);
+            }
+            MEMORY_BASIC_INFORMATION_SIZE
         }
 
         // Every live VirtualAlloc/HeapAlloc mapping's own real length
@@ -1065,6 +1290,8 @@ impl Imports {
 
         self.bind("KERNEL32.dll", "GetProcessHeap", 0, move |_args| PROCESS_HEAP);
 
+        let for_vquery = Arc::clone(&sizes);
+        let for_vqueryex = Arc::clone(&sizes);
         let for_halloc = Arc::clone(&sizes);
         self.bind("KERNEL32.dll", "HeapAlloc", 3, move |args| {
             let requested = (args[2] as usize).max(1);
@@ -1118,6 +1345,21 @@ impl Imports {
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&args[0]),
             )
+        });
+
+        self.bind("KERNEL32.dll", "VirtualQuery", 3, move |args| {
+            if (args[2] as usize) < MEMORY_BASIC_INFORMATION_SIZE as usize {
+                return 0; // dwLength too small - real STATUS_INFO_LENGTH_MISMATCH.
+            }
+            fill_memory_basic_information(&for_vquery, args[0], args[1])
+        });
+        self.bind("KERNEL32.dll", "VirtualQueryEx", 4, move |args| {
+            if args[0] != GENERIC_HANDLE_MINUS_1
+                || (args[3] as usize) < MEMORY_BASIC_INFORMATION_SIZE as usize
+            {
+                return 0; // Another real process - a genuine gap, see this method's own doc.
+            }
+            fill_memory_basic_information(&for_vqueryex, args[1], args[2])
         });
     }
 
@@ -7096,6 +7338,32 @@ mod tests {
         // own still-running process reports STILL_ACTIVE through
         // GetExitCodeProcess, and any other handle honestly fails.
         let exe = include_bytes!("../../../tests/pe32/entry_heapcreate32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_heap();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_heap_virtualquery_reports_real_memory_basic_information() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_virtualquery32.exe's own entry() checks VirtualQuery
+        // on a real VirtualAlloc'd region's own base and middle (both
+        // report the same region base/size), after a real
+        // VirtualProtect to PAGE_READONLY, on a genuinely unmapped
+        // address (MEM_FREE/PAGE_NOACCESS), through VirtualQueryEx on
+        // GetCurrentProcess's own pseudo handle and on any other
+        // handle (fails), and with a dwLength too small for the real
+        // struct (fails too).
+        let exe = include_bytes!("../../../tests/pe32/entry_virtualquery32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_heap();
         imports.bind_standard_system_info();

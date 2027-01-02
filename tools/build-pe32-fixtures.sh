@@ -35,7 +35,7 @@ for src in "$root"/tests/pe32/entry_*.c; do
     name="$(basename "$src" .c)"
     extra=()
     case "$name" in
-        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32|entry_lasterror32|entry_getcurrentthreadid32|entry_writefile32|entry_gettickcount32|entry_heap32|entry_fileio32|entry_criticalsection32|entry_resources32|entry_resources_w32|entry_getprocaddress32|entry_rtlunwind32|entry_textconv32|entry_sysinfo32|entry_virtualprotect32|entry_heapcreate32|entry_tlsapi32|entry_threadprio32|entry_getsysteminfo32|entry_fileio_w32|entry_filesys_w32|entry_localeidentity32|entry_pathinfo_w32|entry_startupexc32|entry_comparestring32|entry_diskpath32|entry_findfile32|entry_syncevents32) extra=(-lkernel32) ;;
+        entry_imports32|entry_exitthread32|entry_terminateprocess32|entry_getcurrentprocessid32|entry_lasterror32|entry_getcurrentthreadid32|entry_writefile32|entry_gettickcount32|entry_heap32|entry_fileio32|entry_criticalsection32|entry_resources32|entry_resources_w32|entry_getprocaddress32|entry_rtlunwind32|entry_textconv32|entry_sysinfo32|entry_virtualprotect32|entry_heapcreate32|entry_tlsapi32|entry_threadprio32|entry_getsysteminfo32|entry_fileio_w32|entry_filesys_w32|entry_localeidentity32|entry_pathinfo_w32|entry_startupexc32|entry_comparestring32|entry_diskpath32|entry_findfile32|entry_syncevents32|entry_virtualquery32) extra=(-lkernel32) ;;
         entry_oleaut32|entry_safearray32) extra=(-loleaut32) ;;
         entry_registry32) extra=(-ladvapi32) ;;
         entry_tokenadmin32) extra=(-ladvapi32 -lkernel32) ;;
