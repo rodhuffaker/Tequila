@@ -80,17 +80,19 @@
 //! with trusted input, or input already sandboxed by some other means.
 
 use std::collections::HashMap;
+use std::os::unix::thread::JoinHandleExt;
 use std::sync::{Arc, Mutex};
 
 use tequila_abi32::{
     call32_catching_faults, call32_with_fs32_catching_faults, current_frame, fsgsbase_available,
-    mmap32bit, mmap32bit_at, mprotect32, munmap32, resume32_with_fs32_catching_faults,
-    Continuation, FaultFrame32, FaultKind32, Gate, GateOutcome, GuestContext32, PROT_EXEC,
-    PROT_READ, PROT_WRITE, USER_CS32, USER_DS_FLAT,
+    mmap32bit, mmap32bit_at, mprotect32, munmap32, register_current_thread,
+    resume32_with_fs32_catching_faults, request_suspend, Continuation, FaultFrame32, FaultKind32,
+    Gate, GateOutcome, GuestContext32, SuspendToken, PROT_EXEC, PROT_READ, PROT_WRITE, USER_CS32,
+    USER_DS_FLAT,
 };
 use tequila_pe::{
     ExportedFunction, PeError, PeImage32, Relocation, RelocationType, ResourceDirectory,
-    ResourceId, ResourceNode,
+    ResourceId, ResourceNode, TlsDirectory32,
 };
 
 extern "C" {
@@ -171,6 +173,127 @@ struct ExportContext {
     exports: Vec<ExportedFunction>,
 }
 
+/// Everything [`Imports::bind_standard_threads`]'s own `CreateThread`
+/// needs to build a *second* (third, ...) thread's own TEB/TLS block
+/// against the *same* already-loaded image every thread shares —
+/// [`load_and_run_with_imports`] sets this once, via
+/// [`Imports::set_thread_image_context`], right after [`build_teb`]
+/// runs for the main thread, the same point [`Imports::set_teb`]
+/// already captures the main thread's own TEB address.
+///
+/// `tls` is the image's already-parsed [`TlsDirectory32`] (`Copy`, so
+/// cheap to hand to every `CreateThread` call directly, unlike the
+/// [`PeImage32`] it came from, whose own borrowed lifetime ties it to
+/// the original file bytes — long out of scope by the time a guest
+/// calls `CreateThread`). `base`/`delta` are the same image-relative
+/// values [`build_teb`] itself already takes. `mem_ptr`/`mem_len`
+/// describe the image's own mapped, relocated memory — shared by
+/// every thread this loader ever runs, which is also why this struct
+/// is `Copy`: nothing here is thread-specific, only image-specific,
+/// and every `CreateThread` call reads the identical value.
+#[derive(Clone, Copy)]
+struct ThreadImageContext {
+    tls: Option<TlsDirectory32>,
+    base: usize,
+    delta: i64,
+    mem_ptr: usize,
+    mem_len: usize,
+}
+
+/// A created thread's own real exit code, shared between its
+/// [`ThreadRecord`] and its [`Waitable::Thread`] counterpart (the same
+/// `Arc`, created once by `CreateThread`) - `None` while it is still
+/// running, `Some` the instant it really finishes, with `cv` notified
+/// at that exact moment so [`Imports::bind_standard_sync_events`]'s own
+/// `WaitForSingleObject` can genuinely block a *different* real host
+/// thread on it rather than polling - safe to do now that no single
+/// lock serializes every guest excursion process-wide any more (see
+/// `tequila_abi32`'s own module doc for why that is true), unlike this
+/// same method's pre-`CreateThread` reasoning for why it could only
+/// ever resume immediately.
+struct ExitSignal {
+    code: Mutex<Option<u32>>,
+    cv: std::sync::Condvar,
+}
+
+/// One object [`Imports::bind_standard_sync_events`]'s own
+/// `WaitForSingleObject` binding can wait on, keyed by this table's own
+/// fake handle in [`Imports::waitables`] - an ordinary event
+/// (`CreateEventW`'s own real manual-reset/signaled pair) or a created
+/// thread (`Imports::bind_standard_threads`'s own `CreateThread`),
+/// sharing one lookup and one handle space exactly the way real
+/// Windows's own handle table does, rather than `WaitForSingleObject`
+/// needing to guess which of two separate tables a handle came from.
+enum Waitable {
+    Event {
+        manual_reset: bool,
+        signaled: bool,
+    },
+    /// `exit` is the *same* [`ExitSignal`] `Arc`
+    /// [`Imports::bind_standard_threads`] stores in its own
+    /// `ThreadRecord` - see that type's own doc. A thread handle that
+    /// has ever gone signaled stays signaled forever (real Windows's
+    /// own documented behavior - once a thread is gone, waiting on its
+    /// handle again still reports `WAIT_OBJECT_0` immediately), the
+    /// same as a manual-reset event, which is why this never resets
+    /// `exit.code` back to `None` on a wait the way
+    /// `WaitForSingleObject` resets an auto-reset event's `signaled`.
+    Thread { exit: Arc<ExitSignal> },
+}
+
+/// One real, created guest thread - [`Imports::bind_standard_threads`]'s
+/// own `CreateThread`/`SuspendThread`/`ResumeThread`/
+/// `GetExitCodeThread` all share this, keyed by the same fake handle
+/// their `Waitable::Thread` counterpart in [`Imports::waitables`] uses
+/// (the two are created together and always refer to the same thread).
+///
+/// `join` is the real `std::thread::JoinHandle` - `join.as_pthread_t()`
+/// is the real, directed target [`tequila_abi32::request_suspend`]
+/// delivers to, and no other thread. That, not `SIGSTOP`/`SIGCONT`
+/// (an earlier version of this struct's own doc claimed them safe
+/// here; a real, reproduced deadlock proved otherwise - Linux's
+/// stop/continue signals are always process-wide "group-stop", even
+/// when sent to one specific thread via `pthread_kill`, so suspending
+/// a worker this way suspended the *entire test process*, this same
+/// one included, with nothing left running to ever send the matching
+/// `SIGCONT`), is what makes real, preemptive, per-thread suspend
+/// actually work - see `tequila_abi32::suspend32`'s own module doc for
+/// the real mechanism (an ordinary, catchable signal whose handler
+/// blocks the interrupted thread itself on a private semaphore) and
+/// why it is safe at any point in a 32-bit excursion, `FS` included.
+///
+/// `suspend_token` is this thread's own half of that mechanism -
+/// `Some` only once the spawned host thread has itself called
+/// [`tequila_abi32::register_current_thread`], reported here
+/// alongside `tid` (same lock, same moment) so `CreateThread`'s own
+/// handler can block on both together before it ever hands the
+/// guest a handle to act on. `suspend_count` is this thread's own
+/// real Windows-style suspend count (`CREATE_SUSPENDED` starts it at
+/// `1`, an ordinary `CreateThread` at `0`) - bookkeeping only, purely
+/// for `SuspendThread`/`ResumeThread`'s own return values; the actual
+/// blocking comes from the signal mechanism (already running) or,
+/// for the one case nothing is running yet to suspend at all -
+/// `CREATE_SUSPENDED`'s own pre-start gate - an ordinary, synchronous
+/// [`SuspendToken::wait`] the new thread's own body makes on itself
+/// before it ever runs a byte of the guest's own entry point, unified
+/// with the signal-based case by sharing the identical token and the
+/// identical `resume()` call either way.
+struct ThreadRecord {
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// This thread's own real `gettid()` value, reported by the
+    /// spawned host thread itself the moment it starts - `None` for
+    /// the brief window before that, which `CreateThread`'s own
+    /// handler blocks on (via `tid_cv`) so it can hand the guest a
+    /// real `lpThreadId`, never one this loader made up.
+    tid: Mutex<Option<i32>>,
+    tid_cv: std::sync::Condvar,
+    /// This thread's own [`SuspendToken`], reported at the same
+    /// moment as `tid` - see this struct's own doc.
+    suspend_token: Mutex<Option<SuspendToken>>,
+    suspend_count: Mutex<i32>,
+    exit: Arc<ExitSignal>,
+}
+
 /// A set of real Win32 imports to bind, by (module, function name), each
 /// to a Rust closure: what [`load_and_run_with_imports`] resolves a
 /// guest's IAT slots against, through [`tequila_abi32::Gate`].
@@ -230,6 +353,31 @@ pub struct Imports {
     /// (`1252`, that locale's own real ANSI code page) already
     /// requires.
     thread_locale: Arc<Mutex<Option<u32>>>,
+    /// Set once, by [`Imports::set_thread_image_context`] - see that
+    /// type's own doc for why every [`Imports::bind_standard_threads`]
+    /// `CreateThread` call needs it.
+    thread_image_context: Arc<Mutex<Option<ThreadImageContext>>>,
+    /// Every object [`Imports::bind_standard_sync_events`]'s own
+    /// `WaitForSingleObject` can wait on, by this table's own fake
+    /// handle - shared with [`Imports::bind_standard_threads`] so one
+    /// `WaitForSingleObject` binding recognizes either kind. See
+    /// [`Waitable`]'s own doc.
+    waitables: Arc<Mutex<HashMap<u32, Waitable>>>,
+    /// The next fake handle [`Imports::waitables`] hands out - shared
+    /// across every kind of waitable this table ever creates (events,
+    /// threads), so two different kinds never collide on the same
+    /// handle value.
+    next_waitable_handle: Arc<Mutex<u32>>,
+    /// Every real, created guest thread, by the same fake handle its
+    /// [`Waitable::Thread`] counterpart in [`Imports::waitables`] uses,
+    /// read by [`Imports::bind_standard_threads`]'s own
+    /// `SuspendThread`/`ResumeThread`/`GetExitCodeThread`. A separate
+    /// table from `waitables`, not a third [`Waitable`] variant,
+    /// because only a `CreateThread`-family call ever needs a
+    /// [`ThreadRecord`] by handle, while only `WaitForSingleObject`
+    /// ever needs a [`Waitable`] by handle — the two tables share
+    /// handle *values*, not lookups.
+    threads: Arc<Mutex<HashMap<u32, Arc<ThreadRecord>>>>,
 }
 
 impl Imports {
@@ -1536,6 +1684,17 @@ impl Imports {
     /// back), but a deterministic, documented value beats leaving
     /// whatever garbage the guest's own stack or `.bss` already held,
     /// on the chance something else ever inspects it.
+    ///
+    /// A real, named gap once [`Imports::bind_standard_threads`] is
+    /// *also* bound: "never another thread already holding the
+    /// section" stops being true the moment a guest calls
+    /// `CreateThread`, and these no-ops do not become real mutual
+    /// exclusion to match - a guest whose created threads genuinely
+    /// race on a critical section to protect shared data (not just
+    /// call it unconditionally, like the CRT startup case above) can
+    /// see a real data race here that real Windows would not have
+    /// let through. Implementing a real, blocking, recursive-aware
+    /// critical section is out of this method's own scope for now.
     pub fn bind_standard_critical_section(&mut self) {
         /// The real size of 32-bit Windows's own `RTL_CRITICAL_SECTION`:
         /// `DebugInfo`/`LockCount`/`RecursionCount`/`OwningThread`/
@@ -1576,89 +1735,125 @@ impl Imports {
     /// (confirmed against Wine's own `dlls/kernelbase/sync.c`
     /// `CreateEventW`, which itself just folds `manual_reset`/
     /// `initial_state` into real `CREATE_EVENT_MANUAL_RESET`/
-    /// `CREATE_EVENT_INITIAL_SET` flags), not invented ones, but
-    /// genuinely scoped by this loader's own already-established fact
-    /// (see `bind_standard_critical_section` above): it runs exactly
-    /// one real guest thread. `lpEventAttributes` (real Windows
-    /// documents these as purely advisory) and `lpName` (a named
-    /// event only matters for *sharing* one with another real
-    /// process, and no second real process sharing this loader's own
-    /// address space ever exists) are both real, honestly ignored
-    /// gaps, not overlooked arguments — every `CreateEventW` call
-    /// always makes a genuinely fresh object.
+    /// `CREATE_EVENT_INITIAL_SET` flags), not invented ones.
+    /// `lpEventAttributes` (real Windows documents these as purely
+    /// advisory) and `lpName` (a named event only matters for
+    /// *sharing* one with another real process, and no second real
+    /// process sharing this loader's own address space ever exists)
+    /// are both real, honestly ignored gaps, not overlooked arguments
+    /// — every `CreateEventW` call always makes a genuinely fresh
+    /// object.
     ///
     /// `SetEvent`/`ResetEvent` set this object's own real signaled
     /// state directly; a handle neither one ever created is a real,
     /// honest failure (`FALSE`), the documented real
-    /// `ERROR_INVALID_HANDLE` shape. `WaitForSingleObject` on a
-    /// signaled object resumes immediately with real `WAIT_OBJECT_0`
-    /// — clearing it first for a real auto-reset event, real
-    /// Windows's own documented "a wait on an auto-reset event resets
-    /// it" contract, confirmed against the same source. On an
-    /// *unsignaled* one, or any handle this table never created at
-    /// all (this loader has no real thread or process object either,
-    /// with neither `CreateThread` nor `CreateProcessW` bound, so no
-    /// other real waitable kind can even exist here), it resumes
-    /// immediately too — a real, named, single-thread-only gap, not a
-    /// fabricated wait outcome: with exactly one real guest thread,
-    /// nothing could ever signal an object this same thread is itself
-    /// blocked waiting on, so genuinely blocking here, even for a
-    /// real `INFINITE` wait, would only ever hang this loader, never
-    /// resolve the way real Windows's own multi-threaded wait would.
-    /// An unknown handle resumes with real `WAIT_FAILED`; a known,
-    /// still-unsignaled one with real `WAIT_TIMEOUT` — the same real
-    /// return real Windows itself uses for an ordinary, genuine
-    /// timeout, which is the closest honest real shape for "this
-    /// loader cannot actually wait."
+    /// `ERROR_INVALID_HANDLE` shape.
+    ///
+    /// `WaitForSingleObject` on a *thread* handle
+    /// ([`Imports::bind_standard_threads`]'s own `CreateThread`) is a
+    /// real, genuine block on that thread's own completion — see
+    /// [`ExitSignal`]'s own doc for why that is safe to do now. On an
+    /// *event*, it still only ever resumes immediately: signaled
+    /// resumes with real `WAIT_OBJECT_0` — clearing it first for a
+    /// real auto-reset event, real Windows's own documented "a wait on
+    /// an auto-reset event resets it" contract, confirmed against the
+    /// same source — and unsignaled resumes with real `WAIT_TIMEOUT`
+    /// regardless of `dwMilliseconds`, a real, named gap predating
+    /// `CreateThread`: nothing yet lets one real guest thread wake
+    /// another that is blocked waiting on an *event* specifically (an
+    /// event's own `signaled` flag is set directly by `SetEvent`, with
+    /// nothing to notify a waiter the way a thread's own
+    /// [`ExitSignal`] does), so genuinely blocking here would only
+    /// ever risk hanging until the timeout regardless, not resolve the
+    /// way real Windows's own signal-and-wake would. An unknown handle
+    /// resumes with real `WAIT_FAILED`, the same for either kind.
     pub fn bind_standard_sync_events(&mut self) {
         const WAIT_OBJECT_0: u32 = 0;
         const WAIT_TIMEOUT: u32 = 258;
         const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+        const INFINITE: u32 = 0xFFFF_FFFF;
 
-        // Keyed by this table's own fake handle: (manual_reset, signaled).
-        let events: Arc<Mutex<HashMap<u32, (bool, bool)>>> = Arc::new(Mutex::new(HashMap::new()));
-        let next_handle = Arc::new(Mutex::new(0xE000_0000u32));
-
-        let for_create = Arc::clone(&events);
-        let handle_src = Arc::clone(&next_handle);
+        let for_create = Arc::clone(&self.waitables);
+        let handle_src = Arc::clone(&self.next_waitable_handle);
         self.bind("KERNEL32.dll", "CreateEventW", 4, move |args| {
             let manual_reset = args[1] != 0;
             let initial_state = args[2] != 0;
             let mut n = handle_src.lock().unwrap_or_else(|p| p.into_inner());
-            let handle = *n;
             *n += 0x10;
-            for_create
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(handle, (manual_reset, initial_state));
+            let handle = *n;
+            for_create.lock().unwrap_or_else(|p| p.into_inner()).insert(
+                handle,
+                Waitable::Event {
+                    manual_reset,
+                    signaled: initial_state,
+                },
+            );
             handle
         });
 
-        let for_set = Arc::clone(&events);
+        let for_set = Arc::clone(&self.waitables);
         self.bind("KERNEL32.dll", "SetEvent", 1, move |args| {
             match for_set.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&args[0]) {
-                Some((_, signaled)) => {
+                Some(Waitable::Event { signaled, .. }) => {
                     *signaled = true;
                     1
                 }
-                None => 0,
+                _ => 0,
             }
         });
 
-        let for_reset = Arc::clone(&events);
+        let for_reset = Arc::clone(&self.waitables);
         self.bind("KERNEL32.dll", "ResetEvent", 1, move |args| {
             match for_reset.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&args[0]) {
-                Some((_, signaled)) => {
+                Some(Waitable::Event { signaled, .. }) => {
                     *signaled = false;
                     1
                 }
-                None => 0,
+                _ => 0,
             }
         });
 
+        let waitables = Arc::clone(&self.waitables);
         self.bind("KERNEL32.dll", "WaitForSingleObject", 2, move |args| {
-            let mut table = events.lock().unwrap_or_else(|p| p.into_inner());
-            let Some((manual_reset, signaled)) = table.get_mut(&args[0]) else {
+            let handle = args[0];
+            let timeout_ms = args[1];
+            // A thread handle's own wait is a real, genuine block on a
+            // *different* `ExitSignal` — see that type's own doc for
+            // why blocking here is safe now — so it is pulled out from
+            // under `waitables`'s own lock before waiting on it, the
+            // same way a real Windows wait never holds its handle
+            // table locked for the wait's whole duration either.
+            let exit = match waitables.lock().unwrap_or_else(|p| p.into_inner()).get(&handle) {
+                Some(Waitable::Thread { exit }) => Some(Arc::clone(exit)),
+                Some(Waitable::Event { .. }) => None,
+                None => return WAIT_FAILED,
+            };
+            if let Some(exit) = exit {
+                let guard = exit.code.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.is_some() {
+                    return WAIT_OBJECT_0;
+                }
+                if timeout_ms == INFINITE {
+                    drop(
+                        exit.cv
+                            .wait_while(guard, |code| code.is_none())
+                            .unwrap_or_else(|p| p.into_inner()),
+                    );
+                    return WAIT_OBJECT_0;
+                }
+                let (guard, _) = exit
+                    .cv
+                    .wait_timeout_while(
+                        guard,
+                        std::time::Duration::from_millis(timeout_ms as u64),
+                        |code| code.is_none(),
+                    )
+                    .unwrap_or_else(|p| p.into_inner());
+                return if guard.is_some() { WAIT_OBJECT_0 } else { WAIT_TIMEOUT };
+            }
+
+            let mut table = waitables.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(Waitable::Event { manual_reset, signaled }) = table.get_mut(&handle) else {
                 return WAIT_FAILED;
             };
             if *signaled {
@@ -1669,6 +1864,346 @@ impl Imports {
             } else {
                 WAIT_TIMEOUT // An honest, named gap - see this method's own doc.
             }
+        });
+    }
+
+    /// Binds `KERNEL32.dll`'s `CreateThread`/`SuspendThread`/
+    /// `ResumeThread`/`GetExitCodeThread` to a real second (third, ...)
+    /// host thread per guest thread, on top of `tequila_abi32`'s own
+    /// genuine concurrency support (see that crate's module doc) -
+    /// this loader's own `bind_standard_critical_section`/
+    /// `bind_standard_sync_events` docs used to justify several
+    /// shortcuts by "this loader runs exactly one guest thread"; this
+    /// is the method that makes that no longer true, and
+    /// `WaitForSingleObject`'s own thread-handle branch above already
+    /// accounts for it.
+    ///
+    /// `CreateThread` replicates, for the new thread, exactly what
+    /// [`load_and_run_with_imports`] already does for the main one: a
+    /// fresh guest stack ([`mmap32bit_at`]), a fresh TEB/TLS block
+    /// ([`build_teb_with_tls`], against the same already-parsed
+    /// [`TlsDirectory32`] [`Imports::set_thread_image_context`]
+    /// recorded, since every thread in one process shares one
+    /// module's TLS *template* but gets its own, separate copy of the
+    /// data - real Windows's own documented meaning of "thread-local"),
+    /// and a call into [`call32_with_fs32_catching_faults`] (or, on a
+    /// host/image combination with no TEB at all, plain
+    /// [`call32_catching_faults`] - the same fallback
+    /// `load_and_run_with_imports` already takes). `lpParameter` is
+    /// written at `esp32 - ARG_SLACK`, the same proven-safe headroom
+    /// [`run_tls_callbacks`] already uses for its own stdcall
+    /// arguments, not `esp32` itself - see that constant's own doc for
+    /// the real crash that taught why.
+    ///
+    /// `dwStackSize == 0` means "use this loader's own default" (real
+    /// Windows's own documented meaning), matching
+    /// [`DEFAULT_STACK_SIZE`\]; any other value is rounded up to a
+    /// whole page, the coarsest unit [`mmap32bit_at`] can allocate at
+    /// all. `lpThreadAttributes` is ignored - purely advisory on real
+    /// Windows too, the same honest gap `CreateEventW`'s own
+    /// `lpEventAttributes` already is.
+    ///
+    /// `CREATE_SUSPENDED` starts the new thread's own `suspend_count`
+    /// at `1`: the spawned host thread runs far enough to register
+    /// itself for real suspend ([`register_current_thread`]) and
+    /// report both that and its own real thread id (for
+    /// `lpThreadId`), then makes one ordinary, synchronous
+    /// [`SuspendToken::wait`] on itself *before* executing a single
+    /// byte of the guest's own entry point - the same token
+    /// `SuspendThread`/`ResumeThread` use once the thread is actually
+    /// running, unified rather than two separate mechanisms (see
+    /// [`ThreadRecord`]'s own doc).
+    ///
+    /// `lpThreadId`, when non-null, gets this thread's own real
+    /// `gettid()` value - the same ground-truth-over-invented-value
+    /// discipline `GetCurrentThreadId` itself already follows
+    /// (`CreateThread`'s handler blocks briefly on the new thread's
+    /// own report of it, and of its suspend registration, before
+    /// returning, so neither is ever out of sync with what the guest
+    /// is handed). A guest never sees a thread id this loader made up.
+    ///
+    /// A thread whose entry point reaches `tequila_abi32`'s own exit
+    /// trampoline (an ordinary stdcall `ret`) exits with whatever it
+    /// left in `EAX`, exactly like the main thread's own entry point.
+    /// One a real SEH frame does not resolve, or that has none to try,
+    /// exits instead with [`UNHANDLED_THREAD_FAULT_EXIT_CODE`] - a
+    /// real, honest, named gap: real Windows's own top-level
+    /// unhandled-exception filter would normally end the whole
+    /// *process*, not just this one thread, and this loader does not
+    /// (yet) tear down every other created thread to match that.
+    ///
+    /// `SuspendThread` delivers a real, preemptive suspend signal via
+    /// [`request_suspend`] against the created thread's own
+    /// `JoinHandle` (`as_pthread_t()`), directly to that one thread
+    /// and no other; `ResumeThread` wakes it with
+    /// [`SuspendToken::resume`] - see `tequila_abi32::suspend32`'s own
+    /// module doc for why this, and not `SIGSTOP`/`SIGCONT`, is what
+    /// actually works, and [`ThreadRecord`]'s own doc for why it is
+    /// safe at any point in a 32-bit excursion, `FS` included. Either
+    /// on an unknown handle, or one whose thread has already really
+    /// exited, both resume with real Windows's own documented failure
+    /// return, `0xFFFFFFFF`, rather than a suspend count that would
+    /// never mean anything again.
+    ///
+    /// `GetExitCodeThread` reports real `STILL_ACTIVE`
+    /// (`STATUS_PENDING`, the same real constant
+    /// `GetExitCodeProcess` above already uses) while
+    /// [`ThreadRecord::exit`]'s own code is still `None`, and the real
+    /// value the thread left otherwise - never blocking, unlike
+    /// `WaitForSingleObject` on the same handle.
+    pub fn bind_standard_threads(&mut self) {
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const STILL_ACTIVE: u32 = 0x0000_0103;
+        const THREAD_FAILED: u32 = 0xFFFF_FFFF;
+
+        let ctx_src = Arc::clone(&self.thread_image_context);
+        let waitables = Arc::clone(&self.waitables);
+        let handle_src = Arc::clone(&self.next_waitable_handle);
+        let threads = Arc::clone(&self.threads);
+        self.bind("KERNEL32.dll", "CreateThread", 6, move |args| {
+            let requested_stack = args[1];
+            let start_address = args[2];
+            let parameter = args[3];
+            let creation_flags = args[4];
+            let thread_id_out = args[5];
+
+            let Some(ctx) = *ctx_src.lock().unwrap_or_else(|p| p.into_inner()) else {
+                return 0;
+            };
+
+            let stack_size = if requested_stack == 0 {
+                DEFAULT_STACK_SIZE
+            } else {
+                (requested_stack as usize).next_multiple_of(PAGE_SIZE)
+            };
+            let stack_base = mmap32bit_at(0, stack_size, PROT_READ | PROT_WRITE);
+            let stack_mapping = Mapping32::new(stack_base, stack_size);
+            let esp32 = (stack_base + stack_size) as u32;
+
+            // Safety: `ctx.mem_ptr`/`ctx.mem_len` describe the image's
+            // own mapped, relocated memory, recorded once by
+            // `load_and_run_with_imports` and still live - every
+            // created thread borrows the same bytes the same way,
+            // none of them ever resizing or unmapping it. When
+            // `mem_len` is `0` (a bare, image-less test context with
+            // no TLS directory to ever read `mem` at all -
+            // `build_teb_with_tls` only dereferences it inside its
+            // `Some(tls)` branch), a real `mem_ptr` of `0` would
+            // still violate `from_raw_parts_mut`'s own non-null
+            // requirement even for an empty slice - `NonNull::dangling`
+            // is Rust's own well-known-valid placeholder for exactly
+            // that case.
+            let mem_ptr = if ctx.mem_len == 0 {
+                std::ptr::NonNull::<u8>::dangling().as_ptr()
+            } else {
+                ctx.mem_ptr as *mut u8
+            };
+            let mem = unsafe { std::slice::from_raw_parts_mut(mem_ptr, ctx.mem_len) };
+            let built =
+                match build_teb_with_tls(ctx.tls, mem, ctx.base, ctx.delta, stack_base, esp32) {
+                    Ok(built) => built,
+                    Err(_) => return 0,
+                };
+            let (teb_mapping, data_mapping, teb_addr) = match built {
+                Some((teb_mapping, data_mapping, teb_addr)) => {
+                    (Some(teb_mapping), data_mapping, Some(teb_addr))
+                }
+                None => (None, None, None),
+            };
+
+            let create_suspended = creation_flags & CREATE_SUSPENDED != 0;
+            let exit = Arc::new(ExitSignal {
+                code: Mutex::new(None),
+                cv: std::sync::Condvar::new(),
+            });
+            let record = Arc::new(ThreadRecord {
+                join: Mutex::new(None),
+                tid: Mutex::new(None),
+                tid_cv: std::sync::Condvar::new(),
+                suspend_token: Mutex::new(None),
+                suspend_count: Mutex::new(if create_suspended { 1 } else { 0 }),
+                exit: Arc::clone(&exit),
+            });
+
+            let mut n = handle_src.lock().unwrap_or_else(|p| p.into_inner());
+            *n += 0x10;
+            let handle = *n;
+            drop(n);
+
+            threads
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(handle, Arc::clone(&record));
+            waitables
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(handle, Waitable::Thread { exit });
+
+            let body_record = Arc::clone(&record);
+            let join = std::thread::Builder::new()
+                .spawn(move || {
+                    // Safety: gettid() takes no arguments, returns a
+                    // plain integer, and cannot fail - the same call
+                    // `GetCurrentThreadId`'s own binding already makes.
+                    let tid = unsafe { gettid() };
+                    let token = register_current_thread();
+                    let own_wait = token.clone();
+                    body_record
+                        .tid
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .replace(tid);
+                    *body_record.suspend_token.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(token);
+                    body_record.tid_cv.notify_all();
+
+                    // `CREATE_SUSPENDED`'s own pre-start gate: an
+                    // ordinary, synchronous wait on this thread's own
+                    // token - see `ThreadRecord`'s own doc for why
+                    // this, not a separate mechanism, is what models
+                    // it, and why it is safe to call before this
+                    // thread has touched `FS` or anything
+                    // guest-related at all.
+                    if create_suspended {
+                        own_wait.wait();
+                    }
+
+                    let call_esp = esp32 - ARG_SLACK;
+                    // Safety: `call_esp` (`esp32 - ARG_SLACK`) is real
+                    // headroom below the top of the fresh, writable
+                    // guest stack just mapped above - the same margin
+                    // `run_tls_callbacks` already relies on for its
+                    // own stdcall arguments, for the same reason.
+                    unsafe { (call_esp as usize as *mut u32).write(parameter) };
+
+                    // Safety: `start_address` is whatever the guest
+                    // itself passed as `lpStartAddress` - trusted
+                    // exactly as much as `eip` in `load_and_run_with_imports`
+                    // itself is, no more, no less. `call_esp` and the
+                    // TEB, when present, are this thread's own, freshly
+                    // built above.
+                    let result = match teb_addr {
+                        Some(teb_addr) => unsafe {
+                            call32_with_fs32_catching_faults(start_address, call_esp, teb_addr)
+                        },
+                        None => unsafe { call32_catching_faults(start_address, call_esp) },
+                    };
+                    let code = match result {
+                        Ok(value) => value,
+                        Err(fault) => match teb_addr {
+                            Some(teb_addr) => dispatch_seh(teb_addr, &fault)
+                                .unwrap_or(UNHANDLED_THREAD_FAULT_EXIT_CODE),
+                            None => UNHANDLED_THREAD_FAULT_EXIT_CODE,
+                        },
+                    };
+
+                    *body_record.exit.code.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
+                    body_record.exit.cv.notify_all();
+
+                    // Keeping all three alive, by reference, until this
+                    // exact point: this thread's own stack/TEB/TLS-data
+                    // mappings must outlive every read or write this
+                    // closure itself makes into them, and nothing else
+                    // owns them - an explicit, deliberate final use,
+                    // not a no-op, since an unreferenced local capture
+                    // would otherwise be dropped by `spawn`'s own
+                    // caller instead, while this thread might still be
+                    // running.
+                    drop((teb_mapping, data_mapping, stack_mapping));
+                })
+                .expect("spawning a real host thread for CreateThread");
+
+            *record.join.lock().unwrap_or_else(|p| p.into_inner()) = Some(join);
+
+            let mut tid_guard = record.tid.lock().unwrap_or_else(|p| p.into_inner());
+            while tid_guard.is_none() {
+                tid_guard = record.tid_cv.wait(tid_guard).unwrap_or_else(|p| p.into_inner());
+            }
+            let tid = tid_guard.expect("just waited for Some");
+            drop(tid_guard);
+
+            if thread_id_out != 0 {
+                // Safety: guest pointer, this loader's usual
+                // trusted-pointer contract.
+                unsafe { (thread_id_out as usize as *mut u32).write(tid as u32) };
+            }
+
+            handle
+        });
+
+        let threads_for_suspend = Arc::clone(&self.threads);
+        self.bind("KERNEL32.dll", "SuspendThread", 1, move |args| {
+            let threads = threads_for_suspend.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = threads.get(&args[0]) else {
+                return THREAD_FAILED;
+            };
+            if record.exit.code.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                return THREAD_FAILED; // Real Windows: a dead thread can't be suspended either.
+            }
+            let mut count = record.suspend_count.lock().unwrap_or_else(|p| p.into_inner());
+            let previous = *count;
+            *count += 1;
+            drop(count);
+            if let Some(join) = &*record.join.lock().unwrap_or_else(|p| p.into_inner()) {
+                // `join.as_pthread_t()` - this same thread's own,
+                // still-live `JoinHandle` - targets exactly this one
+                // thread, and no other; see [`ThreadRecord`]'s own
+                // doc for why a real, preemptive signal-based suspend,
+                // not `SIGSTOP`, is what actually does that safely.
+                request_suspend(join.as_pthread_t());
+            }
+            previous as u32
+        });
+
+        let threads_for_resume = Arc::clone(&self.threads);
+        self.bind("KERNEL32.dll", "ResumeThread", 1, move |args| {
+            let threads = threads_for_resume.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = threads.get(&args[0]) else {
+                return THREAD_FAILED;
+            };
+            if record.exit.code.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                return THREAD_FAILED;
+            }
+            let mut count = record.suspend_count.lock().unwrap_or_else(|p| p.into_inner());
+            let previous = *count;
+            // Only an actually-outstanding suspend has a real wait to
+            // wake - calling `resume()` when `previous` was already
+            // `0` would instead pre-charge the semaphore for a
+            // *future* suspend, making it return immediately without
+            // ever really blocking.
+            if *count > 0 {
+                *count -= 1;
+                drop(count);
+                if let Some(token) = &*record.suspend_token.lock().unwrap_or_else(|p| p.into_inner())
+                {
+                    // Wakes whichever is currently outstanding - the
+                    // `CREATE_SUSPENDED` pre-start wait or one real
+                    // signal-delivered suspend - see [`ThreadRecord`]'s
+                    // own doc for why one token serves both.
+                    token.resume();
+                }
+            }
+            previous as u32
+        });
+
+        let threads_for_exit_code = Arc::clone(&self.threads);
+        self.bind("KERNEL32.dll", "GetExitCodeThread", 2, move |args| {
+            let threads = threads_for_exit_code.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = threads.get(&args[0]) else {
+                return 0;
+            };
+            let code = record
+                .exit
+                .code
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or(STILL_ACTIVE);
+            if args[1] != 0 {
+                // Safety: guest pointer, this loader's usual
+                // trusted-pointer contract.
+                unsafe { (args[1] as usize as *mut u32).write(code) };
+            }
+            1
         });
     }
 
@@ -1827,6 +2362,16 @@ impl Imports {
     /// address to give `RtlUnwind`'s own `fs:[0]` chain walk at all.
     fn set_teb(&self, teb_addr: u32) {
         *self.teb.lock().unwrap_or_else(|p| p.into_inner()) = Some(teb_addr);
+    }
+
+    /// As [`Imports::set_teb`], but for [`ThreadImageContext`] -
+    /// called once, by [`load_and_run_with_imports`], at the same
+    /// point, for the same reason: nothing before `build_teb` runs
+    /// for the main thread has this image's own parsed TLS directory
+    /// and mapped memory address ready to hand a later `CreateThread`
+    /// call.
+    fn set_thread_image_context(&self, ctx: ThreadImageContext) {
+        *self.thread_image_context.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx);
     }
 
     /// Binds `KERNEL32.dll`'s `GetModuleHandleA`/`GetModuleHandleW`/
@@ -4225,6 +4770,16 @@ impl RegistrySeed {
 const DEFAULT_STACK_SIZE: usize = 64 * 1024;
 const PAGE_SIZE: usize = 0x1000;
 
+/// [`Imports::bind_standard_threads`]'s own `CreateThread` gives a
+/// created thread this exit code when its own entry point faults and
+/// no SEH frame resolves it - an honest, named gap, not a guess at
+/// what real Windows would report: real Windows's own top-level
+/// unhandled-exception filter would normally end the whole *process*
+/// at that point (with that *exception's* own code, which really can
+/// vary), not just hand this one thread a fixed value - this loader
+/// does not (yet) tear down every other created thread to match that.
+const UNHANDLED_THREAD_FAULT_EXIT_CODE: u32 = 0xFFFF_FFFF;
+
 #[derive(Debug)]
 pub enum LoadError {
     Pe(PeError),
@@ -4596,6 +5151,17 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
         imports.set_teb(teb_addr);
     }
 
+    // As `set_teb` above, but for `Imports::bind_standard_threads`'s
+    // own `CreateThread` - see `ThreadImageContext`'s own doc for why
+    // it needs this and not the full `image`/`mem` themselves.
+    imports.set_thread_image_context(ThreadImageContext {
+        tls: image.tls_directory()?,
+        base,
+        delta,
+        mem_ptr: mem.as_mut_ptr() as usize,
+        mem_len: mem.len(),
+    });
+
     if let Some(teb_addr) = teb {
         run_tls_callbacks(&image, mem, base, delta, teb_addr, esp32)?;
     }
@@ -4628,25 +5194,45 @@ pub unsafe fn load_and_run_with_imports(data: &[u8], imports: &Imports) -> Resul
         Some(teb_addr) => unsafe { call32_with_fs32_catching_faults(eip, esp32, teb_addr) },
         None => unsafe { call32_catching_faults(eip, esp32) },
     };
-    let result = match result {
-        Ok(value) => value,
+    let outcome = match result {
+        Ok(value) => Ok(value),
         Err(fault) => match teb {
-            Some(teb_addr) => dispatch_seh(teb_addr, &fault)?,
-            None => return Err(LoadError::GuestFault(fault)),
+            Some(teb_addr) => dispatch_seh(teb_addr, &fault),
+            None => Err(LoadError::GuestFault(fault)),
         },
     };
 
-    // This loader supports exactly one image per call and nothing it ran
-    // can still reference this memory once call32 has returned (no
-    // guest threads, no callbacks into it), so every mapping is freed
-    // here — `_image_mapping`/`_stack_mapping`/`_tls_mappings` dropping
-    // at the end of this function — rather than leaked: a caller
-    // loading more than one image in the same process (as every test in
-    // this crate does) would otherwise exhaust low, under-4-GiB address
-    // space, or collide with the next image's own preferred-base hint,
-    // after only a few loads.
+    // This loader frees every mapping here — `_image_mapping`/
+    // `_stack_mapping`/`_tls_mappings` dropping at the end of this
+    // function — rather than leaking it, so that a caller loading more
+    // than one image in the same process (as every test in this crate
+    // does) does not exhaust low, under-4-GiB address space, or
+    // collide with the next image's own preferred-base hint, after
+    // only a few loads. That is only safe, though, when nothing this
+    // run started can still reference that memory once this function
+    // returns — true for `_stack_mapping`/`_teb_mappings` regardless
+    // (every thread `Imports::bind_standard_threads`'s own
+    // `CreateThread` creates already gets its own, separate stack and
+    // TEB, never the main thread's), but not for `_image_mapping`: a
+    // created thread runs the *same* mapped image, possibly for a
+    // long time after the main thread's own entry point has already
+    // returned. On *every* exit path below (not just the success
+    // one — an early `return` here would drop `_image_mapping` exactly
+    // as eagerly), if this run ever created a thread at all, this
+    // leaks the image mapping instead of freeing it: a real, bounded
+    // cost (the OS reclaims it at process exit regardless), not a
+    // genuine unbounded leak, and the only choice that does not risk a
+    // real use-after-free for whatever that thread is still doing.
+    if !imports
+        .threads
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+    {
+        std::mem::forget(_image_mapping);
+    }
 
-    Ok(result)
+    outcome
 }
 
 /// Generous but finite, same discipline as [`MAX_TLS_CALLBACKS`]: a
@@ -5080,6 +5666,25 @@ fn build_teb(
     stack_base: usize,
     stack_top: u32,
 ) -> Result<Option<(Mapping32, Option<Mapping32>, u32)>, LoadError> {
+    build_teb_with_tls(image.tls_directory()?, mem, base, delta, stack_base, stack_top)
+}
+
+/// [`build_teb`]'s own body, minus the `image.tls_directory()` call -
+/// split out so [`Imports::bind_standard_threads`]'s own `CreateThread`
+/// can build a second (third, ...) thread's TEB/TLS block against the
+/// *same* already-parsed [`TlsDirectory32`] without needing the whole
+/// [`PeImage32`] (whose own borrowed lifetime ties it to the original
+/// file bytes, long gone by the time a guest calls `CreateThread`) —
+/// only the already-extracted, `Copy` [`TlsDirectory32`] plus the
+/// still-live mapped image memory every thread shares.
+fn build_teb_with_tls(
+    tls: Option<TlsDirectory32>,
+    mem: &mut [u8],
+    base: usize,
+    delta: i64,
+    stack_base: usize,
+    stack_top: u32,
+) -> Result<Option<(Mapping32, Option<Mapping32>, u32)>, LoadError> {
     const TEB_EXCEPTION_LIST_OFFSET: usize = 0x00;
     const TEB_STACK_BASE_OFFSET: usize = 0x04;
     const TEB_STACK_LIMIT_OFFSET: usize = 0x08;
@@ -5091,7 +5696,6 @@ fn build_teb(
     const TEB_PAGE_SIZE: usize = PAGE_SIZE;
     const TLS_ARRAY_OFFSET: usize = 0x100;
 
-    let tls = image.tls_directory()?;
     if !fsgsbase_available() {
         return match tls {
             Some(_) => Err(LoadError::TlsRequiresFsgsbase),
@@ -5193,10 +5797,18 @@ const MAX_TLS_CALLBACKS: usize = 64;
 /// each with the real stdcall calling convention real Windows uses for
 /// them: `callback(DllHandle, Reason, Reserved)`, `DllHandle` the
 /// image's own base, `Reason` always `DLL_PROCESS_ATTACH` (`1`) —
-/// this loader has no other lifecycle event to report, since it never
-/// unloads an image or starts a second thread — and `Reserved` always
-/// `0`. Does nothing at all if `AddressOfCallBacks` is `0`, the
+/// called only once, for the main thread, right here — and `Reserved`
+/// always `0`. Does nothing at all if `AddressOfCallBacks` is `0`, the
 /// overwhelmingly common case (no callbacks declared).
+///
+/// A named, honest gap now that [`Imports::bind_standard_threads`]'s
+/// own `CreateThread` exists: real Windows also calls every one of
+/// these same callbacks with `Reason = DLL_THREAD_ATTACH` (`2`) for
+/// *every* new thread, not just the main one — `CreateThread` does not
+/// (yet) run them at all, so an image whose TLS callback genuinely
+/// depends on seeing that notification per thread runs with that much
+/// less initialization done for a created thread than real Windows
+/// would give it.
 ///
 /// Called with `teb_addr` already built and `stack_top` already
 /// allocated: a callback gets the *same* `FS`/TEB and the *same* guest
@@ -6543,6 +7155,247 @@ mod tests {
             result, 0x600D_F00D,
             "expected the fixture's own all-steps-succeeded sentinel, \
              not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    /// Invokes `module`::`name`'s own bound closure directly, the same
+    /// way [`load_and_run_with_imports`]'s own `Gate`-dispatch path
+    /// eventually would, but without needing a real PE32 fixture or a
+    /// calling guest at all - [`Imports::bind_standard_threads`]'s own
+    /// `CreateThread`/`SuspendThread`/`ResumeThread`/
+    /// `GetExitCodeThread` do not need an image loaded around them to
+    /// prove real, exactly as [`tequila_abi32`]'s own tests drive raw
+    /// guest machine code directly rather than through a full loader.
+    /// Panics on [`GateOutcome::Exit`]/[`GateOutcome::Jump`] - none of
+    /// the four imports this exercises ever produce either.
+    fn call_import(imports: &Imports, module: &str, name: &str, args: &[u32]) -> u32 {
+        let key = (module.to_ascii_lowercase(), name.to_ascii_lowercase());
+        let (_, handler) = imports.table.get(&key).expect("import must be bound");
+        match handler(args) {
+            GateOutcome::Return(value) => value,
+            GateOutcome::Exit(_) => panic!("{module}::{name} returned Exit, expected Return"),
+            GateOutcome::Jump { .. } => {
+                panic!("{module}::{name} returned Jump, expected Return")
+            }
+        }
+    }
+
+    /// A minimal [`ThreadImageContext`] for tests that drive
+    /// [`Imports::bind_standard_threads`] directly: no TLS directory
+    /// at all, so `base`/`delta`/`mem_ptr`/`mem_len` are never read by
+    /// [`build_teb_with_tls`] - see that function's own body, which
+    /// only ever touches them inside its `Some(tls)` branch.
+    fn bare_thread_image_context() -> ThreadImageContext {
+        ThreadImageContext {
+            tls: None,
+            base: 0,
+            delta: 0,
+            mem_ptr: 0,
+            mem_len: 0,
+        }
+    }
+
+    /// Writes `code` into a fresh, executable, low (`mmap32bit`) page
+    /// and returns its real guest address - the same "raw 32-bit
+    /// machine code, no PE32 image needed" fixture style
+    /// [`tequila_abi32`]'s own tests already use, for exactly the same
+    /// reason: a `CreateThread`-family test needs *some* real guest
+    /// code to run, not a real Windows image to load it from.
+    fn thread_proc_code(code: &[u8]) -> u32 {
+        let base = mmap32bit(PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
+        // Safety: `base` is a fresh mapping at least `PAGE_SIZE` bytes
+        // long, just allocated above with write permission, and
+        // `code` is always far smaller than one page in this module's
+        // own tests.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), base as *mut u8, code.len()) };
+        base as u32
+    }
+
+    /// A fresh, real guest (`mmap32bit`) address to receive an
+    /// out-parameter - `GetExitCodeThread`'s `lpExitCode` and
+    /// `CreateThread`'s `lpThreadId` are guest pointers, the same
+    /// trusted-pointer contract every other bound import already
+    /// relies on, never a raw host Rust stack address: the host's own
+    /// addresses do not fit in 32 bits at all, so passing one through
+    /// directly would silently truncate to an unrelated, wrong guest
+    /// address instead of the real one - found the hard way, by a
+    /// real `SIGSEGV` the first version of these tests produced by
+    /// doing exactly that.
+    fn guest_u32_slot() -> u32 {
+        mmap32bit(PAGE_SIZE, PROT_READ | PROT_WRITE) as u32
+    }
+
+    fn read_guest_u32(addr: u32) -> u32 {
+        // Safety: every caller here only ever reads back a slot
+        // [`guest_u32_slot`] itself just allocated.
+        unsafe { (addr as usize as *const u32).read() }
+    }
+
+    #[test]
+    fn create_thread_runs_a_real_second_host_thread_and_reports_its_real_exit_code() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // A real stdcall ThreadProc: EAX = *(ESP+4) (its own
+        // lpParameter) + 1, returned via `ret 4` (popping both its own
+        // return address and that one argument, the real stdcall
+        // callee-cleans-up convention) - exactly the shape
+        // `CreateThread`'s own doc says its `lpParameter` write
+        // matches.
+        let code = thread_proc_code(&[
+            0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0x40, // inc eax
+            0xC2, 0x04, 0x00, // ret 4
+        ]);
+
+        let mut imports = Imports::new();
+        imports.set_thread_image_context(bare_thread_image_context());
+        imports.bind_standard_threads();
+
+        let thread_id_slot = guest_u32_slot();
+        let handle = call_import(
+            &imports,
+            "KERNEL32.dll",
+            "CreateThread",
+            &[0, 0, code, 41, 0, thread_id_slot],
+        );
+        assert_ne!(handle, 0, "CreateThread should hand back a real, non-NULL handle");
+        assert_ne!(
+            read_guest_u32(thread_id_slot),
+            0,
+            "a real gettid() value, never this loader's own invented one"
+        );
+
+        const STILL_ACTIVE: u32 = 0x0000_0103;
+        let exit_code_slot = guest_u32_slot();
+        let mut exit_code = STILL_ACTIVE;
+        for _ in 0..200 {
+            let ok = call_import(
+                &imports,
+                "KERNEL32.dll",
+                "GetExitCodeThread",
+                &[handle, exit_code_slot],
+            );
+            assert_eq!(ok, 1, "a known handle must always succeed");
+            let reported = read_guest_u32(exit_code_slot);
+            if reported != STILL_ACTIVE {
+                exit_code = reported;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(exit_code, 42, "41 + 1, computed on a real second host thread");
+    }
+
+    #[test]
+    fn create_suspended_thread_does_not_run_until_resumed() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let code = thread_proc_code(&[
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+            0xC2, 0x04, 0x00, // ret 4
+        ]);
+
+        let mut imports = Imports::new();
+        imports.set_thread_image_context(bare_thread_image_context());
+        imports.bind_standard_threads();
+
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const STILL_ACTIVE: u32 = 0x0000_0103;
+        let handle = call_import(
+            &imports,
+            "KERNEL32.dll",
+            "CreateThread",
+            &[0, 0, code, 0, CREATE_SUSPENDED, 0],
+        );
+        assert_ne!(handle, 0);
+
+        // Real headroom: even a thread that *is* allowed to run would
+        // need real wall-clock time to reach its own `ret` - this is
+        // long enough to catch a `CREATE_SUSPENDED` that did not
+        // actually hold the gate closed, not a guess at "probably
+        // long enough".
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let exit_code_slot = guest_u32_slot();
+        call_import(&imports, "KERNEL32.dll", "GetExitCodeThread", &[handle, exit_code_slot]);
+        assert_eq!(
+            read_guest_u32(exit_code_slot),
+            STILL_ACTIVE,
+            "CREATE_SUSPENDED must keep the guest entry point from running at all"
+        );
+
+        let previous = call_import(&imports, "KERNEL32.dll", "ResumeThread", &[handle]);
+        assert_eq!(previous, 1, "ResumeThread reports the suspend count *before* this call");
+
+        let mut exit_code = STILL_ACTIVE;
+        for _ in 0..200 {
+            call_import(&imports, "KERNEL32.dll", "GetExitCodeThread", &[handle, exit_code_slot]);
+            let reported = read_guest_u32(exit_code_slot);
+            if reported != STILL_ACTIVE {
+                exit_code = reported;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(exit_code, 42, "ResumeThread must let the guest entry point actually run");
+    }
+
+    #[test]
+    fn suspend_thread_and_resume_thread_really_pause_and_continue_a_running_thread() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // A real stdcall ThreadProc that never stops on its own: EAX =
+        // *(ESP+4) (a counter address), then `inc dword ptr [eax]` in
+        // a tight, unconditional loop - this test's own `SuspendThread`
+        // call is what must actually stop it, not the guest code
+        // itself.
+        let code = thread_proc_code(&[
+            0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0xFF, 0x00, // loop: inc dword ptr [eax]
+            0xEB, 0xFC, // jmp loop
+        ]);
+
+        let counter_page = mmap32bit(PAGE_SIZE, PROT_READ | PROT_WRITE);
+        let counter_addr = counter_page as u32;
+        // Safety: `counter_page` is a fresh, writable mapping at least
+        // 4 bytes long, just allocated above.
+        let read_counter = || unsafe { (counter_addr as usize as *const u32).read() };
+
+        let mut imports = Imports::new();
+        imports.set_thread_image_context(bare_thread_image_context());
+        imports.bind_standard_threads();
+
+        let handle = call_import(
+            &imports,
+            "KERNEL32.dll",
+            "CreateThread",
+            &[0, 0, code, counter_addr, 0, 0],
+        );
+        assert_ne!(handle, 0);
+
+        // Real headroom for the real second host thread to actually
+        // start running before this suspends it - see
+        // `create_suspended_thread_does_not_run_until_resumed`'s own
+        // comment for the same reasoning in reverse.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let previous = call_import(&imports, "KERNEL32.dll", "SuspendThread", &[handle]);
+        assert_eq!(previous, 0, "SuspendThread reports the suspend count *before* this call");
+
+        // A brief window for a `SIGSTOP` already in flight to actually
+        // land, then two snapshots with real wall-clock time between
+        // them: a genuinely stopped thread cannot move the counter at
+        // all in that gap, unlike a merely slow one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let first = read_counter();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let second = read_counter();
+        assert_eq!(first, second, "a suspended thread must not advance its own guest code at all");
+
+        let resumed_previous = call_import(&imports, "KERNEL32.dll", "ResumeThread", &[handle]);
+        assert_eq!(resumed_previous, 1);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let third = read_counter();
+        assert!(
+            third > second,
+            "ResumeThread must let a real, already-running thread continue - counter was \
+             {second}, now {third}"
         );
     }
 
