@@ -221,6 +221,15 @@ pub struct Imports {
     /// result through the real `LocalAlloc`, and a real guest's own
     /// matching `LocalFree` call on it must find the same table.
     local_alloc_sizes: Arc<Mutex<HashMap<u32, usize>>>,
+    /// The current thread's real `LCID`, as
+    /// [`Imports::bind_standard_locale_identity`]'s own
+    /// `GetThreadLocale`/`SetThreadLocale` pair shares it — `None`
+    /// until a real `SetThreadLocale` call changes it, meaning "real
+    /// Windows's own default `0x0409` (English - United States)", the
+    /// one locale this loader's own already-committed `GetACP`
+    /// (`1252`, that locale's own real ANSI code page) already
+    /// requires.
+    thread_locale: Arc<Mutex<Option<u32>>>,
 }
 
 impl Imports {
@@ -1653,6 +1662,71 @@ impl Imports {
             }
             bytes.len() as u32
         });
+    }
+
+    /// Binds `KERNEL32.dll`'s UI-language/locale-identity cluster:
+    /// `GetUserDefaultUILanguage`/`GetSystemDefaultUILanguage`/
+    /// `GetUserDefaultLangID`/`GetThreadLocale`/`SetThreadLocale`/
+    /// `IsValidLocale` - the real installer's own "decide which
+    /// language to show" boilerplate (confirmed from its own
+    /// `objdump -p` import table).
+    ///
+    /// This loader models exactly one real locale throughout - real
+    /// Windows's own documented `0x0409` (English - United States),
+    /// the only `LANGID` consistent with [`Self::bind_standard_text_conversion`]'s
+    /// own already-committed `GetACP` answer (`1252`, `0x0409`'s own
+    /// real ANSI code page; confirmed against Wine's own
+    /// `dlls/kernelbase/locale.c`: `GetUserDefaultUILanguage`/
+    /// `GetSystemDefaultUILanguage`/`GetUserDefaultLangID` all
+    /// ultimately derive from the same one real `LCID`). All three
+    /// "default" queries resume with that same fixed real value -
+    /// not three independently guessed answers, the one real answer
+    /// every one of them reduces to on a system with only one real
+    /// locale installed, which describes every guest this loader
+    /// ever actually runs.
+    ///
+    /// `GetThreadLocale`/`SetThreadLocale` are genuinely mutable, not
+    /// just two more fixed answers: `SetThreadLocale` really does
+    /// change what a later `GetThreadLocale` call on the same thread
+    /// sees (via `thread_locale`), matching real Windows's own
+    /// per-thread state - but, since this loader only ever really
+    /// knows about the one locale above, `SetThreadLocale` honestly
+    /// only accepts that one real `LCID` (or the real meta-values
+    /// `LOCALE_USER_DEFAULT`/`LOCALE_SYSTEM_DEFAULT`, which resolve to
+    /// it), and genuinely fails with a real `FALSE` for anything
+    /// else - an honest, named gap, not a silent accept-anything.
+    /// `IsValidLocale` answers the same honest way: `TRUE` only for
+    /// the one real `LCID` this loader actually models, `FALSE` for
+    /// every other value, including the real meta-values
+    /// `LOCALE_NEUTRAL`/`LOCALE_USER_DEFAULT`/`LOCALE_SYSTEM_DEFAULT`
+    /// themselves - real Windows's own documented rule for those
+    /// three (confirmed against the same `locale.c`), not a
+    /// simplification.
+    pub fn bind_standard_locale_identity(&mut self) {
+        const LCID_EN_US: u32 = 0x0409;
+        const LOCALE_USER_DEFAULT: u32 = 0x0400;
+        const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800;
+
+        self.bind("KERNEL32.dll", "GetUserDefaultUILanguage", 0, |_args| LCID_EN_US);
+        self.bind("KERNEL32.dll", "GetSystemDefaultUILanguage", 0, |_args| LCID_EN_US);
+        self.bind("KERNEL32.dll", "GetUserDefaultLangID", 0, |_args| LCID_EN_US);
+
+        let for_get = Arc::clone(&self.thread_locale);
+        self.bind("KERNEL32.dll", "GetThreadLocale", 0, move |_args| {
+            for_get.lock().unwrap_or_else(|p| p.into_inner()).unwrap_or(LCID_EN_US)
+        });
+
+        let for_set = Arc::clone(&self.thread_locale);
+        self.bind("KERNEL32.dll", "SetThreadLocale", 1, move |args| {
+            let lcid = args[0];
+            if lcid != LCID_EN_US && lcid != LOCALE_USER_DEFAULT && lcid != LOCALE_SYSTEM_DEFAULT {
+                return 0; // Real FALSE path - see this method's own doc.
+            }
+            *for_set.lock().unwrap_or_else(|p| p.into_inner()) = Some(LCID_EN_US);
+            1
+        });
+
+        self.bind("KERNEL32.dll", "IsValidLocale", 2, |args| u32::from(args[0] == LCID_EN_US));
     }
 
     /// Binds `OLEAUT32.dll`'s `SysAllocStringLen`/`SysFreeString`/
@@ -5104,6 +5178,34 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_textconv32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_text_conversion();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_locale_identity_reports_and_mutates_the_one_real_locale() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_localeidentity32.exe exercises
+        // GetUserDefaultUILanguage/GetSystemDefaultUILanguage/
+        // GetUserDefaultLangID all reporting the same fixed real LCID
+        // (0x0409, English - United States); GetThreadLocale starting
+        // out at that same default; SetThreadLocale genuinely
+        // rejecting a made-up LCID while leaving the real state
+        // untouched, then accepting the real LOCALE_USER_DEFAULT
+        // meta-value and a later GetThreadLocale call seeing the
+        // change; and IsValidLocale being TRUE only for the one real
+        // LCID this loader models, FALSE for the real meta-values and
+        // a made-up value alike.
+        let exe = include_bytes!("../../../tests/pe32/entry_localeidentity32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_locale_identity();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

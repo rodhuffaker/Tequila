@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003044
+  GetSystemDefaultUILanguage hint=766
+  GetThreadLocale hint=802
+  GetUserDefaultLangID hint=823
+  GetUserDefaultUILanguage hint=825
+  IsValidLocale hint=953
+  SetThreadLocale hint=1389
