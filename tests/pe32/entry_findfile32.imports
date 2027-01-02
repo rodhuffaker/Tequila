@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00004044
+  CloseHandle hint=146
+  CreateFileW hint=218
+  FindClose hint=393
+  FindFirstFileW hint=404
+  GetTempPathW hint=792
+  WriteFile hint=1582

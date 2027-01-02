@@ -1322,6 +1322,188 @@ impl Imports {
         });
     }
 
+    /// Binds `KERNEL32.dll`'s `FindFirstFileW`/`FindClose` — deliberately
+    /// not `FindNextFileW` (unneeded by this loader's own real ground
+    /// truth, the `RootsMagic-12-Setup.exe` installer's own import
+    /// table, which imports `FindFirstFileW`/`FindClose` but not
+    /// `FindNextFileW` at all), so a real directory-enumeration
+    /// continuation is a gap this loader's one real caller genuinely
+    /// never exercises — `FindClose` here is a true no-op returning
+    /// `TRUE` for any handle, not real per-search state this loader
+    /// has no second call to ever resume.
+    ///
+    /// A pattern with no real DOS wildcard character (`*`/`?`) is
+    /// looked up directly via a real `lstat(2)` on the literal path —
+    /// real Windows's own documented behavior for a wildcard-free
+    /// name. A pattern that has one is matched against every real
+    /// entry a real `readdir(2)` of its directory gives, in whatever
+    /// order that real call returns them — an honest, named gap
+    /// (this is not guaranteed to be the same order real Windows's
+    /// own enumeration would give), not a fabricated ordering — using
+    /// the standard real DOS wildcard algorithm (`*` any real
+    /// sequence, including none; `?` exactly one real character),
+    /// case-folded the same real-ASCII-only way `CompareStringOrdinal`
+    /// above already is. The first real match, if any, fills the
+    /// result; no match is a real, honest `INVALID_HANDLE_VALUE`.
+    ///
+    /// `WIN32_FIND_DATAW` (confirmed 592 bytes against MinGW's own
+    /// `minwinbase.h`: `dwFileAttributes` + 3×`FILETIME` + 2×`DWORD`
+    /// file size + 2×`DWORD` reserved + a 260-`WCHAR` `cFileName` +
+    /// a 14-`WCHAR` `cAlternateFileName`) is filled from that same
+    /// real `lstat`: `dwFileAttributes` the identical real
+    /// `S_IFDIR`/writable-bit logic `GetFileAttributesW` above
+    /// already uses; `nFileSizeHigh`/`nFileSizeLow` the real `st_size`,
+    /// split; `ftLastWriteTime`/`ftLastAccessTime` the real
+    /// `st_mtime`/`st_atime`, converted to a real Win32 `FILETIME`
+    /// (100ns intervals since 1601-01-01, the documented, confirmed
+    /// `11_644_473_600`-second real epoch difference from Unix time).
+    /// `ftCreationTime` uses `st_ctime` — an honest, named stand-in:
+    /// most real POSIX filesystems track no true creation time at all
+    /// without a separate `statx(2)` call this loader does not make,
+    /// so the closest real inode-change time is used instead, not a
+    /// fabricated value. `cAlternateFileName` (the real legacy 8.3
+    /// short name) is left all-zero — this loader builds no real 8.3
+    /// name at all, and an empty short name is itself a real,
+    /// genuinely Windows-observable value (real NTFS with 8dot3
+    /// generation disabled reports exactly this), not a clear
+    /// fabrication.
+    pub fn bind_standard_find_files(&mut self) {
+        const INVALID_HANDLE_VALUE: u32 = 0xFFFF_FFFF;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const MAX_PATH: usize = 260;
+        const FIND_DATA_SIZE: usize = 4 + 8 * 3 + 4 + 4 + 4 + 4 + MAX_PATH * 2 + 14 * 2;
+        // The real Win32 epoch (1601-01-01) is this many seconds
+        // before the real Unix epoch (1970-01-01) - a documented,
+        // confirmed constant, not a guess.
+        const UNIX_TO_FILETIME_EPOCH_SECONDS: i64 = 11_644_473_600;
+
+        fn unix_to_filetime(secs: i64) -> u64 {
+            ((secs + UNIX_TO_FILETIME_EPOCH_SECONDS) * 10_000_000).max(0) as u64
+        }
+
+        fn ascii_lower(b: u8) -> u8 {
+            if b.is_ascii_uppercase() { b + (b'a' - b'A') } else { b }
+        }
+
+        fn dos_wildcard_match(name: &[u8], pattern: &[u8]) -> bool {
+            let (mut ni, mut pi) = (0usize, 0usize);
+            let mut backtrack: Option<(usize, usize)> = None;
+            while ni < name.len() {
+                if pi < pattern.len()
+                    && (pattern[pi] == b'?' || ascii_lower(pattern[pi]) == ascii_lower(name[ni]))
+                {
+                    ni += 1;
+                    pi += 1;
+                } else if pi < pattern.len() && pattern[pi] == b'*' {
+                    backtrack = Some((pi, ni));
+                    pi += 1;
+                } else if let Some((star_pi, star_ni)) = backtrack {
+                    pi = star_pi + 1;
+                    ni = star_ni + 1;
+                    backtrack = Some((star_pi, ni));
+                } else {
+                    return false;
+                }
+            }
+            while pi < pattern.len() && pattern[pi] == b'*' {
+                pi += 1;
+            }
+            pi == pattern.len()
+        }
+
+        fn fill_find_data(out: u32, name: &str, st: &libc::stat) {
+            let mut attrs = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            };
+            if st.st_mode & 0o200 == 0 {
+                attrs |= FILE_ATTRIBUTE_READONLY;
+            }
+            let mut bytes = vec![0u8; FIND_DATA_SIZE];
+            bytes[0..4].copy_from_slice(&attrs.to_le_bytes());
+            let creation = unix_to_filetime(st.st_ctime);
+            let access = unix_to_filetime(st.st_atime);
+            let write = unix_to_filetime(st.st_mtime);
+            bytes[4..12].copy_from_slice(&creation.to_le_bytes());
+            bytes[12..20].copy_from_slice(&access.to_le_bytes());
+            bytes[20..28].copy_from_slice(&write.to_le_bytes());
+            let size = st.st_size as u64;
+            bytes[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+            bytes[32..36].copy_from_slice(&((size & 0xFFFF_FFFF) as u32).to_le_bytes());
+            let wide: Vec<u16> = name.encode_utf16().take(MAX_PATH - 1).collect();
+            let name_off = 44;
+            for (i, unit) in wide.iter().enumerate() {
+                bytes[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            // Safety: `out` is the caller's own real guest
+            // `LPWIN32_FIND_DATAW`, `FIND_DATA_SIZE` bytes, this
+            // loader's usual trusted-pointer contract.
+            unsafe {
+                std::slice::from_raw_parts_mut(out as usize as *mut u8, FIND_DATA_SIZE)
+                    .copy_from_slice(&bytes);
+            }
+        }
+
+        self.bind("KERNEL32.dll", "FindFirstFileW", 2, |args| {
+            let path = read_wide_string(args[0]);
+            let out = args[1];
+            if path.is_empty() || out == 0 {
+                return INVALID_HANDLE_VALUE;
+            }
+            let (dir, pattern) = match path.rfind('/') {
+                Some(i) => (&path[..=i], &path[i + 1..]),
+                None => ("", path.as_str()),
+            };
+            let has_wildcard = pattern.contains('*') || pattern.contains('?');
+
+            if !has_wildcard {
+                let Ok(cpath) = std::ffi::CString::new(path.as_str()) else {
+                    return INVALID_HANDLE_VALUE;
+                };
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // Safety: `cpath` is a real, NUL-terminated C string,
+                // live for this call's own duration; `st` is a real,
+                // writable `libc::stat` this call owns.
+                if unsafe { libc::lstat(cpath.as_ptr(), std::ptr::addr_of_mut!(st)) } != 0 {
+                    return INVALID_HANDLE_VALUE;
+                }
+                fill_find_data(out, pattern, &st);
+                return 1; // This loader's one fixed, real FindFirstFileW handle - see this method's own doc.
+            }
+
+            let dir_for_scan = if dir.is_empty() { "." } else { &dir[..dir.len() - 1] };
+            let Ok(entries) = std::fs::read_dir(dir_for_scan) else {
+                return INVALID_HANDLE_VALUE;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !dos_wildcard_match(name.as_bytes(), pattern.as_bytes()) {
+                    continue;
+                }
+                let Ok(cpath) = std::ffi::CString::new(entry.path().to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                // Safety: `cpath` is a real, NUL-terminated C string,
+                // live for this call's own duration; `st` is a real,
+                // writable `libc::stat` this call owns.
+                if unsafe { libc::lstat(cpath.as_ptr(), std::ptr::addr_of_mut!(st)) } != 0 {
+                    continue;
+                }
+                fill_find_data(out, name, &st);
+                return 1;
+            }
+            INVALID_HANDLE_VALUE
+        });
+
+        self.bind("KERNEL32.dll", "FindClose", 1, |_args| 1);
+    }
+
     /// Binds `KERNEL32.dll`'s whole `CRITICAL_SECTION` family -
     /// `InitializeCriticalSection`/`InitializeCriticalSectionAndSpinCount`,
     /// `EnterCriticalSection`/`TryEnterCriticalSection`,
@@ -5899,6 +6081,32 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_charutil32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_text_conversion();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_find_files_findfirstfilew_and_findclose_match_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_findfile32.exe exercises a literal (wildcard-free)
+        // FindFirstFileW lookup against a real file this fixture just
+        // wrote (real attributes, real size, a real non-zero
+        // FILETIME, the real file name), a real DOS wildcard
+        // ("*.mrkr") match in the same real directory, a genuine
+        // INVALID_HANDLE_VALUE for a pattern matching nothing, and
+        // FindClose always succeeding.
+        let exe = include_bytes!("../../../tests/pe32/entry_findfile32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_console_output();
+        imports.bind_standard_file_io();
+        imports.bind_standard_find_files();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
