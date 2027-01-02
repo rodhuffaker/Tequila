@@ -116,6 +116,11 @@ extern "C" {
     /// The real `close(2)`, for `Imports::bind_standard_file_io`'s
     /// `CloseHandle` binding.
     fn close(fd: i32) -> i32;
+    /// The real `lseek(2)`, for `Imports::bind_standard_file_io`'s
+    /// `SetFilePointerEx` binding - this host is always x86_64 Linux
+    /// (see `tequila-host-linux`), where `off_t` is already a real
+    /// 64-bit `long`, so no `lseek64` distinction is needed.
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
 }
 
 const O_RDONLY: i32 = 0x0000;
@@ -123,6 +128,7 @@ const O_WRONLY: i32 = 0x0001;
 const O_CREAT: i32 = 0x0040;
 const O_EXCL: i32 = 0x0080;
 const O_TRUNC: i32 = 0x0200;
+const O_RDWR: i32 = 0x0002;
 
 /// One Rust function bound to a module+name pair, callable any number of
 /// times, by any number of loaded images sharing this table.
@@ -723,8 +729,9 @@ impl Imports {
     /// `CreateFileA`'s `lpFileName` is read as a real NUL-terminated
     /// guest string (the same trust in guest-supplied pointers this
     /// whole loader already places elsewhere); `dwDesiredAccess`'s
-    /// `GENERIC_READ`/`GENERIC_WRITE` bits map to `O_RDONLY`/
-    /// `O_WRONLY`/`O_RDWR`, and `dwCreationDisposition` to the real
+    /// `GENERIC_READ`/`GENERIC_WRITE` bits map to `O_RDONLY` (neither,
+    /// or `GENERIC_READ` alone), `O_WRONLY` (`GENERIC_WRITE` alone),
+    /// or `O_RDWR` (both together), and `dwCreationDisposition` to the real
     /// `O_CREAT`/`O_EXCL`/`O_TRUNC` combination matching each of
     /// `CREATE_NEW`/`CREATE_ALWAYS`/`OPEN_EXISTING`/`OPEN_ALWAYS`/
     /// `TRUNCATE_EXISTING`'s own real-Windows semantics; a newly
@@ -732,7 +739,11 @@ impl Imports {
     /// an attempt to model real Windows's own ACL-based permissions,
     /// which this loader does not implement at all. Failure (a
     /// negative real fd) resumes with `INVALID_HANDLE_VALUE`, real
-    /// `CreateFileA`'s own failure return.
+    /// `CreateFileA`'s own failure return. `CreateFileW` is the
+    /// identical real `open(2)` behind a real UTF-16LE decode (this
+    /// module's own shared [`read_wide_string`]) instead of a direct
+    /// guest `CStr` read - the same `open_flags` helper computes both
+    /// bindings' own real flags, so the two can never drift apart.
     ///
     /// `ReadFile` is `WriteFile`'s mirror image: a real `read(2)` into
     /// the guest's own buffer, with the real byte count stored at
@@ -749,6 +760,39 @@ impl Imports {
     /// succeeded regardless, since from the guest's own point of view
     /// (real Windows's `CloseHandle` on a real std handle really does
     /// close it) nothing distinguishes this from success.
+    ///
+    /// `SetFilePointerEx`'s `liDistanceToMove` is a real 8-byte
+    /// `LARGE_INTEGER` passed *by value* - on real 32-bit stdcall,
+    /// that means two consecutive stack slots (`LowPart` then
+    /// `HighPart`, the struct's own real field order), not a pointer -
+    /// confirmed against MinGW's own `winnt.h` layout, not assumed.
+    /// `dwMoveMethod`'s `FILE_BEGIN`/`FILE_CURRENT`/`FILE_END` map
+    /// directly onto a real `lseek(2)`'s own `SEEK_SET`/`SEEK_CUR`/
+    /// `SEEK_END` (confirmed against Wine's own
+    /// `dlls/kernelbase/file.c`: real `SetFilePointerEx` itself
+    /// computes the identical "distance from begin/current/end"
+    /// position `lseek` already does, then rejects a negative result -
+    /// exactly `lseek`'s own real `EINVAL` behavior, so one real
+    /// syscall does the whole job) - any other `dwMoveMethod` resumes
+    /// with `FALSE` without calling `lseek` at all, real Windows's own
+    /// `ERROR_INVALID_PARAMETER` path (no last-error integration, the
+    /// same named gap every other binding here already has). The new
+    /// position is stored at `lpNewFilePointer` only on success, and
+    /// only when that pointer is non-null - real `SetFilePointerEx`'s
+    /// own documented convention.
+    ///
+    /// `GetFileAttributesW` asks a real `stat(2)` (via the `libc` crate,
+    /// this loader's own established way to trust a real struct layout
+    /// rather than hand-declare one - see `GetLocalTime`'s own `tm`)
+    /// and reports `FILE_ATTRIBUTE_DIRECTORY` or `FILE_ATTRIBUTE_NORMAL`
+    /// from the real `S_IFDIR` bit, `FILE_ATTRIBUTE_READONLY` added
+    /// when the real owner-write bit is clear - an honest approximation
+    /// of real Windows's own separate, ACL-based read-only bit, which
+    /// this loader has no other model of at all (the same gap
+    /// `CreateFileA`'s own doc already names for file creation). A
+    /// failed `stat` (the file genuinely does not exist, most commonly)
+    /// resumes with `INVALID_FILE_ATTRIBUTES`, real
+    /// `GetFileAttributesW`'s own failure return.
     pub fn bind_standard_file_io(&mut self) {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_NEW: u32 = 1;
@@ -756,26 +800,37 @@ impl Imports {
         const OPEN_ALWAYS: u32 = 4;
         const TRUNCATE_EXISTING: u32 = 5;
         const INVALID_HANDLE_VALUE: u32 = 0xFFFF_FFFF;
+        const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const FILE_BEGIN: u32 = 0;
+        const FILE_CURRENT: u32 = 1;
+        const FILE_END: u32 = 2;
 
-        self.bind("KERNEL32.dll", "CreateFileA", 7, |args| {
-            let path_ptr = args[0] as usize as *const i8;
-            // Safety: the guest's own NUL-terminated string, the same
-            // trust this loader already places in guest pointers.
-            let path = unsafe { std::ffi::CStr::from_ptr(path_ptr) };
-
-            let access = args[1];
-            let mut flags = if access & GENERIC_WRITE != 0 {
-                O_WRONLY
-            } else {
-                O_RDONLY
+        fn open_flags(access: u32, disposition: u32) -> i32 {
+            const GENERIC_READ: u32 = 0x8000_0000;
+            let mut flags = match (access & GENERIC_READ != 0, access & GENERIC_WRITE != 0) {
+                (true, true) => O_RDWR,
+                (false, true) => O_WRONLY,
+                (_, false) => O_RDONLY,
             };
-            flags |= match args[4] {
+            flags |= match disposition {
                 CREATE_NEW => O_CREAT | O_EXCL,
                 CREATE_ALWAYS => O_CREAT | O_TRUNC,
                 OPEN_ALWAYS => O_CREAT,
                 TRUNCATE_EXISTING => O_TRUNC,
                 _ => 0, // OPEN_EXISTING, and anything else this loader doesn't recognize.
             };
+            flags
+        }
+
+        self.bind("KERNEL32.dll", "CreateFileA", 7, |args| {
+            let path_ptr = args[0] as usize as *const i8;
+            // Safety: the guest's own NUL-terminated string, the same
+            // trust this loader already places in guest pointers.
+            let path = unsafe { std::ffi::CStr::from_ptr(path_ptr) };
+            let flags = open_flags(args[1], args[4]);
 
             // Safety: `path`'s pointer is only used for the duration
             // of this real `open(2)` call.
@@ -785,6 +840,72 @@ impl Imports {
             } else {
                 fd as u32
             }
+        });
+
+        self.bind("KERNEL32.dll", "CreateFileW", 7, |args| {
+            let path = read_wide_string(args[0]);
+            let Ok(cpath) = std::ffi::CString::new(path) else {
+                return INVALID_HANDLE_VALUE; // an embedded NUL: no real path can contain one either.
+            };
+            let flags = open_flags(args[1], args[4]);
+
+            // Safety: `cpath` is a real, NUL-terminated C string, live
+            // for this real `open(2)` call's own duration.
+            let fd = unsafe { open(cpath.as_ptr(), flags, 0o644) };
+            if fd < 0 {
+                INVALID_HANDLE_VALUE
+            } else {
+                fd as u32
+            }
+        });
+
+        self.bind("KERNEL32.dll", "SetFilePointerEx", 5, |args| {
+            let fd = args[0] as i32;
+            let distance = (args[1] as u64 | ((args[2] as u64) << 32)) as i64;
+            let out_ptr = args[3];
+            let whence = match args[4] {
+                FILE_BEGIN => libc::SEEK_SET,
+                FILE_CURRENT => libc::SEEK_CUR,
+                FILE_END => libc::SEEK_END,
+                _ => return 0, // real ERROR_INVALID_PARAMETER path - see this method's own doc.
+            };
+            // Safety: `fd` is a real fd this table's own `CreateFileA`/
+            // `CreateFileW` handed out, or garbage - `lseek` on
+            // garbage just fails, the ordinary case this loader's
+            // return value already distinguishes.
+            let new_pos = unsafe { lseek(fd, distance, whence) };
+            if new_pos < 0 {
+                return 0;
+            }
+            if out_ptr != 0 {
+                // Safety: `out_ptr` is the caller's own
+                // `lpNewFilePointer`, a real guest `LARGE_INTEGER`.
+                unsafe { (out_ptr as usize as *mut i64).write(new_pos) };
+            }
+            1
+        });
+
+        self.bind("KERNEL32.dll", "GetFileAttributesW", 1, |args| {
+            let path = read_wide_string(args[0]);
+            let Ok(cpath) = std::ffi::CString::new(path) else {
+                return INVALID_FILE_ATTRIBUTES; // as CreateFileW above.
+            };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // Safety: `cpath` is a real, NUL-terminated C string, live
+            // for this call's own duration; `st` is a real, writable
+            // `libc::stat` this call owns.
+            if unsafe { libc::stat(cpath.as_ptr(), std::ptr::addr_of_mut!(st)) } != 0 {
+                return INVALID_FILE_ATTRIBUTES;
+            }
+            let mut attrs = if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            };
+            if st.st_mode & 0o200 == 0 {
+                attrs |= FILE_ATTRIBUTE_READONLY;
+            }
+            attrs
         });
 
         self.bind("KERNEL32.dll", "ReadFile", 5, |args| {
@@ -2044,27 +2165,6 @@ impl Imports {
         const ERROR_INVALID_PARAMETER: u32 = 87;
         const ERROR_MORE_DATA: u32 = 234;
 
-        fn read_wide_string(ptr: u32) -> String {
-            if ptr == 0 {
-                return String::new();
-            }
-            let mut units = Vec::new();
-            let mut p = ptr as usize as *const u16;
-            loop {
-                // Safety: a real NUL-terminated UTF-16LE guest string
-                // has a real `u16` 0 somewhere at or after `ptr`, the
-                // same contract `bind_standard_text_conversion`'s own
-                // `WideCharToMultiByte` already relies on.
-                let unit = unsafe { p.read_unaligned() };
-                if unit == 0 {
-                    break;
-                }
-                units.push(unit);
-                p = p.wrapping_add(1);
-            }
-            String::from_utf16_lossy(&units)
-        }
-
         fn path_of(state: &RegistryState, hkey: u32) -> Option<String> {
             if is_predefined_hkey(hkey) {
                 return Some(format!("{hkey:08x}"));
@@ -2614,6 +2714,35 @@ fn variant_copy(sizes: &Mutex<HashMap<u32, usize>>, dest: usize, src: usize) {
         let copied = alloc_bstr(sizes, content, len_units);
         unsafe { ((dest + 8) as *mut u32).write(copied) };
     }
+}
+
+/// Reads a real, NUL-terminated UTF-16LE guest string at `ptr` (`""`
+/// for a NULL `ptr` - the convenient, not strictly real, reading every
+/// one of this module's own callers already wants rather than a real
+/// crash on a NULL `LPCWSTR`). Module-level, not private to any one
+/// binding's own closure, since every wide-string-consuming Win32
+/// import this loader binds needs the identical real decode -
+/// [`Imports::bind_standard_registry`]'s own key/value names and
+/// [`Imports::bind_standard_file_io`]'s own `CreateFileW` path both do.
+fn read_wide_string(ptr: u32) -> String {
+    if ptr == 0 {
+        return String::new();
+    }
+    let mut units = Vec::new();
+    let mut p = ptr as usize as *const u16;
+    loop {
+        // Safety: a real NUL-terminated UTF-16LE guest string has a
+        // real `u16` 0 somewhere at or after `ptr`, the same contract
+        // `bind_standard_text_conversion`'s own `WideCharToMultiByte`
+        // already relies on.
+        let unit = unsafe { p.read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        p = p.wrapping_add(1);
+    }
+    String::from_utf16_lossy(&units)
 }
 
 /// Real Windows's five predefined registry roots this loader
@@ -4424,6 +4553,34 @@ mod tests {
         // too, is what the fixture's first CreateFileA'd write
         // actually calls - not a second, separate WriteFile).
         let exe = include_bytes!("../../../tests/pe32/entry_fileio32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_console_output();
+        imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_file_io_createfilew_setfilepointerex_and_getfileattributesw_match_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_fileio_w32.exe's own entry() writes a known message
+        // through a real wide path, then re-reads slices of it after
+        // SetFilePointerEx(FILE_BEGIN)/(FILE_CURRENT)/(FILE_END) (the
+        // last with a negative offset, the file's own real tail), and
+        // rejects an unrecognized dwMoveMethod without ever calling
+        // lseek at all. Then checks GetFileAttributesW on that same
+        // file (FILE_ATTRIBUTE_NORMAL), on "/tmp" itself
+        // (FILE_ATTRIBUTE_DIRECTORY), and on a path that genuinely
+        // does not exist (INVALID_FILE_ATTRIBUTES) - returning one of
+        // several distinct sentinels naming exactly which step failed.
+        let exe = include_bytes!("../../../tests/pe32/entry_fileio_w32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_console_output();
         imports.bind_standard_file_io();

@@ -1,0 +1,7 @@
+KERNEL32.dll iat=0x00003044
+  CloseHandle hint=146
+  CreateFileW hint=218
+  GetFileAttributesW hint=605
+  ReadFile hint=1187
+  SetFilePointerEx hint=1327
+  WriteFile hint=1582
