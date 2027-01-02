@@ -1,0 +1,11 @@
+KERNEL32.dll iat=0x00003054
+  CloseHandle hint=146
+  CreateDirectoryW hint=201
+  CreateFileW hint=218
+  DeleteFileW hint=294
+  GetFileAttributesW hint=605
+  ReadFile hint=1187
+  RemoveDirectoryW hint=1219
+  SetEndOfFile hint=1308
+  SetFilePointerEx hint=1327
+  WriteFile hint=1582

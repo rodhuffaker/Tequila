@@ -121,6 +121,19 @@ extern "C" {
     /// (see `tequila-host-linux`), where `off_t` is already a real
     /// 64-bit `long`, so no `lseek64` distinction is needed.
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    /// The real `mkdir(2)`, for `Imports::bind_standard_file_io`'s
+    /// `CreateDirectoryW` binding.
+    fn mkdir(path: *const i8, mode: u32) -> i32;
+    /// The real `rmdir(2)`, for `Imports::bind_standard_file_io`'s
+    /// `RemoveDirectoryW` binding.
+    fn rmdir(path: *const i8) -> i32;
+    /// The real `unlink(2)`, for `Imports::bind_standard_file_io`'s
+    /// `DeleteFileW` binding.
+    fn unlink(path: *const i8) -> i32;
+    /// The real `ftruncate(2)`, for `Imports::bind_standard_file_io`'s
+    /// `SetEndOfFile` binding - `off_t` is `i64` here for the same
+    /// reason `lseek`'s own declaration above already is.
+    fn ftruncate(fd: i32, length: i64) -> i32;
 }
 
 const O_RDONLY: i32 = 0x0000;
@@ -793,6 +806,32 @@ impl Imports {
     /// failed `stat` (the file genuinely does not exist, most commonly)
     /// resumes with `INVALID_FILE_ATTRIBUTES`, real
     /// `GetFileAttributesW`'s own failure return.
+    ///
+    /// `CreateDirectoryW`/`RemoveDirectoryW`/`DeleteFileW` are real
+    /// `mkdir(2)`/`rmdir(2)`/`unlink(2)` calls against the same decoded
+    /// wide path `CreateFileW`/`GetFileAttributesW` already use - a
+    /// real `mkdir` already refuses an existing path
+    /// (`ERROR_ALREADY_EXISTS`'s own real cause, `EEXIST`), a real
+    /// `rmdir` already refuses a non-directory, and a real `unlink`
+    /// already refuses a directory (`EISDIR`) - exactly the
+    /// restrictions real `CreateDirectoryW`'s own `FILE_CREATE`
+    /// disposition and real `RemoveDirectoryW`/`DeleteFileW`'s own
+    /// `FILE_DIRECTORY_FILE`/`FILE_NON_DIRECTORY_FILE` flags enforce
+    /// (confirmed against Wine's own `dlls/kernelbase/file.c`), so one
+    /// real syscall each does the whole job without this loader
+    /// separately checking any of it. A new directory gets real mode
+    /// `0o755` - the directory counterpart of `CreateFileA`'s own
+    /// honest `0o644` default, not an attempt at real Windows ACLs.
+    ///
+    /// `SetEndOfFile` truncates or extends the file to its handle's
+    /// own *current* real file position - not a separate length
+    /// argument, since real `SetEndOfFile` has none (confirmed against
+    /// Wine's own `dlls/kernelbase/file.c`: it queries
+    /// `FilePositionInformation`, i.e. exactly where this loader's own
+    /// `SetFilePointerEx`/`CreateFileA`/`CreateFileW` already leave the
+    /// real fd's offset, then sets `FileEndOfFileInformation` to that
+    /// same value) - a real `lseek(fd, 0, SEEK_CUR)` query followed by
+    /// a real `ftruncate(2)` to that position, not a guess.
     pub fn bind_standard_file_io(&mut self) {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_NEW: u32 = 1;
@@ -906,6 +945,47 @@ impl Imports {
                 attrs |= FILE_ATTRIBUTE_READONLY;
             }
             attrs
+        });
+
+        self.bind("KERNEL32.dll", "CreateDirectoryW", 2, |args| {
+            let path = read_wide_string(args[0]);
+            let Ok(cpath) = std::ffi::CString::new(path) else {
+                return 0; // as CreateFileW above.
+            };
+            // Safety: `cpath` is a real, NUL-terminated C string, live
+            // for this real `mkdir(2)` call's own duration.
+            u32::from(unsafe { mkdir(cpath.as_ptr(), 0o755) } == 0)
+        });
+
+        self.bind("KERNEL32.dll", "RemoveDirectoryW", 1, |args| {
+            let path = read_wide_string(args[0]);
+            let Ok(cpath) = std::ffi::CString::new(path) else {
+                return 0;
+            };
+            // Safety: as CreateDirectoryW above, for a real `rmdir(2)`.
+            u32::from(unsafe { rmdir(cpath.as_ptr()) } == 0)
+        });
+
+        self.bind("KERNEL32.dll", "DeleteFileW", 1, |args| {
+            let path = read_wide_string(args[0]);
+            let Ok(cpath) = std::ffi::CString::new(path) else {
+                return 0;
+            };
+            // Safety: as CreateDirectoryW above, for a real `unlink(2)`.
+            u32::from(unsafe { unlink(cpath.as_ptr()) } == 0)
+        });
+
+        self.bind("KERNEL32.dll", "SetEndOfFile", 1, |args| {
+            let fd = args[0] as i32;
+            // Safety: `fd` is a real fd this table's own `CreateFileA`/
+            // `CreateFileW` handed out, or garbage - both calls below
+            // just fail on garbage, the ordinary case this loader's
+            // return value already distinguishes.
+            let pos = unsafe { lseek(fd, 0, libc::SEEK_CUR) };
+            if pos < 0 {
+                return 0;
+            }
+            u32::from(unsafe { ftruncate(fd, pos) } == 0)
         });
 
         self.bind("KERNEL32.dll", "ReadFile", 5, |args| {
@@ -4688,6 +4768,37 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_oleaut32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_oleaut_strings();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_file_io_createdirectoryw_removedirectoryw_deletefilew_and_setendoffile_match_real_windows(
+    ) {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_filesys_w32.exe's own entry() creates a real
+        // directory (then confirms a second CreateDirectoryW on the
+        // same path is rejected), writes a file inside it, and
+        // exercises SetEndOfFile's own real "truncate/extend to the
+        // handle's current position" semantics both ways (shrinking
+        // after seeking back into already-written content, then
+        // growing past it - real Windows and real ftruncate(2) both
+        // zero-fill the gap). Then confirms RemoveDirectoryW rejects
+        // a plain file and DeleteFileW rejects a directory, before
+        // genuinely removing both and confirming GetFileAttributesW
+        // sees neither afterward. Returns one of several distinct
+        // sentinels naming exactly which step failed.
+        let exe = include_bytes!("../../../tests/pe32/entry_filesys_w32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_console_output();
+        imports.bind_standard_file_io();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
