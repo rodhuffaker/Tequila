@@ -324,6 +324,22 @@ impl Imports {
     /// the guest on the same host thread that called it, so the two
     /// functions read as distinct only because they ask the OS for
     /// distinct things, not because this loader tracks them specially.
+    ///
+    /// Also binds `GetStartupInfoW` — real Windows's own documented
+    /// contract (confirmed against Wine's own
+    /// `dlls/kernelbase/process.c`) fills every field from the real
+    /// launching parent's own `STARTUPINFO`, relayed through the
+    /// guest's `RTL_USER_PROCESS_PARAMETERS`; this loader has no real
+    /// launching parent at all (there is no `CreateProcess` call
+    /// anywhere behind any guest this loader ever runs), so an
+    /// all-zero struct is the one genuinely honest answer — not a
+    /// fabricated default window position/size/title, which real
+    /// Windows itself would also report as all-zero for a process
+    /// nobody customized at all. The one field real
+    /// `GetStartupInfoW` always overwrites regardless (`cb` =
+    /// `sizeof(STARTUPINFOW)`, `68` real bytes, confirmed against
+    /// MinGW's own `processthreadsapi.h`) is the one field this
+    /// binding sets to anything other than zero.
     pub fn bind_standard_process_info(&mut self) {
         self.bind("KERNEL32.dll", "GetCurrentProcessId", 0, |_args| {
             std::process::id()
@@ -332,6 +348,22 @@ impl Imports {
             // Safety: gettid() takes no arguments, returns a plain
             // integer, and cannot fail.
             unsafe { gettid() as u32 }
+        });
+
+        self.bind("KERNEL32.dll", "GetStartupInfoW", 1, |args| {
+            const STARTUPINFOW_SIZE: usize = 68;
+            let out = args[0];
+            if out == 0 {
+                return 0;
+            }
+            // Safety: `out` is the caller's own real guest
+            // `LPSTARTUPINFOW`, `STARTUPINFOW_SIZE` bytes — see this
+            // method's own doc.
+            unsafe {
+                std::ptr::write_bytes(out as usize as *mut u8, 0, STARTUPINFOW_SIZE);
+                (out as usize as *mut u32).write(STARTUPINFOW_SIZE as u32); // cb.
+            }
+            0 // Real GetStartupInfoW's own documented void return.
         });
     }
 
@@ -1476,6 +1508,14 @@ impl Imports {
     /// implementing a real nested-exception/collided-unwind second
     /// pass — the same honest limit [`dispatch_seh`]'s own single-pass
     /// dispatch already carries, for the same reason.
+    ///
+    /// Also binds `UnhandledExceptionFilter` to real Windows's own
+    /// documented default (`EXCEPTION_EXECUTE_HANDLER`, `1`): the
+    /// genuinely correct answer for exactly this loader's own real
+    /// situation — no debugger attached, no `SetUnhandledExceptionFilter`
+    /// callback installed (not modeled at all, since nothing this
+    /// loader binds ever calls it) — which is the one real case real
+    /// Windows itself also falls through to this same default for.
     pub fn bind_standard_rtlunwind(&mut self) {
         let teb = Arc::clone(&self.teb);
         let unwind_state: Arc<Mutex<Option<UnwindState>>> = Arc::new(Mutex::new(None));
@@ -1567,6 +1607,11 @@ impl Imports {
             let outcome = unwind_step(&mut state);
             *unwind_state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
             outcome
+        });
+
+        self.bind("KERNEL32.dll", "UnhandledExceptionFilter", 1, |_args| {
+            const EXCEPTION_EXECUTE_HANDLER: u32 = 1;
+            EXCEPTION_EXECUTE_HANDLER
         });
     }
 
@@ -5021,6 +5066,31 @@ mod tests {
             .expect("fixture should load and run");
         // Safety: as in the binding itself - gettid() cannot fail.
         assert_eq!(result, unsafe { gettid() as u32 });
+    }
+
+    #[test]
+    fn bind_standard_process_info_getstartupinfow_and_rtlunwind_unhandledexceptionfilter() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_startupexc32.exe exercises GetStartupInfoW (the real
+        // struct's own `cb` field set to the real `STARTUPINFOW` size,
+        // every other field genuinely zero - this loader has no real
+        // launching parent process to report anything else from) and
+        // UnhandledExceptionFilter (the real
+        // EXCEPTION_EXECUTE_HANDLER default, this loader's own honest
+        // "no debugger, no installed filter" case).
+        let exe = include_bytes!("../../../tests/pe32/entry_startupexc32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_process_info();
+        imports.bind_standard_rtlunwind();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
     }
 
     #[test]

@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00003034
+  GetStartupInfoW hint=752
+  UnhandledExceptionFilter hint=1473
