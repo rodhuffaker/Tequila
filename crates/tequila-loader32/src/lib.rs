@@ -4432,6 +4432,157 @@ impl Imports {
         });
     }
 
+    /// Binds `KERNEL32.dll`'s `EnumCalendarInfoW` - a real installer
+    /// import, and this loader's first to actually call back into
+    /// guest code from a native handler rather than only ever being
+    /// called *by* one. Scoped to the one real Gregorian calendar
+    /// (`CAL_GREGORIAN = 1`) this loader's own locale already commits
+    /// to everywhere else - a real caller enumerating any other
+    /// `CALID` gets `FALSE`, no callback invocation at all, the real
+    /// documented behavior for an unsupported calendar.
+    ///
+    /// A fixed table covers the `CALTYPE`s most plausible for a real
+    /// caller to enumerate (the short/long date patterns
+    /// `GetLocaleInfoW`/`GetDateFormatW` already commit to; the real,
+    /// long-stable English day and month names, `CAL_SDAYNAME1`
+    /// through `7` starting at Monday and `CAL_SMONTHNAME1` through
+    /// `13` - the thirteenth a real, genuinely empty string, the
+    /// Gregorian calendar's own real lack of a thirteenth month;
+    /// `CAL_SERASTRING`'s real `"A.D."`; `CAL_ICALINTVALUE`'s own real
+    /// numeric-string form of the `CALID` itself), every constant
+    /// confirmed against Wine's `winnls.h`. A `CALTYPE` outside the
+    /// table gets `FALSE`, no callback invocation - a named gap,
+    /// matching `GetLocaleInfoW`'s own convention for an unsupported
+    /// `LCTYPE` right above.
+    ///
+    /// Real `EnumCalendarInfoW` can call its callback many times (once
+    /// per alternate form a locale has for a given `CALTYPE`); this
+    /// loader's one real locale only ever has exactly one form of
+    /// anything, so every supported call here invokes the callback
+    /// exactly once, then returns `TRUE` regardless of what the
+    /// callback itself returned (real Windows only stops an
+    /// *in-progress* enumeration early on a `FALSE` return - with only
+    /// one item, there is nothing left to stop).
+    ///
+    /// The callback is invoked through [`GateOutcome::Jump`]/
+    /// [`Continuation`], the same idiom
+    /// [`Imports::bind_standard_rtlunwind`] already established for
+    /// calling into guest code without ending the calling excursion -
+    /// necessarily a *single*-shot version of it (one callback call,
+    /// not a chain walk), since nothing else in this loader yet needs
+    /// an arbitrary-length guest-callback chain. `call_esp` - this
+    /// call's own reserved headroom for the callback's one real cdecl
+    /// argument plus a fake return address - is [`ARG_SLACK`] below
+    /// the real guest `ESP` [`current_frame`] reports at the moment
+    /// `EnumCalendarInfoW` is itself called, the same real, already-
+    /// proven-safe convention [`dispatch_seh`]'s and
+    /// `bind_standard_rtlunwind`'s own `call_esp` already rely on.
+    pub fn bind_standard_enum_calendar_info(&mut self) {
+        struct EnumCalendarState {
+            finish_eip: u32,
+            finish_esp: u32,
+        }
+        let state: Arc<Mutex<Option<EnumCalendarState>>> = Arc::new(Mutex::new(None));
+        let for_continuation = Arc::clone(&state);
+
+        let continuation = Continuation::new(move |_disposition| {
+            let mut guard = for_continuation.lock().unwrap_or_else(|p| p.into_inner());
+            let state = guard
+                .take()
+                .expect("a Continuation only ever fires once a call is already in flight");
+            GateOutcome::Jump {
+                eip: state.finish_eip,
+                esp: state.finish_esp,
+                eax: 1, // Real TRUE - see this method's own doc on why unconditional.
+            }
+        });
+
+        self.bind_with_outcome("KERNEL32.dll", "EnumCalendarInfoW", 4, move |args| {
+            const LOCALE_USER_DEFAULT: u32 = 0x0400;
+            const LOCALE_SYSTEM_DEFAULT: u32 = 0x0800;
+            const LCID_EN_US: u32 = 0x0409;
+            const CAL_GREGORIAN: u32 = 1;
+
+            let (proc, locale, calendar, caltype) = (args[0], args[1], args[2], args[3]);
+            let (guest_esp, return_addr) = current_frame();
+            let finish_eip = return_addr;
+            let finish_esp = guest_esp.wrapping_add(4).wrapping_add(4 * 4);
+
+            if proc == 0
+                || calendar != CAL_GREGORIAN
+                || (locale != LOCALE_USER_DEFAULT && locale != LOCALE_SYSTEM_DEFAULT && locale != LCID_EN_US)
+            {
+                return GateOutcome::Return(0); // Real "no such calendar/locale" failure path.
+            }
+            let text: &str = match caltype {
+                0x01 => "1",                    // CAL_ICALINTVALUE (this calendar's own CALID).
+                0x04 => "A.D.",                 // CAL_SERASTRING
+                0x05 => "M/d/yyyy",             // CAL_SSHORTDATE
+                0x06 => "dddd, MMMM d, yyyy",   // CAL_SLONGDATE
+                0x07 => "Monday",               // CAL_SDAYNAME1
+                0x08 => "Tuesday",              // CAL_SDAYNAME2
+                0x09 => "Wednesday",            // CAL_SDAYNAME3
+                0x0A => "Thursday",             // CAL_SDAYNAME4
+                0x0B => "Friday",               // CAL_SDAYNAME5
+                0x0C => "Saturday",             // CAL_SDAYNAME6
+                0x0D => "Sunday",               // CAL_SDAYNAME7
+                0x15 => "January",              // CAL_SMONTHNAME1
+                0x16 => "February",             // CAL_SMONTHNAME2
+                0x17 => "March",                // CAL_SMONTHNAME3
+                0x18 => "April",                // CAL_SMONTHNAME4
+                0x19 => "May",                  // CAL_SMONTHNAME5
+                0x1A => "June",                 // CAL_SMONTHNAME6
+                0x1B => "July",                 // CAL_SMONTHNAME7
+                0x1C => "August",               // CAL_SMONTHNAME8
+                0x1D => "September",            // CAL_SMONTHNAME9
+                0x1E => "October",              // CAL_SMONTHNAME10
+                0x1F => "November",             // CAL_SMONTHNAME11
+                0x20 => "December",             // CAL_SMONTHNAME12
+                0x21 => "",                     // CAL_SMONTHNAME13 - the Gregorian calendar has none.
+                _ => return GateOutcome::Return(0), // Named gap - see this method's own doc.
+            };
+
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let string_len = (wide.len() * 2).next_multiple_of(PAGE_SIZE);
+            let string_addr = mmap32bit_at(0, string_len, PROT_READ | PROT_WRITE);
+            // Deliberately leaked, not freed - the same single-image,
+            // single-call process model `bind_standard_rtlunwind`'s own
+            // scratch already relies on to make this harmless (see
+            // that method's own doc on `UnwindState::record_addr`).
+            // Safety: `string_addr` is a fresh mapping, `string_len`
+            // bytes long, just allocated above with read/write
+            // permission - `wide` fits well within it.
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), string_addr as *mut u16, wide.len());
+            }
+
+            let call_esp = guest_esp - ARG_SLACK - 4;
+            // Safety: `call_esp` is real headroom below the guest's own
+            // current stack pointer, just read via `current_frame()` -
+            // the same convention `dispatch_seh`'s and
+            // `bind_standard_rtlunwind`'s own `call_esp` already rely
+            // on. `[call_esp]` is this call's fake return address (the
+            // callback's own `ret` lands on the shared `Continuation`
+            // below); `[call_esp + 4]` is its one real cdecl/stdcall
+            // argument, the real guest-readable string just written
+            // above.
+            unsafe {
+                (call_esp as *mut u32).write(continuation.entry());
+                ((call_esp + 4) as *mut u32).write(string_addr as u32);
+            }
+
+            *state.lock().unwrap_or_else(|p| p.into_inner()) = Some(EnumCalendarState {
+                finish_eip,
+                finish_esp,
+            });
+            GateOutcome::Jump {
+                eip: proc,
+                esp: call_esp,
+                eax: 0,
+            }
+        });
+    }
+
     /// Binds `OLEAUT32.dll`'s `SysAllocStringLen`/`SysFreeString`/
     /// `SysReAllocStringLen` (real `BSTR` management) and
     /// `VariantInit`/`VariantClear`/`VariantCopy` (the three of the
@@ -9038,6 +9189,35 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_localeidentity32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_locale_identity();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_enum_calendar_info_really_calls_back_into_guest_code() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_enumcalendarinfo32.exe exercises EnumCalendarInfoW -
+        // this loader's first real guest callback invocation (native
+        // Rust code calling back into 32-bit guest code mid-excursion,
+        // via GateOutcome::Jump/Continuation, never ending the calling
+        // excursion): the callback is really invoked, with a real,
+        // readable wide string matching the requested CALTYPE
+        // (CAL_SSHORTDATE/CAL_SDAYNAME1/CAL_SMONTHNAME1); the overall
+        // call returns TRUE regardless of what the callback itself
+        // returned; an unsupported CALTYPE or CALID fails without
+        // ever invoking the callback; and ordinary guest code after
+        // the call still runs correctly, proving the detour really
+        // returns to the real caller rather than ending the guest run.
+        let exe = include_bytes!("../../../tests/pe32/entry_enumcalendarinfo32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_enum_calendar_info();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
