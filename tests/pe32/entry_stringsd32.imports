@@ -1,0 +1,4 @@
+ADVAPI32.dll iat=0x0000304c
+  ConvertStringSecurityDescriptorToSecurityDescriptorW hint=129
+KERNEL32.dll iat=0x00003054
+  LocalFree hint=1019

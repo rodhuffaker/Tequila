@@ -5584,6 +5584,73 @@ impl Imports {
             unsafe { (out_ptr as usize as *mut u32).write(base as u32) };
             1
         });
+
+        // `ConvertStringSecurityDescriptorToSecurityDescriptorW` - the
+        // real installer's own last `ADVAPI32.dll` import, completing
+        // that module's surface. The real SDDL grammar
+        // (`"D:PAI(A;;FA;;;WD)"`-style strings) is not parsed at all -
+        // this loader enforces no access control anywhere regardless
+        // of what ACL a guest installs (no `CreateFileW` call here
+        // ever consults one, no registry key either), so decoding the
+        // real permissions an SDDL string encodes would be real work
+        // spent on a result nothing downstream ever reads. What *is*
+        // real: `StringSDRevision` is checked against the one real
+        // `SDDL_REVISION_1` (`1`) real Windows itself defines
+        // (confirmed against Wine's own `sddl.h`), and the returned
+        // descriptor is a minimal, structurally valid, real 20-byte
+        // self-relative `SECURITY_DESCRIPTOR` - `Revision = 1`,
+        // `Control = SE_SELF_RELATIVE` (`0x8000`, confirmed against
+        // Wine's `winnt.h`), and `Owner`/`Group`/`Sacl`/`Dacl` all `0`
+        // (real Windows's own documented "absent" encoding for a
+        // self-relative descriptor's own offset fields) - not a
+        // garbage blob, so a guest that only checks
+        // `IsValidSecurityDescriptor` or passes the result straight
+        // into another real API expecting this exact shape still sees
+        // a genuine, well-formed one; only the real ACL content behind
+        // it is the named, accepted gap. Allocated through
+        // [`Imports::local_alloc_sizes`], the same real table
+        // `LocalAlloc` itself shares - real Windows documents this
+        // function's own output as `LocalAlloc`-backed, freed by a
+        // real `LocalFree`, not a separate allocator this loader would
+        // otherwise have to invent.
+        let for_sd_alloc = Arc::clone(&self.local_alloc_sizes);
+        self.bind(
+            "ADVAPI32.dll",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            4,
+            move |args| {
+                const SDDL_REVISION_1: u32 = 1;
+                const SE_SELF_RELATIVE: u16 = 0x8000;
+                const SD_LEN: usize = 20;
+
+                let (sddl, revision, out_sd, out_size) = (args[0], args[1], args[2], args[3]);
+                if sddl == 0 || revision != SDDL_REVISION_1 || out_sd == 0 {
+                    return 0; // Real ERROR_INVALID_PARAMETER path.
+                }
+
+                let mmap_len = SD_LEN.next_multiple_of(PAGE_SIZE);
+                let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
+                // Safety: `base` is a fresh mapping, `mmap_len` bytes
+                // long, just allocated above with read/write
+                // permission - `SD_LEN` fits well within it.
+                unsafe {
+                    std::ptr::write_bytes(base as *mut u8, 0, SD_LEN);
+                    (base as *mut u8).write(1); // Revision.
+                    ((base + 2) as *mut u16).write(SE_SELF_RELATIVE);
+                }
+                for_sd_alloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
+
+                // Safety: `out_sd`/`out_size` are the caller's own
+                // real guest out-pointers (`out_size` optional).
+                unsafe {
+                    (out_sd as usize as *mut u32).write(base as u32);
+                    if out_size != 0 {
+                        (out_size as usize as *mut u32).write(SD_LEN as u32);
+                    }
+                }
+                1
+            },
+        );
     }
 
     /// Binds `KERNEL32.dll`'s basic process/version/time-query surface:
@@ -8862,6 +8929,35 @@ mod tests {
         assert_eq!(
             result, expected,
             "expected the fixture's own admin-consistent-with-the-real-host sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_token_admin_check_convertstringsecuritydescriptor_gives_a_real_minimal_sd() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_stringsd32.exe exercises
+        // ConvertStringSecurityDescriptorToSecurityDescriptorW: a real
+        // call succeeds and returns a real 20-byte self-relative
+        // SECURITY_DESCRIPTOR (Revision 1, SE_SELF_RELATIVE set,
+        // Owner/Group/Sacl/Dacl all absent - the real SDDL grammar
+        // itself is not decoded, a named gap, since this loader
+        // enforces no access control regardless); the size
+        // out-parameter is optional; an unsupported StringSDRevision
+        // and a NULL SDDL string both fail; the real result frees
+        // cleanly through LocalFree (the real documented
+        // LocalAlloc-backed contract).
+        let exe = include_bytes!("../../../tests/pe32/entry_stringsd32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_token_admin_check();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
              not a 0xDEAD000N failure code naming which import misbehaved"
         );
     }
