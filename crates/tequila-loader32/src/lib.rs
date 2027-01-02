@@ -2185,11 +2185,13 @@ impl Imports {
     /// trampoline (an ordinary stdcall `ret`) exits with whatever it
     /// left in `EAX`, exactly like the main thread's own entry point.
     /// One a real SEH frame does not resolve, or that has none to try,
-    /// exits instead with [`UNHANDLED_THREAD_FAULT_EXIT_CODE`] - a
-    /// real, honest, named gap: real Windows's own top-level
-    /// unhandled-exception filter would normally end the whole
-    /// *process*, not just this one thread, and this loader does not
-    /// (yet) tear down every other created thread to match that.
+    /// exits instead with [`UNHANDLED_THREAD_FAULT_EXIT_CODE`] - and
+    /// also calls [`terminate_other_threads`] first, matching real
+    /// Windows's own top-level unhandled-exception filter, which ends
+    /// the whole *process*, not just this one thread: every other
+    /// created thread is stopped too, the same real mechanism
+    /// `Imports::bind_standard_exits`'s own `ExitProcess`/
+    /// `TerminateProcess` use.
     ///
     /// `SuspendThread` delivers a real, preemptive suspend signal via
     /// [`request_suspend`] against the created thread's own
