@@ -550,13 +550,18 @@ impl Imports {
     /// conflate, since every other termination import here takes the
     /// code as its only or first argument), and `ExitThread(code)`.
     ///
-    /// `ExitThread` really only stops the calling thread on real
-    /// Windows, leaving the rest of the process running; this loader
-    /// runs exactly one guest thread with nothing else to leave
-    /// running, so ending it is indistinguishable from ending the
-    /// process — the same simplification `TerminateProcess`'s unused
-    /// first argument (a process handle; always treated as "the
-    /// current process", since this loader has no other) already makes.
+    /// `ExitThread` really does only stop the calling thread, correctly,
+    /// even once `Imports::bind_standard_threads`'s own `CreateThread`
+    /// exists: `GateOutcome::Exit`'s own contract only ever abandons
+    /// the *outermost excursion the gate call itself was reached
+    /// from* - for a thread `CreateThread`
+    /// spawned, that is that one thread's own `call32_with_fs32_
+    /// catching_faults` call, on its own host thread, not the whole
+    /// process's - see [`tequila_abi32::GateOutcome::Exit`]'s own doc.
+    /// `TerminateProcess`'s unused first argument (a
+    /// process handle; always treated as "the current process", since
+    /// this loader has no other) is a real simplification, but a
+    /// different one.
     ///
     /// Deliberately not included: CRT-level termination (`exit`,
     /// `_exit`, `abort`, `quick_exit`) — real Windows binds those
