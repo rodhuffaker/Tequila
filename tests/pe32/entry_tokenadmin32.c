@@ -15,7 +15,11 @@
  * Administrators SID is actually found among the listed groups;
  * EqualSid is reflexive (a SID always equals itself) and correctly
  * rejects a different real SID (different subauthority count and
- * values both). Returns 0xDEAD000N naming exactly which step failed,
+ * values both); LookupPrivilegeValueW resolves a real well-known
+ * privilege name to its real, fixed LUID (case-insensitively) and
+ * genuinely fails on a name that isn't one; AdjustTokenPrivileges
+ * succeeds given that real LUID. Returns 0xDEAD000N naming exactly
+ * which step failed,
  * 0x600DAD01 if the Administrators SID was found among the real
  * groups, or 0x600DAD00 if none were - the caller (which knows the
  * real host's own actual privilege level) decides which of the two
@@ -24,9 +28,22 @@
 typedef unsigned long DWORD;
 typedef void *HANDLE;
 typedef unsigned char BYTE;
+typedef unsigned short wchar_t_;
 typedef struct {
     BYTE Value[6];
 } SID_IDENTIFIER_AUTHORITY;
+typedef struct {
+    DWORD LowPart;
+    long HighPart;
+} LUID;
+typedef struct {
+    LUID Luid;
+    DWORD Attributes;
+} LUID_AND_ATTRIBUTES;
+typedef struct {
+    DWORD PrivilegeCount;
+    LUID_AND_ATTRIBUTES Privileges[1];
+} TOKEN_PRIVILEGES;
 
 __declspec(dllimport) int __stdcall OpenProcessToken(HANDLE, DWORD, HANDLE *);
 __declspec(dllimport) int __stdcall OpenThreadToken(HANDLE, DWORD, int, HANDLE *);
@@ -35,14 +52,25 @@ __declspec(dllimport) int __stdcall AllocateAndInitializeSid(
     SID_IDENTIFIER_AUTHORITY *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
 __declspec(dllimport) void *__stdcall FreeSid(void *);
 __declspec(dllimport) int __stdcall EqualSid(void *, void *);
+__declspec(dllimport) int __stdcall LookupPrivilegeValueW(const wchar_t_ *, const wchar_t_ *, LUID *);
+__declspec(dllimport) int __stdcall AdjustTokenPrivileges(
+    HANDLE, int, TOKEN_PRIVILEGES *, DWORD, TOKEN_PRIVILEGES *, DWORD *);
 
 #define TOKEN_QUERY 0x0008
 #define TOKEN_GROUPS 2
 #define SECURITY_BUILTIN_DOMAIN_RID 32
 #define DOMAIN_ALIAS_RID_ADMINS 544
 #define SECURITY_LOCAL_SYSTEM_RID 18
+#define SE_PRIVILEGE_ENABLED 0x00000002
+#define SE_SHUTDOWN_PRIVILEGE 19
 
 static const SID_IDENTIFIER_AUTHORITY nt_authority = {{0, 0, 0, 0, 0, 5}};
+
+static void widen(const char *narrow, wchar_t_ *wide) {
+    do {
+        *wide++ = (wchar_t_)(unsigned char)*narrow;
+    } while (*narrow++);
+}
 
 unsigned entry(void) {
     HANDLE hToken = 0;
@@ -113,6 +141,38 @@ unsigned entry(void) {
     }
     if (!found_admin && group_count != 0) {
         return 0xDEAD000C; /* inconsistent: a group was reported but it wasn't Administrators. */
+    }
+
+    wchar_t_ shutdown_name[32];
+    widen("SeShutdownPrivilege", shutdown_name);
+    LUID shutdown_luid = {0, 0};
+    if (!LookupPrivilegeValueW(0, shutdown_name, &shutdown_luid) ||
+        shutdown_luid.LowPart != SE_SHUTDOWN_PRIVILEGE || shutdown_luid.HighPart != 0) {
+        return 0xDEAD000D;
+    }
+
+    wchar_t_ shutdown_name_mixed_case[32];
+    widen("sEsHUTDOWNpRIVILEGE", shutdown_name_mixed_case);
+    LUID shutdown_luid_ci = {0, 0};
+    if (!LookupPrivilegeValueW(0, shutdown_name_mixed_case, &shutdown_luid_ci) ||
+        shutdown_luid_ci.LowPart != SE_SHUTDOWN_PRIVILEGE) {
+        return 0xDEAD000E; /* case-insensitive, matching real Windows's own wcsicmp. */
+    }
+
+    wchar_t_ bogus_name[32];
+    widen("SeNotARealPrivilege", bogus_name);
+    LUID bogus_luid = {0, 0};
+    if (LookupPrivilegeValueW(0, bogus_name, &bogus_luid)) {
+        return 0xDEAD000F; /* a made-up name must never resolve. */
+    }
+
+    TOKEN_PRIVILEGES new_privs;
+    new_privs.PrivilegeCount = 1;
+    new_privs.Privileges[0].Luid = shutdown_luid;
+    new_privs.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    DWORD ret_len = 0xCCCCCCCC;
+    if (!AdjustTokenPrivileges(hToken, 0, &new_privs, sizeof(new_privs), 0, &ret_len)) {
+        return 0xDEAD0010;
     }
 
     return found_admin ? 0x600DAD01 : 0x600DAD00;

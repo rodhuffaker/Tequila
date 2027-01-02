@@ -2415,6 +2415,34 @@ impl Imports {
     /// own real length, not a fixed-size guess, so two SIDs with
     /// different subauthority counts are correctly never equal even
     /// before any byte comparison runs.
+    ///
+    /// Also binds `LookupPrivilegeValueW`/`AdjustTokenPrivileges` - the
+    /// privilege-enabling half of the same real installer's own
+    /// boilerplate (e.g. enabling `SeShutdownPrivilege` before a
+    /// reboot prompt), confirmed against the real, fixed well-known-
+    /// privilege LUID table Wine's own
+    /// `dlls/advapi32/security.c` ports directly from real Windows
+    /// (`WellKnownPrivNames`/`SE_MIN_WELL_KNOWN_PRIVILEGE`/
+    /// `SE_MAX_WELL_KNOWN_PRIVILEGE`) - real, documented Microsoft
+    /// `SE_*_PRIVILEGE` LUID values, not guessed or invented.
+    /// `LookupPrivilegeValueW` only resolves a local-computer request
+    /// (`lpSystemName` NULL or empty - this loader has no other
+    /// computer to resolve against anyway, matching the overwhelming
+    /// majority of real callers), case-insensitively against that
+    /// table, and fails with a real `FALSE` for anything else, the
+    /// same `ERROR_NO_SUCH_PRIVILEGE`/`RPC_S_SERVER_UNAVAILABLE`
+    /// shape real Windows itself reports (no last-error integration,
+    /// the same named gap every other binding here already has).
+    /// `AdjustTokenPrivileges` always resumes with a real `TRUE` -
+    /// not a simplification: real Windows's own documented contract
+    /// already returns `TRUE` for `STATUS_NOT_ALL_ASSIGNED` (a
+    /// genuine partial failure), not only for full success, so an
+    /// unconditional `TRUE` here differs from real Windows only in
+    /// the one case (a structurally invalid token or privilege list)
+    /// this loader's own single, always-valid fake token can never
+    /// produce. It does not report the real previous privilege state
+    /// through `PreviousState` - another honest, named gap, since
+    /// nothing this loader binds needs it read back.
     pub fn bind_standard_token_admin_check(&mut self) {
         const TOKEN_GROUPS: u32 = 2;
         const ADMIN_SID_SUBAUTHORITIES: u32 = 2;
@@ -2549,6 +2577,74 @@ impl Imports {
                 )
             };
             u32::from(sa == sb)
+        });
+
+        self.bind("ADVAPI32.dll", "LookupPrivilegeValueW", 3, |args| {
+            // The real, fixed well-known-privilege LUID table, ported
+            // directly from Wine's own `WellKnownPrivNames` (itself a
+            // direct port of real Windows's own documented
+            // `SE_*_PRIVILEGE` LUID-LowPart constants) - see this
+            // method's own doc.
+            const WELL_KNOWN_PRIVILEGES: &[(&str, u32)] = &[
+                ("SeCreateTokenPrivilege", 2),
+                ("SeAssignPrimaryTokenPrivilege", 3),
+                ("SeLockMemoryPrivilege", 4),
+                ("SeIncreaseQuotaPrivilege", 5),
+                ("SeMachineAccountPrivilege", 6),
+                ("SeTcbPrivilege", 7),
+                ("SeSecurityPrivilege", 8),
+                ("SeTakeOwnershipPrivilege", 9),
+                ("SeLoadDriverPrivilege", 10),
+                ("SeSystemProfilePrivilege", 11),
+                ("SeSystemtimePrivilege", 12),
+                ("SeProfileSingleProcessPrivilege", 13),
+                ("SeIncreaseBasePriorityPrivilege", 14),
+                ("SeCreatePagefilePrivilege", 15),
+                ("SeCreatePermanentPrivilege", 16),
+                ("SeBackupPrivilege", 17),
+                ("SeRestorePrivilege", 18),
+                ("SeShutdownPrivilege", 19),
+                ("SeDebugPrivilege", 20),
+                ("SeAuditPrivilege", 21),
+                ("SeSystemEnvironmentPrivilege", 22),
+                ("SeChangeNotifyPrivilege", 23),
+                ("SeRemoteShutdownPrivilege", 24),
+                ("SeUndockPrivilege", 25),
+                ("SeSyncAgentPrivilege", 26),
+                ("SeEnableDelegationPrivilege", 27),
+                ("SeManageVolumePrivilege", 28),
+                ("SeImpersonatePrivilege", 29),
+                ("SeCreateGlobalPrivilege", 30),
+            ];
+
+            if !read_wide_string(args[0]).is_empty() {
+                return 0; // Real RPC_S_SERVER_UNAVAILABLE path - see this method's own doc.
+            }
+            let luid_ptr = args[2];
+            if luid_ptr == 0 {
+                return 0;
+            }
+            let name = read_wide_string(args[1]);
+            let Some(&(_, low_part)) =
+                WELL_KNOWN_PRIVILEGES.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))
+            else {
+                return 0; // Real ERROR_NO_SUCH_PRIVILEGE path.
+            };
+            // Safety: `luid_ptr` is the caller's own real guest `PLUID`, 8 bytes.
+            unsafe {
+                (luid_ptr as usize as *mut u32).write(low_part);
+                ((luid_ptr as usize + 4) as *mut u32).write(0);
+            }
+            1
+        });
+
+        self.bind("ADVAPI32.dll", "AdjustTokenPrivileges", 6, |args| {
+            let ret_len_ptr = args[5];
+            if ret_len_ptr != 0 {
+                // Safety: the caller's own real guest `PDWORD` - see this method's own doc.
+                unsafe { (ret_len_ptr as usize as *mut u32).write(0) };
+            }
+            1 // Real AdjustTokenPrivileges's own documented TRUE - see this method's own doc.
         });
     }
 
