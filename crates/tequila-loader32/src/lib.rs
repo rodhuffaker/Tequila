@@ -294,6 +294,101 @@ struct ThreadRecord {
     exit: Arc<ExitSignal>,
 }
 
+/// One real `CRITICAL_SECTION`'s own lock state -
+/// [`Imports::bind_standard_critical_section`]'s own real, recursive,
+/// blocking mutual exclusion, keyed by the guest's own
+/// `lpCriticalSection` address (not the 24 real bytes at that address
+/// themselves, which stay exactly as decorative as this method's own
+/// doc already says - nothing here reads them back either). `owner`
+/// is the real `gettid()` of whichever thread currently holds it -
+/// `None` while unheld - and `recursion` its real Windows-style
+/// recursion count, the same thread re-entering via `EnterCriticalSection`/
+/// `TryEnterCriticalSection` any number of times before a matching
+/// number of `LeaveCriticalSection` calls actually releases it to
+/// whoever else is waiting.
+struct RealCriticalSection {
+    state: Mutex<CriticalSectionState>,
+    cv: std::sync::Condvar,
+}
+
+struct CriticalSectionState {
+    owner: Option<i32>,
+    recursion: u32,
+}
+
+impl RealCriticalSection {
+    fn new() -> Self {
+        RealCriticalSection {
+            state: Mutex::new(CriticalSectionState { owner: None, recursion: 0 }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    /// A real, blocking `EnterCriticalSection`: returns immediately if
+    /// `tid` already owns it (incrementing `recursion`) or nobody
+    /// does, otherwise genuinely waits for the real owning thread's
+    /// own matching `leave` to notify this section's `cv`.
+    fn enter(&self, tid: i32) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match state.owner {
+                Some(owner) if owner == tid => {
+                    state.recursion += 1;
+                    return;
+                }
+                None => {
+                    state.owner = Some(tid);
+                    state.recursion = 1;
+                    return;
+                }
+                Some(_) => {
+                    state = self.cv.wait(state).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+        }
+    }
+
+    /// As `enter`, but never blocks - `true` on the same two cases
+    /// `enter` would have returned from immediately, `false` exactly
+    /// when `enter` would have had to wait.
+    fn try_enter(&self, tid: i32) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        match state.owner {
+            Some(owner) if owner == tid => {
+                state.recursion += 1;
+                true
+            }
+            None => {
+                state.owner = Some(tid);
+                state.recursion = 1;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// A real `LeaveCriticalSection`: decrements `recursion`, and only
+    /// once it reaches `0` (the same number of `Leave`s as the
+    /// matching `Enter`/`TryEnter` calls that got it there) actually
+    /// releases the section and wakes one real waiter, if any - real
+    /// Windows's own documented recursive semantics. A `tid` that does
+    /// not actually own the section (a guest bug; real Windows's own
+    /// behavior here is undefined too) is silently ignored rather than
+    /// corrupting another thread's own ownership.
+    fn leave(&self, tid: i32) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.owner != Some(tid) {
+            return;
+        }
+        state.recursion -= 1;
+        if state.recursion == 0 {
+            state.owner = None;
+            drop(state);
+            self.cv.notify_one();
+        }
+    }
+}
+
 /// A set of real Win32 imports to bind, by (module, function name), each
 /// to a Rust closure: what [`load_and_run_with_imports`] resolves a
 /// guest's IAT slots against, through [`tequila_abi32::Gate`].
@@ -378,6 +473,11 @@ pub struct Imports {
     /// ever needs a [`Waitable`] by handle — the two tables share
     /// handle *values*, not lookups.
     threads: Arc<Mutex<HashMap<u32, Arc<ThreadRecord>>>>,
+    /// Every real `CRITICAL_SECTION`'s own lock state, by its guest
+    /// `lpCriticalSection` address - see [`RealCriticalSection`]'s own
+    /// doc, and [`Imports::bind_standard_critical_section`] for why
+    /// this table exists at all.
+    critical_sections: Arc<Mutex<HashMap<u32, Arc<RealCriticalSection>>>>,
 }
 
 impl Imports {
@@ -1655,20 +1755,10 @@ impl Imports {
     /// Binds `KERNEL32.dll`'s whole `CRITICAL_SECTION` family -
     /// `InitializeCriticalSection`/`InitializeCriticalSectionAndSpinCount`,
     /// `EnterCriticalSection`/`TryEnterCriticalSection`,
-    /// `LeaveCriticalSection`, `DeleteCriticalSection` - to real no-op
-    /// semantics. Unlike every earlier "honest simplification" in
-    /// this file, these aren't simplified at all: this loader runs
-    /// exactly one guest thread, so real contention for a critical
-    /// section is not a case this loader simplifies away - it is a
-    /// case that cannot occur here, the same way
-    /// `GetCurrentThreadId`'s single real answer already is the
-    /// whole truth for a loader with only one thread to ask about.
-    /// `EnterCriticalSection`/`TryEnterCriticalSection` always
-    /// succeed immediately (`TryEnterCriticalSection` resumes with
-    /// `TRUE`) because there is never another thread already holding
-    /// the section to wait on or fail against; `LeaveCriticalSection`/
-    /// `DeleteCriticalSection` do nothing because there is no second
-    /// thread whose later `Enter` call needs anything undone first.
+    /// `LeaveCriticalSection`, `DeleteCriticalSection` - to a real,
+    /// blocking, recursive mutual exclusion ([`RealCriticalSection`]),
+    /// keyed by each section's own guest `lpCriticalSection` address
+    /// in [`Imports::critical_sections`].
     ///
     /// This matters well beyond any fixture that calls these
     /// directly: several real C runtimes, MinGW's included, call
@@ -1678,23 +1768,35 @@ impl Imports {
     /// than a guest that calls these by name itself.
     ///
     /// `InitializeCriticalSection`/`InitializeCriticalSectionAndSpinCount`
-    /// zero the real 32-bit `RTL_CRITICAL_SECTION`'s own 24 bytes at
-    /// `lpCriticalSection` - not load-bearing for this loader's own
-    /// no-op `Enter`/`Leave` (neither one ever reads the structure
-    /// back), but a deterministic, documented value beats leaving
-    /// whatever garbage the guest's own stack or `.bss` already held,
-    /// on the chance something else ever inspects it.
+    /// also zero the real 32-bit `RTL_CRITICAL_SECTION`'s own 24
+    /// bytes at `lpCriticalSection` - not load-bearing for this
+    /// loader's own real lock (which lives entirely in
+    /// `critical_sections`, never read back out of those bytes), but
+    /// a deterministic, documented value beats leaving whatever
+    /// garbage the guest's own stack or `.bss` already held, on the
+    /// chance something else ever inspects it.
     ///
-    /// A real, named gap once [`Imports::bind_standard_threads`] is
-    /// *also* bound: "never another thread already holding the
-    /// section" stops being true the moment a guest calls
-    /// `CreateThread`, and these no-ops do not become real mutual
-    /// exclusion to match - a guest whose created threads genuinely
-    /// race on a critical section to protect shared data (not just
-    /// call it unconditionally, like the CRT startup case above) can
-    /// see a real data race here that real Windows would not have
-    /// let through. Implementing a real, blocking, recursive-aware
-    /// critical section is out of this method's own scope for now.
+    /// `EnterCriticalSection`/`TryEnterCriticalSection`/
+    /// `LeaveCriticalSection` against a `lpCriticalSection` this
+    /// table has no entry for (one a guest never actually ran through
+    /// `InitializeCriticalSection`, or one already `Delete`d) fall
+    /// back to the old no-op behavior rather than panicking or
+    /// silently creating one - real Windows's own behavior on a
+    /// section that was never properly initialized, or already torn
+    /// down, is undefined too, and a graceful no-op is the same
+    /// degrade-rather-than-crash choice this file already makes
+    /// elsewhere for an unknown handle.
+    ///
+    /// Not modeled: `SpinCount` (real Windows only ever uses it to
+    /// skip a handful of busy-wait spins before actually blocking, an
+    /// optimization with no observable effect on correctness this
+    /// loader needs to reproduce) and recursive ownership surviving a
+    /// guest's own `DeleteCriticalSection`/reuse of the same address
+    /// for an unrelated section without ever zeroing the old entry
+    /// out of `critical_sections` first - `InitializeCriticalSection`
+    /// unconditionally overwrites whatever was there, so a guest that
+    /// does this correctly (real Windows requires it) sees a fresh,
+    /// unheld section either way.
     pub fn bind_standard_critical_section(&mut self) {
         /// The real size of 32-bit Windows's own `RTL_CRITICAL_SECTION`:
         /// `DebugInfo`/`LockCount`/`RecursionCount`/`OwningThread`/
@@ -1709,25 +1811,63 @@ impl Imports {
             unsafe { std::ptr::write_bytes(ptr, 0, CRITICAL_SECTION_BYTES) };
         }
 
-        self.bind("KERNEL32.dll", "InitializeCriticalSection", 1, |args| {
+        let sections = Arc::clone(&self.critical_sections);
+        self.bind("KERNEL32.dll", "InitializeCriticalSection", 1, move |args| {
             zero_critical_section(args[0]);
+            sections
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(args[0], Arc::new(RealCriticalSection::new()));
             0
         });
+        let sections = Arc::clone(&self.critical_sections);
         self.bind(
             "KERNEL32.dll",
             "InitializeCriticalSectionAndSpinCount",
             2,
-            |args| {
+            move |args| {
                 zero_critical_section(args[0]);
+                sections
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(args[0], Arc::new(RealCriticalSection::new()));
                 1 // TRUE: this loader never fails to "initialize" one.
             },
         );
-        self.bind("KERNEL32.dll", "EnterCriticalSection", 1, |_args| 0);
-        self.bind("KERNEL32.dll", "TryEnterCriticalSection", 1, |_args| {
-            1 // TRUE: never contended, so never anything to fail.
+        let sections = Arc::clone(&self.critical_sections);
+        self.bind("KERNEL32.dll", "EnterCriticalSection", 1, move |args| {
+            let section = sections.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]).cloned();
+            if let Some(section) = section {
+                // Safety: gettid() takes no arguments, returns a
+                // plain integer, and cannot fail - the same call
+                // `GetCurrentThreadId`'s own binding already makes.
+                section.enter(unsafe { gettid() });
+            }
+            0
         });
-        self.bind("KERNEL32.dll", "LeaveCriticalSection", 1, |_args| 0);
-        self.bind("KERNEL32.dll", "DeleteCriticalSection", 1, |_args| 0);
+        let sections = Arc::clone(&self.critical_sections);
+        self.bind("KERNEL32.dll", "TryEnterCriticalSection", 1, move |args| {
+            let section = sections.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]).cloned();
+            match section {
+                // Safety: as in `EnterCriticalSection` above.
+                Some(section) => u32::from(section.try_enter(unsafe { gettid() })),
+                None => 1, // Unknown section: the old no-op fallback - never contended.
+            }
+        });
+        let sections = Arc::clone(&self.critical_sections);
+        self.bind("KERNEL32.dll", "LeaveCriticalSection", 1, move |args| {
+            let section = sections.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]).cloned();
+            if let Some(section) = section {
+                // Safety: as in `EnterCriticalSection` above.
+                section.leave(unsafe { gettid() });
+            }
+            0
+        });
+        let sections = Arc::clone(&self.critical_sections);
+        self.bind("KERNEL32.dll", "DeleteCriticalSection", 1, move |args| {
+            sections.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[0]);
+            0
+        });
     }
 
     /// Binds `KERNEL32.dll`'s `CreateEventW`/`SetEvent`/`ResetEvent`/
@@ -7397,6 +7537,69 @@ mod tests {
             "ResumeThread must let a real, already-running thread continue - counter was \
              {second}, now {third}"
         );
+    }
+
+    #[test]
+    fn critical_section_allows_the_same_thread_to_recursively_re_enter() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut imports = Imports::new();
+        imports.bind_standard_critical_section();
+        let cs = guest_u32_slot();
+
+        call_import(&imports, "KERNEL32.dll", "InitializeCriticalSection", &[cs]);
+        call_import(&imports, "KERNEL32.dll", "EnterCriticalSection", &[cs]);
+        call_import(&imports, "KERNEL32.dll", "EnterCriticalSection", &[cs]);
+        let try_result = call_import(&imports, "KERNEL32.dll", "TryEnterCriticalSection", &[cs]);
+        assert_eq!(try_result, 1, "the same thread re-entering its own section must succeed");
+
+        // Three `Enter`-family calls deep - two `Leave`s must still
+        // leave it held (real Windows's own recursion contract), only
+        // the third actually releases it.
+        call_import(&imports, "KERNEL32.dll", "LeaveCriticalSection", &[cs]);
+        call_import(&imports, "KERNEL32.dll", "LeaveCriticalSection", &[cs]);
+        let still_held = call_import(&imports, "KERNEL32.dll", "TryEnterCriticalSection", &[cs]);
+        assert_eq!(still_held, 1, "TryEnter from the same owning thread always succeeds too");
+        call_import(&imports, "KERNEL32.dll", "LeaveCriticalSection", &[cs]);
+        call_import(&imports, "KERNEL32.dll", "LeaveCriticalSection", &[cs]);
+    }
+
+    #[test]
+    fn critical_section_really_blocks_a_different_thread_until_the_owner_leaves() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut imports = Imports::new();
+        imports.bind_standard_critical_section();
+        let cs = guest_u32_slot();
+        call_import(&imports, "KERNEL32.dll", "InitializeCriticalSection", &[cs]);
+        call_import(&imports, "KERNEL32.dll", "EnterCriticalSection", &[cs]);
+
+        let progress = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let try_result =
+                    call_import(&imports, "KERNEL32.dll", "TryEnterCriticalSection", &[cs]);
+                assert_eq!(try_result, 0, "a different thread must not see it as free");
+                // A real, blocking `EnterCriticalSection` - proves
+                // this genuinely waits rather than busy-polling
+                // forever on its own.
+                call_import(&imports, "KERNEL32.dll", "EnterCriticalSection", &[cs]);
+                progress.store(1, std::sync::atomic::Ordering::SeqCst);
+                call_import(&imports, "KERNEL32.dll", "LeaveCriticalSection", &[cs]);
+            });
+
+            // Real headroom for the other thread to actually reach
+            // its own blocking `Enter` before this thread leaves -
+            // otherwise a `Leave` this fast could race ahead of it
+            // and this test would not really prove blocking occurred.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert_eq!(
+                progress.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the other thread must still be blocked while this thread holds the section"
+            );
+            call_import(&imports, "KERNEL32.dll", "LeaveCriticalSection", &[cs]);
+            other.join().unwrap();
+        });
+        assert_eq!(progress.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
