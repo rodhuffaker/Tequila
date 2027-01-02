@@ -1,0 +1,5 @@
+KERNEL32.dll iat=0x0000303c
+  GetDiskFreeSpaceW hint=577
+  GetDriveTypeW hint=583
+  GetFullPathNameW hint=626
+  GetTempPathW hint=792

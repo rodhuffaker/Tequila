@@ -923,6 +923,49 @@ impl Imports {
     /// own total lack of a path-translation layer could actually
     /// resolve anything under it yet - a separate, already-named gap,
     /// not a reason to report a wrong string here.
+    ///
+    /// `GetTempPathW` reports this same real host's own temp
+    /// directory (`std::env::temp_dir`, which itself honors `TMPDIR`
+    /// on a real POSIX host the same way real Windows honors `TMP`/
+    /// `TEMP`) with a trailing separator, through the same real
+    /// buffer-size convention as `GetCurrentDirectoryW` above
+    /// (confirmed against Wine's own `GetTempPathW`, which computes
+    /// that exact shape: required length *with* its NUL when too
+    /// small, the real length *without* it once copied) - a real
+    /// path, not a fabricated Windows-shaped one, for the same
+    /// already-named reason `GetCurrentDirectoryW` gives.
+    ///
+    /// `GetDriveTypeW` always reports `DRIVE_FIXED` - this loader has
+    /// no drive-letter concept at all (see `GetCurrentDirectoryW`
+    /// above), so every real path always lands on the one real fixed
+    /// disk backing the host, regardless of the string it was asked
+    /// about.
+    ///
+    /// `GetDiskFreeSpaceW` reports this same real host filesystem's
+    /// own actual free space, via a real `statvfs(2)` on the given
+    /// root path (or this loader's own real current directory, the
+    /// same one `GetCurrentDirectoryW` reports, when given `NULL` or
+    /// an empty string - real Windows's own "current drive" case) -
+    /// not fabricated numbers. POSIX has no real "cluster" concept at
+    /// all, so `SectorsPerCluster` is honestly fixed at `1`, making
+    /// one real filesystem block the same thing as one reported
+    /// "cluster" - a named simplification of a concept this loader's
+    /// own host genuinely does not have, not a guess at real
+    /// Windows's own (meaningless here) cluster size.
+    ///
+    /// `GetFullPathNameW` is real Windows's own documented *purely
+    /// lexical* contract - it never touches the filesystem at all, so
+    /// this is a real, confirmed algorithm, not Wine-source-dependent:
+    /// an already-absolute path (this loader's own real paths are
+    /// POSIX ones starting with `/`, per `GetCurrentDirectoryW`'s own
+    /// gap above, not drive-letter ones) is normalized as-is; a
+    /// relative one is joined onto this same real current directory
+    /// first. Either way, every real `.`/`..` component is then
+    /// collapsed lexically (a leading `..` past the real root simply
+    /// stays at the root, same as real Windows). `lpFilePart`, when
+    /// given, comes back pointing just past the result's own last
+    /// real separator - `NULL` only for the degenerate real-root
+    /// case, which has none.
     pub fn bind_standard_file_io(&mut self) {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_NEW: u32 = 1;
@@ -1164,6 +1207,150 @@ impl Imports {
         });
         self.bind("KERNEL32.dll", "GetSystemWindowsDirectoryW", 2, |args| {
             copy_fixed_path("C:\\Windows", args[0], args[1])
+        });
+
+        self.bind("KERNEL32.dll", "GetTempPathW", 2, |args| {
+            let Ok(dir) = std::env::temp_dir().into_os_string().into_string() else {
+                return 0;
+            };
+            let mut path = dir;
+            if !path.ends_with('/') {
+                path.push('/');
+            }
+            // Real `GetTempPathW(nBufferLength, lpBuffer)` takes the
+            // length *first*, the reverse of `GetSystemDirectoryW`'s
+            // own `(lpBuffer, uSize)` order (confirmed against
+            // MinGW's own `fileapi.h`/`sysinfoapi.h`).
+            copy_fixed_path(&path, args[1], args[0])
+        });
+
+        self.bind("KERNEL32.dll", "GetDriveTypeW", 1, |_args| {
+            const DRIVE_FIXED: u32 = 3;
+            DRIVE_FIXED
+        });
+
+        self.bind("KERNEL32.dll", "GetDiskFreeSpaceW", 5, |args| {
+            let root_ptr = args[0];
+            let path = if root_ptr == 0 {
+                None
+            } else {
+                // Safety: a real guest NUL-terminated wide string, the
+                // same contract every wide-string reader here relies on.
+                let mut v = Vec::new();
+                let mut p = root_ptr as usize as *const u16;
+                loop {
+                    let u = unsafe { p.read_unaligned() };
+                    if u == 0 {
+                        break;
+                    }
+                    v.push(u);
+                    p = p.wrapping_add(1);
+                }
+                Some(String::from_utf16_lossy(&v))
+            };
+            let path = match &path {
+                Some(s) if !s.is_empty() => s.as_str(),
+                _ => ".",
+            };
+            let c_path = match std::ffi::CString::new(path) {
+                Ok(c) => c,
+                Err(_) => return 0,
+            };
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            // Safety: `st` is freshly zeroed, `statvfs` fills it in on success.
+            if unsafe { libc::statvfs(c_path.as_ptr(), std::ptr::addr_of_mut!(st)) } != 0 {
+                return 0;
+            }
+            // Safety: every output pointer below is the caller's own
+            // real guest `LPDWORD`, 4 bytes, or `NULL` (real Windows
+            // allows any of these four to be omitted).
+            unsafe {
+                if args[1] != 0 {
+                    (args[1] as usize as *mut u32).write(1);
+                }
+                if args[2] != 0 {
+                    (args[2] as usize as *mut u32).write(st.f_frsize as u32);
+                }
+                if args[3] != 0 {
+                    (args[3] as usize as *mut u32).write(st.f_bavail as u32);
+                }
+                if args[4] != 0 {
+                    (args[4] as usize as *mut u32).write(st.f_blocks as u32);
+                }
+            }
+            1
+        });
+
+        self.bind("KERNEL32.dll", "GetFullPathNameW", 4, |args| {
+            let name_ptr = args[0];
+            let buflen = args[1];
+            let buf = args[2];
+            let file_part = args[3];
+            if name_ptr == 0 {
+                return 0;
+            }
+            // Safety: a real guest NUL-terminated wide string, the
+            // same contract every wide-string reader here relies on.
+            let mut units = Vec::new();
+            let mut p = name_ptr as usize as *const u16;
+            loop {
+                let u = unsafe { p.read_unaligned() };
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+                p = p.wrapping_add(1);
+            }
+            let input = String::from_utf16_lossy(&units).replace('\\', "/");
+
+            let absolute = if input.starts_with('/') {
+                input
+            } else {
+                let Ok(cwd) = std::env::current_dir() else {
+                    return 0;
+                };
+                let cwd = cwd.to_string_lossy().replace('\\', "/");
+                format!("{cwd}/{input}")
+            };
+
+            let mut components: Vec<&str> = Vec::new();
+            for part in absolute.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        components.pop();
+                    }
+                    other => components.push(other),
+                }
+            }
+            let result = format!("/{}", components.join("/"));
+
+            let wide: Vec<u16> = result.encode_utf16().collect();
+            let len = wide.len() as u32;
+            if buf != 0 && buflen > len {
+                // Safety: `buf` is the caller's own real guest buffer,
+                // `buflen` real `u16`s long, already confirmed large
+                // enough above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+                    (buf as usize as *mut u16).add(wide.len()).write(0);
+                }
+                if file_part != 0 {
+                    // Safety: `file_part` is the caller's own real
+                    // guest `LPWSTR*`, 4 bytes; the slash search below
+                    // works in the same real UTF-16 units `wide`
+                    // (and so `buf`) are addressed in, not UTF-8 bytes.
+                    let part_offset = match wide.iter().rposition(|&u| u == u16::from(b'/')) {
+                        Some(i) if i + 1 < wide.len() => (i + 1) as u32,
+                        _ => 0, // The degenerate real-root case has no filename part.
+                    };
+                    let part_addr = if part_offset == 0 { 0 } else { buf + part_offset * 2 };
+                    unsafe { (file_part as usize as *mut u32).write(part_addr) };
+                }
+                len
+            } else {
+                len + 1
+            }
         });
     }
 
@@ -5830,6 +6017,32 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_pathinfo_w32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_console_output();
+        imports.bind_standard_file_io();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_file_io_diskpath_cluster_matches_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_diskpath32.exe exercises GetTempPathW's real
+        // buffer-size convention and slash-terminated real temp
+        // path, GetDriveTypeW's fixed DRIVE_FIXED answer,
+        // GetDiskFreeSpaceW's real, non-zero free/total cluster
+        // counts for the real current directory, and
+        // GetFullPathNameW collapsing an already-absolute path's
+        // own real `.`/`..` components, joining a relative one onto
+        // the real current directory, and pointing lpFilePart just
+        // past the result's own last real separator.
+        let exe = include_bytes!("../../../tests/pe32/entry_diskpath32.exe");
+        let mut imports = Imports::new();
         imports.bind_standard_file_io();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
