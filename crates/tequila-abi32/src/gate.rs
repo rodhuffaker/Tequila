@@ -43,7 +43,7 @@
 //!   an ordinary near `ret`. What a real import like `ExitProcess`
 //!   means.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::trampoline::{build_two_hop_stub, mmap32bit, resume32_addr, PROT_EXEC, PROT_READ, PROT_WRITE};
 
@@ -83,13 +83,20 @@ pub enum GateOutcome {
 type GateHandler = Box<dyn Fn(&[u32]) -> GateOutcome + Send + Sync>;
 
 /// One registered gate: what [`tequila_gate_dispatch`] looks up by id,
-/// and what a guest excursion needs to call `handler`.
+/// and what a guest excursion needs to call `handler`. Stored behind an
+/// `Arc` (rather than by value) so dispatch can clone its way to one and
+/// drop [`GATES`]'s own lock *before* running `handler` - a handler that
+/// itself calls [`Gate::new`] (building another gate on demand, as a
+/// dynamically resolved native import does) would otherwise try to lock
+/// `GATES` again on the same thread while dispatch still held it, and
+/// `std::sync::Mutex` is not reentrant: that is a real deadlock this
+/// project hit in practice, not a hypothetical one.
 struct GateEntry {
     n_args: u32,
     handler: GateHandler,
 }
 
-static GATES: Mutex<Vec<GateEntry>> = Mutex::new(Vec::new());
+static GATES: Mutex<Vec<Arc<GateEntry>>> = Mutex::new(Vec::new());
 
 /// A guest-callable entry point bound to a Rust closure. `entry()` is
 /// what an IAT slot (or any other guest-visible function-pointer slot)
@@ -117,7 +124,7 @@ impl Gate {
     pub fn new(n_args: u32, handler: GateHandler) -> Self {
         let gate_id = {
             let mut gates = GATES.lock().unwrap_or_else(|p| p.into_inner());
-            gates.push(GateEntry { n_args, handler });
+            gates.push(Arc::new(GateEntry { n_args, handler }));
             (gates.len() - 1) as u32
         };
 
@@ -323,8 +330,13 @@ unsafe extern "C" fn tequila_gate_dispatch(
     out_esp32: *mut u32,
     out_resume32: *mut u32,
 ) -> u32 {
-    let gates = GATES.lock().unwrap_or_else(|p| p.into_inner());
-    let entry = &gates[gate_id as usize];
+    // Cloning the Arc and dropping the lock immediately (rather than
+    // holding it across `entry.handler`'s own call below) is what lets a
+    // handler safely build another gate of its own - see GateEntry's doc.
+    let entry = {
+        let gates = GATES.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(&gates[gate_id as usize])
+    };
     let n_args = entry.n_args as usize;
 
     // Safety: forwarded from this function's own contract.
@@ -338,8 +350,7 @@ unsafe extern "C" fn tequila_gate_dispatch(
         .collect();
 
     CURRENT_FRAME.with(|f| f.set((guest_esp, return_addr)));
-    let outcome = (entry.handler)(&args);
-    drop(gates); // nothing below touches GATES; no reason to hold the lock
+    let outcome = (entry.handler)(&args); // GATES's own lock was already dropped above.
 
     match outcome {
         GateOutcome::Return(result) => {
