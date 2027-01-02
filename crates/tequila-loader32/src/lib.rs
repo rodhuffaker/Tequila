@@ -292,6 +292,30 @@ struct ThreadRecord {
     suspend_token: Mutex<Option<SuspendToken>>,
     suspend_count: Mutex<i32>,
     exit: Arc<ExitSignal>,
+    /// This thread's own real `GetThreadPriority`/`SetThreadPriority`
+    /// value, defaulting to `THREAD_PRIORITY_NORMAL` (`0`) - see
+    /// [`Imports::bind_standard_system_info`]'s own doc for why this
+    /// cannot be one single scalar shared by every thread the way an
+    /// earlier version (before `CreateThread` existed at all) had it:
+    /// the pseudo-handle `GetCurrentThread()` always returns means "my
+    /// own thread," and two different real threads calling it must
+    /// see two different, independent answers.
+    priority: std::sync::atomic::AtomicI32,
+}
+
+thread_local! {
+    /// This real host thread's own [`ThreadRecord`], if
+    /// [`Imports::bind_standard_threads`]'s own `CreateThread` is the
+    /// one that spawned it - `None` for the original thread that
+    /// called [`load_and_run_with_imports`] itself, which has no
+    /// `ThreadRecord` at all. Set once, right when a created thread's
+    /// own spawned closure starts - read by `GetThreadPriority`/
+    /// `SetThreadPriority`'s own `GetCurrentThread` pseudo-handle
+    /// branch, so "my own thread's priority" resolves to the same
+    /// storage a *different* thread holding this one's real handle
+    /// would also read or write.
+    static MY_THREAD_RECORD: std::cell::RefCell<Option<Arc<ThreadRecord>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// One real `CRITICAL_SECTION`'s own lock state -
@@ -2163,6 +2187,7 @@ impl Imports {
                 suspend_token: Mutex::new(None),
                 suspend_count: Mutex::new(if create_suspended { 1 } else { 0 }),
                 exit: Arc::clone(&exit),
+                priority: std::sync::atomic::AtomicI32::new(THREAD_PRIORITY_NORMAL),
             });
 
             let mut n = handle_src.lock().unwrap_or_else(|p| p.into_inner());
@@ -2186,6 +2211,9 @@ impl Imports {
                     // plain integer, and cannot fail - the same call
                     // `GetCurrentThreadId`'s own binding already makes.
                     let tid = unsafe { gettid() };
+                    MY_THREAD_RECORD.with(|slot| {
+                        *slot.borrow_mut() = Some(Arc::clone(&body_record));
+                    });
                     let token = register_current_thread();
                     let own_wait = token.clone();
                     body_record
@@ -4435,11 +4463,14 @@ impl Imports {
     /// all, since it still *is* running whenever this binding itself
     /// runs; any other handle fails, a genuine gap - this loader
     /// tracks no other real process), `GetThreadPriority`/
-    /// `SetThreadPriority` (one real scalar tracked for
-    /// `GetCurrentThread`'s own pseudo handle, the only thread this
-    /// loader has any concept of; `THREAD_PRIORITY_NORMAL` = `0` and
-    /// `THREAD_PRIORITY_ERROR_RETURN` = `0x7FFFFFFF` are real
-    /// constants, confirmed against Wine's `winbase.h`),
+    /// `SetThreadPriority` (a real, per-thread scalar: `GetCurrentThread`'s
+    /// own pseudo handle resolves to the calling real host thread's own
+    /// [`ThreadRecord::priority`] when `Imports::bind_standard_threads`'s
+    /// own `CreateThread` spawned it, or a separate scalar for the
+    /// original thread, which has none; any other handle is looked up
+    /// in `threads` directly, the same storage - `THREAD_PRIORITY_
+    /// NORMAL` = `0` and `THREAD_PRIORITY_ERROR_RETURN` = `0x7FFFFFFF`
+    /// are real constants, confirmed against Wine's `winbase.h`),
     /// `SwitchToThread` (a real host yield, honestly reporting
     /// `STATUS_NO_YIELD_PERFORMED`'s own real `BOOL` meaning every
     /// time - there is never another guest thread here to yield to,
@@ -4520,29 +4551,57 @@ impl Imports {
             1
         });
 
-        // `GetThreadPriority`/`SetThreadPriority` track one real
-        // scalar for `GetCurrentThread`'s own pseudo handle - the
-        // only thread this loader has any concept of at all
-        // (`CreateThread` is not bound). Default `THREAD_PRIORITY_
-        // NORMAL` (`0`) and `THREAD_PRIORITY_ERROR_RETURN`
-        // (`0x7FFFFFFF`) are real constants, confirmed against Wine's
-        // own `winbase.h`.
-        const THREAD_PRIORITY_NORMAL: i32 = 0;
+        // `GetThreadPriority`/`SetThreadPriority`: `GetCurrentThread`'s
+        // own pseudo handle always means "my own (real, calling) host
+        // thread" - resolved via `MY_THREAD_RECORD` when the caller is
+        // one `CreateThread` spawned, falling back to `priority` (this
+        // closure's own scalar) for the original thread, which has no
+        // `ThreadRecord` at all. Any other handle is looked up in
+        // `threads` directly, the same real per-thread storage a
+        // *different* thread's own pseudo-handle call on itself would
+        // read or write - two threads sharing one scalar here, the way
+        // an earlier version (before `CreateThread` existed) had it,
+        // would be wrong, not just incomplete. `THREAD_PRIORITY_ERROR_
+        // RETURN` (`0x7FFFFFFF`) is a real constant, confirmed against
+        // Wine's own `winbase.h`.
         const THREAD_PRIORITY_ERROR_RETURN: u32 = 0x7FFF_FFFF;
         let priority = Arc::new(std::sync::atomic::AtomicI32::new(THREAD_PRIORITY_NORMAL));
         let for_get_prio = Arc::clone(&priority);
+        let threads_for_get_prio = Arc::clone(&self.threads);
         self.bind("KERNEL32.dll", "GetThreadPriority", 1, move |args| {
-            if args[0] != GENERIC_HANDLE_MINUS_2 {
-                return THREAD_PRIORITY_ERROR_RETURN; // No other real thread this loader tracks.
+            if args[0] == GENERIC_HANDLE_MINUS_2 {
+                return MY_THREAD_RECORD.with(|slot| match slot.borrow().as_ref() {
+                    Some(record) => record.priority.load(std::sync::atomic::Ordering::Relaxed) as u32,
+                    None => for_get_prio.load(std::sync::atomic::Ordering::Relaxed) as u32,
+                });
             }
-            for_get_prio.load(std::sync::atomic::Ordering::Relaxed) as u32
+            match threads_for_get_prio.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]) {
+                Some(record) => record.priority.load(std::sync::atomic::Ordering::Relaxed) as u32,
+                None => THREAD_PRIORITY_ERROR_RETURN, // No thread this loader tracks at all.
+            }
         });
+        let threads_for_set_prio = Arc::clone(&self.threads);
         self.bind("KERNEL32.dll", "SetThreadPriority", 2, move |args| {
-            if args[0] != GENERIC_HANDLE_MINUS_2 {
-                return 0;
+            let new_priority = args[1] as i32;
+            if args[0] == GENERIC_HANDLE_MINUS_2 {
+                return MY_THREAD_RECORD.with(|slot| match slot.borrow().as_ref() {
+                    Some(record) => {
+                        record.priority.store(new_priority, std::sync::atomic::Ordering::Relaxed);
+                        1
+                    }
+                    None => {
+                        priority.store(new_priority, std::sync::atomic::Ordering::Relaxed);
+                        1
+                    }
+                });
             }
-            priority.store(args[1] as i32, std::sync::atomic::Ordering::Relaxed);
-            1
+            match threads_for_set_prio.lock().unwrap_or_else(|p| p.into_inner()).get(&args[0]) {
+                Some(record) => {
+                    record.priority.store(new_priority, std::sync::atomic::Ordering::Relaxed);
+                    1
+                }
+                None => 0, // No thread this loader tracks at all.
+            }
         });
 
         // `SwitchToThread` really does call the host's own yield
@@ -4958,6 +5017,13 @@ const PAGE_SIZE: usize = 0x1000;
 /// vary), not just hand this one thread a fixed value - this loader
 /// does not (yet) tear down every other created thread to match that.
 const UNHANDLED_THREAD_FAULT_EXIT_CODE: u32 = 0xFFFF_FFFF;
+
+/// Real Windows's own `THREAD_PRIORITY_NORMAL` - a created thread's
+/// own [`ThreadRecord::priority`] starts here, the same default
+/// [`Imports::bind_standard_system_info`]'s own `GetThreadPriority`/
+/// `SetThreadPriority` binding already used for the single-thread
+/// case, confirmed against Wine's `winbase.h`.
+const THREAD_PRIORITY_NORMAL: i32 = 0;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -7585,6 +7651,83 @@ mod tests {
             read_guest_u32(observed_reason),
             DLL_THREAD_ATTACH,
             "CreateThread must run the image's TLS callbacks with Reason = DLL_THREAD_ATTACH (2)"
+        );
+    }
+
+    #[test]
+    fn get_and_set_thread_priority_are_real_and_independent_per_thread() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
+
+        const GENERIC_HANDLE_MINUS_2: u32 = 0xFFFF_FFFE;
+
+        // The main (test) thread's own "-2": its own fallback scalar,
+        // since this thread has no ThreadRecord at all.
+        assert_eq!(
+            call_import(&imports, "KERNEL32.dll", "GetThreadPriority", &[GENERIC_HANDLE_MINUS_2]),
+            THREAD_PRIORITY_NORMAL as u32,
+        );
+        assert_eq!(
+            call_import(&imports, "KERNEL32.dll", "SetThreadPriority", &[GENERIC_HANDLE_MINUS_2, 7]),
+            1,
+        );
+
+        // A real second host thread's own ThreadRecord, built directly
+        // - the same record CreateThread itself builds, just without
+        // its own spawning machinery, since this test only needs a
+        // real, distinct per-thread record to resolve against, not a
+        // whole running guest thread.
+        let record = Arc::new(ThreadRecord {
+            join: Mutex::new(None),
+            tid: Mutex::new(None),
+            tid_cv: std::sync::Condvar::new(),
+            suspend_token: Mutex::new(None),
+            suspend_count: Mutex::new(0),
+            exit: Arc::new(ExitSignal { code: Mutex::new(None), cv: std::sync::Condvar::new() }),
+            priority: std::sync::atomic::AtomicI32::new(THREAD_PRIORITY_NORMAL),
+        });
+        const OTHER_HANDLE: u32 = 0xABCD_0000;
+        imports
+            .threads
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(OTHER_HANDLE, Arc::clone(&record));
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                MY_THREAD_RECORD.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&record)));
+                // This real second thread's own "-2" still starts at
+                // the real default, untouched by the main thread's
+                // own `7` above - proof the two don't share one
+                // scalar.
+                assert_eq!(
+                    call_import(&imports, "KERNEL32.dll", "GetThreadPriority", &[
+                        GENERIC_HANDLE_MINUS_2
+                    ]),
+                    THREAD_PRIORITY_NORMAL as u32,
+                );
+                assert_eq!(
+                    call_import(&imports, "KERNEL32.dll", "SetThreadPriority", &[
+                        GENERIC_HANDLE_MINUS_2,
+                        9
+                    ]),
+                    1,
+                );
+            });
+        });
+
+        // The main thread's own "-2" is still `7`, untouched by the
+        // other real thread's own call above.
+        assert_eq!(
+            call_import(&imports, "KERNEL32.dll", "GetThreadPriority", &[GENERIC_HANDLE_MINUS_2]),
+            7,
+        );
+        // The other thread's real handle shows the same `9` it set on
+        // its own "-2" - the same storage, reached two different ways.
+        assert_eq!(
+            call_import(&imports, "KERNEL32.dll", "GetThreadPriority", &[OTHER_HANDLE]),
+            9,
         );
     }
 
