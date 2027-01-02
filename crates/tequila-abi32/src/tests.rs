@@ -1537,3 +1537,133 @@ mod suspend32 {
         assert_eq!(result, Ok(1_000_000_000), "the guest loop must run to its real completion");
     }
 }
+
+mod terminate32 {
+    use crate::{
+        call32_catching_faults, call32_with_fs32_catching_faults, fsgsbase_available,
+        FaultKind32,
+    };
+    use std::os::unix::thread::JoinHandleExt;
+
+    /// The mid-excursion case: a real 32-bit guest loop, running
+    /// forever (nothing in the guest itself ever breaks out), really
+    /// stopped by a *different* real host thread's own
+    /// [`crate::request_terminate`] - proving the redirect-to-
+    /// `exit32_addr` path this shares with `fault32.rs` actually
+    /// abandons the excursion with a real [`FaultKind32::Terminated`]
+    /// frame, not a hang and not a silent `Ok`.
+    #[test]
+    fn terminates_a_thread_mid_fs_excursion() {
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        let base = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE | crate::PROT_EXEC);
+        let code = base as u32;
+        // mov eax, [esp+4] (counter addr)
+        // mov ecx, 0
+        // loop: inc ecx ; mov [eax], ecx ; jmp loop (no exit at all - only
+        // a real termination request ever stops this).
+        let mut bytes: Vec<u8> = vec![
+            0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0xB9, 0x00, 0x00, 0x00, 0x00, // mov ecx, 0
+        ];
+        let loop_start = bytes.len();
+        bytes.extend_from_slice(&[
+            0x41, // inc ecx
+            0x89, 0x08, // mov [eax], ecx
+        ]);
+        bytes.extend_from_slice(&[0xEB]); // jmp rel8
+        let jmp_operand_index = bytes.len();
+        bytes.push(0); // placeholder, patched below
+        bytes[jmp_operand_index] = (loop_start as i64 - (jmp_operand_index as i64 + 1)) as u8;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), code as *mut u8, bytes.len()) };
+
+        let counter_page = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE);
+        let counter_addr = counter_page as u32;
+        let teb = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE) as u32;
+
+        let esp = super::guest_stack();
+        let call_esp = esp - 16;
+        unsafe { (call_esp as usize as *mut u32).write(counter_addr) };
+
+        let handle = std::thread::spawn(move || unsafe {
+            call32_with_fs32_catching_faults(code, call_esp, teb)
+        });
+        // Real headroom for the spawned thread to actually be running
+        // its guest loop, not still inside `call32_with_fs32_
+        // catching_faults`'s own setup.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let read = || unsafe { (counter_addr as usize as *const u32).read() };
+        let before = read();
+        assert!(before > 0, "the guest loop must really be running before termination");
+
+        let pthread = handle.as_pthread_t();
+        crate::request_terminate(pthread);
+        let result = handle.join().unwrap();
+        match result {
+            Err(frame) => assert_eq!(frame.kind, FaultKind32::Terminated),
+            Ok(value) => panic!("a terminated excursion must never return Ok - got {value}"),
+        }
+
+        // And it really did stop: the counter is not still climbing on
+        // some other thread this test forgot to account for.
+        let after_join = read();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            after_join,
+            read(),
+            "once terminated, the guest loop must never advance its counter again"
+        );
+    }
+
+    /// The not-mid-excursion case: a thread with nothing running at
+    /// all when [`crate::request_terminate`] reaches it - no excursion
+    /// to redirect, only the persistent mark this module's own doc
+    /// describes. Proves that mark actually sticks: the *next* attempt
+    /// to start a fresh excursion on that same thread must refuse
+    /// outright, with a real [`FaultKind32::Terminated`] frame, never
+    /// running a single byte of the guest code it was given.
+    #[test]
+    fn a_terminated_thread_never_starts_a_new_excursion_again() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            // Parked here, doing nothing - no excursion in flight at
+            // all - until the main thread has delivered the real
+            // termination signal and tells this thread to proceed.
+            go_rx.recv().unwrap();
+
+            // A real guest body that would prove it ran, if it ever
+            // got the chance to: mov eax, 0x1234 ; ret.
+            let base =
+                crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE | crate::PROT_EXEC);
+            let code = base as u32;
+            let bytes: [u8; 6] = [0xB8, 0x34, 0x12, 0x00, 0x00, 0xC3];
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), code as *mut u8, bytes.len()) };
+            let esp = super::guest_stack();
+            unsafe { call32_catching_faults(code, esp) }
+        });
+        ready_rx.recv().unwrap();
+        // Real headroom for the spawned thread to actually have
+        // reached its own blocking `go_rx.recv()`, not still on its
+        // way there.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let pthread = handle.as_pthread_t();
+        crate::request_terminate(pthread);
+        go_tx.send(()).unwrap();
+
+        let result = handle.join().unwrap();
+        match result {
+            Err(frame) => {
+                assert_eq!(frame.kind, FaultKind32::Terminated);
+                assert_eq!(frame.eax, 0, "a refused excursion never ran, so it has no real EAX");
+            }
+            Ok(value) => {
+                panic!("a thread terminated before its own call must never actually run it - got 0x{value:x}")
+            }
+        }
+    }
+}

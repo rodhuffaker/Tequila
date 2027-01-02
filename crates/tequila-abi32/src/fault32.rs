@@ -83,6 +83,15 @@
 //! [`resume32_with_fs32_catching_faults`]) is built on top of what this
 //! module provides, not inside it.
 //!
+//! [`FaultKind32::Terminated`], [`is_terminated`], [`mark_terminated`]
+//! and [`record_fault`] exist for `terminate32`'s sake, not a real
+//! hardware fault at all: that module's own dispatch reuses this
+//! one's redirect-to-`exit32_addr` trick (a *different* real host
+//! thread's own request, not a signal this thread's own execution
+//! ever raises itself) to make `ExitProcess`/an unhandled exception on
+//! one thread really stop every other one too, not just the thread
+//! that reached it.
+//!
 //! The redirect itself needs no new assembly beyond the entry trampoline
 //! above: it retargets the faulting context's `RIP` to
 //! [`trampoline::exit32_addr`] — the same stub a guest's own ordinary
@@ -126,6 +135,16 @@ pub enum FaultKind32 {
     /// The trap flag stepped one instruction (`SIGTRAP`,
     /// [`TRAP_TRACE`]) — real Windows's own `STATUS_SINGLE_STEP`.
     SingleStep,
+    /// Not a hardware fault at all: a *different* real host thread's
+    /// own [`crate::request_terminate`] reached this thread - see
+    /// `terminate32`'s own module doc for the real process-wide
+    /// teardown this makes possible. `address` is always `0`; the
+    /// register fields are the real guest state at the instant of
+    /// interruption when this thread actually was mid-excursion,
+    /// or all `0` when it was not (nothing to capture at all - see
+    /// [`is_terminated`]'s own doc for why every subsequent call
+    /// still reports this instead of ever trying to run again).
+    Terminated,
 }
 
 /// The guest's own 32-bit register state at the moment of the fault —
@@ -199,6 +218,70 @@ impl From<FaultFrame32> for GuestContext32 {
 
 thread_local! {
     static LAST_FAULT: Cell<Option<FaultFrame32>> = const { Cell::new(None) };
+}
+
+thread_local! {
+    /// Set once this thread has received a real termination request
+    /// ([`crate::request_terminate`]) and never cleared again - unlike
+    /// [`LAST_FAULT`], which each `*_catching_faults` call resets for
+    /// itself, this must outlive any single call: real Windows's own
+    /// "the process is gone" is permanent, so once a thread has been
+    /// asked to stop, every later attempt on it to run any more guest
+    /// code must keep refusing, not just the one in flight at the
+    /// moment the request arrived.
+    static TERMINATED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread has ever received a real termination request -
+/// checked by every `*_catching_faults`/`resume32_with_fs32_catching_
+/// faults` entry point *before* it ever runs a guest instruction, so a
+/// request that lands between two excursions (this thread not
+/// currently mid-excursion at all, so `terminate32`'s own dispatch had
+/// nothing to redirect) still reliably stops the next one from ever
+/// starting - the narrow race [`mark_terminated`]'s own doc names.
+pub(crate) fn is_terminated() -> bool {
+    TERMINATED.with(Cell::get)
+}
+
+/// Marks this thread permanently terminated - see [`TERMINATED`]'s own
+/// doc. Called by `terminate32`'s own dispatch unconditionally,
+/// whether or not this thread was mid-excursion at the moment the
+/// request arrived: mid-excursion, [`record_fault`] also runs, so the
+/// excursion in flight right now reports `Terminated` too, not just
+/// every one after it.
+pub(crate) fn mark_terminated() {
+    TERMINATED.with(|t| t.set(true));
+}
+
+/// Records `frame` as this thread's own pending fault - exactly what
+/// [`tequila_fault32_dispatch`] already does for a real hardware
+/// fault, reused by `terminate32`'s own dispatch for the mid-excursion
+/// case so the existing `*_catching_faults` wrappers below pick either
+/// up with no further change of their own: both ultimately just drain
+/// [`LAST_FAULT`] once their own `call32`-family call returns.
+pub(crate) fn record_fault(frame: FaultFrame32) {
+    LAST_FAULT.with(|f| f.set(Some(frame)));
+}
+
+/// A [`FaultFrame32`] naming only that this thread was terminated
+/// before ever starting the excursion `eip`/`esp32` would have been -
+/// every register field but `eip`/`esp` is `0`: there is no real guest
+/// state to report for an excursion that never actually ran.
+fn terminated_before_starting(eip: u32, esp32: u32) -> FaultFrame32 {
+    FaultFrame32 {
+        kind: FaultKind32::Terminated,
+        address: 0,
+        eip,
+        eax: 0,
+        ebx: 0,
+        ecx: 0,
+        edx: 0,
+        esi: 0,
+        edi: 0,
+        ebp: 0,
+        esp: esp32,
+        eflags: 0,
+    }
 }
 
 /// This handler's own alternate signal stack, one per thread — not the
@@ -551,6 +634,9 @@ fn install() {
 pub unsafe fn call32_catching_faults(eip: u32, esp32: u32) -> Result<u32, FaultFrame32> {
     install();
     ensure_alt_stack();
+    if is_terminated() {
+        return Err(terminated_before_starting(eip, esp32));
+    }
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::call32(eip, esp32) };
@@ -575,6 +661,9 @@ pub unsafe fn call32_with_fs32_catching_faults(
 ) -> Result<u32, FaultFrame32> {
     install();
     ensure_alt_stack();
+    if is_terminated() {
+        return Err(terminated_before_starting(eip, esp32));
+    }
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::call32_with_fs32(eip, esp32, fs_base) };
@@ -604,6 +693,9 @@ pub unsafe fn resume32_with_fs32_catching_faults(
 ) -> Result<u32, FaultFrame32> {
     install();
     ensure_alt_stack();
+    if is_terminated() {
+        return Err(terminated_before_starting(context.eip, context.esp));
+    }
     LAST_FAULT.with(|f| f.set(None));
     // Safety: forwarded to the caller.
     let result = unsafe { crate::tls32::resume32_with_context(context, fs_base) };

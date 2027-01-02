@@ -64,6 +64,7 @@ mod asm;
 mod fault32;
 mod gate;
 mod suspend32;
+mod terminate32;
 mod tls32;
 mod trampoline;
 
@@ -73,6 +74,7 @@ pub use fault32::{
 };
 pub use gate::{current_frame, Continuation, Gate, GateOutcome};
 pub use suspend32::{register_current_thread, request_suspend, SuspendToken};
+pub use terminate32::request_terminate;
 pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,

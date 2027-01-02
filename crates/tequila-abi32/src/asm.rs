@@ -775,3 +775,45 @@ global_asm!(
     "jmp tequila_suspend_dispatch",
     ".cfi_endproc",
 );
+
+// tequila_terminate32_entry: the real signal entry point
+// `terminate32.rs` registers with `sigaction` for its own real
+// cross-thread termination signal - line-for-line the identical `FS`-
+// fixup trampoline `tequila_fault32_entry`/`tequila_suspend_entry`
+// already use, for the exact same reason (see `fault32.rs`'s module
+// doc, and `terminate32.rs`'s own): reaching this code at all can mean
+// the interrupted thread was mid-`call32_with_fs32`/
+// `resume32_with_context`, with `FS` pointing at a guest TEB, and
+// `tequila_terminate32_dispatch` is ordinary compiled Rust that needs
+// `FS` fixed before a single instruction of it runs. Like the fault
+// entry above, and unlike the suspend one, this redirects `RIP` and
+// never returns to the interrupted context - but only when `CS` reads
+// `0x23` at all; unlike a guest fault, which can only ever be
+// delivered mid-excursion, this signal can interrupt a thread at any
+// point in its life, including ordinary host Rust with no excursion
+// in flight and `R13` holding nothing this module put there - the
+// same reason the suspend entry's own `CS` check is not optional,
+// here either.
+global_asm!(
+    ".text",
+    ".globl tequila_terminate32_entry",
+    ".type tequila_terminate32_entry,@function",
+    "tequila_terminate32_entry:",
+    ".cfi_startproc",
+    "mov rax, qword ptr [rip + CSGSFS_GREG_OFFSET]",
+    "movzx eax, word ptr [rdx + rax]",
+    "cmp eax, 0x23",
+    "jne 1f",
+    "mov rax, qword ptr [rip + R13_GREG_OFFSET]",
+    "mov rax, qword ptr [rdx + rax]",
+    "test rax, rax",
+    "jz 1f",
+    "mov rcx, qword ptr [rax]",
+    "test rcx, rcx",
+    "jz 1f",
+    "mov rax, qword ptr [rax + 8]",
+    "wrfsbase rax",
+    "1:",
+    "jmp tequila_terminate32_dispatch",
+    ".cfi_endproc",
+);
