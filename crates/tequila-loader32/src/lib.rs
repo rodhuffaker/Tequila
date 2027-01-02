@@ -2216,25 +2216,64 @@ impl Imports {
                     // own stdcall arguments, for the same reason.
                     unsafe { (call_esp as usize as *mut u32).write(parameter) };
 
+                    // Real Windows's own per-thread notification,
+                    // before this thread's entry point ever runs - see
+                    // `run_tls_callbacks`'s own doc. `mem` is only ever
+                    // read here, never written, the same trust every
+                    // other thread sharing it already places in it.
+                    const DLL_THREAD_ATTACH: u32 = 2;
+                    let callbacks = match teb_addr {
+                        Some(teb_addr) => run_tls_callbacks_with_tls(
+                            ctx.tls,
+                            mem,
+                            ctx.base,
+                            ctx.delta,
+                            teb_addr,
+                            esp32,
+                            DLL_THREAD_ATTACH,
+                        ),
+                        None => Ok(()),
+                    };
+
                     // Safety: `start_address` is whatever the guest
                     // itself passed as `lpStartAddress` - trusted
                     // exactly as much as `eip` in `load_and_run_with_imports`
                     // itself is, no more, no less. `call_esp` and the
                     // TEB, when present, are this thread's own, freshly
                     // built above.
-                    let result = match teb_addr {
-                        Some(teb_addr) => unsafe {
-                            call32_with_fs32_catching_faults(start_address, call_esp, teb_addr)
-                        },
-                        None => unsafe { call32_catching_faults(start_address, call_esp) },
-                    };
-                    let code = match result {
-                        Ok(value) => value,
-                        Err(fault) => match teb_addr {
+                    let code = match callbacks {
+                        Ok(()) => {
+                            let result = match teb_addr {
+                                Some(teb_addr) => unsafe {
+                                    call32_with_fs32_catching_faults(
+                                        start_address,
+                                        call_esp,
+                                        teb_addr,
+                                    )
+                                },
+                                None => unsafe { call32_catching_faults(start_address, call_esp) },
+                            };
+                            match result {
+                                Ok(value) => value,
+                                Err(fault) => match teb_addr {
+                                    Some(teb_addr) => dispatch_seh(teb_addr, &fault)
+                                        .unwrap_or(UNHANDLED_THREAD_FAULT_EXIT_CODE),
+                                    None => UNHANDLED_THREAD_FAULT_EXIT_CODE,
+                                },
+                            }
+                        }
+                        // A thread-attach callback that faulted, or
+                        // whose own TLS callback array was malformed -
+                        // either way this thread never reaches its own
+                        // entry point at all, the same real-exit-code
+                        // fallback an entry-point fault with no SEH
+                        // frame to try already uses.
+                        Err(LoadError::GuestFault(fault)) => match teb_addr {
                             Some(teb_addr) => dispatch_seh(teb_addr, &fault)
                                 .unwrap_or(UNHANDLED_THREAD_FAULT_EXIT_CODE),
                             None => UNHANDLED_THREAD_FAULT_EXIT_CODE,
                         },
+                        Err(_) => UNHANDLED_THREAD_FAULT_EXIT_CODE,
                     };
 
                     *body_record.exit.code.lock().unwrap_or_else(|p| p.into_inner()) = Some(code);
@@ -5941,14 +5980,13 @@ const MAX_TLS_CALLBACKS: usize = 64;
 /// always `0`. Does nothing at all if `AddressOfCallBacks` is `0`, the
 /// overwhelmingly common case (no callbacks declared).
 ///
-/// A named, honest gap now that [`Imports::bind_standard_threads`]'s
-/// own `CreateThread` exists: real Windows also calls every one of
-/// these same callbacks with `Reason = DLL_THREAD_ATTACH` (`2`) for
-/// *every* new thread, not just the main one — `CreateThread` does not
-/// (yet) run them at all, so an image whose TLS callback genuinely
-/// depends on seeing that notification per thread runs with that much
-/// less initialization done for a created thread than real Windows
-/// would give it.
+/// [`Imports::bind_standard_threads`]'s own `CreateThread` calls
+/// [`run_tls_callbacks_with_tls`] (this function's own thin wrapper,
+/// mirroring [`build_teb`]/[`build_teb_with_tls`]'s split for the
+/// same reason — a created thread has only a [`TlsDirectory32`], not
+/// the [`PeImage32`] it came from) with `Reason = DLL_THREAD_ATTACH`
+/// (`2`) for every thread it creates, matching real Windows's own
+/// documented per-thread notification.
 ///
 /// Called with `teb_addr` already built and `stack_top` already
 /// allocated: a callback gets the *same* `FS`/TEB and the *same* guest
@@ -5981,11 +6019,31 @@ fn run_tls_callbacks(
     stack_top: u32,
 ) -> Result<(), LoadError> {
     const DLL_PROCESS_ATTACH: u32 = 1;
-    let call_esp = stack_top - ARG_SLACK;
-
     // `build_teb` now builds a TEB for every image, TLS directory or
     // not — nothing to do here for one that has none.
-    let Some(tls) = image.tls_directory()? else {
+    run_tls_callbacks_with_tls(image.tls_directory()?, mem, base, delta, teb_addr, stack_top, DLL_PROCESS_ATTACH)
+}
+
+/// As [`run_tls_callbacks`], but against an already-parsed
+/// [`TlsDirectory32`] rather than a [`PeImage32`] — see
+/// [`ThreadImageContext`]'s own doc for why `Imports::
+/// bind_standard_threads`'s own `CreateThread` has only the former.
+/// `reason` is the real stdcall `Reason` argument every callback
+/// receives — `DLL_PROCESS_ATTACH` (`1`) for the main thread
+/// ([`run_tls_callbacks`]'s own caller), `DLL_THREAD_ATTACH` (`2`) for
+/// every thread `CreateThread` spawns.
+fn run_tls_callbacks_with_tls(
+    tls: Option<TlsDirectory32>,
+    mem: &[u8],
+    base: usize,
+    delta: i64,
+    teb_addr: u32,
+    stack_top: u32,
+    reason: u32,
+) -> Result<(), LoadError> {
+    let call_esp = stack_top - ARG_SLACK;
+
+    let Some(tls) = tls else {
         return Ok(());
     };
     if tls.address_of_callbacks == 0 {
@@ -6018,7 +6076,7 @@ fn run_tls_callbacks(
         // itself will use right after.
         unsafe {
             (call_esp as usize as *mut u32).write(base as u32);
-            ((call_esp as usize + 4) as *mut u32).write(DLL_PROCESS_ATTACH);
+            ((call_esp as usize + 4) as *mut u32).write(reason);
             ((call_esp as usize + 8) as *mut u32).write(0);
         }
         // Safety: `callback` is a real address from the image's own
@@ -7423,6 +7481,111 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(exit_code, 42, "41 + 1, computed on a real second host thread");
+    }
+
+    #[test]
+    fn create_thread_runs_dll_thread_attach_callbacks_before_its_own_entry_point() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+
+        // One page serves as this synthetic image's entire "mapped,
+        // relocated memory" (`ThreadImageContext::mem_ptr`/`mem_len`):
+        // the TLS callback's own code at offset 0, its pointer array
+        // at offset 64, and a harmless `_tls_index` write target at
+        // offset 200 - far enough apart that `build_teb_with_tls`'s
+        // own `_tls_index` write, and the zero-length TLS data
+        // template this test deliberately gives it (`start ==
+        // end_address_of_raw_data`, both the image's own base - never
+        // actually read), can't collide with the callback code or its
+        // array.
+        let mem_base = mmap32bit(PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
+        let base = mem_base as usize;
+        let observed_reason = guest_u32_slot();
+
+        // The TLS callback: writes its own second stdcall argument
+        // (`Reason`) to `observed_reason`, so this test can observe
+        // exactly what `CreateThread` handed it.
+        // mov eax, [esp+8] ; mov [observed_reason], eax ; ret 12
+        let mut callback_code = vec![0x8B, 0x44, 0x24, 0x08, 0xA3];
+        callback_code.extend_from_slice(&observed_reason.to_le_bytes());
+        callback_code.extend_from_slice(&[0xC2, 0x0C, 0x00]);
+        // Safety: `mem_base` is a fresh, executable mapping at least
+        // `PAGE_SIZE` bytes long, just allocated above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                callback_code.as_ptr(),
+                mem_base as *mut u8,
+                callback_code.len(),
+            );
+        }
+        // The callback pointer array: one real entry, then a null
+        // terminator - `run_tls_callbacks_with_tls`'s own doc explains
+        // why the entry itself is this image's real, already-relocated
+        // runtime address, not an RVA.
+        let array_addr = base + 64;
+        // Safety: as above - offset 64 is well past the 12-byte
+        // callback and well short of `address_of_index`'s own offset
+        // 200 below.
+        unsafe {
+            (array_addr as *mut u32).write(base as u32);
+            ((array_addr + 4) as *mut u32).write(0);
+        }
+
+        let tls = TlsDirectory32 {
+            start_address_of_raw_data: base as u32,
+            end_address_of_raw_data: base as u32, // equal: a real, valid zero-length template
+            address_of_index: (base + 200) as u32,
+            address_of_callbacks: array_addr as u32,
+            size_of_zero_fill: 0,
+            characteristics: 0,
+        };
+
+        let entry_code = thread_proc_code(&[
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+            0xC2, 0x04, 0x00, // ret 4
+        ]);
+
+        let mut imports = Imports::new();
+        imports.set_thread_image_context(ThreadImageContext {
+            tls: Some(tls),
+            base,
+            delta: 0,
+            mem_ptr: mem_base as usize,
+            mem_len: PAGE_SIZE,
+        });
+        imports.bind_standard_threads();
+
+        let handle = call_import(
+            &imports,
+            "KERNEL32.dll",
+            "CreateThread",
+            &[0, 0, entry_code, 0, 0, 0],
+        );
+        assert_ne!(handle, 0);
+
+        const STILL_ACTIVE: u32 = 0x0000_0103;
+        let exit_code_slot = guest_u32_slot();
+        let mut exit_code = STILL_ACTIVE;
+        for _ in 0..200 {
+            call_import(&imports, "KERNEL32.dll", "GetExitCodeThread", &[handle, exit_code_slot]);
+            let reported = read_guest_u32(exit_code_slot);
+            if reported != STILL_ACTIVE {
+                exit_code = reported;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(exit_code, 42, "the thread must still reach its own entry point after the callback");
+
+        const DLL_THREAD_ATTACH: u32 = 2;
+        assert_eq!(
+            read_guest_u32(observed_reason),
+            DLL_THREAD_ATTACH,
+            "CreateThread must run the image's TLS callbacks with Reason = DLL_THREAD_ATTACH (2)"
+        );
     }
 
     #[test]
