@@ -63,6 +63,7 @@ compile_error!("tequila-abi32 supports x86-64 hosts only");
 mod asm;
 mod fault32;
 mod gate;
+mod suspend32;
 mod tls32;
 mod trampoline;
 
@@ -71,6 +72,7 @@ pub use fault32::{
     FaultFrame32, FaultKind32, GuestContext32,
 };
 pub use gate::{current_frame, Continuation, Gate, GateOutcome};
+pub use suspend32::{register_current_thread, request_suspend, SuspendToken};
 pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,

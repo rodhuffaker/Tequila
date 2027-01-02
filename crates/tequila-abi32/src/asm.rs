@@ -695,6 +695,15 @@ global_asm!(
     ".type tequila_fault32_entry,@function",
     "tequila_fault32_entry:",
     ".cfi_startproc",
+    // `CS` first, from the signal's own saved register snapshot - the
+    // one thing the kernel always reports accurately and nothing in
+    // this process ever sets to `0x23` except a real guest excursion
+    // (`USER_CS32`; see `CSGSFS_GREG_OFFSET`'s own doc for why this
+    // must come *before* trusting `R13` at all, not after).
+    "mov rax, qword ptr [rip + CSGSFS_GREG_OFFSET]",
+    "movzx eax, word ptr [rdx + rax]",
+    "cmp eax, 0x23",
+    "jne 1f",
     "mov rax, qword ptr [rip + R13_GREG_OFFSET]",
     "mov rax, qword ptr [rdx + rax]",
     // `0` (plain `tequila_call32`'s own doc, and `tequila_call32`
@@ -711,5 +720,58 @@ global_asm!(
     "wrfsbase rax",
     "1:",
     "jmp tequila_fault32_dispatch",
+    ".cfi_endproc",
+);
+
+// tequila_suspend_entry: the real signal entry point
+// `suspend32.rs` registers with `sigaction` for its own preemptive
+// per-thread suspend signal - line-for-line the same `FS`-fixup
+// trampoline as `tequila_fault32_entry` just above, for the exact
+// same reason (see that function's own comment and
+// `fault32.rs`'s module doc): reaching *this* code at all can mean
+// the interrupted thread was mid-`call32_with_fs32`/
+// `resume32_with_context`, with `FS` pointing at a guest TEB, and
+// `tequila_suspend_dispatch` is ordinary compiled Rust (it calls
+// `sem_wait`, which itself touches `errno` through `FS`) that needs
+// `FS` fixed before a single instruction of it runs. Unlike
+// `tequila_fault32_dispatch`, which redirects `RIP` and never
+// returns to the interrupted code, `tequila_suspend_dispatch` blocks
+// and then returns *normally* - the kernel's own `sigreturn` restores
+// every field of the signal's saved context, `FS_BASE` included, from
+// the copy it took at delivery, completely unaffected by this
+// trampoline's own transient `wrfsbase` above (a live CPU register
+// write, never written back into that saved copy) - so the
+// interrupted thread resumes with its own original `FS_BASE` exactly
+// as it was, guest TEB or host, with no explicit restore needed here
+// at all.
+//
+// Unlike a guest fault, which can only ever be delivered mid-excursion,
+// this signal can interrupt a thread at *any* point in its life,
+// including ordinary host Rust with no excursion in flight at all and
+// `R13` holding nothing this module put there - the `CS` check below
+// is not optional the way it would almost be for the fault entry
+// above; this is the trampoline whose real, reproduced crash taught
+// why it is needed in both (see `CSGSFS_GREG_OFFSET`'s own doc).
+global_asm!(
+    ".text",
+    ".globl tequila_suspend_entry",
+    ".type tequila_suspend_entry,@function",
+    "tequila_suspend_entry:",
+    ".cfi_startproc",
+    "mov rax, qword ptr [rip + CSGSFS_GREG_OFFSET]",
+    "movzx eax, word ptr [rdx + rax]",
+    "cmp eax, 0x23",
+    "jne 1f",
+    "mov rax, qword ptr [rip + R13_GREG_OFFSET]",
+    "mov rax, qword ptr [rdx + rax]",
+    "test rax, rax",
+    "jz 1f",
+    "mov rcx, qword ptr [rax]",
+    "test rcx, rcx",
+    "jz 1f",
+    "mov rax, qword ptr [rax + 8]",
+    "wrfsbase rax",
+    "1:",
+    "jmp tequila_suspend_dispatch",
     ".cfi_endproc",
 );

@@ -250,7 +250,7 @@ thread_local! {
 /// `install()` uses, since `sigaltstack` is itself per-thread: every
 /// thread that might call into a `*_catching_faults` function needs
 /// its own.
-fn ensure_alt_stack() {
+pub(crate) fn ensure_alt_stack() {
     ALT_STACK.with(|slot| {
         if !slot.get().is_null() {
             return;
@@ -350,6 +350,34 @@ pub(crate) fn excursion_state_ptr() -> u64 {
 pub(crate) static R13_GREG_OFFSET: u64 = (std::mem::offset_of!(libc::ucontext_t, uc_mcontext)
     + std::mem::offset_of!(libc::mcontext_t, gregs)
     + (libc::REG_R13 as usize) * std::mem::size_of::<libc::greg_t>())
+    as u64;
+
+/// As [`R13_GREG_OFFSET`], but for `gregs[REG_CSGSFS]` - a single
+/// packed qword whose low 16 bits are the real `CS` selector at the
+/// instant of interruption (`tequila_fault32_dispatch`'s own Rust
+/// already reads it the same way, `& 0xFFFF`). `R13` is only ever a
+/// valid [`FsExcursionState`] pointer - or the documented `0` meaning
+/// "none" - for the duration of a real `call32`-family excursion;
+/// outside one (an entirely ordinary host thread the suspend signal
+/// this offset was added for can interrupt at any time, never only
+/// mid-excursion the way a guest fault implicitly is) it is just
+/// whatever the compiler happened to leave there, unrelated and
+/// unsafe to dereference. `CS` has no such gap: the kernel's own
+/// signal delivery always reports the segment register actually live
+/// at interruption, and nothing in this process ever sets it to
+/// [`crate::USER_CS32`] except a real guest excursion - found the hard
+/// way, as a real, reproduced `SIGSEGV` inside `tequila_suspend_entry`
+/// (`asm.rs`): its first version read and trusted `R13` unconditionally,
+/// exactly as `tequila_fault32_entry` already (and still, as of this
+/// fix) does, and a background host thread doing ordinary Rust work -
+/// no excursion at all - left a value in `R13` that, blindly
+/// dereferenced and `wrfsbase`'d, corrupted `FS_BASE` for the rest of
+/// that thread's life. Both entry trampolines now check this offset's
+/// `CS` bits first and skip `R13` entirely unless it reads `0x23`.
+#[no_mangle]
+pub(crate) static CSGSFS_GREG_OFFSET: u64 = (std::mem::offset_of!(libc::ucontext_t, uc_mcontext)
+    + std::mem::offset_of!(libc::mcontext_t, gregs)
+    + (libc::REG_CSGSFS as usize) * std::mem::size_of::<libc::greg_t>())
     as u64;
 
 const SIGNALS: [c_int; 5] = [

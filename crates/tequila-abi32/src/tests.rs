@@ -1409,3 +1409,131 @@ mod r14_survives_call32_with_fs {
         );
     }
 }
+
+mod suspend32 {
+    use crate::{call32_with_fs32_catching_faults, fsgsbase_available, register_current_thread};
+    use std::os::unix::thread::JoinHandleExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    /// A real, preemptive suspend and resume (via
+    /// [`crate::request_suspend`]/`SuspendToken::resume`) of a host
+    /// thread that is doing nothing but ordinary Rust - no 32-bit
+    /// excursion in flight at all - proving the basic semaphore-based
+    /// mechanism itself, separate from the `FS`-fixup question the
+    /// next test covers. The thread sends its own token out over a
+    /// channel right after registering, so this test can hold both
+    /// halves at once - `SuspendToken` must be `Send` for exactly this
+    /// reason.
+    #[test]
+    fn suspends_and_resumes_an_ordinary_host_thread() {
+        let counter = Arc::new(AtomicU32::new(0));
+        let counter_for_thread = Arc::clone(&counter);
+        let (token_tx, token_rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let token = register_current_thread();
+            token_tx.send(token).unwrap();
+            loop {
+                if counter_for_thread.load(Ordering::SeqCst) >= 1_000_000_000 {
+                    break;
+                }
+                counter_for_thread.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let token = token_rx.recv().unwrap();
+        // Real headroom for the spawned thread to actually be running
+        // its loop, not still inside `register_current_thread`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let pthread = handle.as_pthread_t();
+        crate::request_suspend(pthread);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let first = counter.load(Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let second = counter.load(Ordering::SeqCst);
+        assert_eq!(first, second, "a suspended thread must not advance its own counter at all");
+
+        token.resume();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let third = counter.load(Ordering::SeqCst);
+        assert!(third > second, "resuming must let the thread continue - {second} then {third}");
+
+        counter.store(1_000_000_000, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    /// The harder case: suspending a thread *mid-excursion*, with `FS`
+    /// pointing at a guest TEB - the real hazard this module's own doc
+    /// describes, proven by running a real 32-bit guest loop and
+    /// suspending/resuming it from the outside, then letting it return
+    /// normally once resumed enough times to clear the counter target.
+    #[test]
+    fn suspends_and_resumes_a_thread_mid_fs_excursion() {
+        if !fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        let base = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE | crate::PROT_EXEC);
+        let code = base as u32;
+        // mov eax, [esp+4] (counter addr)
+        // mov ecx, 0
+        // loop: inc ecx ; mov [eax], ecx ; cmp ecx, 1_000_000_000 ; jl loop
+        // mov eax, ecx ; ret 4
+        let mut bytes: Vec<u8> = vec![
+            0x8B, 0x44, 0x24, 0x04, // mov eax, [esp+4]
+            0xB9, 0x00, 0x00, 0x00, 0x00, // mov ecx, 0
+        ];
+        let loop_start = bytes.len();
+        bytes.extend_from_slice(&[
+            0x41, // inc ecx
+            0x89, 0x08, // mov [eax], ecx
+            0x81, 0xF9, 0x00, 0xCA, 0x9A, 0x3B, // cmp ecx, 1_000_000_000
+        ]);
+        bytes.extend_from_slice(&[0x7C]); // jl rel8
+        let jl_operand_index = bytes.len();
+        bytes.push(0); // placeholder, patched below
+        bytes[jl_operand_index] = (loop_start as i64 - (jl_operand_index as i64 + 1)) as u8;
+        bytes.extend_from_slice(&[0x89, 0xC8]); // mov eax, ecx
+        bytes.extend_from_slice(&[0xC2, 0x04, 0x00]); // ret 4
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), code as *mut u8, bytes.len()) };
+
+        let counter_page = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE);
+        let counter_addr = counter_page as u32;
+        let teb = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE) as u32;
+
+        let esp = super::guest_stack();
+        let call_esp = esp - 16;
+        unsafe { (call_esp as usize as *mut u32).write(counter_addr) };
+
+        let (token_tx, token_rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let token = register_current_thread();
+            token_tx.send(token).unwrap();
+            unsafe { call32_with_fs32_catching_faults(code, call_esp, teb) }
+        });
+        let token = token_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let pthread = handle.as_pthread_t();
+        crate::request_suspend(pthread);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let read = || unsafe { (counter_addr as usize as *const u32).read() };
+        let first = read();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let second = read();
+        assert_eq!(
+            first, second,
+            "a suspended guest excursion must not advance its own counter at all"
+        );
+
+        token.resume();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let third = read();
+        assert!(third > second, "resuming must let the guest continue - {second} then {third}");
+
+        let result = handle.join().unwrap();
+        assert_eq!(result, Ok(1_000_000_000), "the guest loop must run to its real completion");
+    }
+}
