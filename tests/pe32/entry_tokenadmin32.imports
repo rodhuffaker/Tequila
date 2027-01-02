@@ -1,0 +1,7 @@
+ADVAPI32.dll iat=0x00003044
+  AllocateAndInitializeSid hint=32
+  EqualSid hint=280
+  FreeSid hint=306
+  GetTokenInformation hint=372
+  OpenProcessToken hint=546
+  OpenThreadToken hint=551

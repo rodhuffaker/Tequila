@@ -2358,6 +2358,200 @@ impl Imports {
         RegistrySeed(state)
     }
 
+    /// Binds `ADVAPI32.dll`'s `OpenProcessToken`/`OpenThreadToken`/
+    /// `GetTokenInformation`/`AllocateAndInitializeSid`/`EqualSid`/
+    /// `FreeSid` - the real installer's own admin-check cluster
+    /// (confirmed from a fresh `objdump -p` of the real
+    /// `RootsMagic-12-Setup.exe` installer's own import table): the
+    /// classic pre-`CheckTokenMembership` pattern of opening the
+    /// process's own token, listing its real `TokenGroups`, building
+    /// the well-known BUILTIN\Administrators SID
+    /// (`AllocateAndInitializeSid`) and checking it against each
+    /// listed group (`EqualSid`) by hand.
+    ///
+    /// This loader has no real Windows security model anywhere else -
+    /// rather than invent a fake one just for this cluster,
+    /// `GetTokenInformation`'s own `TokenGroups` answer mirrors the
+    /// real, honest host fact standing in for it: whether this real
+    /// host process is genuinely running as root (`geteuid() == 0`,
+    /// via the `libc` crate). An admin host reports one real group,
+    /// the well-known BUILTIN\Administrators SID (`S-1-5-32-544`:
+    /// `SECURITY_NT_AUTHORITY`, `SECURITY_BUILTIN_DOMAIN_RID` (`32`),
+    /// `DOMAIN_ALIAS_RID_ADMINS` (`544`) - confirmed against MinGW's
+    /// own `winnt.h`); a non-admin host reports zero groups, the same
+    /// "genuinely not a member of anything" answer a real non-admin
+    /// account's own token would give for this query. Unsupported
+    /// `TokenInformationClass` values resume with a real `FALSE` - an
+    /// honest, named gap, since nothing else this loader binds needs
+    /// any other class.
+    ///
+    /// `OpenProcessToken` always succeeds with a single fixed fake
+    /// handle - this loader tracks no real per-process token table at
+    /// all (there is only ever one real token to hand out), so
+    /// `GetTokenInformation` never actually checks the handle it is
+    /// given back, the same "one of these, never more" honesty
+    /// `GetCurrentThreadId`'s own single real answer already has.
+    /// `OpenThreadToken` always fails with a real, honest `FALSE` -
+    /// not a simplification: a real thread that never impersonates
+    /// (this loader's own single real thread never does) genuinely
+    /// has no token of its own either, real Windows's own
+    /// `ERROR_NO_TOKEN` case (no last-error integration, the same
+    /// named gap every other binding here already has) - exactly the
+    /// case the classic pattern above falls through from, to reach
+    /// for `OpenProcessToken` next.
+    ///
+    /// `AllocateAndInitializeSid`/`EqualSid`/`FreeSid` are genuinely
+    /// generic, not hardcoded to the Administrators SID alone: a real
+    /// `SID`'s own layout (`Revision`/`SubAuthorityCount`: two real
+    /// bytes; `IdentifierAuthority`: a real 6-byte array;
+    /// `SubAuthority[]`: real `DWORD`s - confirmed directly against
+    /// MinGW's own `winnt.h`, not assumed) is built from whatever
+    /// authority/subauthorities a guest actually asks for, each its
+    /// own fresh [`mmap32bit`] allocation (the same per-allocation
+    /// cost `alloc_bstr`'s own doc already accepts, tracked by real
+    /// base address the same way), freed by a real [`munmap32`].
+    /// `EqualSid` compares two real SIDs byte-for-byte across exactly
+    /// `8 + SubAuthorityCount * 4` bytes each - real `RtlLengthSid`'s
+    /// own real length, not a fixed-size guess, so two SIDs with
+    /// different subauthority counts are correctly never equal even
+    /// before any byte comparison runs.
+    pub fn bind_standard_token_admin_check(&mut self) {
+        const TOKEN_GROUPS: u32 = 2;
+        const ADMIN_SID_SUBAUTHORITIES: u32 = 2;
+        const ADMIN_SID_LEN: u32 = 8 + ADMIN_SID_SUBAUTHORITIES * 4;
+        const SID_AND_ATTRIBUTES_LEN: u32 = 8;
+        const SE_GROUP_FLAGS: u32 = 0x7; // MANDATORY | ENABLED_BY_DEFAULT | ENABLED.
+        const FAKE_PROCESS_TOKEN: u32 = 0xF0CE_7070;
+
+        self.bind("ADVAPI32.dll", "OpenProcessToken", 3, |args| {
+            let out = args[2];
+            if out == 0 {
+                return 0;
+            }
+            // Safety: `out` is the caller's own `TokenHandle`, a real guest `HANDLE` slot.
+            unsafe { (out as usize as *mut u32).write(FAKE_PROCESS_TOKEN) };
+            1
+        });
+
+        self.bind("ADVAPI32.dll", "OpenThreadToken", 4, |_args| {
+            0 // Real ERROR_NO_TOKEN path - see this method's own doc.
+        });
+
+        self.bind("ADVAPI32.dll", "GetTokenInformation", 5, |args| {
+            let class = args[1];
+            if class != TOKEN_GROUPS {
+                return 0; // An honest, named gap - see this method's own doc.
+            }
+            let out = args[2];
+            let out_len = args[3];
+            let ret_len_ptr = args[4];
+
+            // Safety: a real, trusted libc call - no guest memory involved.
+            let is_admin = unsafe { libc::geteuid() } == 0;
+            let group_count: u32 = u32::from(is_admin);
+            let needed =
+                4 + group_count * SID_AND_ATTRIBUTES_LEN + if is_admin { ADMIN_SID_LEN } else { 0 };
+
+            if ret_len_ptr != 0 {
+                // Safety: the caller's own `ReturnLength`, a real guest `DWORD`.
+                unsafe { (ret_len_ptr as usize as *mut u32).write(needed) };
+            }
+            if out == 0 || out_len < needed {
+                return 0; // Real ERROR_INSUFFICIENT_BUFFER path - ReturnLength is still written above.
+            }
+
+            // Safety: `out..out + needed` is this call's own
+            // already-length-checked real guest buffer.
+            unsafe {
+                (out as usize as *mut u32).write(group_count);
+                if is_admin {
+                    let sid_addr = out + 4 + SID_AND_ATTRIBUTES_LEN;
+                    ((out + 4) as usize as *mut u32).write(sid_addr);
+                    ((out + 4 + 4) as usize as *mut u32).write(SE_GROUP_FLAGS);
+                    (sid_addr as usize as *mut u8).write(1); // SID_REVISION.
+                    ((sid_addr + 1) as usize as *mut u8).write(ADMIN_SID_SUBAUTHORITIES as u8);
+                    // SECURITY_NT_AUTHORITY: {0,0,0,0,0,5}.
+                    std::ptr::write_bytes((sid_addr + 2) as usize as *mut u8, 0, 5);
+                    ((sid_addr + 7) as usize as *mut u8).write(5);
+                    ((sid_addr + 8) as usize as *mut u32).write(32); // SECURITY_BUILTIN_DOMAIN_RID.
+                    ((sid_addr + 12) as usize as *mut u32).write(544); // DOMAIN_ALIAS_RID_ADMINS.
+                }
+            }
+            1
+        });
+
+        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let for_alloc = Arc::clone(&sizes);
+        self.bind("ADVAPI32.dll", "AllocateAndInitializeSid", 11, move |args| {
+            let authority_ptr = args[0];
+            let count = args[1];
+            let out_ptr = args[10];
+            if authority_ptr == 0 || out_ptr == 0 || count == 0 || count > 8 {
+                return 0; // Real ERROR_INVALID_PARAMETER path.
+            }
+            let mut authority = [0u8; 6];
+            // Safety: the caller's own real `SID_IDENTIFIER_AUTHORITY`, 6 bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(authority_ptr as usize as *const u8, authority.as_mut_ptr(), 6)
+            };
+            let subauthorities =
+                [args[2], args[3], args[4], args[5], args[6], args[7], args[8], args[9]];
+
+            let sid_len = (8 + count * 4) as usize;
+            let mmap_len = sid_len.next_multiple_of(PAGE_SIZE);
+            let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
+            // Safety: `base` is a fresh mapping, `mmap_len` bytes long,
+            // just allocated above with read/write permission -
+            // `sid_len` fits well within it.
+            unsafe {
+                (base as *mut u8).write(1); // SID_REVISION.
+                ((base + 1) as *mut u8).write(count as u8);
+                std::ptr::copy_nonoverlapping(authority.as_ptr(), (base + 2) as *mut u8, 6);
+                for (i, sub) in subauthorities.iter().enumerate().take(count as usize) {
+                    ((base + 8 + i * 4) as *mut u32).write(*sub);
+                }
+                (out_ptr as usize as *mut u32).write(base as u32);
+            }
+            for_alloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
+            1
+        });
+
+        self.bind("ADVAPI32.dll", "FreeSid", 1, move |args| {
+            let sid = args[0];
+            if let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&sid) {
+                // Safety: `len` is the exact length this same table
+                // recorded when this SID was allocated - the same
+                // trust `free_bstr`'s own `sizes` table already places.
+                unsafe { munmap32(sid as usize, len) };
+            }
+            0 // Real FreeSid's own NULL return, always.
+        });
+
+        self.bind("ADVAPI32.dll", "EqualSid", 2, |args| {
+            let (a, b) = (args[0], args[1]);
+            if a == 0 || b == 0 {
+                return 0;
+            }
+            // Safety: both are real guest SIDs, each self-describing
+            // its own real length via its own `SubAuthorityCount`.
+            let count_a = unsafe { ((a + 1) as usize as *const u8).read() };
+            let count_b = unsafe { ((b + 1) as usize as *const u8).read() };
+            if count_a != count_b {
+                return 0;
+            }
+            let len = 8 + count_a as usize * 4;
+            // Safety: as above - `len` is both SIDs' own real, identical length.
+            let (sa, sb) = unsafe {
+                (
+                    std::slice::from_raw_parts(a as usize as *const u8, len),
+                    std::slice::from_raw_parts(b as usize as *const u8, len),
+                )
+            };
+            u32::from(sa == sb)
+        });
+    }
+
     /// Binds `KERNEL32.dll`'s basic process/version/time-query surface:
     /// `GetVersion`/`GetVersionExW` (the same reported Windows 10
     /// 22H2 build `tequila-runtime`'s own sibling binding
@@ -4873,6 +5067,40 @@ mod tests {
         assert_eq!(
             result, 0x600D_F00D,
             "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_token_admin_check_matches_the_real_hosts_own_privilege_level() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_tokenadmin32.exe exercises the classic
+        // pre-CheckTokenMembership admin-check pattern:
+        // OpenProcessToken succeeding, OpenThreadToken genuinely
+        // failing (this loader's one real thread never impersonates),
+        // GetTokenInformation's real buffer-size-query convention,
+        // AllocateAndInitializeSid/EqualSid building and comparing two
+        // real, distinct SIDs (confirming both reflexive equality and
+        // correct inequality), and finally checking the real
+        // TokenGroups list this loader reports for the
+        // Administrators SID. It returns 0x600DAD01 if found, or
+        // 0x600DAD00 if not - this loader's own GetTokenInformation
+        // binding mirrors the real host's actual privilege level
+        // (`geteuid() == 0`), so this test checks the same real fact
+        // rather than assuming either answer.
+        let exe = include_bytes!("../../../tests/pe32/entry_tokenadmin32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_token_admin_check();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        // Safety: a real, trusted libc call - no guest memory involved.
+        let is_admin = unsafe { libc::geteuid() } == 0;
+        let expected = if is_admin { 0x600D_AD01 } else { 0x600D_AD00 };
+        assert_eq!(
+            result, expected,
+            "expected the fixture's own admin-consistent-with-the-real-host sentinel, \
              not a 0xDEAD000N failure code naming which import misbehaved"
         );
     }
