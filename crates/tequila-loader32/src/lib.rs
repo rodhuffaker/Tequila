@@ -3201,6 +3201,99 @@ impl Imports {
         });
     }
 
+    /// Binds `KERNEL32.dll`'s `GetModuleFileNameW` - a real installer
+    /// import, gated on the same "no real launch path exists" fact
+    /// [`Imports::bind_standard_process_info`]'s own
+    /// `GetCommandLineA`/`W` doc already names: `load_and_run`/
+    /// `load_and_run_with_imports` take raw PE bytes, never a path, so
+    /// there is no real fully-qualified EXE path to report for this
+    /// loader's own running module either. Reuses that same entry's
+    /// own honest, openly synthetic placeholder convention rather than
+    /// inventing a second one - `C:\a.exe`, a real fully-qualified
+    /// Windows path shape (matching real `GetModuleFileNameW`'s own
+    /// documented contract, unlike `GetCommandLineW`'s bare filename),
+    /// for `hModule == NULL` or this loader's own module handle.
+    ///
+    /// For any other real handle - one [`Imports::bind_standard_
+    /// dynamic_loading`]'s own `LoadLibraryA`/`W` handed out - the
+    /// real name the guest originally loaded it by is looked up by
+    /// reverse scan of [`Imports::library_names`] (small by
+    /// construction: one entry per distinct name this loader has ever
+    /// actually loaded, never searched on a hot path). A handle this
+    /// loader never handed out at all - including a genuinely free-
+    /// standing garbage value - resumes `0`, the real documented
+    /// `GetModuleFileNameW` failure path, rather than guessing a name.
+    ///
+    /// Truncation matches real, current (Vista+) Windows, confirmed
+    /// against Wine's `dlls/kernelbase/module.c`
+    /// (`get_module_file_name`): when the real path does not fit in
+    /// `nSize` wide characters including its own NUL, the buffer is
+    /// still always NUL-terminated (never simply left unterminated, a
+    /// pre-Vista-only behavior this loader does not reproduce), and
+    /// the return value is `nSize` itself - not the real needed
+    /// length, the different convention
+    /// [`Imports::bind_standard_file_io`]'s own `GetCurrentDirectoryW`
+    /// uses for the same situation, so this is not a copy-paste of
+    /// that helper.
+    pub fn bind_standard_module_file_name(&mut self) {
+        const PLACEHOLDER_MODULE_PATH: &str = "C:\\a.exe";
+
+        let exports = Arc::clone(&self.exports);
+        let library_names = Arc::clone(&self.library_names);
+        self.bind("KERNEL32.dll", "GetModuleFileNameW", 3, move |args| {
+            let hmodule = args[0];
+            let buf = args[1];
+            let buflen = args[2];
+
+            let is_self = hmodule == 0
+                || exports
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.base == hmodule);
+            let path = if is_self {
+                Some(PLACEHOLDER_MODULE_PATH.to_string())
+            } else {
+                library_names
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .find(|&(_, &handle)| handle == hmodule)
+                    .map(|(name, _)| name.clone())
+            };
+            let Some(path) = path else {
+                return 0; // Real "unknown HMODULE" failure path.
+            };
+
+            let wide: Vec<u16> = path.encode_utf16().collect();
+            if buf == 0 || buflen == 0 {
+                return 0;
+            }
+            if (buflen as usize) > wide.len() {
+                // Safety: `buf` is the caller's own real guest buffer,
+                // `buflen` real `u16`s long, already confirmed large
+                // enough (with room for the NUL) above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+                    (buf as usize as *mut u16).add(wide.len()).write(0);
+                }
+                wide.len() as u32
+            } else {
+                // Real too-small path: truncate to `buflen` wide
+                // characters total, NUL-terminated within that count.
+                let keep = buflen as usize - 1;
+                // Safety: `buf` is the caller's own real guest buffer,
+                // `buflen` real `u16`s long; `keep` leaves room for the
+                // NUL this writes right after it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, keep);
+                    (buf as usize as *mut u16).add(keep).write(0);
+                }
+                buflen
+            }
+        });
+    }
+
     /// Binds `KERNEL32.dll`'s `LoadLibraryA`/`LoadLibraryW`/
     /// `LoadLibraryExW`/`FreeLibrary` - the first imports able to hand
     /// out a genuinely *second* `HMODULE`,
@@ -3819,6 +3912,37 @@ impl Imports {
             bytes.len() as u32
         });
 
+        // Shared by `CompareStringOrdinal` and `CompareStringW` below -
+        // see `CompareStringW`'s own doc for why both reduce to the
+        // same ASCII-only comparison.
+        fn read_units(ptr: u32, len: i32) -> Vec<u16> {
+            if len < 0 {
+                let mut v = Vec::new();
+                let mut p = ptr as usize as *const u16;
+                loop {
+                    // Safety: a real NUL-terminated guest string,
+                    // the same contract `read_wide_string` relies on.
+                    let u = unsafe { p.read_unaligned() };
+                    if u == 0 {
+                        break;
+                    }
+                    v.push(u);
+                    p = p.wrapping_add(1);
+                }
+                v
+            } else {
+                // Safety: a real guest buffer, `len` real `u16` code units long.
+                unsafe { std::slice::from_raw_parts(ptr as usize as *const u16, len as usize).to_vec() }
+            }
+        }
+        fn casemap_ascii(ch: u16) -> u16 {
+            if (u16::from(b'a')..=u16::from(b'z')).contains(&ch) {
+                ch - (u16::from(b'a') - u16::from(b'A'))
+            } else {
+                ch
+            }
+        }
+
         self.bind("KERNEL32.dll", "CompareStringOrdinal", 5, |args| {
             const CSTR_LESS_THAN: u32 = 1;
             const CSTR_EQUAL: u32 = 2;
@@ -3828,34 +3952,6 @@ impl Imports {
                 (args[0], args[1] as i32, args[2], args[3] as i32, args[4] != 0);
             if str1 == 0 || str2 == 0 {
                 return 0; // Real ERROR_INVALID_PARAMETER path.
-            }
-
-            fn read_units(ptr: u32, len: i32) -> Vec<u16> {
-                if len < 0 {
-                    let mut v = Vec::new();
-                    let mut p = ptr as usize as *const u16;
-                    loop {
-                        // Safety: a real NUL-terminated guest string,
-                        // the same contract `read_wide_string` relies on.
-                        let u = unsafe { p.read_unaligned() };
-                        if u == 0 {
-                            break;
-                        }
-                        v.push(u);
-                        p = p.wrapping_add(1);
-                    }
-                    v
-                } else {
-                    // Safety: a real guest buffer, `len` real `u16` code units long.
-                    unsafe { std::slice::from_raw_parts(ptr as usize as *const u16, len as usize).to_vec() }
-                }
-            }
-            fn casemap_ascii(ch: u16) -> u16 {
-                if (u16::from(b'a')..=u16::from(b'z')).contains(&ch) {
-                    ch - (u16::from(b'a') - u16::from(b'A'))
-                } else {
-                    ch
-                }
             }
 
             let s1 = read_units(str1, len1);
@@ -3877,6 +3973,62 @@ impl Imports {
                 cmp = s1.len() as i32 - s2.len() as i32;
             }
 
+            if cmp < 0 {
+                CSTR_LESS_THAN
+            } else if cmp > 0 {
+                CSTR_GREATER_THAN
+            } else {
+                CSTR_EQUAL
+            }
+        });
+
+        // `CompareStringW` - a real installer import, reusing
+        // `CompareStringOrdinal`'s own `read_units`/`casemap_ascii`
+        // helpers just above rather than a second copy: this loader
+        // only ever reports one real locale (`LCID_EN_US`, the same
+        // one `bind_standard_locale_identity` already commits this
+        // whole loader to), so there is no real distinct collation
+        // table to apply regardless of which `Locale` a caller passes
+        // - an honest, named gap (real `CompareStringW` under a
+        // non-ASCII locale can order strings differently than plain
+        // ASCII-only case folding), not a guess dressed up as real
+        // locale-aware comparison. `dwCmpFlags`'s real
+        // `NORM_IGNORECASE` (`0x00000001`, confirmed against Wine's
+        // `winnls.h`) is honored the same ASCII-only way
+        // `CompareStringOrdinal`'s own `ignore_case` flag already is;
+        // every other real flag (`NORM_IGNOREWIDTH`,
+        // `NORM_IGNOREKANATYPE`, `SORT_STRINGSORT`, ...) is silently
+        // not applied - again named, not guessed, since none of them
+        // are meaningful without real locale-specific collation data
+        // this loader does not have.
+        self.bind("KERNEL32.dll", "CompareStringW", 6, |args| {
+            const NORM_IGNORECASE: u32 = 0x0000_0001;
+            const CSTR_LESS_THAN: u32 = 1;
+            const CSTR_EQUAL: u32 = 2;
+            const CSTR_GREATER_THAN: u32 = 3;
+            let (flags, str1, len1, str2, len2) = (args[1], args[2], args[3] as i32, args[4], args[5] as i32);
+            if str1 == 0 || str2 == 0 {
+                return 0; // Real ERROR_INVALID_PARAMETER path.
+            }
+            let ignore_case = flags & NORM_IGNORECASE != 0;
+            let s1 = read_units(str1, len1);
+            let s2 = read_units(str2, len2);
+            let n = s1.len().min(s2.len());
+            let mut cmp = 0i32;
+            for i in 0..n {
+                let (a, b) = if ignore_case {
+                    (casemap_ascii(s1[i]), casemap_ascii(s2[i]))
+                } else {
+                    (s1[i], s2[i])
+                };
+                cmp = i32::from(a) - i32::from(b);
+                if cmp != 0 {
+                    break;
+                }
+            }
+            if cmp == 0 {
+                cmp = s1.len() as i32 - s2.len() as i32;
+            }
             if cmp < 0 {
                 CSTR_LESS_THAN
             } else if cmp > 0 {
@@ -8077,6 +8229,52 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_comparestring32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_text_conversion();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_text_conversion_comparestringw_matches_real_windows() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_comparestringw32.exe exercises CompareStringW: the
+        // same real checks entry_comparestring32.exe's own
+        // CompareStringOrdinal test already does, but through
+        // CompareStringW's own signature (a leading LCID/flags pair,
+        // NORM_IGNORECASE instead of a trailing bool).
+        let exe = include_bytes!("../../../tests/pe32/entry_comparestringw32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_text_conversion();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_module_file_name_reports_the_placeholder_path_and_truncates() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_modulefilename32.exe exercises GetModuleFileNameW:
+        // hModule == NULL resumes the real, documented placeholder
+        // path ("C:\a.exe"), NUL-terminated, with the real string
+        // length returned; a too-small buffer truncates to exactly
+        // nSize wide characters (still NUL-terminated within them)
+        // and returns nSize itself, the real Vista+ contract; an
+        // unknown handle resumes 0.
+        let exe = include_bytes!("../../../tests/pe32/entry_modulefilename32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_module_file_name();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }
