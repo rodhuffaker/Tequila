@@ -683,7 +683,56 @@ impl Imports {
     /// `sizeof(STARTUPINFOW)`, `68` real bytes, confirmed against
     /// MinGW's own `processthreadsapi.h`) is the one field this
     /// binding sets to anything other than zero.
+    ///
+    /// Also binds `GetCommandLineA`/`GetCommandLineW` to a fixed,
+    /// openly synthetic placeholder (`a.exe`, no arguments) - a real,
+    /// named fiction, not a guess dressed up as ground truth: real
+    /// `GetCommandLineW` reports the *real* command line a real
+    /// parent process actually launched this one with, and this
+    /// loader has no such thing to report at all (`load_and_run`/
+    /// `load_and_run_with_imports` take raw PE bytes, never a path,
+    /// and nothing anywhere in this crate threads real argv through
+    /// either — the same real absence `GetStartupInfoW`'s own doc
+    /// above already names for `STARTUPINFO`). A guest that only
+    /// calls this to seed its own CRT's `argc`/`argv` (`__getmainargs`,
+    /// ultimately) still gets a well-formed, parseable one-token
+    /// string either way, which is this binding's whole honest job;
+    /// one a guest actually displays or logs would show the
+    /// placeholder for what it is. Both variants share one real
+    /// backing page, allocated once per `Imports` table the first
+    /// time either is bound, each returning a pointer into it that
+    /// lives for that table's own lifetime — the same real-
+    /// process-lifetime contract real Windows documents for both,
+    /// not a fresh allocation leaked on every call.
     pub fn bind_standard_process_info(&mut self) {
+        const PLACEHOLDER_COMMAND_LINE: &str = "a.exe";
+        let command_line_ansi = mmap32bit(PAGE_SIZE, PROT_READ | PROT_WRITE) as u32;
+        // Safety: a fresh, writable page this binding just made,
+        // never shared with anything else.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                PLACEHOLDER_COMMAND_LINE.as_ptr(),
+                command_line_ansi as usize as *mut u8,
+                PLACEHOLDER_COMMAND_LINE.len(),
+            );
+        }
+        self.bind("KERNEL32.dll", "GetCommandLineA", 0, move |_args| {
+            command_line_ansi
+        });
+
+        let command_line_wide = mmap32bit(PAGE_SIZE, PROT_READ | PROT_WRITE) as u32;
+        // Safety: as `command_line_ansi` above.
+        unsafe {
+            let p = command_line_wide as usize as *mut u16;
+            for (i, unit) in PLACEHOLDER_COMMAND_LINE.encode_utf16().enumerate() {
+                p.add(i).write(unit);
+            }
+            p.add(PLACEHOLDER_COMMAND_LINE.len()).write(0);
+        }
+        self.bind("KERNEL32.dll", "GetCommandLineW", 0, move |_args| {
+            command_line_wide
+        });
+
         self.bind("KERNEL32.dll", "GetCurrentProcessId", 0, |_args| {
             std::process::id()
         });
@@ -7238,6 +7287,30 @@ mod tests {
         let mut imports = Imports::new();
         imports.bind_standard_process_info();
         imports.bind_standard_rtlunwind();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_process_info_getcommandline_reports_a_fixed_placeholder() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_getcommandline32.exe checks GetCommandLineA/
+        // GetCommandLineW both report the same fixed, openly
+        // synthetic placeholder ("a.exe", no arguments - this loader
+        // has no real launching parent or argv to report at all),
+        // NUL-terminated, and that both return the same pointer on a
+        // second call (one real backing page per Imports table, not
+        // a fresh allocation leaked every call).
+        let exe = include_bytes!("../../../tests/pe32/entry_getcommandline32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_process_info();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

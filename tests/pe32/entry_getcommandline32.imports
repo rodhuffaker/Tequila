@@ -1,0 +1,3 @@
+KERNEL32.dll iat=0x00003034
+  GetCommandLineA hint=493
+  GetCommandLineW hint=494
