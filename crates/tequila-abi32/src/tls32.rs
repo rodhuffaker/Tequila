@@ -78,20 +78,60 @@ struct UserDesc {
     flags: u32,
 }
 
-/// The one LDT slot this crate ever uses, and the selector that
-/// addresses it once installed: index `0`, `TI = 1` (LDT, not GDT),
-/// `RPL = 3` (user) — `(0 << 3) | 0x4 | 3`.
-const LDT_ENTRY: u32 = 0;
-const LDT_SELECTOR: u16 = 0x0007;
+/// The real LDT's own fixed capacity (`LDT_ENTRIES`, `asm/ldt.h`) —
+/// every Linux x86-64 kernel's own hard limit on `entry_number`,
+/// confirmed against the kernel header rather than assumed, and this
+/// module's own ceiling on how many distinct host threads can ever
+/// hold their own LDT entry at once.
+const LDT_ENTRIES: u32 = 8192;
 
-/// Installs (or updates — the same call either way) the shared LDT
-/// entry [`call32_with_fs32`] loads into `FS`, as a 32-bit, present,
-/// writable, 4 GiB-limit data segment based at `base`. Every call
-/// through [`call32_with_fs32`] does this fresh, right before it, so
-/// there is nothing stale to invalidate between calls with different
-/// guests — simpler than caching whether the right base is already
-/// installed, and cheap next to the far jump itself.
-fn install_ldt_entry(base: u32) {
+/// This host thread's own, never-shared LDT entry number — lazily
+/// claimed, once, from a process-wide counter the first time this
+/// thread ever calls [`install_ldt_entry`], and cached for the rest of
+/// this thread's life. Before this existed, every thread shared entry
+/// `0` unconditionally, safe only because `CALL_LOCK` serialized every
+/// `call32`-family call process-wide; giving each real host thread its
+/// own entry is what lets two genuinely concurrent guest threads each
+/// keep their own, different `FS` base (their own TEB) without one
+/// overwriting the other's.
+fn this_threads_ldt_entry() -> u32 {
+    thread_local! {
+        static ENTRY: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    ENTRY.with(|cell| {
+        if let Some(entry) = cell.get() {
+            return entry;
+        }
+        let entry = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            entry < LDT_ENTRIES,
+            "more real host threads have called into 32-bit mode than the LDT has entries for"
+        );
+        cell.set(Some(entry));
+        entry
+    })
+}
+
+/// The real selector that addresses `entry_number` once installed:
+/// `TI = 1` (LDT, not GDT), `RPL = 3` (user) — `(entry_number << 3) |
+/// 0x4 | 3`, the same real encoding every x86 segment selector uses,
+/// just no longer fixed at entry `0` for every thread.
+fn ldt_selector(entry_number: u32) -> u16 {
+    ((entry_number << 3) | 0x4 | 3) as u16
+}
+
+/// Installs (or updates — the same call either way) *this host
+/// thread's own* LDT entry (see [`this_threads_ldt_entry`]) —
+/// [`call32_with_fs32`] loads the matching selector into `FS` — as a
+/// 32-bit, present, writable, 4 GiB-limit data segment based at
+/// `base`. Every call through [`call32_with_fs32`] does this fresh,
+/// right before it, so there is nothing stale to invalidate between
+/// calls with different guests — simpler than caching whether the
+/// right base is already installed, and cheap next to the far jump
+/// itself. Returns the real selector this thread's own entry now
+/// answers to.
+fn install_ldt_entry(base: u32) -> u16 {
     const SEG_32BIT: u32 = 1 << 0;
     const CONTENTS_DATA: u32 = 0 << 1;
     const READ_EXEC_ONLY_NO: u32 = 0 << 3;
@@ -100,8 +140,9 @@ fn install_ldt_entry(base: u32) {
     const USEABLE: u32 = 1 << 6;
     let flags = SEG_32BIT | CONTENTS_DATA | READ_EXEC_ONLY_NO | LIMIT_IN_PAGES | PRESENT | USEABLE;
 
+    let entry_number = this_threads_ldt_entry();
     let mut desc = UserDesc {
-        entry_number: LDT_ENTRY,
+        entry_number,
         base_addr: base,
         limit: 0xFFFFF, // with LIMIT_IN_PAGES, 0xFFFFF * 4 KiB = 4 GiB.
         flags,
@@ -109,8 +150,10 @@ fn install_ldt_entry(base: u32) {
     // Safety: a real `modify_ldt(2)` write of exactly one, fully
     // initialized `user_desc`, whose size matches the `bytecount` this
     // passes, into this process's own LDT (shared by every thread,
-    // same as the trampoline page, and likewise safe only because
-    // every `call32`-family call is serialized process-wide).
+    // same as the trampoline page — but, unlike that page before its
+    // own per-thread fix, this was always written to a *different*
+    // `entry_number` per real host thread, never the same slot two
+    // threads could actually race on).
     let ret = unsafe {
         syscall(
             SYS_MODIFY_LDT,
@@ -120,6 +163,7 @@ fn install_ldt_entry(base: u32) {
         )
     };
     assert_eq!(ret, 0, "modify_ldt(2) failed to install the guest FS segment");
+    ldt_selector(entry_number)
 }
 
 /// Whether `RDFSBASE`/`WRFSBASE` are usable on this CPU — `CPUID.(EAX=7,
@@ -154,23 +198,21 @@ pub fn fsgsbase_available() -> bool {
 ///   low 4 GiB — the same trust this crate already places in guest code
 ///   generally, just reachable through one more addressing mode now.
 pub unsafe fn call32_with_fs32(eip: u32, esp32: u32, fs_base: u32) -> u32 {
-    let _guard = crate::CALL_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    install_ldt_entry(fs_base);
+    let selector = install_ldt_entry(fs_base);
     let resume_slot = trampoline::resume_slot_addr();
     let exit32 = trampoline::exit32_addr();
-    // `fault32.rs`'s own signal handler checks this before doing
-    // anything that might touch `FS` through ordinary compiled Rust -
-    // see its module doc for why a fault during this excursion isn't
-    // safe for it to handle yet. Set for the whole excursion, not just
-    // around the asm call, since a signal can land anywhere in here
-    // once `FS` is switched.
-    crate::fault32::IN_FS_EXCURSION.store(true, std::sync::atomic::Ordering::Release);
+    // This thread's own excursion bookkeeping — `asm.rs`'s hand-written
+    // body loads this address into `R13` and writes both of its fields
+    // itself, for the whole excursion's duration; see `fault32.rs`'s
+    // own doc on `FsExcursionState` for why a per-thread address, not a
+    // flag this function sets, is what lets `tequila_fault32_entry`
+    // find the right state with nothing shared to race on.
+    let state_ptr = crate::fault32::excursion_state_ptr();
     // Safety: forwarded to the caller; `resume_slot`/`exit32` are this
     // process's own trampoline addresses, always valid once
-    // initialized, exactly as in `call32` itself.
-    let result = unsafe { asm::tequila_call32_with_fs(resume_slot, exit32, eip, esp32, LDT_SELECTOR) };
-    crate::fault32::IN_FS_EXCURSION.store(false, std::sync::atomic::Ordering::Release);
-    result
+    // initialized, exactly as in `call32` itself; `state_ptr` is this
+    // thread's own, valid for as long as this call runs.
+    unsafe { asm::tequila_call32_with_fs(resume_slot, exit32, eip, esp32, selector, state_ptr) }
 }
 
 /// As [`call32_with_fs32`], but resumes the guest with every register
@@ -190,13 +232,11 @@ pub(crate) unsafe fn resume32_with_context(
     context: &crate::fault32::GuestContext32,
     fs_base: u32,
 ) -> u32 {
-    let _guard = crate::CALL_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    install_ldt_entry(fs_base);
+    let selector = install_ldt_entry(fs_base);
     let resume_slot = trampoline::resume_slot_addr();
-    crate::fault32::IN_FS_EXCURSION.store(true, std::sync::atomic::Ordering::Release);
+    let state_ptr = crate::fault32::excursion_state_ptr();
     // Safety: forwarded to the caller; `resume_slot` is this process's
-    // own trampoline address, always valid once initialized.
-    let result = unsafe { asm::tequila_resume32_with_context(resume_slot, context, LDT_SELECTOR) };
-    crate::fault32::IN_FS_EXCURSION.store(false, std::sync::atomic::Ordering::Release);
-    result
+    // own trampoline address, always valid once initialized; `state_ptr`
+    // is this thread's own, valid for as long as this call runs.
+    unsafe { asm::tequila_resume32_with_context(resume_slot, context, selector, state_ptr) }
 }

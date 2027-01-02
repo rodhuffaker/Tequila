@@ -155,12 +155,28 @@ pub(crate) fn build_two_hop_stub() -> (u32, u64) {
     )
 }
 
-/// The trampoline page's base address, guaranteed under 4 GiB by
-/// `MAP_32BIT`. Built once per process and reused forever: its two
-/// instructions never change, only the resume-slot value does, per call.
+/// This excursion's own trampoline page, guaranteed under 4 GiB by
+/// `MAP_32BIT`. Built once per *host thread* (a `thread_local`, not a
+/// process-wide singleton: the module doc's own "not yet thread-safe"
+/// warning names this exact page as the reason — two threads each
+/// mid-excursion would otherwise both write their own resume address
+/// into the one shared slot, and whichever write lost would send the
+/// other's guest back to the wrong place — and reused forever after for
+/// that one thread, since its own two instructions never change, only
+/// the resume-slot value does, per call) made by [`crate::call32`]/
+/// [`crate::call32_with_fs32`] on it.
 fn singleton_stub() -> (u32, u64) {
-    static STUB: OnceLock<(u32, u64)> = OnceLock::new();
-    *STUB.get_or_init(build_two_hop_stub)
+    thread_local! {
+        static STUB: std::cell::Cell<Option<(u32, u64)>> = const { std::cell::Cell::new(None) };
+    }
+    STUB.with(|cell| {
+        if let Some(stub) = cell.get() {
+            return stub;
+        }
+        let stub = build_two_hop_stub();
+        cell.set(Some(stub));
+        stub
+    })
 }
 
 /// The address 32-bit code should find as its "return address" to leave

@@ -24,22 +24,42 @@
 //! runs at all.
 //!
 //! An earlier version of this module sidestepped the question by simply
-//! declining any fault during such an excursion ([`IN_FS_EXCURSION`]
-//! true), leaving it exactly as fatal as before. This version instead
-//! does the same thing `tequila_gate_glue` does, for the same reason:
-//! [`tequila_fault32_entry`] (new, in `asm.rs` — hand-written, not
-//! compiled, so it is the *actual* signal entry point registered with
-//! `sigaction`, not [`tequila_fault32_dispatch`] below) checks
-//! [`IN_FS_EXCURSION`] itself — a plain byte read, nothing that touches
-//! `FS` — and if set, restores `FS_BASE` to the host's own real value
-//! (read from [`TEQUILA_HOST_FS_BASE`], which `tequila_call32_with_fs`
-//! stashes there the moment it captures it for its own, synchronous
-//! restore — the value is already sitting in a register with nothing
-//! extra to compute) *before* tail-jumping into
-//! [`tequila_fault32_dispatch`], the ordinary compiled Rust that was this
-//! whole module's logic before. By the time any Rust instruction runs,
-//! `FS` is guaranteed safe, exactly the same guarantee a gate call's own
-//! `tequila_gate_glue` already gives `tequila_gate_dispatch`.
+//! declining any fault during such an excursion (a process-wide
+//! `IN_FS_EXCURSION` flag), leaving it exactly as fatal as before. A
+//! later version used that same flag, made to work, before this crate
+//! supported more than one host thread at once: a single process-wide
+//! flag and a single stashed `FS_BASE` were safe only because
+//! `CALL_LOCK` (`lib.rs`) serialized every excursion, so only one
+//! thread's own state was ever live in them at a time. This version
+//! instead does the same thing `tequila_gate_glue` does, for the same
+//! reason, with one more twist for real concurrency: [`tequila_fault32_
+//! entry`] (in `asm.rs` — hand-written, not compiled, so it is the
+//! *actual* signal entry point registered with `sigaction`, not
+//! [`tequila_fault32_dispatch`] below) reads `R13` out of the *signal's
+//! own saved register snapshot* (`ucontext_t`'s `gregs`, via
+//! [`R13_GREG_OFFSET`] below) — not a live register of its own, since a
+//! signal handler's registers are whatever the kernel's delivery left
+//! them as, but the *faulting* thread's own `R13` at the instant it
+//! faulted, exactly as real as `RIP`/`RAX`/every other field this
+//! module already reads out of the same structure. `R13` is *this
+//! thread's own* pointer to a private [`FsExcursionState`] — every
+//! `call32`-family function that touches `FS` loads it there, from a
+//! new parameter, for the excursion's whole duration, the same
+//! established-by-precedent way `R12`/`R15` already carry this thread's
+//! own `FS_BASE`/guest selector through an excursion unperturbed (32-bit
+//! guest code cannot address `r8`-`r15` at all) — so reading it back
+//! from the fault context needs nothing from `FS` and nothing
+//! process-wide: two real host threads each mid-excursion at once each
+//! have their own `R13`, hence their own [`FsExcursionState`], with
+//! nothing shared to race on. If its `active` field is set, the entry
+//! trampoline restores `FS_BASE` to the host's own real value (its
+//! `host_fs_base` field, stashed there by the same function that loaded
+//! `R13`, the moment it captured that value for its own, synchronous
+//! restore) *before* tail-jumping into [`tequila_fault32_dispatch`], the
+//! ordinary compiled Rust that was this whole module's logic before. By
+//! the time any Rust instruction runs, `FS` is guaranteed safe, exactly
+//! the same guarantee a gate call's own `tequila_gate_glue` already
+//! gives `tequila_gate_dispatch`.
 //!
 //! This is also why [`tequila_fault32_dispatch`] must never be
 //! registered as the signal entry point directly — only
@@ -83,7 +103,6 @@
 
 use std::cell::Cell;
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Once;
 
 use crate::trampoline;
@@ -266,21 +285,72 @@ fn ensure_alt_stack() {
     ALT_STACK_GUARD.with(|_| {});
 }
 
-/// Set for the whole duration of a [`crate::call32_with_fs32`] excursion
-/// (by that function itself): [`tequila_fault32_entry`] reads this,
-/// directly, before any compiled Rust runs — see this module's own doc.
-/// `#[no_mangle]` so that hand-written `asm.rs` can name it by a plain,
-/// unmangled symbol.
-#[no_mangle]
-pub(crate) static IN_FS_EXCURSION: AtomicBool = AtomicBool::new(false);
+/// One real host thread's own bookkeeping for an active `FS`-based
+/// excursion — never shared with any other thread, unlike the single
+/// process-wide pair this replaced (see this module's own doc). `R13`
+/// (see [`R13_GREG_OFFSET`]) points at one of these for the whole
+/// duration of a [`crate::call32_with_fs32`]/[`crate::tls32::resume32_
+/// with_context`] excursion; `asm.rs`'s hand-written bodies for both
+/// read and write it directly (raw `qword ptr` loads/stores, not
+/// through Rust's own atomic instructions — safe because only the one
+/// thread that owns a given instance, plus that same thread's own
+/// signal handler, ever touches it, never a second thread), which is
+/// also why plain `u64` fields serve here and `Atomic` ones do not:
+/// nothing genuinely concurrent ever reads or writes the same instance,
+/// so there is no data race to give a memory ordering to in the first
+/// place, only Rust's usual requirement that shared (`&`) access come
+/// through *some* interior-mutable type — [`Cell`] already says that
+/// with no extra machinery `Atomic` would only add for nothing.
+#[repr(C)]
+struct FsExcursionState {
+    /// Nonzero while an excursion using this state is in flight;
+    /// [`tequila_fault32_entry`] checks this before trusting
+    /// `host_fs_base` at all — without it, a fault on a thread that has
+    /// never entered an `FS` excursion (so this struct's fields are
+    /// still their initial zero) would read a meaningless `host_fs_base`
+    /// of `0` and `wrfsbase` it, corrupting this thread's own `FS_BASE`
+    /// for everything that runs right after.
+    active: Cell<u64>,
+    /// The host's own real `FS_BASE`, stashed the moment the excursion
+    /// reads it (for its own, synchronous restore) so [`tequila_fault32_
+    /// entry`] can restore it too, asynchronously, without computing
+    /// anything itself. Meaningless whenever `active` is `0`.
+    host_fs_base: Cell<u64>,
+}
 
-/// The host's own real `FS_BASE`, stashed by `tequila_call32_with_fs`
-/// the moment it reads it (for its own, synchronous restore) so
-/// [`tequila_fault32_entry`] can restore it too, asynchronously, without
-/// computing anything itself. Meaningless whenever [`IN_FS_EXCURSION`]
-/// is `false`. `#[no_mangle]` for the same reason as that flag.
+thread_local! {
+    static FS_EXCURSION_STATE: FsExcursionState = const {
+        FsExcursionState { active: Cell::new(0), host_fs_base: Cell::new(0) }
+    };
+}
+
+/// This thread's own [`FsExcursionState`], as a raw address for
+/// `asm.rs` to load into `R13` — not a reference, since it must survive
+/// past this function's own return, for as long as the excursion that
+/// receives it runs. Sound because a `thread_local`'s storage does not
+/// move once initialized, for as long as the thread that owns it is
+/// still running, which every caller of this function — always that
+/// same thread, always still inside the very call that asked for this
+/// address — trivially still is.
+pub(crate) fn excursion_state_ptr() -> u64 {
+    FS_EXCURSION_STATE.with(|s| std::ptr::from_ref(s) as u64)
+}
+
+/// The real, exact byte offset of `gregs[REG_R13]` within `libc::
+/// ucontext_t` — computed once, by the compiler, from the real struct
+/// layout `libc::ucontext_t`/`mcontext_t` actually have on this target,
+/// rather than hand-counted and hard-coded, so this stays correct
+/// automatically even if a future glibc/`libc`-crate version changed
+/// either struct's layout. `#[no_mangle]` so `tequila_fault32_entry`
+/// (hand-written, in `asm.rs`) can load it by a plain, unmangled symbol
+/// — reading a numeric offset out of memory needs nothing from `FS`,
+/// the same reasoning [`FsExcursionState`]'s own doc gives for reading
+/// `R13` itself directly out of the signal's saved register snapshot.
 #[no_mangle]
-pub(crate) static TEQUILA_HOST_FS_BASE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static R13_GREG_OFFSET: u64 = (std::mem::offset_of!(libc::ucontext_t, uc_mcontext)
+    + std::mem::offset_of!(libc::mcontext_t, gregs)
+    + (libc::REG_R13 as usize) * std::mem::size_of::<libc::greg_t>())
+    as u64;
 
 const SIGNALS: [c_int; 5] = [
     libc::SIGSEGV,

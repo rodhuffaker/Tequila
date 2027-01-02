@@ -1194,3 +1194,218 @@ mod fault32 {
     }
 }
 
+/// Real concurrent [`call32`] from more than one host OS thread at
+/// once — the regression test for [`trampoline::singleton_stub`]'s own
+/// move from one process-wide trampoline page to one per host thread,
+/// the exact race this crate's own module doc used to warn was still
+/// open ("two threads calling `call32` at once would race on it").
+/// Each thread runs its own tight loop of real 32-bit calls, each
+/// returning a different constant baked into that thread's own code —
+/// a cross-thread corruption of the shared exit trampoline's resume
+/// slot would show up here as one thread's call resuming into another
+/// thread's own re-entry code, almost certainly returning the wrong
+/// value (or crashing) rather than silently agreeing by chance, given
+/// how many distinct, per-thread constants and iterations this runs.
+mod concurrency {
+    use super::{guest_code, guest_stack};
+    use crate::call32;
+    use crate::fault32::{call32_with_fs32_catching_faults, FaultKind32};
+    use crate::trampoline::test_support::Cleanup;
+
+    #[test]
+    fn call32_from_several_real_concurrent_threads_never_corrupts_another_threads_resume() {
+        let _cleanup = Cleanup::new();
+        const THREADS: u32 = 8;
+        const ITERATIONS: u32 = 200;
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let _cleanup = Cleanup::new();
+                    // Each thread's own constant is distinct and has
+                    // that thread's own index baked into every byte,
+                    // so a wrong result can never be mistaken for a
+                    // different thread's own correct one by accident.
+                    let constant = 0x1000_0000u32.wrapping_mul(t + 1).wrapping_add(t);
+                    let mut bytes = vec![0xB8];
+                    bytes.extend_from_slice(&constant.to_le_bytes());
+                    bytes.push(0xC3); // mov eax, constant ; ret
+                    let code = guest_code(&bytes);
+
+                    for _ in 0..ITERATIONS {
+                        let esp = guest_stack();
+                        // Safety: `code` reaches a near `ret` without
+                        // touching anything but `eax`; `esp` is a
+                        // fresh, valid low stack with the 20 bytes
+                        // below it also mapped.
+                        let result = unsafe { call32(code, esp) };
+                        assert_eq!(
+                            result, constant,
+                            "thread {t} got back a different thread's own resume value"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("a worker thread panicked");
+        }
+    }
+
+    /// Real concurrent [`crate::call32_with_fs32`] — each thread with
+    /// its *own* TEB, its own LDT entry ([`crate::tls32::this_threads_
+    /// ldt_entry`]'s own doc), and its own [`crate::fault32::
+    /// FsExcursionState`] (carried through `R13`, per `asm.rs`'s own
+    /// module doc) — the regression test for the LDT/fault-bookkeeping
+    /// half of real concurrency, exactly as the test above is for the
+    /// trampoline half. Every thread repeatedly: reads its own TEB's
+    /// own marker back through `FS` (proving no two threads' `FS`
+    /// bases ever cross), then deliberately faults through that same
+    /// `FS` (proving the fault path itself resolves the *faulting*
+    /// thread's own `FS_BASE` to restore, not some other thread's) —
+    /// a cross-thread mixup in either the LDT entry or the `R13`-
+    /// carried excursion state would show up here as one thread
+    /// reading another's marker, a wrong `FaultFrame32::address`, or a
+    /// crash, not a quiet, coincidental pass.
+    #[test]
+    fn call32_with_fs32_from_several_real_concurrent_threads_keeps_each_threads_own_fs_base() {
+        if !crate::fsgsbase_available() {
+            eprintln!("skipping: FSGSBASE unavailable on this CPU/kernel");
+            return;
+        }
+        let _cleanup = Cleanup::new();
+        const THREADS: u32 = 8;
+        const ITERATIONS: u32 = 50;
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let _cleanup = Cleanup::new();
+                    // This thread's own TEB: fs:[0] holds a marker
+                    // unique to this thread, fs:[4] the fixed address
+                    // every thread's own deliberate fault below writes
+                    // through (also unique, so a wrong `address` in
+                    // the returned fault can never be mistaken for a
+                    // different thread's own).
+                    let teb = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE) as u32;
+                    let marker = 0x5000_0000u32.wrapping_add(t);
+                    let fault_addr = 0x6000_0000u32.wrapping_add(t * 4096);
+                    unsafe {
+                        std::ptr::write(teb as usize as *mut u32, marker);
+                        std::ptr::write((teb + 4) as usize as *mut u32, fault_addr);
+                    }
+
+                    // mov eax, fs:[0] ; ret
+                    let read_marker = guest_code(&[0x64, 0xA1, 0x00, 0x00, 0x00, 0x00, 0xC3]);
+                    // mov eax, fs:[4] ; mov dword ptr [eax], 0 ; ret
+                    let fault_through_fs = guest_code(&[
+                        0x64, 0xA1, 0x04, 0x00, 0x00, 0x00, 0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0xC3,
+                    ]);
+
+                    for _ in 0..ITERATIONS {
+                        let esp = guest_stack();
+                        // Safety: `read_marker` reaches a near `ret`
+                        // touching only `eax`/`fs:[0]`; `teb` is a
+                        // fresh, valid, mapped low address; `esp` a
+                        // fresh guest stack; `fsgsbase_available`
+                        // confirmed above.
+                        let result =
+                            unsafe { call32_with_fs32_catching_faults(read_marker, esp, teb) };
+                        assert_eq!(
+                            result,
+                            Ok(marker),
+                            "thread {t} read back a different thread's own FS-relative marker"
+                        );
+
+                        let esp = guest_stack();
+                        // Safety: as above; `fault_through_fs` does
+                        // fault, by design, at `fault_addr`, which
+                        // this function promises to survive.
+                        let result = unsafe {
+                            call32_with_fs32_catching_faults(fault_through_fs, esp, teb)
+                        };
+                        let fault =
+                            result.expect_err("a null-ish write through fs:[4] should fault");
+                        assert_eq!(fault.kind, FaultKind32::AccessViolation);
+                        assert_eq!(
+                            fault.address, fault_addr,
+                            "thread {t}'s own fault resolved a different thread's own FS_BASE"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("a worker thread panicked");
+        }
+    }
+}
+
+/// A real, previously-undiscovered System V ABI violation, found with
+/// this exact test while restructuring `tequila_call32_with_fs` for
+/// per-thread excursion state: `R14` is callee-saved, but an earlier
+/// version of that function used it as scratch (the `DS`/`ES` flat
+/// selector just before the far return, the guest's own `EAX` just
+/// after it) with no save/restore at all. Nothing in this crate's own
+/// test suite ever put a live value there across that call site, and
+/// in a debug build the compiler happens not to either, so it went
+/// unnoticed — the same bug class (and the same reason it stayed
+/// hidden) `tequila_resume32_with_context`'s own doc already tells for
+/// `RBX` there, found this time by pinning a known marker in `R14`
+/// directly with inline assembly, around a real call, rather than
+/// hoping an ordinary Rust call site happens to expose it.
+#[cfg(test)]
+mod r14_survives_call32_with_fs {
+    use super::guest_stack;
+
+    #[test]
+    fn r14_survives_call32_with_fs() {
+        if !crate::fsgsbase_available() {
+            return;
+        }
+        let base = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE | crate::PROT_EXEC);
+        let code = base as u32;
+        // mov eax, 0 ; ret
+        unsafe {
+            std::ptr::copy_nonoverlapping([0xB8u8, 0, 0, 0, 0, 0xC3].as_ptr(), code as *mut u8, 6);
+        }
+        let esp = guest_stack();
+        // Installs the real LDT entry `0x0007` names, via the ordinary
+        // public entry point, so the raw call below (which reuses that
+        // same selector directly) loads a real, present descriptor
+        // instead of faulting on one that was never installed at all.
+        let teb = crate::mmap32bit(4096, crate::PROT_READ | crate::PROT_WRITE) as u32;
+        unsafe { crate::call32_with_fs32(code, guest_stack(), teb) };
+
+        let mut resume_slot: u64 = 0;
+        let exit32 = crate::trampoline::exit32_addr();
+        let state_ptr = crate::fault32::excursion_state_ptr();
+        let marker: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let observed: u64;
+        unsafe {
+            std::arch::asm!(
+                "mov r14, {marker}",
+                "call {func}",
+                marker = in(reg) marker,
+                func = sym crate::asm::tequila_call32_with_fs,
+                in("rdi") &mut resume_slot,
+                in("esi") exit32,
+                in("edx") code,
+                in("ecx") esp,
+                in("r8w") 0x0007u16,
+                in("r9") state_ptr,
+                lateout("eax") _,
+                lateout("r14") observed,
+                clobber_abi("C"),
+            );
+        }
+        eprintln!("r14 before={marker:#x} after={observed:#x}");
+        assert_eq!(
+            observed, marker,
+            "R14 was clobbered across tequila_call32_with_fs (SysV callee-saved violation)"
+        );
+    }
+}

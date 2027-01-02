@@ -28,15 +28,34 @@
 //! purpose; see `next_step.md` for the feasibility probe this crate turns
 //! into real, tested code.
 //!
-//! **Not yet thread-safe for concurrent 32-bit calls.** The exit
-//! trampoline (`trampoline.rs`) is one shared, process-wide page with a
-//! single resume-address slot; two threads calling [`call32`] at once
-//! would race on it. [`call32`] serializes every call process-wide with a
-//! mutex rather than leave that race in place, which is correct but means
-//! only one 32-bit call runs at a time regardless of how many guest
-//! threads Tequila has — a real limitation to fix (most naturally, a
-//! trampoline page per host thread) before this backs real concurrent
-//! 32-bit guest execution, not something to work around silently.
+//! **Thread-safe for real concurrent 32-bit calls, one real host thread
+//! per guest thread.** This was not always true, and nothing about it is
+//! hidden: every genuinely shared resource a 32-bit excursion touches
+//! was made either per-thread or kernel-synchronized, each with its own
+//! concurrency test proving it, rather than left serialized behind a
+//! single mutex standing in for "has not been checked yet":
+//! - The exit trampoline (`trampoline::singleton_stub`) is one page per
+//!   host thread, not one shared process-wide page with a single
+//!   resume-address slot two threads could race on.
+//! - The guest `FS` base's LDT entry (`tls32::install_ldt_entry`) is one
+//!   entry per host thread (the LDT itself is per-process, but
+//!   `modify_ldt(2)` is a kernel-synchronized write to *an* entry, and
+//!   two threads never share the same one), not the single, fixed entry
+//!   `0` every thread used to install over whichever other thread's base
+//!   was there first.
+//! - A hardware fault's own asynchronous `FS` fixup (`fault32`'s
+//!   `FsExcursionState`) is found per-thread, via a pointer carried
+//!   through `R13` for the excursion's whole duration and read back out
+//!   of the fault's own saved register snapshot — never FS-based access,
+//!   which might not be safe yet at that point — not a single
+//!   process-wide flag and stashed value two concurrently faulting
+//!   threads could stomp on.
+//!
+//! Still real, and not this crate's to fix: a 32-bit guest's own code
+//! running on two threads at once can race on *guest* memory exactly as
+//! freely as real hardware would let it — nothing here is a guest-level
+//! synchronization primitive, only the CPU-mode transition each thread
+//! uses to get there.
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("tequila-abi32 supports x86-64 hosts only");
@@ -56,15 +75,6 @@ pub use tls32::{call32_with_fs32, fsgsbase_available};
 pub use trampoline::{
     mmap32bit, mmap32bit_at, mprotect32, munmap32, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
-
-use std::sync::Mutex;
-
-// `pub(crate)`: `tls32.rs`'s `call32_with_fs32` shares this same lock
-// rather than its own — both ultimately drive the same process-wide
-// trampoline page (`trampoline::resume_slot_addr`/`exit32_addr`), so
-// one call of either kind in flight at a time, process-wide, is the
-// same invariant this already existed to enforce, not a new one.
-pub(crate) static CALL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Linux's fixed, always-present 32-bit (IA-32 compatibility mode) user
 /// code segment selector. Present on every x86-64 Linux kernel that can
@@ -101,7 +111,6 @@ pub const USER_DS_FLAT: u16 = 0x2b;
 ///   in practice this means the call must not be interrupted by a signal
 ///   handler that itself depends on `DS`/`ES`.
 pub unsafe fn call32(eip: u32, esp32: u32) -> u32 {
-    let _guard = CALL_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let resume_slot = trampoline::resume_slot_addr();
     let exit32 = trampoline::exit32_addr();
     // Safety: forwarded to the caller; `resume_slot` and `exit32` are this
