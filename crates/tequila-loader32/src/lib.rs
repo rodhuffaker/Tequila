@@ -5917,6 +5917,195 @@ impl Imports {
             1
         });
 
+        // `VerSetConditionMask`/`VerifyVersionInfoW` - real installer
+        // imports, confirmed against Wine's `dlls/ntdll/unix/version.c`
+        // (`VerSetConditionMask`) and `dlls/kernel32/version.c`
+        // (`VerifyVersionInfoW`), reproduced here close to verbatim
+        // rather than simplified - both are short, completely specified
+        // real algorithms, not something worth guessing a partial
+        // version of. `VerSetConditionMask` needs
+        // `GateOutcome::ReturnWide`: every real `VER_*` condition packs
+        // into bits 0-23 of the 64-bit mask (`VER_PRODUCT_TYPE`, the
+        // highest-indexed real flag, shifts by at most `7*3 = 21` bits,
+        // with a 3-bit condition), so the high dword genuinely is
+        // always `0` for every real caller - but a real
+        // `ULONGLONG`-returning `__stdcall` caller reads `EDX`
+        // immediately after the call regardless, the ordinary calling
+        // convention for that return type, so this loader must not
+        // silently leave the wrong thing there (`tequila_abi32`'s own
+        // `Gate` used to be unable to express this at all - fixed this
+        // session).
+        self.bind_with_outcome("KERNEL32.dll", "VerSetConditionMask", 4, |args| {
+            const VER_PRODUCT_TYPE: u32 = 0x0000_0080;
+            const VER_SUITENAME: u32 = 0x0000_0040;
+            const VER_SERVICEPACKMAJOR: u32 = 0x0000_0020;
+            const VER_SERVICEPACKMINOR: u32 = 0x0000_0010;
+            const VER_PLATFORMID: u32 = 0x0000_0008;
+            const VER_BUILDNUMBER: u32 = 0x0000_0004;
+            const VER_MAJORVERSION: u32 = 0x0000_0002;
+            const VER_MINORVERSION: u32 = 0x0000_0001;
+
+            let (mask_lo, mask_hi, type_mask, condition) = (args[0], args[1], args[2], args[3] & 0x07);
+            let mut mask = u64::from(mask_lo) | (u64::from(mask_hi) << 32);
+            let shift = if type_mask & VER_PRODUCT_TYPE != 0 {
+                7 * 3
+            } else if type_mask & VER_SUITENAME != 0 {
+                6 * 3
+            } else if type_mask & VER_SERVICEPACKMAJOR != 0 {
+                5 * 3
+            } else if type_mask & VER_SERVICEPACKMINOR != 0 {
+                4 * 3
+            } else if type_mask & VER_PLATFORMID != 0 {
+                3 * 3
+            } else if type_mask & VER_BUILDNUMBER != 0 {
+                2 * 3
+            } else if type_mask & VER_MAJORVERSION != 0 {
+                3
+            } else if type_mask & VER_MINORVERSION != 0 {
+                0
+            } else {
+                return GateOutcome::ReturnWide {
+                    eax: mask_lo,
+                    edx: mask_hi,
+                };
+            };
+            mask |= u64::from(condition) << shift;
+            GateOutcome::ReturnWide {
+                eax: mask as u32,
+                edx: (mask >> 32) as u32,
+            }
+        });
+
+        self.bind("KERNEL32.dll", "VerifyVersionInfoW", 4, |args| {
+            const VER_EQUAL: u64 = 1;
+            const VER_GREATER: u64 = 2;
+            const VER_GREATER_EQUAL: u64 = 3;
+            const VER_LESS: u64 = 4;
+            const VER_LESS_EQUAL: u64 = 5;
+            const VER_AND: u64 = 6;
+            const VER_OR: u64 = 7;
+            const VER_MINORVERSION: u32 = 0x0000_0001;
+            const VER_MAJORVERSION: u32 = 0x0000_0002;
+            const VER_BUILDNUMBER: u32 = 0x0000_0004;
+            const VER_PLATFORMID: u32 = 0x0000_0008;
+            const VER_SERVICEPACKMINOR: u32 = 0x0000_0010;
+            const VER_SERVICEPACKMAJOR: u32 = 0x0000_0020;
+            const VER_SUITENAME: u32 = 0x0000_0040;
+            const VER_PRODUCT_TYPE: u32 = 0x0000_0080;
+
+            fn compare(left: u64, right: u64, condition: u64) -> bool {
+                match condition {
+                    VER_EQUAL => left == right,
+                    VER_GREATER => left > right,
+                    VER_GREATER_EQUAL => left >= right,
+                    VER_LESS => left < right,
+                    VER_LESS_EQUAL => left <= right,
+                    _ => false, // Real ERROR_BAD_ARGUMENTS path.
+                }
+            }
+
+            let (info_ptr, type_mask, mask_lo, mask_hi) = (args[0], args[1], args[2], args[3]);
+            let condition_mask = u64::from(mask_lo) | (u64::from(mask_hi) << 32);
+            if info_ptr == 0 || type_mask == 0 || condition_mask == 0 {
+                return 0; // Real ERROR_BAD_ARGUMENTS path.
+            }
+            // This loader's own real, fixed, already-committed
+            // GetVersionExW values (the extended OSVERSIONINFOEXW
+            // shape only - see that binding's own doc for why these
+            // exact numbers).
+            let (real_major, real_minor, real_build) = (10u32, 0u32, 19045u32);
+            let (real_platform, real_product_type, real_suite_mask) = (2u32, 1u32, 0u16);
+            let (real_sp_major, real_sp_minor) = (0u16, 0u16);
+
+            // Safety: guest pointer, a real LPOSVERSIONINFOEXW (284
+            // bytes - see this method's own doc on GetVersionExW for
+            // the exact layout), this loader's usual trusted-pointer
+            // contract.
+            let (info_major, info_minor, info_build, info_platform, info_sp_major, info_sp_minor, info_suite_mask, info_product_type) = unsafe {
+                let p = info_ptr as usize;
+                (
+                    ((p + 4) as *const u32).read(),
+                    ((p + 8) as *const u32).read(),
+                    ((p + 12) as *const u32).read(),
+                    ((p + 16) as *const u32).read(),
+                    ((p + 276) as *const u16).read(),
+                    ((p + 278) as *const u16).read(),
+                    ((p + 280) as *const u16).read(),
+                    ((p + 282) as *const u8).read() as u16,
+                )
+            };
+
+            if type_mask & VER_PRODUCT_TYPE != 0
+                && !compare(
+                    u64::from(real_product_type),
+                    u64::from(info_product_type),
+                    condition_mask >> (7 * 3) & 0x07,
+                )
+            {
+                return 0;
+            }
+            if type_mask & VER_SUITENAME != 0 {
+                match condition_mask >> (6 * 3) & 0x07 {
+                    VER_AND => {
+                        if (info_suite_mask & real_suite_mask) != info_suite_mask {
+                            return 0;
+                        }
+                    }
+                    VER_OR => {
+                        if (info_suite_mask & real_suite_mask) == 0 && info_suite_mask != 0 {
+                            return 0;
+                        }
+                    }
+                    _ => return 0, // Real ERROR_BAD_ARGUMENTS path.
+                }
+            }
+            if type_mask & VER_PLATFORMID != 0
+                && !compare(u64::from(real_platform), u64::from(info_platform), condition_mask >> (3 * 3) & 0x07)
+            {
+                return 0;
+            }
+            if type_mask & VER_BUILDNUMBER != 0
+                && !compare(u64::from(real_build), u64::from(info_build), condition_mask >> (2 * 3) & 0x07)
+            {
+                return 0;
+            }
+
+            if type_mask
+                & (VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR | VER_SERVICEPACKMINOR)
+                != 0
+            {
+                let mut succeeded = true;
+                let mut do_next_check = true;
+                if type_mask & VER_MAJORVERSION != 0 {
+                    let condition = condition_mask >> 3 & 0x07;
+                    succeeded = compare(u64::from(real_major), u64::from(info_major), condition);
+                    do_next_check =
+                        real_major == info_major && (VER_EQUAL..=VER_LESS_EQUAL).contains(&condition);
+                }
+                if type_mask & VER_MINORVERSION != 0 && do_next_check {
+                    let condition = condition_mask & 0x07;
+                    succeeded = compare(u64::from(real_minor), u64::from(info_minor), condition);
+                    do_next_check =
+                        real_minor == info_minor && (VER_EQUAL..=VER_LESS_EQUAL).contains(&condition);
+                }
+                if type_mask & VER_SERVICEPACKMAJOR != 0 && do_next_check {
+                    let condition = condition_mask >> (5 * 3) & 0x07;
+                    succeeded = compare(u64::from(real_sp_major), u64::from(info_sp_major), condition);
+                    do_next_check = real_sp_major == info_sp_major
+                        && (VER_EQUAL..=VER_LESS_EQUAL).contains(&condition);
+                }
+                if type_mask & VER_SERVICEPACKMINOR != 0 && do_next_check {
+                    let condition = condition_mask >> (4 * 3) & 0x07;
+                    succeeded = compare(u64::from(real_sp_minor), u64::from(info_sp_minor), condition);
+                }
+                if !succeeded {
+                    return 0; // Real ERROR_OLD_WIN_VERSION path.
+                }
+            }
+
+            1
+        });
+
         self.bind("KERNEL32.dll", "GetCurrentProcess", 0, |_args| GENERIC_HANDLE_MINUS_1);
         self.bind("KERNEL32.dll", "GetCurrentThread", 0, |_args| GENERIC_HANDLE_MINUS_2);
 
@@ -9281,6 +9470,58 @@ mod tests {
         // GetACP's 1252; and GetLocalTime filling a real, plausible
         // current wall-clock SYSTEMTIME.
         let exe = include_bytes!("../../../tests/pe32/entry_sysinfo32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_system_info_versetconditionmask_packs_real_bit_positions() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_verconditionmask32.exe exercises VerSetConditionMask:
+        // each of the eight real VER_* type masks packs its condition
+        // at the real, documented bit position (confirmed against
+        // Wine's ntdll/version.c); chaining two calls ORs both into
+        // the same real mask without disturbing the other's bits; an
+        // unrecognized type mask leaves the mask unchanged. Also the
+        // first real exercise of tequila_abi32::GateOutcome::ReturnWide
+        // through a full PE32 fixture, not just tequila-abi32's own
+        // unit tests.
+        let exe = include_bytes!("../../../tests/pe32/entry_verconditionmask32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_system_info_verifyversioninfow_matches_real_semantics() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_verifyversioninfo32.exe exercises VerifyVersionInfoW
+        // against this loader's own real, fixed GetVersionExW values:
+        // per-field BUILDNUMBER/PLATFORMID/PRODUCT_TYPE comparisons
+        // each passing and failing; the chained MAJORVERSION ->
+        // MINORVERSION cascade (confirmed against Wine's
+        // dlls/kernel32/version.c, including its own real
+        // short-circuit rule); SUITENAME's VER_AND/VER_OR semantics;
+        // and the real ERROR_BAD_ARGUMENTS paths (a zero type mask, a
+        // zero condition mask, an unrecognized suite condition).
+        let exe = include_bytes!("../../../tests/pe32/entry_verifyversioninfo32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_system_info();
 
