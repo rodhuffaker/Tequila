@@ -1230,28 +1230,8 @@ impl Imports {
         });
 
         self.bind("KERNEL32.dll", "GetDiskFreeSpaceW", 5, |args| {
-            let root_ptr = args[0];
-            let path = if root_ptr == 0 {
-                None
-            } else {
-                // Safety: a real guest NUL-terminated wide string, the
-                // same contract every wide-string reader here relies on.
-                let mut v = Vec::new();
-                let mut p = root_ptr as usize as *const u16;
-                loop {
-                    let u = unsafe { p.read_unaligned() };
-                    if u == 0 {
-                        break;
-                    }
-                    v.push(u);
-                    p = p.wrapping_add(1);
-                }
-                Some(String::from_utf16_lossy(&v))
-            };
-            let path = match &path {
-                Some(s) if !s.is_empty() => s.as_str(),
-                _ => ".",
-            };
+            let decoded = read_wide_string(args[0]);
+            let path = if decoded.is_empty() { "." } else { decoded.as_str() };
             let c_path = match std::ffi::CString::new(path) {
                 Ok(c) => c,
                 Err(_) => return 0,
@@ -1289,19 +1269,7 @@ impl Imports {
             if name_ptr == 0 {
                 return 0;
             }
-            // Safety: a real guest NUL-terminated wide string, the
-            // same contract every wide-string reader here relies on.
-            let mut units = Vec::new();
-            let mut p = name_ptr as usize as *const u16;
-            loop {
-                let u = unsafe { p.read_unaligned() };
-                if u == 0 {
-                    break;
-                }
-                units.push(u);
-                p = p.wrapping_add(1);
-            }
-            let input = String::from_utf16_lossy(&units).replace('\\', "/");
+            let input = read_wide_string(name_ptr).replace('\\', "/");
 
             let absolute = if input.starts_with('/') {
                 input
