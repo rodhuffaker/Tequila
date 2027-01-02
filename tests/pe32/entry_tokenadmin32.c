@@ -18,8 +18,10 @@
  * values both); LookupPrivilegeValueW resolves a real well-known
  * privilege name to its real, fixed LUID (case-insensitively) and
  * genuinely fails on a name that isn't one; AdjustTokenPrivileges
- * succeeds given that real LUID. Returns 0xDEAD000N naming exactly
- * which step failed,
+ * succeeds given that real LUID; ConvertSidToStringSidW formats both
+ * real SIDs into their real "S-1-5-..." text form, freed back through
+ * the real LocalFree. Returns 0xDEAD000N naming exactly which step
+ * failed,
  * 0x600DAD01 if the Administrators SID was found among the real
  * groups, or 0x600DAD00 if none were - the caller (which knows the
  * real host's own actual privilege level) decides which of the two
@@ -55,6 +57,8 @@ __declspec(dllimport) int __stdcall EqualSid(void *, void *);
 __declspec(dllimport) int __stdcall LookupPrivilegeValueW(const wchar_t_ *, const wchar_t_ *, LUID *);
 __declspec(dllimport) int __stdcall AdjustTokenPrivileges(
     HANDLE, int, TOKEN_PRIVILEGES *, DWORD, TOKEN_PRIVILEGES *, DWORD *);
+__declspec(dllimport) int __stdcall ConvertSidToStringSidW(void *, wchar_t_ **);
+__declspec(dllimport) void *__stdcall LocalFree(void *);
 
 #define TOKEN_QUERY 0x0008
 #define TOKEN_GROUPS 2
@@ -70,6 +74,14 @@ static void widen(const char *narrow, wchar_t_ *wide) {
     do {
         *wide++ = (wchar_t_)(unsigned char)*narrow;
     } while (*narrow++);
+}
+
+static int wide_eq(const wchar_t_ *a, const wchar_t_ *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
 }
 
 unsigned entry(void) {
@@ -132,6 +144,28 @@ unsigned entry(void) {
             found_admin = 1;
         }
     }
+
+    wchar_t_ *admin_str = 0;
+    if (!ConvertSidToStringSidW(admin_sid, &admin_str) || !admin_str) {
+        return 0xDEAD0011;
+    }
+    wchar_t_ expected_admin_str[16];
+    widen("S-1-5-32-544", expected_admin_str);
+    if (!wide_eq(admin_str, expected_admin_str)) {
+        return 0xDEAD0012;
+    }
+    LocalFree(admin_str);
+
+    wchar_t_ *other_str = 0;
+    if (!ConvertSidToStringSidW(other_sid, &other_str) || !other_str) {
+        return 0xDEAD0013;
+    }
+    wchar_t_ expected_other_str[16];
+    widen("S-1-5-18", expected_other_str);
+    if (!wide_eq(other_str, expected_other_str)) {
+        return 0xDEAD0014;
+    }
+    LocalFree(other_str);
 
     FreeSid(admin_sid);
     FreeSid(other_sid);

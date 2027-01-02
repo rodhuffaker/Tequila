@@ -211,6 +211,16 @@ pub struct Imports {
     /// (a `BSTR` a `SafeArray*` call frees must be one this same table
     /// can find, whichever method originally allocated it).
     bstr_sizes: Arc<Mutex<HashMap<u32, usize>>>,
+    /// As `bstr_sizes` above, but for every live `LocalAlloc`
+    /// allocation's own real mmap length, by its real base address —
+    /// shared, not private to
+    /// [`Imports::bind_standard_system_info`]'s own `LocalAlloc`/
+    /// `LocalFree` closures, since real Windows's own
+    /// `ConvertSidToStringSidW` (bound in
+    /// [`Imports::bind_standard_token_admin_check`]) allocates its own
+    /// result through the real `LocalAlloc`, and a real guest's own
+    /// matching `LocalFree` call on it must find the same table.
+    local_alloc_sizes: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
 impl Imports {
@@ -2443,6 +2453,20 @@ impl Imports {
     /// produce. It does not report the real previous privilege state
     /// through `PreviousState` - another honest, named gap, since
     /// nothing this loader binds needs it read back.
+    ///
+    /// Also binds `ConvertSidToStringSidW`, porting real Windows's own
+    /// documented `S-<Revision>-<Authority>-<SubAuthority0>-...`
+    /// format (confirmed against Wine's own `dlls/sechost/security.c`
+    /// `print_sid_numeric`, including its own "not matching MS' bugs"
+    /// real limitation: an `IdentifierAuthority` whose first two bytes
+    /// aren't zero is genuinely rejected with `ERROR_INVALID_SID`,
+    /// real Windows's own documented behavior, not a gap - this
+    /// loader's own `AllocateAndInitializeSid` never produces such an
+    /// authority anyway). The real result string is allocated through
+    /// the exact real `LocalAlloc` a guest's own matching `LocalFree`
+    /// call resolves (shared via `local_alloc_sizes`, not a private
+    /// table), matching real Windows's own documented
+    /// "free it with `LocalFree`" contract for this function.
     pub fn bind_standard_token_admin_check(&mut self) {
         const TOKEN_GROUPS: u32 = 2;
         const ADMIN_SID_SUBAUTHORITIES: u32 = 2;
@@ -2646,6 +2670,55 @@ impl Imports {
             }
             1 // Real AdjustTokenPrivileges's own documented TRUE - see this method's own doc.
         });
+
+        let for_sid_alloc = Arc::clone(&self.local_alloc_sizes);
+        self.bind("ADVAPI32.dll", "ConvertSidToStringSidW", 2, move |args| {
+            let sid = args[0];
+            let out_ptr = args[1];
+            if sid == 0 || out_ptr == 0 {
+                return 0;
+            }
+            // Safety: a real guest SID, self-describing its own real length.
+            let (revision, count) =
+                unsafe { ((sid as usize as *const u8).read(), ((sid + 1) as usize as *const u8).read()) };
+            if revision != 1 {
+                return 0; // Real ERROR_INVALID_SID path: this loader's own SIDs are always SID_REVISION 1.
+            }
+            let mut authority = [0u8; 6];
+            // Safety: as above - the real 6-byte `IdentifierAuthority` at offset 2.
+            unsafe {
+                std::ptr::copy_nonoverlapping((sid + 2) as usize as *const u8, authority.as_mut_ptr(), 6)
+            };
+            if authority[0] != 0 || authority[1] != 0 {
+                // Real Windows's own documented limitation (see this
+                // method's own doc) - an authority this large never
+                // comes from this loader's own AllocateAndInitializeSid.
+                return 0;
+            }
+            let authority_value = u32::from_be_bytes([authority[2], authority[3], authority[4], authority[5]]);
+
+            let mut text = format!("S-{revision}-{authority_value}");
+            for i in 0..count as usize {
+                // Safety: `count` is this same SID's own real `SubAuthorityCount`.
+                let sub = unsafe { ((sid + 8 + i as u32 * 4) as usize as *const u32).read() };
+                text.push_str(&format!("-{sub}"));
+            }
+
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            wide.push(0);
+            let byte_len = wide.len() * 2;
+            let mmap_len = byte_len.next_multiple_of(PAGE_SIZE);
+            let base = mmap32bit(mmap_len, PROT_READ | PROT_WRITE);
+            // Safety: `base` is a fresh mapping, `mmap_len` bytes long,
+            // just allocated above with read/write permission -
+            // `byte_len` fits well within it.
+            unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), base as *mut u16, wide.len()) };
+            for_sid_alloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, mmap_len);
+
+            // Safety: `out_ptr` is the caller's own real guest `LPWSTR *`.
+            unsafe { (out_ptr as usize as *mut u32).write(base as u32) };
+            1
+        });
     }
 
     /// Binds `KERNEL32.dll`'s basic process/version/time-query surface:
@@ -2807,8 +2880,7 @@ impl Imports {
             len
         });
 
-        let sizes: Arc<Mutex<HashMap<u32, usize>>> = Arc::new(Mutex::new(HashMap::new()));
-        let for_alloc = Arc::clone(&sizes);
+        let for_alloc = Arc::clone(&self.local_alloc_sizes);
         self.bind("KERNEL32.dll", "LocalAlloc", 2, move |args| {
             let requested = (args[1] as usize).max(1);
             let len = requested.next_multiple_of(PAGE_SIZE);
@@ -2816,11 +2888,12 @@ impl Imports {
             for_alloc.lock().unwrap_or_else(|p| p.into_inner()).insert(base as u32, len);
             base as u32
         });
+        let for_free = Arc::clone(&self.local_alloc_sizes);
         self.bind("KERNEL32.dll", "LocalFree", 1, move |args| {
             if args[0] == 0 {
                 return 0;
             }
-            let Some(len) = sizes.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[0])
+            let Some(len) = for_free.lock().unwrap_or_else(|p| p.into_inner()).remove(&args[0])
             else {
                 return args[0]; // Not an address this table ever handed out.
             };
@@ -5177,8 +5250,12 @@ mod tests {
         // GetTokenInformation's real buffer-size-query convention,
         // AllocateAndInitializeSid/EqualSid building and comparing two
         // real, distinct SIDs (confirming both reflexive equality and
-        // correct inequality), and finally checking the real
-        // TokenGroups list this loader reports for the
+        // correct inequality), LookupPrivilegeValueW/
+        // AdjustTokenPrivileges enabling a real well-known privilege,
+        // and ConvertSidToStringSidW formatting both real SIDs into
+        // their real "S-1-5-..." text (freed via the real LocalFree,
+        // from `bind_standard_system_info`), and finally checking the
+        // real TokenGroups list this loader reports for the
         // Administrators SID. It returns 0x600DAD01 if found, or
         // 0x600DAD00 if not - this loader's own GetTokenInformation
         // binding mirrors the real host's actual privilege level
@@ -5187,6 +5264,7 @@ mod tests {
         let exe = include_bytes!("../../../tests/pe32/entry_tokenadmin32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_token_admin_check();
+        imports.bind_standard_system_info();
 
         // Safety: a known, trusted fixture built by this repo's own tools.
         let result = unsafe { load_and_run_with_imports(exe, &imports) }

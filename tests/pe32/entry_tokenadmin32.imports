@@ -1,9 +1,12 @@
-ADVAPI32.dll iat=0x0000304c
+ADVAPI32.dll iat=0x0000306c
   AdjustTokenPrivileges hint=31
   AllocateAndInitializeSid hint=32
+  ConvertSidToStringSidW hint=123
   EqualSid hint=280
   FreeSid hint=306
   GetTokenInformation hint=372
   LookupPrivilegeValueW hint=434
   OpenProcessToken hint=546
   OpenThreadToken hint=551
+KERNEL32.dll iat=0x00003094
+  LocalFree hint=1019
