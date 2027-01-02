@@ -6081,6 +6081,88 @@ impl Imports {
             }
             0
         });
+
+        // `GetDateFormatW` - a real installer import. Scoped to
+        // exactly the two real, named date patterns
+        // `Imports::bind_standard_locale_identity`'s own
+        // `GetLocaleInfoW` already commits this loader to
+        // (`LOCALE_SSHORTDATE` = `"M/d/yyyy"`, `LOCALE_SLONGDATE` =
+        // `"dddd, MMMM d, yyyy"`) - `DATE_LONGDATE` (`0x00000002`,
+        // confirmed against Wine's own `winnls.h`) selects the
+        // latter, anything else (including `0`, real Windows's own
+        // documented default) the former. A real, custom `lpFormat`
+        // picture string is not supported at all - this loader has no
+        // general date-picture formatter of its own to reuse (that
+        // logic lives in `tequila-runtime`'s own `behaviors::time::
+        // picture`, a crate this one does not and should not depend
+        // on just for this), a genuine, named gap rather than a
+        // partial, wrong implementation of one. `lpDate == NULL` uses
+        // the real current local date, through the identical
+        // `localtime_r` call this same method's own `GetLocalTime`
+        // already makes; a real, explicit `SYSTEMTIME*` is read with
+        // the identical field layout that binding already writes.
+        // Weekday/month names are the real, fixed English ones (no
+        // second locale exists here to differ). `cchDate == 0` reports
+        // the real required size without writing, matching
+        // `GetLocaleInfoW`'s own convention above; a too-small nonzero
+        // `cchDate` fails.
+        self.bind("KERNEL32.dll", "GetDateFormatW", 6, |args| {
+            const DATE_LONGDATE: u32 = 0x0000_0002;
+            const WEEKDAYS: [&str; 7] =
+                ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+            const MONTHS: [&str; 12] = [
+                "January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December",
+            ];
+
+            let (flags, date_ptr, format_ptr, buf, cch) = (args[1], args[2], args[3], args[4], args[5]);
+            if format_ptr != 0 {
+                return 0; // Named gap - see this method's own doc.
+            }
+            let (year, month, weekday, day) = if date_ptr == 0 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                // Safety: `tm` is zero-initialized before `localtime_r`
+                // ever reads it - the same real call this method's own
+                // `GetLocalTime` above already makes.
+                let tm = unsafe {
+                    let t: libc::time_t = now.as_secs() as libc::time_t;
+                    let mut tm: libc::tm = std::mem::zeroed();
+                    libc::localtime_r(&t, &mut tm);
+                    tm
+                };
+                ((tm.tm_year + 1900) as u16, (tm.tm_mon + 1) as u16, tm.tm_wday as u16, tm.tm_mday as u16)
+            } else {
+                // Safety: a real guest `SYSTEMTIME`, the same 8-`u16`
+                // layout `GetLocalTime` above writes.
+                unsafe {
+                    let p = date_ptr as usize as *const u16;
+                    (p.read(), p.add(1).read(), p.add(2).read(), p.add(3).read())
+                }
+            };
+            if month == 0 || month > 12 || usize::from(weekday) > 6 {
+                return 0; // Real ERROR_INVALID_PARAMETER path.
+            }
+            let text = if flags & DATE_LONGDATE != 0 {
+                format!("{}, {} {day}, {year}", WEEKDAYS[weekday as usize], MONTHS[month as usize - 1])
+            } else {
+                format!("{month}/{day}/{year}")
+            };
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            if cch == 0 {
+                return wide.len() as u32;
+            }
+            if (cch as usize) < wide.len() || buf == 0 {
+                return 0; // Real ERROR_INSUFFICIENT_BUFFER path.
+            }
+            // Safety: `buf` is the caller's own real guest buffer,
+            // `cch` real `u16`s long, already confirmed large enough.
+            unsafe {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), buf as usize as *mut u16, wide.len());
+            }
+            wide.len() as u32
+        });
     }
 }
 
@@ -9069,6 +9151,32 @@ mod tests {
         // GetACP's 1252; and GetLocalTime filling a real, plausible
         // current wall-clock SYSTEMTIME.
         let exe = include_bytes!("../../../tests/pe32/entry_sysinfo32.exe");
+        let mut imports = Imports::new();
+        imports.bind_standard_system_info();
+
+        // Safety: a known, trusted fixture built by this repo's own tools.
+        let result = unsafe { load_and_run_with_imports(exe, &imports) }
+            .expect("fixture should load and run");
+        assert_eq!(
+            result, 0x600D_F00D,
+            "expected the fixture's own all-steps-succeeded sentinel, \
+             not a 0xDEAD000N failure code naming which import misbehaved"
+        );
+    }
+
+    #[test]
+    fn bind_standard_system_info_getdateformatw_matches_real_en_us_patterns() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        // entry_dateformat32.exe exercises GetDateFormatW:
+        // DATE_SHORTDATE (and the real flags == 0 default) against an
+        // explicit SYSTEMTIME giving "M/d/yyyy"; DATE_LONGDATE giving
+        // "dddd, MMMM d, yyyy" with the real English weekday/month
+        // names; lpDate == NULL (the real current local date)
+        // succeeding; the real cchDate == 0 "report the required
+        // size" convention; a too-small nonzero cchDate failing; and
+        // a non-NULL lpFormat failing (a named, accepted gap - no
+        // custom picture string is supported).
+        let exe = include_bytes!("../../../tests/pe32/entry_dateformat32.exe");
         let mut imports = Imports::new();
         imports.bind_standard_system_info();
 
