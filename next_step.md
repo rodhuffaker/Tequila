@@ -1,8 +1,82 @@
-# Next step: GetCommandLineA/GetCommandLineW answer with a fixed,
-# openly synthetic placeholder after a user check-in; VirtualQuery/
-# VirtualQueryEx report a real MEMORY_BASIC_INFORMATION, backed by
-# /proc/self/maps and confirmed field-by-field against Wine's own
-# virtual.c
+# Next step: LoadLibraryA/W/ExW and FreeLibrary bound, extending
+# GetProcAddress/GetModuleHandleA/W past this loader's own single
+# module; found and fixed a real Gate-dispatch self-deadlock along the
+# way
+
+## Bound LoadLibraryA/W/ExW/FreeLibrary; GetProcAddress/GetModuleHandleA/W now look past the self module
+
+Asked the user which large architectural feature to design next
+(LoadLibraryA/W/ExW, CreateProcessW, the user32.dll surface, or more
+smaller wins); chose LoadLibraryA/W/ExW.
+
+`Imports::table` became an `Arc<Mutex<...>>` (aliased `ImportTable`) so
+a bound closure can look itself up and build a fresh `Gate` on demand,
+without capturing the whole `Imports` struct in a `'static Fn`.
+`bind_standard_dynamic_loading` resolves a requested name two ways,
+checking this table's own live keys rather than a hardcoded DLL list -
+self-updating as more native bindings get added later, not a list that
+can quietly drift out of date:
+
+- A name already natively reimplemented here gets a real, inert
+  placeholder page at `LoadLibraryA` time; `GetProcAddress` against it
+  builds a fresh `Gate` the first time a given function is actually
+  asked for, wrapping the same handler closure `bind_imports` would
+  have wired into a real IAT slot.
+- Anything else is read from disk verbatim (no path translation - this
+  loader has none) and mapped through the same path the main EXE
+  already used, promoted out of `#[cfg(test)]` as `load_library_image`.
+
+Real name-based refcounting throughout: a second `LoadLibraryA` for an
+already-loaded name reuses the same handle and bumps its refcount;
+`GetModuleHandleA`/`W` look the name up with no refcount of their own,
+matching real Windows; `FreeLibrary` really unmaps a `Real` library
+once its count reaches zero, and also forgets its name from
+`library_names` so a later `LoadLibraryA` genuinely remaps rather than
+handing back a stale handle into freed memory (caught and fixed before
+ever building, not after).
+
+`DllMain` is deliberately never called: running it would need a nested
+32-bit excursion on the same host thread, which `FsExcursionState`'s
+single in-flight slot cannot do safely - named here as an open gap
+rather than guessed around, the same way every other honest gap in
+this project is.
+
+While testing the native-module path (a guest genuinely calling
+`LoadLibraryA("KERNEL32.dll")` then `GetProcAddress` for a function,
+then actually calling the result), hit a real deadlock: 0% CPU, blocked
+forever. Root cause, found by first ruling out a Rust-level lock order
+problem (a pure-Rust `call_import`-based version of the same sequence
+did *not* hang) and then reading `tequila_gate_dispatch` itself -
+`GATES`'s own lock was held for the *entire* duration of a handler's
+call, not just its lookup. A handler that itself calls `Gate::new`
+(exactly what on-demand native `GetProcAddress` does) tries to lock
+`GATES` again on the same thread while dispatch still holds it -
+`std::sync::Mutex` is not reentrant, so that is an unconditional
+self-deadlock, not a race. Fixed in `tequila-abi32` by storing each
+`GateEntry` behind an `Arc` and cloning it out (a cheap refcount bump)
+while briefly holding the lock, then dropping it before calling the
+handler - matching `Gate`'s own doc, which already promised nested gate
+calls were supported. Committed separately from the feature itself,
+since it is a real, generally-applicable fix with nothing LoadLibrary-
+specific about it.
+
+New fixture `entry_loadlibrary_native32.c` drives the native path
+through a real guest CPU end to end. The real-file path has no
+guest-providable fixture equivalent - a guest compiled ahead of time
+cannot know this host's real checkout location, and this loader has no
+argv/file-origin concept a fixture could discover at run time either
+(see `GetCommandLineA/W`'s own entry below) - so it runs directly from
+Rust via `call_import`, with a real, `env!("CARGO_MANIFEST_DIR")`-based
+host path to `entry_getprocaddress32.exe` (no DLL-shaped fixture
+needed: `load_library_image` never checks the `IMAGE_FILE_DLL` bit, and
+an EXE-shaped image with real exports maps/relocates/protects no
+differently than a DLL-shaped one would), checked against independently
+re-derived export addresses rather than trusting `GetProcAddress`'s own
+arithmetic to check itself.
+
+`tequila-loader32` gained 2 more tests (64, was 62); `tequila-abi32`'s
+own 38 tests still pass unchanged; full workspace build/test, debug and
+release, clean.
 
 ## Bound GetCommandLineA/GetCommandLineW - a real design fork, checked in on first
 
